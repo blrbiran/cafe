@@ -57,6 +57,11 @@ describe("projectWorkState", () => {
     expect(projectWorkState(agent({ status: "busy", activeOrders: [] }))).toEqual({ kind: "working" });
   });
 
+  it("does not use stale legacy IDs when the active array is empty", () => {
+    const state = agent({ status: "busy", activeOrders: [], activeThreadId: "T1", activeOrderId: "O1", waitingFor: bound });
+    expect(projectWorkState(state, thread)).toEqual({ kind: "working" });
+  });
+
   it("falls back to activeThreadId/activeOrderId when activeOrders is absent", () => {
     expect(projectWorkState(agent({ status: "busy", activeThreadId: "T1", activeOrderId: "O1" }))).toEqual({
       kind: "working", threadId: "T1", orderId: "O1",

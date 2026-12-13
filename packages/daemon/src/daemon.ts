@@ -1,3 +1,4 @@
+import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { batchedFrames } from "./net/batched-socket.ts";
 import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision, withChannelAlternatives } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
@@ -835,9 +836,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // E3 (#293): only the live fold asks. A bound dialog on this exact Thread/Order keeps the
         // target's idle window still, so the existing deadline bounds the terminal wait.
         isWaitingForInput: (order, agentId) => {
-          if (this.recoveringOrders) return false;
-          const waiting = this.registry.get(agentId)?.waitingFor;
-          return !!waiting && waiting.threadId === order.threadId && waiting.orderId === order.orderId;
+          const agent = this.local.get(agentId);
+          const session = this.agents.get(agentId);
+          return !!agent && !!session && !session.isClosed &&
+            projectWorkState(agent, { threadId: order.threadId, orderId: order.orderId, open: true }).kind === "waiting-input";
         },
         emit: (t, event) => this.emitEvent(t.order, event, { skipTrack: true }),
         dispatch: (t, agentId) => this.dispatch(t, agentId),
@@ -1840,17 +1842,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const meta = this.metaOf(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
-        // E1 (#393): an asker that names an ID missing from a Thread it owns gets the current Order
-        // ID instead of a dead end. A request for an Order someone else asked stays generic.
-        if (meta && typeof p.orderId === "string" && !this.findParentOrder(p.orderId, p.threadId) && meta.from.id === peer.meta.agentId) {
-          throw new RpcError("order_not_in_thread", `order_not_in_thread: Order ${p.orderId} is not in Thread ${p.threadId}. The current Order is ${meta.orderId}; omit orderId to read it.`);
-        }
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
-      const evidence = await this.readOrderResult(p.threadId, p.orderId, meta);
+      const evidence = await this.readOrderResult(p.threadId, p.orderId, meta,
+        (child) => !child.mirror && (child.channel ?? meta.channel ?? DEFAULT_CHANNEL) === (meta.channel ?? DEFAULT_CHANNEL));
       if (!evidence?.result.order) throw new RpcError("not_found", "no matching Order this agent asked");
       const { result, declines } = evidence;
-      return { threadId: p.threadId, orderId: p.orderId, status: result.status, taskStatus: result.taskStatus, finalReplyAt: result.finalReplyAt, ...(result.resultPending ? { resultPending: true } : {}), replies: result.replies, reports: result.reports, declines };
+      return { threadId: p.threadId, orderId: p.orderId, status: result.status, taskStatus: result.taskStatus, finalReplyAt: result.finalReplyAt, ...(result.resultPending ? { resultPending: true } : {}), replies: result.replies, reports: result.reports, ...(result.children ? { children: result.children } : {}), ...(result.childrenPartial ? { childrenPartial: true } : {}), declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
     // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
@@ -1865,18 +1863,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const meta = this.metaOf(p.threadId);
       if (!meta || meta.mirror) throw hidden();
       const parent = !meta.channel && meta.parentThreadId ? this.metaOf(meta.parentThreadId) : undefined;
-      if (!allowed.has(meta.channel ?? parent?.channel ?? DEFAULT_CHANNEL)) throw hidden();
+      const channel = meta.channel ?? parent?.channel ?? DEFAULT_CHANNEL;
+      if (!allowed.has(channel)) throw hidden();
       const orderId = typeof p.orderId === "string" ? p.orderId : meta.orderId;
       const order = this.findParentOrder(orderId, meta.threadId);
       if (!order || order.threadId !== meta.threadId) {
-        // E1 (#393): only an ID this readable Thread proves absent gets corrected. An ID that names
-        // an Order in another Thread keeps the hidden answer: correcting it would confirm that
-        // Order exists somewhere this observer may not read.
-        if (order) throw hidden();
-        const same = orderId === meta.threadId ? " That value is the Thread ID, not an Order ID." : "";
-        throw new RpcError("order_not_in_thread", `order_not_in_thread: Order ${orderId} is not in readable Thread ${meta.threadId}.${same} The current Order is ${meta.orderId}; omit orderId to read it.`);
+        if (typeof p.orderId !== "string") throw hidden();
+        // Both an unknown ID and an ID from another Thread get the same scoped answer.
+        const problem = orderId === meta.threadId ? "You passed the Thread ID as orderId." : "That Order is not in this Thread.";
+        throw new RpcError("order_not_in_thread", `${problem} The current Order is ${meta.orderId}. Omit orderId to read it.`);
       }
-      const evidence = await this.readOrderResult(meta.threadId, orderId, meta);
+      // E4 (#350): name only children whose own channel this observer may read. The aggregate
+      // taskStatus still counts all of them; a filtered-out child sets childrenPartial instead.
+      const evidence = await this.readOrderResult(meta.threadId, orderId, meta,
+        (child) => !child.mirror && allowed.has(child.channel ?? meta.channel ?? DEFAULT_CHANNEL));
       if (!evidence) throw hidden();
       const { result, declines } = evidence;
       const BODY = 8000;
@@ -1888,6 +1888,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(order.body.length > BODY ? { bodyLength: order.body.length } : {}),
         attachments: (order.attachments ?? []).map((a) => ({ name: a.name, size: a.size })),
         replies: result.replies, reports: result.reports, declines,
+        ...(result.children ? { children: result.children } : {}), ...(result.childrenPartial ? { childrenPartial: true } : {}),
       };
     });
     peer.on("thread/subscribe", (p: { threadId: string }) => {
@@ -2212,7 +2213,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(a.waitingFor && a.status !== "offline" ? { waitingFor: a.waitingFor } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(reportedTerminalWait(a) ? { waitingFor: a.waitingFor } : {}) } : {}),
           };
         });
         const threads = threadsByChannel.get(t.channel) ?? [];
@@ -7918,13 +7919,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
+  currentOrderId(threadId: string): string | undefined {
+    return this.metaOf(threadId)?.orderId;
+  }
+
   /** Waiters read reports after the terminal Order stream has ended. Declines stay off HTTP (observer-read pins it). */
   async orderResult(threadId: string, orderId: string) {
     return (await this.readOrderResult(threadId, orderId))?.result;
   }
 
   /** WS readers bind the entire result to the caller's already-authorized journal. */
-  private async readOrderResult(threadId: string, orderId: string, authorized?: ThreadMeta) {
+  private async readOrderResult(threadId: string, orderId: string, authorized?: ThreadMeta, childVisible?: (child: ThreadMeta) => boolean) {
     const authorizedFile = authorized?.file;
     let meta = this.taskOrderMeta(threadId, orderId);
     if (!meta || (authorizedFile !== undefined && meta.file !== authorizedFile)) return undefined;
@@ -7939,6 +7944,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return projectOrderResult({
       threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
       children: () => this.views.localTaskChildren(threadId, orderId),
+      ...(childVisible ? { childVisible } : {}),
       replyAddress: (agentId) => this.registry.get(agentId)?.address,
       declineAddress: (agentId, authorized) => this.declinerAddress(agentId, authorized),
     });

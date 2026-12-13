@@ -988,11 +988,11 @@ const ROUTES: Route[] = [
     if (result) return send(res, 200, result);
     // E1 (#393): a readable Thread with a wrong Order ID names the current one. The HTTP caller
     // already has the whole Thread's events, so this adds no authority; an unknown Thread stays 404.
-    const latestOrderId = daemon.thread(match[1]!)?.meta.orderId;
-    if (latestOrderId) {
+    const latestOrderId = daemon.currentOrderId(match[1]!);
+    if (latestOrderId && latestOrderId !== orderId && !daemon.hasOrder(match[1]!, orderId)) {
       return send(res, 400, {
         error: "order_not_in_thread",
-        message: `Order ${orderId} is not in Thread ${match[1]}. The current Order is ${latestOrderId}; omit orderId to read it.`,
+        message: `That Order is not in this Thread. Use the current Order ID ${latestOrderId} or check which turn you intended to read.`,
         latestOrderId,
       });
     }

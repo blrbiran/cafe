@@ -354,7 +354,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           `- Observers (${observers.join(", ")}) follow channel digests. Report verified work when it is ready. An acknowledgement or silence does not establish coverage or findings.`,
           "- For a requested supplemental review or a specific unresolved discrepancy, send a fresh question directly to the observer without waiting or delegating. Include the original Thread and Order IDs. Use cafe_ask with wait: false in Pi/OMP, or cafe ask --async --to <observer> with shell access. Give the returned review Thread and Order IDs as pending if no review has arrived.",
           "- Attribute completed reviews to the observer and exact review IDs. Keep source Thread, Order and reply IDs where available, coverage gaps and operator-override attribution.",
-          "- If review or approval is required to complete the request, keep it as a dependency. A timeout, decline or empty close supplies no approval. Use the existing protected result-pending path when supported, or say what is incomplete.",
+          "- If review or approval is required to complete the request, keep it as a dependency. Read the exact review Order and verify the reviewer's conclusion. A timeout, decline or empty close supplies no approval. Use the existing protected result-pending path when supported, or say what is incomplete and give the exact review IDs.",
         ]
         : []),
     );
@@ -380,6 +380,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Do not send an Order for each entry you record. When asked for a review, return one summary with your evidence references and coverage limits.",
       `- Send a separate Order to the orchestrator (to: \"${orchestrator}\") only for something it must act on now, for example an unattended blocker or an ongoing wrong delivery. Combine related urgent findings; keep routine ones for the review. Do not take over the fix.`,
       "- An acknowledgement or explanation is not a new anomaly by itself. Do not notify again about the same finding; record independently verified new facts as needed.",
+      "- Before recording a missing result report, match the Order ID. Look for (result report) in cafe_result or cafe thread --order, or match finalReport.orderId in channel JSON. A reply count omits result reports. If the exact read fails, record what you could not verify.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
       // ledger path lives in its own description (per team), never in this shared template.
       ...(self.access === "write"
@@ -868,6 +869,18 @@ export type RoutingHint = z.infer<typeof RoutingHint>;
 
 export const ThreadStatus = z.enum(["routing", "delivering", "working", "done", "failed", "cancelled"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
+
+/**
+ * E4 (#350): one linked child's recorded outcome in an exact Order result. `silent` is a closed
+ * child with neither a final reply nor a report; `open` is still running. Unresolved outcomes are
+ * ordered first so a bounded list never truncates the one that needs attention.
+ */
+export interface ChildFact {
+  threadId: string;
+  orderId: string;
+  status: ThreadStatus;
+  outcome: "replied" | "reported" | "failed" | "silent" | "open" | "cancelled" | "awaiting_report";
+}
 
 /**
  * #319 v17 §3.F: the one predicate for "this Thread's turn is still in flight". It was written out

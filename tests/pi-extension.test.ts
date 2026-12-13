@@ -594,6 +594,35 @@ describe("pi extension", () => {
     expect(text).toContain("cafe_result(");
   });
 
+  it.each(["timeout", "decline", "empty"] as const)("keeps exact evidence for a required review that returns %s (#350)", async (outcome) => {
+    const { pi, root } = await setup();
+    const saved = process.env.CAFE_ASK_WAIT_MS;
+    if (outcome === "timeout") process.env.CAFE_ASK_WAIT_MS = "800";
+    cleanup.push(() => {
+      if (saved === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = saved;
+    });
+    const reviewer = await barista(root.addr, identity("reviewer"), async (handle) => {
+      await handle.ack();
+      if (outcome === "decline") await handle.decline("the test evidence is incomplete");
+      if (outcome === "empty") await handle.reply("", true);
+    });
+    cleanup.push(() => reviewer.client.close());
+    const wait = await pi.tools.get("cafe_ask").execute("required-review", { body: "Review this work before delivery", to: "reviewer", wait: true });
+    const message = String(wait.content[0].text);
+    const [, orderId, threadId] = /Order ([A-Z0-9]+) \(threadId ([A-Z0-9]+)\)/.exec(message)!;
+    const exact = await root.daemon.orderResult(threadId!, orderId!);
+    if (outcome === "timeout") {
+      expect(message).toContain("stopped waiting");
+      expect(exact).toMatchObject({ status: "working", replies: [], reports: [] });
+    } else if (outcome === "decline") {
+      expect(message).toContain("the test evidence is incomplete");
+      expect(exact).toMatchObject({ status: "failed", replies: [], reports: [] });
+    } else {
+      expect(exact).toMatchObject({ status: "done", replies: [{ text: "" }], reports: [] });
+    }
+  });
+
   // #152 (prototype section F): a burst of final replies must share the coalescing window too, so
   // three targets answering at once is one wake, not one wake per final.
   it("coalesces near-simultaneous final replies into one wake", async () => {

@@ -1,3 +1,4 @@
+import { reportedTerminalWait } from "@cafe/protocol/work-state";
 import { channelsOf, type AgentRecord, type ChannelDigest, type ThreadMeta } from "@cafe/protocol";
 
 /** v4-26: a digest reply preview: replies longer than this keep their head and tail. */
@@ -121,8 +122,10 @@ export class ObserverDigests {
       // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
       // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
       const waiting = this.deps.registry().all()
-        .filter((r) => r.waitingFor && r.status !== "offline" && channelsOf(r).includes(channel))
-        .map((r) => ({ agentId: r.agentId, address: r.address, ...r.waitingFor! }));
+        .flatMap((agent) => {
+          const waiting = reportedTerminalWait(agent);
+          return waiting && channelsOf(agent).includes(channel) ? [{ agentId: agent.agentId, address: agent.address, ...waiting }] : [];
+        });
       const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
       const waitingChanged = waitingSig !== (this.waitingSig.get(channel) ?? "[]");
       this.waitingSig.set(channel, waitingSig);

@@ -19,10 +19,7 @@ type LiveState = Pick<AgentRecord, "status" | "activeOrders" | "activeThreadId" 
 
 /** The Agent's current binding: the newest active Order, else the legacy single pair. */
 function binding(agent: LiveState): { threadId?: string; orderId?: string } {
-  if (agent.activeOrders?.length) {
-    const last = agent.activeOrders[agent.activeOrders.length - 1]!;
-    return { threadId: last.threadId, orderId: last.orderId };
-  }
+  if (agent.activeOrders !== undefined) return agent.activeOrders.at(-1) ?? {};
   return {
     ...(agent.activeThreadId ? { threadId: agent.activeThreadId } : {}),
     ...(agent.activeOrderId ? { orderId: agent.activeOrderId } : {}),
@@ -33,21 +30,28 @@ function matches(waiting: NonNullable<AgentRecord["waitingFor"]>, thread: { thre
   return waiting.threadId === thread.threadId && waiting.orderId === thread.orderId;
 }
 
+/** Session-level evidence is useful even when the observed dialog has no active Order. */
+export function reportedTerminalWait(agent: Pick<LiveState, "status" | "waitingFor">) {
+  return agent.status === "offline" ? undefined : agent.waitingFor;
+}
+
 export function projectWorkState(
   agent: LiveState,
   thread?: { threadId: string; orderId: string; open: boolean },
 ): WorkState {
   // An offline record makes no live claim: a cached waitingFor must not outlive the session.
   if (agent.status === "offline") return { kind: "idle" };
-  const waiting = agent.waitingFor;
+  const waiting = reportedTerminalWait(agent);
   const bound = waiting !== undefined && !!waiting.threadId && !!waiting.orderId;
 
   if (agent.status === "busy" && bound) {
     if (!thread) return { kind: "waiting-input", waiting, threadId: waiting.threadId!, orderId: waiting.orderId! };
-    if (thread.open && matches(waiting, thread)) {
+    const active = agent.activeOrders?.some((order) => matches(waiting, order))
+      ?? (agent.activeThreadId === thread.threadId && agent.activeOrderId === thread.orderId);
+    if (active && matches(waiting, thread)) {
+      if (!thread.open) return { kind: "stale", claim: "waiting-input" };
       return { kind: "waiting-input", waiting, threadId: thread.threadId, orderId: thread.orderId };
     }
-    if (!thread.open && matches(waiting, thread)) return { kind: "stale", claim: "waiting-input" };
   }
 
   if (agent.status === "busy") {

@@ -1,4 +1,5 @@
-import { orderReplyView, projectTaskStatus, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { orderReplyView, projectTaskStatus, type ChildFact, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { linkedChildOutcome } from "@cafe/protocol/status";
 
 /** The linked children of exactly this Order, in the reader's existing selection and order. */
 export interface OrderResultProjectionArgs {
@@ -16,6 +17,30 @@ export interface OrderResultProjectionArgs {
   replyAddress: (agentId: string) => string | undefined;
   /** Registry, then addresses the Thread recorded (a removed member), from the authorized meta. */
   declineAddress: (agentId: string, authorized: ThreadMeta) => { address?: string };
+  /**
+   * E4 (#350): whether this caller may see one linked child. The observer read scopes children to
+   * its own channels; the asker paths pass no filter. A filtered-out child is counted, not named.
+   */
+  childVisible?: (child: ThreadMeta) => boolean;
+}
+
+export const CHILD_FACTS_LIMIT = 50;
+
+/** Keep the observations needing attention first, preserving read order within each group. */
+export function childFacts(children: readonly ThreadMeta[], threadId: string, orderId: string, visible?: (child: ThreadMeta) => boolean): { children: ChildFact[]; partial: boolean } {
+  const issues: ChildFact[] = [];
+  const other: ChildFact[] = [];
+  let count = 0;
+  let hidden = false;
+  for (const child of children) {
+    if (child.parentThreadId !== threadId || child.parentOrderId !== orderId || (child.clarification && child.turns <= 1)) continue;
+    if (visible && !visible(child)) { hidden = true; continue; }
+    count++;
+    const outcome = linkedChildOutcome(child);
+    const bucket = outcome === "failed" || outcome === "silent" || outcome === "cancelled" ? issues : other;
+    if (bucket.length < CHILD_FACTS_LIMIT) bucket.push({ threadId: child.threadId, orderId: child.orderId, status: child.status, outcome });
+  }
+  return { children: [...issues, ...other.slice(0, CHILD_FACTS_LIMIT - issues.length)], partial: hidden || count > CHILD_FACTS_LIMIT };
 }
 
 /**
@@ -37,7 +62,13 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
   // The first accepted final can declare a pending result. A report fulfills the declaration.
   const resultPending = meta.status === "done" && reports.length === 0 && replies[0]?.resultPending === true;
-  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reports.length ? { reportedOrderId: orderId } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, args.children(), false);
+  // The adapter's child read may have a side effect, so take it exactly once for both projections.
+  const children = args.children();
+  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reports.length ? { reportedOrderId: orderId } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, children, false);
+  // E4 (#350): the linked children this caller may see, named only when the outcome needs attention.
+  // The aggregate `taskStatus` above still uses the full list, so visibility never changes it.
+  const facts = childFacts(children, threadId, orderId, args.childVisible);
+  const childrenPartial = facts.partial || children.length >= 10_001;
   // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
   const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
@@ -46,7 +77,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // #336: keep the exact Order's recorded close separate from current task progress.
   const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])

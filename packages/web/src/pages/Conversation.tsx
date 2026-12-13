@@ -1,3 +1,4 @@
+import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useState } from "react";
 import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token } from "../api.ts";
@@ -6,7 +7,7 @@ import { useNow } from "../format.ts";
 import { askerOf, cancelledWaitingText, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
-import { isOpenStatus } from "@cafe/protocol/status";
+import { isOpenStatus, linkedChildOutcome } from "@cafe/protocol/status";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 
@@ -103,7 +104,7 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     const pending = targets.filter((id) => !finals.some((r) => r.agentId === id) && !turn.declines.some((d) => d.agentId === id) && !turn.skips.some((s) => s.agentId === id));
     if (turn.acked.size === 0) return { tone: "info", text: t.delivering(names(pending.length ? pending : targets)) };
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
-    const waiting = pending.filter((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor);
+    const waiting = pending.filter((id) => agents[id] && reportedTerminalWait(agents[id]));
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
     return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
   }
@@ -240,10 +241,23 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const lastOutcome = last ? <OutcomeText turn={last} active={threadActive} agents={agents} meta={meta} /> : undefined;
   // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
   const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
-  const waitingHere = Object.values(agents).filter((a) => a.status !== "offline" && a.waitingFor?.threadId === meta.threadId);
-  // r55 (v4-25): a target of this task waiting at a dialog for something else; this task is queued.
+  const shownOrder = { threadId: meta.threadId, orderId: meta.orderId, open: threadActive };
+  const waitingHere = Object.values(agents).flatMap((agent) => {
+    const state = projectWorkState(agent, shownOrder);
+    if (state.kind === "waiting-input") return [{ agent, waiting: state.waiting }];
+    // A cancelled task may leave a third-party terminal dialog open after its assignment is gone.
+    const waiting = reportedTerminalWait(agent);
+    return meta.status === "cancelled" && waiting?.threadId === meta.threadId && waiting.orderId === meta.orderId
+      ? [{ agent, waiting }] : [];
+  });
+  // A target waiting on an unrelated dialog may still have this Order in its queue.
   const queuedBehind = threadActive && last
-    ? (last.decision?.targets ?? []).map((id) => agents[id]).filter((a): a is AgentRecord => !!a && a.status !== "offline" && !!a.waitingFor && a.waitingFor.threadId !== meta.threadId && !turnAnswered(last, a.agentId))
+    ? (last.decision?.targets ?? []).flatMap((id) => {
+        const agent = agents[id];
+        const waiting = agent && reportedTerminalWait(agent);
+        return waiting && (waiting.threadId !== meta.threadId || waiting.orderId !== last.orderId) && !turnAnswered(last, id)
+          ? [{ agent, waiting }] : [];
+      })
     : [];
   const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
 
@@ -296,14 +310,14 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         return <div key={address} className="well px-3 py-2 text-sm" data-tone="ok" role="status">{t.recoveredAfterCancel(member ? whoName(member.agentId, agents, meta) : address)}</div>;
       })}
       {/* While the host handles cancel, keep the waiting observation. Only a manual prompt needs instructions. */}
-      {waitingHere.filter((a) => !recovered.includes(a.address)).map((a) => {
-        const who = whoName(a.agentId, agents, meta);
-        if (threadActive) return <WaitLine key={a.agentId} waitingFor={a.waitingFor!} who={who} hint={t.waitingThreadHint(who)} />;
-        const message = cancelledWaitingText(t, meta, last?.orderId, who, a.waitingFor!);
-        return message ? <div key={a.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{message}</div> : null;
+      {waitingHere.filter(({ agent }) => !recovered.includes(agent.address)).map(({ agent, waiting }) => {
+        const who = whoName(agent.agentId, agents, meta);
+        if (threadActive) return <WaitLine key={agent.agentId} waitingFor={waiting} who={who} hint={t.waitingThreadHint(who)} />;
+        const message = cancelledWaitingText(t, meta, last?.orderId, who, waiting);
+        return message ? <div key={agent.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{message}</div> : null;
       })}
-      {queuedBehind.map((a) => (
-        <div key={`q-${a.agentId}`} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingQueued(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
+      {queuedBehind.map(({ agent, waiting }) => (
+        <div key={`q-${agent.agentId}`} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingQueued(whoName(agent.agentId, agents, meta), waiting.title)}</div>
       ))}
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
@@ -534,20 +548,25 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
     <section className="card flex flex-col gap-2 px-5 py-4">
       <h2 className="cap">{t.linkedTasks(children.length)}</h2>
       <p className="text-xs text-muted">{t.linkedTaskSummaryNote}</p>
-      {children.map((child) => (
-        <div key={child.threadId} className="flex flex-col gap-1">
-          <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"
-            href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>
-            <span>{child.summary}</span>
-            <span className="text-xs text-muted">{child.clarification?.state === "expired" ? expiredText(t, child.clarification) : t.linkedStatus[child.status]}</span>
-          </a>
-          {child.replies.map((reply) => (
-            <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
-              {reply.source === "operator" ? t.operatorOverride(partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)) : partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)} · {reply.text}
-            </p>
-          ))}
-        </div>
-      ))}
+      {children.map((child) => {
+        const outcome = linkedChildOutcome(child);
+        const unanswered = outcome === "failed" || outcome === "silent";
+        return (
+          <div key={child.threadId} className="flex flex-col gap-1">
+            <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"
+              href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>
+              <span>{child.summary}</span>
+              <span className="text-xs text-muted">{child.clarification?.state === "expired" ? expiredText(t, child.clarification) : t.linkedStatus[child.status]}</span>
+            </a>
+            {unanswered && <p className="text-xs text-warn">{t.linkedTaskNoAnswer}</p>}
+            {child.replies.map((reply) => (
+              <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
+                {reply.source === "operator" ? t.operatorOverride(partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)) : partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)} · {reply.text}
+              </p>
+            ))}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -627,7 +646,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
+      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => agents[id] && reportedTerminalWait(agents[id])) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }

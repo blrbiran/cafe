@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ChannelDigest } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 /** v4-25 (#293 b/c): a member waiting at a dialog says so, in the Registry, digests and cancels. */
 const cleanup = useCleanup();
@@ -124,6 +124,26 @@ describe("waitingFor (v4-25)", () => {
     expect(receipt.status).toBe(200);
     const result = await receipt.json() as { recovered?: string[] };
     expect(result.recovered).toEqual(outcome === "idle" ? [dev!.address] : undefined);
+  });
+
+  it("closes an exactly bound local wait at its idle deadline while the target still heartbeats", async () => {
+    const d = await startDaemon("waiting-idle-deadline", { mode: "root", timing: { ...FAST, deadlineIdleMs: 850 } });
+    cleanup.push(d.stop);
+    let release!: () => void;
+    const active = new Promise<void>((resolve) => { release = resolve; });
+    cleanup.push(release);
+    const worker = await barista(d.addr, identity("dev"), async (h) => {
+      await h.ack();
+      await worker.client.setWaitingFor({ kind: "select", since: Date.now(), threadId: h.order.threadId, orderId: h.order.orderId });
+      await active;
+    });
+    cleanup.push(() => worker.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const order = await c.ask({ body: "needs input", to: "dev" });
+    const events = await untilClosed(c, order.threadId, order.orderId, 5_000);
+    expect(events).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "order.failed", reason: "waiting for input in its terminal" }) }));
+    expect(events.at(-1)?.event).toMatchObject({ type: "order.closed", status: "failed" });
   });
 
   it("re-sends the dialog after a daemon restart re-registers the session", async () => {

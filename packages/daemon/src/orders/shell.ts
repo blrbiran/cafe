@@ -97,7 +97,7 @@ export class OrderShell<T extends ShellTracking> {
     this.deps.active(t);
     let reduced: ReturnType<typeof reduceOrder>;
     try {
-      reduced = reduceOrder(t.state, input, this.context(now));
+      reduced = reduceOrder(t.state, input, { ...this.context(now), isWaitingForInput: this.deps.isWaitingForInput });
     } finally {
       this.deps.active(undefined);
     }
@@ -113,7 +113,6 @@ export class OrderShell<T extends ShellTracking> {
       ownOrder: true,
       assignmentIdOf: (agentId) => this.deps.assignmentIdOf(agentId),
       timing: this.deps.timing,
-      ...(this.deps.isWaitingForInput ? { isWaitingForInput: this.deps.isWaitingForInput } : {}),
     };
   }
 

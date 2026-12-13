@@ -107,6 +107,10 @@ export function initialOrderState(order: Order, init: OrderInit = {}): OrderStat
   return state;
 }
 
+function hasIdleDeadline(state: OrderState): boolean {
+  return state.order.deadlineMs === undefined && state.decision?.mode === "unicast" && !state.collectionPolicy;
+}
+
 /** `armDeadline`'s arithmetic, moved here so live and replay cannot disagree. */
 function deadlineFor(state: OrderState, timing: OrderTiming): number | undefined {
   if (state.status !== "open") return undefined;
@@ -230,7 +234,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       // E3 (#293): a heartbeat at a bound dialog proves the lease, not progress. Keeping the idle
       // window still is what lets the existing deadline bound an unattended terminal wait; the
       // ack lease is renewed above as usual.
-      if (ctx.isWaitingForInput?.(state.order, ev.agentId)) return { state, effects };
+      if (hasIdleDeadline(state) && state.targets.get(ev.agentId) === "acked" && ctx.isWaitingForInput?.(state.order, ev.agentId)) return { state, effects };
       return { state: withDeadline({ ...state, lastProgressAt: env.at }, ctx.timing), effects };
     }
     case "order.replied":
@@ -341,20 +345,17 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
         return { state: { ...state, status: "done" }, effects };
       }
       const all = state.order.collect === "all";
+      const atHardCap = state.hardDeadlineAt !== undefined && ctx.now >= state.hardDeadlineAt;
+      const deadlineReason = state.collectionPolicy ? "deadline" : atHardCap ? "deadline_hard" : state.order.deadlineMs !== undefined ? "deadline" : "deadline_idle";
       const targets = new Map(state.targets);
       for (const [id, phase] of targets) {
         if (!isPendingTarget(phase)) continue;
         // #181: say which bound fired — no progress (`deadline_idle`) or past the hard cap. E3 (#293):
         // a target stopped at a bound dialog gets its own reason so the asker knows the terminal,
         // not the work, is what ran out of time.
-        const reason = ctx.isWaitingForInput?.(state.order, id)
+        const reason = hasIdleDeadline(state) && !atHardCap && phase === "acked" && ctx.isWaitingForInput?.(state.order, id)
           ? "waiting for input in its terminal"
-          : state.collectionPolicy ? "deadline"
-            : state.hardDeadlineAt !== undefined && ctx.now >= state.hardDeadlineAt
-              ? "deadline_hard"
-              : state.order.deadlineMs !== undefined
-                ? "deadline"
-                : "deadline_idle";
+          : deadlineReason;
         effects.push({ kind: "clear", agentId: id });
         targets.set(id, all ? "done" : "failed");
         effects.push(all

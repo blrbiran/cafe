@@ -70,6 +70,15 @@ describe("waiting deadline (E3)", () => {
     expect(after.status).toBe("failed");
   });
 
+  it("preserves the caller's explicit deadline reason even when a target is waiting", () => {
+    const state = initialOrderState(order({ deadlineMs: 100 }), {
+      decision: { targets: ["a"], mode: "unicast", reason: "route", router: "rules", candidates: [] },
+      targets: ["a"],
+    });
+    const { effects } = reduceOrder(state, { kind: "timer", timer: "deadline" }, context(true, { now: at + 100 }));
+    expect(effects).toContainEqual({ kind: "emit", event: { type: "order.failed", agentId: "a", reason: "deadline", unavailable: true } });
+  });
+
   it("does not relabel a target that is not waiting", () => {
     const state = reduceOrder(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }, context(false)).state;
     const { effects } = reduceOrder(state, { kind: "timer", timer: "deadline" }, context(false));

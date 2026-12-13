@@ -1,3 +1,4 @@
+import { reportedTerminalWait } from "@cafe/protocol/work-state";
 import { createHash } from "node:crypto";
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
 import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
@@ -48,7 +49,7 @@ const specific = (t: string) => (t.length >= 8 ? 2 : 0);
 
 /** Availability breaks ownership ties. Only report load and the presence of a dialog. */
 function availabilityLabel(c: AgentRecord): string {
-  if (c.waitingFor) return "waiting";
+  if (reportedTerminalWait(c)) return "waiting";
   const active = c.activeOrders?.length ?? (c.activeThreadId ? 1 : 0);
   const capacity = Math.max(1, c.concurrency);
   return active < capacity ? "yes" : `${active}/${capacity} orders`;

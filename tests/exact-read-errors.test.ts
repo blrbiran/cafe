@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
-import { customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -39,9 +39,9 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
 
   // The thread ID used as an order ID: the readable Thread exists, so correct the ID.
   const wrong = await mon.observerRead(first.threadId, first.threadId).then(() => undefined, (e: Error) => e);
-  expect(wrong?.message ?? "").toContain("order_not_in_thread");
+  expect(wrong).toMatchObject({ code: "order_not_in_thread" });
   expect(wrong?.message ?? "").toContain(second.orderId);
-  expect(wrong?.message ?? "").toContain("omit orderId");
+  expect(wrong?.message ?? "").toMatch(/omit orderId/i);
   expect(wrong?.message ?? "").not.toContain("no Thread you can read here");
 
   // An omitted orderId reads the current turn.
@@ -49,12 +49,23 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
   expect(latest.orderId).toBe(second.orderId);
   expect(latest.status).toBe("done");
 
-  // An Order ID from another Thread stays hidden: the ID could name a Thread this observer may not read.
-  const elsewhere = await c.ask({ body: "elsewhere", to: "orch" }).catch(() => undefined);
-  if (elsewhere) {
-    await untilClosed(c, elsewhere.threadId, elsewhere.orderId);
-    const hidden = await mon.observerRead(first.threadId, elsewhere.orderId).then(() => undefined, (e: Error) => e);
-    expect(hidden?.message ?? "").toContain("no Thread you can read here");
+  const outside = await barista(d.addr, identity("other", { channels: ["elsewhere"] }));
+  cleanup.push(() => outside.client.close());
+  const elsewhere = await c.ask({ body: "elsewhere", channel: "elsewhere", to: "other" });
+  await untilClosed(c, elsewhere.threadId, elsewhere.orderId);
+  await expect(mon.observerRead(elsewhere.threadId, elsewhere.orderId)).rejects.toMatchObject({ code: "not_found" });
+  const visibleChild = await orch.ask({ body: "review", to: "other", channel: "lab", parentThreadId: first.threadId, parentOrderId: second.orderId });
+  const hiddenChild = await orch.ask({ body: "another review", to: "other", channel: "elsewhere", parentThreadId: first.threadId, parentOrderId: second.orderId });
+  await untilClosed(orch, hiddenChild.threadId, hiddenChild.orderId);
+  await untilClosed(orch, visibleChild.threadId, visibleChild.orderId);
+  const evidence = await mon.observerRead(first.threadId, second.orderId);
+  expect(evidence.children).toEqual([{ threadId: visibleChild.threadId, orderId: visibleChild.orderId, outcome: "replied", status: "done" }]);
+  expect(evidence.childrenPartial).toBe(true);
+
+  // A foreign ID and an unknown ID both fail in the scope of the readable Thread.
+  for (const wrongId of [elsewhere.orderId, "unknown-order"]) {
+    await expect(mon.observerRead(first.threadId, wrongId)).rejects.toMatchObject({ code: "order_not_in_thread" });
+    await expect(orch.orderResult(first.threadId, wrongId)).rejects.toMatchObject({ code: "not_found" });
   }
 
   // HTTP names the latest Order for the local caller.
@@ -63,4 +74,6 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
   const body = await http.json() as { error?: string; latestOrderId?: string };
   expect(body.error).toBe("order_not_in_thread");
   expect(body.latestOrderId).toBe(second.orderId);
+  const unknown = await fetch(`http://${d.addr}/api/threads/unknown-thread/result?orderId=unknown-order`);
+  expect(unknown.status).toBe(404);
 });

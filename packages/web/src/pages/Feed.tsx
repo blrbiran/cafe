@@ -1,3 +1,4 @@
+import { projectWorkState } from "@cafe/protocol/work-state";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/protocol";
 import { api } from "../api.ts";
@@ -318,7 +319,8 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         : undefined;
   // v4-25: a member of this running task is waiting at a dialog in its terminal: say so instead of
   // "in progress", which reads as the member working.
-  const waitingMember = bucket === "active" ? Object.values(agents).find((a) => a.status !== "offline" && a.waitingFor?.threadId === meta.threadId) : undefined;
+  const waitingMember = bucket === "active" ? Object.values(agents).find((agent) =>
+    projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input") : undefined;
   const status =
     waitingMember
       ? { tone: "warn" as Tone, text: t.waiting }

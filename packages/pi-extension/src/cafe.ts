@@ -328,6 +328,13 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
   ].join("\n");
 }
 
+function linkedResultLines(result: { children?: import("@cafe/protocol").ChildFact[]; childrenPartial?: true }): string[] {
+  const issues = (result.children ?? []).flatMap((child) => child.outcome === "silent" || child.outcome === "failed"
+    ? [`Linked task ${child.threadId} / Order ${child.orderId} did not answer (${child.outcome}).`] : []);
+  if (result.childrenPartial) issues.push("Only some linked tasks are visible here.");
+  return issues;
+}
+
 function resultReplyLines(reply: OrderResultReply): string[] {
   const source = reply.source === "operator" ? " (operator override)" : "";
   const reference = reply.eventId ? ` [reply ${reply.eventId}]` : "";
@@ -1969,7 +1976,7 @@ export default function cafe(pi: ExtensionAPI) {
     description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out. An observer may also read any Thread in its channels with just the threadId from a digest.",
     parameters: objectParams({
       threadId: Type.String(),
-      orderId: Type.Optional(Type.String({ description: "The exact Order; defaults to the latest Order you asked in this Thread." })),
+      orderId: Type.Optional(Type.String({ description: "The exact Order ID (distinct from the Thread ID). Omit to read the last turn you asked, or the current turn of another Thread you can observe." })),
     }),
     async execute(_id, params) {
       const c = requireClient();
@@ -1982,6 +1989,7 @@ export default function cafe(pi: ExtensionAPI) {
           `## ${r.from} asked`,
           r.body + (r.bodyLength ? `\n… ${r.bodyLength} characters in all` : ""),
           ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),
+          ...linkedResultLines(r),
           ...r.replies.flatMap(resultReplyLines),
           ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
           ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
@@ -1992,6 +2000,7 @@ export default function cafe(pi: ExtensionAPI) {
       const r = await c.orderResult(params.threadId, orderId);
       const lines = [
         `Order ${r.orderId} (threadId ${r.threadId}): ${r.resultPending ? "closed with no result yet" : r.status}`,
+        ...linkedResultLines(r),
         ...r.replies.flatMap(resultReplyLines),
         ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
         ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),

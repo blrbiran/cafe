@@ -21,6 +21,7 @@ import {
   type TeamContext,
   type TeamRosterUpdate,
   type ThreadEnvelope,
+  type ChildFact,
   isOrchestratorDuty,
   renderTeamPlaybook,
 } from "./index.ts";
@@ -855,6 +856,9 @@ export class CafeClient {
     replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
+    /** E4 (#350): linked child outcomes, unresolved first; absent on older daemons. */
+    children?: ChildFact[];
+    childrenPartial?: true;
   }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
     return this.peer.request(Methods.orderResult, { threadId, orderId });
@@ -867,9 +871,11 @@ export class CafeClient {
     replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
+    children?: ChildFact[];
+    childrenPartial?: true;
   }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    return this.peer.request("observer/read", { threadId, ...(orderId ? { orderId } : {}) });
+    return this.peer.request("observer/read", { threadId, ...(orderId !== undefined ? { orderId } : {}) });
   }
 
   private readonly askedOrders = new Map<string, string>();

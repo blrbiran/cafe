@@ -1,3 +1,4 @@
+import { reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
 import type { RoutingHint } from "@cafe/protocol";
@@ -151,7 +152,7 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
   };
   const current = threads.find((m) => (m.status === "working" || m.status === "delivering") && m.targets.includes(a.agentId));
   // v4-25: a dialog in the member's terminal is its own state: it takes no new task until answered.
-  const waiting = a.status !== "offline" ? a.waitingFor : undefined;
+  const waiting = reportedTerminalWait(a);
   const status: "idle" | "busy" | "offline" | "waiting" = a.status === "offline" ? "offline" : waiting ? "waiting" : current || a.status === "busy" ? "busy" : "idle";
   const tone: Tone = status === "waiting" ? "warn" : status === "busy" ? "info" : status === "idle" ? "ok" : undefined;
   const answered = stats?.answered ?? recent.reduce((n, m) => n + m.replies.filter((r) => r.agentId === a.agentId).length, 0);

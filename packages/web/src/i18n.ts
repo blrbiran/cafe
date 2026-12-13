@@ -73,6 +73,7 @@ const zh = {
   // #201: a linked task card is a summary of a child task, not that task's conclusion.
   linkedTasks: (n: number) => `子任务（${n}）`,
   linkedTaskSummaryNote: "这里显示的是子任务的摘要；点开看完整答复。",
+  linkedTaskNoAnswer: "子任务没有答复",
   linkedStatus: { routing: "正在派单", delivering: "正在送达", working: "进行中", done: "已完成", failed: "失败", cancelled: "已取消" },
   resultReport: "结果汇报",
   needsHuman: "需要你的答复",
@@ -707,6 +708,7 @@ const en: Dict = {
   clarifications: (n: number) => `Linked tasks (${n})`,
   linkedTasks: (n: number) => `Linked tasks (${n})`,
   linkedTaskSummaryNote: "This is the child task's summary; open it for the full answer.",
+  linkedTaskNoAnswer: "Linked task did not answer",
   linkedStatus: { routing: "Assigning", delivering: "Sending", working: "In progress", done: "Completed", failed: "Failed", cancelled: "Cancelled" },
   resultReport: "Result report",
   needsHuman: "Waiting for your answer",
