@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,20 +43,30 @@ describe("search index catch-up (Round 93)", () => {
     store.close();
   });
 
-  it("indexes after a crash exactly the events committed but not yet indexed", () => {
+  it("indexes exactly the committed rows after a writer process is killed before catch-up (#321)", () => {
     const dir = home();
-    const store = daemonStore(dir);
-    const file = store.threadFile("t1", at);
-    store.appendEvent(file, created("t1", "alpha question"));
-    expect(hits(store, "alpha")).toEqual(["t1-created"]);
-    store.appendEvent(file, replied("t1", 1, "alpha reply"));
-    // Crash before the timer: no close(), no catch-up.
-    store.mirror.stop();
-    (store as unknown as { db: DatabaseSync }).db.close();
+    const fixture = new URL("./harness/store.ts", import.meta.url).href;
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+      import { openStore } from ${JSON.stringify(fixture)};
+      const store = openStore(process.argv[1]);
+      store.searchAddressOf = (id) => id + '@h1';
+      const file = store.threadFile('t1', ${at});
+      store.appendEvent(file, ${JSON.stringify(created("t1", "alpha question"))});
+      if (store.search.searchIndex('alpha', 10).hits.length !== 1) throw new Error('fixture was not indexed');
+      store.appendEvent(file, ${JSON.stringify(replied("t1", 1, "alpha reply"))});
+      // No timer, graceful shutdown or SQLite close can run after this commit.
+      process.kill(process.pid, 'SIGKILL');
+    `, dir], { encoding: "utf8", timeout: 5_000 });
+    expect(child.signal, child.stderr).toBe("SIGKILL");
     const reopened = daemonStore(dir);
-    expect(hits(reopened, "alpha")).toEqual(["t1-created", "t1-r1"]);
-    expect(indexedRows(reopened)).toBe(2);
-    reopened.close();
+    try {
+      expect(reopened.lastSeq("t1")).toBe(2);
+      expect(indexedRows(reopened)).toBe(1);
+      expect(hits(reopened, "alpha")).toEqual(["t1-created", "t1-r1"]);
+      expect(indexedRows(reopened)).toBe(2);
+    } finally {
+      reopened.close();
+    }
   });
 
   it("indexes an event that reuses the rowid of a deleted newest row", () => {

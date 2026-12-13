@@ -95,7 +95,9 @@ const runVitest = (extra, reportPath) =>
 const command = related
   ? ["related", "--run", "--passWithNoTests", "--attachmentsDir", join(scratch, "attachments"), ...args]
   : ["run", "--attachmentsDir", join(scratch, "attachments"), ...args];
+const start = performance.now();
 const result = runVitest(command, jsonOut);
+const initialMs = performance.now() - start;
 if (result.error) throw result.error;
 let exitCode = result.status ?? 1;
 const report = failuresFromJson(jsonOut, root);
@@ -105,11 +107,14 @@ if (related && report && report.total === 0) {
   exitCode = 0;
 }
 
-if (exitCode !== 0 && rerunFailures && report?.files.length) {
+const retried = exitCode !== 0 && rerunFailures && Boolean(report?.files.length);
+if (retried) {
   exitCode = rerunFailedFiles(report.files);
 } else if (exitCode !== 0 && rerunFailures && report) {
   console.log("\ntest: the run failed outside any test file (see above); nothing to rerun");
 }
+const total = retried ? `; ${((performance.now() - start) / 1000).toFixed(2)} s including reruns` : "";
+console.log(`test: wall clock ${(initialMs / 1000).toFixed(2)} s for initial run${total} (excludes lock wait)`);
 process.exitCode = exitCode;
 
 function rerunFailedFiles(failed) {

@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 import { relative } from "node:path";
-import type { Reporter, TestCase } from "vitest/node";
+import type { Reporter, TestCase, TestModule } from "vitest/node";
 
 /**
  * #265: a failed test says how long it ran against its budget and which group ran it, so "logic
@@ -8,6 +8,16 @@ import type { Reporter, TestCase } from "vitest/node";
  */
 export default class BudgetReporter implements Reporter {
   private readonly failed: string[] = [];
+  private readonly slowest: Array<{ file: string; ms: number }> = [];
+
+  onTestModuleEnd(module: TestModule): void {
+    if (module.state() !== "passed") return;
+    const ms = module.diagnostic().duration;
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    this.slowest.push({ file: `[${module.project.name}] ${module.relativeModuleId}`, ms });
+    this.slowest.sort((a, b) => b.ms - a.ms || a.file.localeCompare(b.file));
+    if (this.slowest.length > 5) this.slowest.pop();
+  }
 
   onTestCaseResult(test: TestCase): void {
     if (test.result().state !== "failed") return;
@@ -18,7 +28,12 @@ export default class BudgetReporter implements Reporter {
   }
 
   onTestRunEnd(): void {
-    if (!this.failed.length) return;
-    console.log(`\nfailed tests against their budget (machine: ${availableParallelism()} cores):\n${this.failed.join("\n")}\n`);
+    if (this.slowest.length) {
+      const lines = this.slowest.map(({ file, ms }) => `  ${Math.round(ms)} ms  ${file}`);
+      console.log(`\nSlowest passing test files (module duration):\n${lines.join("\n")}\n`);
+    }
+    if (this.failed.length) {
+      console.log(`\nfailed tests against their budget (machine: ${availableParallelism()} cores):\n${this.failed.join("\n")}\n`);
+    }
   }
 }
