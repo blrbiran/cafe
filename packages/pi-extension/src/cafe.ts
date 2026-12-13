@@ -50,9 +50,10 @@ export function daemonAddr(): string {
   return localDaemonAddr();
 }
 
-async function healthy(addr: string): Promise<boolean> {
+async function healthy(addr: string, signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await fetch(`http://${addr}/api/health`, { signal: AbortSignal.timeout(1000) });
+    const timeout = AbortSignal.timeout(1000);
+    const res = await fetch(`http://${addr}/api/health`, { signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
     return res.ok;
   } catch {
     return false;
@@ -81,9 +82,9 @@ function cafeCliPath(): string {
  * run `cafe daemon start` detached (it uses the installed autostart service if
  * there is one, else spawns the daemon) and poll /api/health for up to `timeoutMs`.
  */
-export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000): Promise<boolean> {
-  if (await healthy(addr)) return true;
-  if (!isLoopbackAddr(addr)) return false;
+export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000, signal?: AbortSignal): Promise<boolean> {
+  if (await healthy(addr, signal)) return true;
+  if (signal?.aborted || !isLoopbackAddr(addr)) return false;
   const cli = cafeCliPath();
   // Under oh-my-pi (Bun) process.execPath is the omp binary itself: start the daemon with Node.
   const node = process.versions.bun ? (process.env.CAFE_NODE ?? "node") : process.execPath;
@@ -93,7 +94,8 @@ export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000): Promi
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     await new Promise((r) => setTimeout(r, 200));
-    if (await healthy(addr)) return true;
+    if (signal?.aborted) return false;
+    if (await healthy(addr, signal)) return true;
   }
   return false;
 }
@@ -510,6 +512,8 @@ export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "co
  */
 export default function cafe(pi: ExtensionAPI) {
   let client: CafeClient | undefined;
+  type Startup = { controller: AbortController; client?: CafeClient };
+  let startup: Startup | undefined;
   let ctxRef: ExtensionContext | undefined;
   let role: "barista" | "customer" = "customer";
   let anonymousCustomer = false;
@@ -1198,7 +1202,9 @@ export default function cafe(pi: ExtensionAPI) {
     ctxRef = ctx;
     startupError = undefined;
     startupNext = undefined;
-    if (client) return;
+    if (client || startup) return;
+    const attempt: Startup = { controller: new AbortController() };
+    startup = attempt;
     anonymousCustomer = false;
     try {
       const { file, identity, roster } = loadAgentIdentity(ctx.cwd);
@@ -1216,13 +1222,16 @@ export default function cafe(pi: ExtensionAPI) {
       role = identity.role;
       anonymousCustomer = file === undefined;
       const addr = daemonAddr();
-      if (!(await ensureDaemon(addr))) {
+      const ready = await ensureDaemon(addr, undefined, attempt.controller.signal);
+      if (startup !== attempt) return;
+      if (!ready) {
         startupError = "daemon unreachable";
         setUiStatus("☕ cafe: daemon unreachable");
         return;
       }
       // A reconnect that keeps failing must be visible: the status line used to keep the old address.
       const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => setUiStatus(`☕ cafe: ${m}`) });
+      attempt.client = c;
       c.onOrder((h) => {
         if (pendingDialogDeclines.has(h.order.orderId)) {
           void sendDialogDecline(h);
@@ -1335,6 +1344,7 @@ export default function cafe(pi: ExtensionAPI) {
           // so `cafe doctor` / `cafe team status` show it instead of an ordinary idle member.
           ...((p) => (p ? { toolProblem: p.slice(0, 500) } : {}))(toolProblem()),
         });
+        if (startup !== attempt) return;
         client = c;
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.
         for (const w of c.drainWarnings()) {
@@ -1345,6 +1355,7 @@ export default function cafe(pi: ExtensionAPI) {
           }
         }
       } catch (err) {
+        if (startup !== attempt) return;
         const code = (err as { code?: string }).code;
         if (!code || code === "member_already_online" || code === "team_handover" || code === "team_starting" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
           // A transient refusal: the client keeps retrying and will register (once the old connection
@@ -1359,6 +1370,7 @@ export default function cafe(pi: ExtensionAPI) {
         }
       }
     } catch (err) {
+      if (startup !== attempt) return;
       // A broken .cafe must be visible: pi itself only prints a generic "Extension error".
       startupError = (err as Error).message;
       setUiStatus(`☕ cafe: not connected (${startupError})`);
@@ -1367,10 +1379,16 @@ export default function cafe(pi: ExtensionAPI) {
       } catch {
         // best effort
       }
+    } finally {
+      if (startup === attempt) startup = undefined;
     }
   });
 
   pi.on("session_shutdown", async () => {
+    const starting = startup;
+    startup = undefined;
+    starting?.controller.abort();
+    starting?.client?.close();
     pendingDialogDeclines.clear();
     const c = client;
     client = undefined;
@@ -1690,16 +1708,14 @@ export default function cafe(pi: ExtensionAPI) {
     console.warn(`cafe: /cafe command not registered: ${(err as Error).message}`);
   }
 
-  // v4-11: choose the roster member this session registers as. A TUI cannot isolate context, so the
-  // selection is picked up on the next session start; we set the env var and say so.
+  // Describe an explicit launch; the command must not change this session's or a future session's identity.
   try {
     pi.registerCommand("cafe-team", {
-      description: "list the team roster or select the member this session registers as",
+      description: "list the team roster or show how to launch a member session",
       handler: async (args, ctx) => {
         // #202: find the roster ourselves before asking the person to memorise env vars.
         const teamDir = process.env.CAFE_TEAM_DIR ?? discoverRoster((ctx as { cwd?: string }).cwd ?? process.cwd());
         if (!teamDir) return ctx.ui.notify('This session has no team roster. Start it from the roster directory, or with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
-        if (!process.env.CAFE_TEAM_DIR) process.env.CAFE_TEAM_DIR = teamDir;
         const name = args.trim();
         try {
           if (!name) {
@@ -1708,7 +1724,6 @@ export default function cafe(pi: ExtensionAPI) {
             return ctx.ui.notify(`roster: ${members || "(no members)"}\nselect with /cafe-team <name>`);
           }
           const loaded = loadTeamMember(teamDir, name);
-          process.env.CAFE_TEAM_MEMBER = name;
           const quote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`;
           const rosterDir = dirname(loaded.file);
           const cwd = resolve(rosterDir, loaded.member.dir);

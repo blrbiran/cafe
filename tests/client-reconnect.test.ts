@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { once } from "node:events";
+import { WebSocketServer } from "ws";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, defaultReconnectMaxMs } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -29,6 +31,65 @@ describe("client reconnect", () => {
       await root.close();
     }
   }, 15000);
+
+  it("never opens a scheduled reconnect after the client is closed (#341)", async () => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const sockets: Array<import("ws").WebSocket> = [];
+    server.on("connection", (socket) => {
+      sockets.push(socket);
+      socket.on("message", (data) => {
+        const { id } = JSON.parse(data.toString());
+        socket.send(JSON.stringify({ id, result: {} }));
+      });
+    });
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+    const client = new CafeClient({ daemon: `127.0.0.1:${port}`, reconnect: true, reconnectMaxMs: 100 });
+    try {
+      await client.connect();
+      sockets[0]!.close();
+      await waitFor(() => !client.connected);
+      client.close();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(sockets).toHaveLength(1);
+    } finally {
+      client.close();
+      for (const socket of sockets) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("does not let an older connect retry replace an explicitly reopened client", async () => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    let sockets = 0;
+    let closed!: () => void;
+    const firstClosing = new Promise<void>((resolve) => { closed = resolve; });
+    server.on("connection", (socket) => {
+      const attempt = ++sockets;
+      if (attempt === 1) socket.once("close", closed);
+      socket.on("message", (data) => {
+        const { id } = JSON.parse(data.toString());
+        const response = attempt === 1 ? { error: { code: "team_handover", message: "wait for the member" } } : { result: {} };
+        socket.send(JSON.stringify({ id, ...response }));
+      });
+    });
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+    const client = new CafeClient({ daemon: `127.0.0.1:${port}`, reconnect: true });
+    try {
+      const old = client.connect().then(() => "connected", () => "closed");
+      await firstClosing;
+      client.close();
+      await client.connect();
+      expect(await old).toBe("closed");
+      expect(sockets).toBe(2);
+      expect(client.connected).toBe(true);
+    } finally {
+      client.close();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 
   it("waits at most 5 s between attempts for a local daemon, 30 s for a remote one", () => {
     expect(defaultReconnectMaxMs("127.0.0.1:4777")).toBe(5000);

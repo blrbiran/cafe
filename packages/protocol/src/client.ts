@@ -127,6 +127,8 @@ export class CafeClient {
   private resumeState?: AgentResumeState;
   private resumeScope?: string;
   private closedByUser = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private connectGeneration = 0;
   private retry = 0;
   private connecting = false;
   private readonly clarificationDeliveries = new Map<string, boolean>();
@@ -326,19 +328,22 @@ export class CafeClient {
         else { this.resumeState = saved; this.resumeProof = saved.proof; }
       }
     }
+    this.clearReconnect();
     this.closedByUser = false;
+    const generation = ++this.connectGeneration;
     const deadline = Date.now() + 30_000;
     this.connecting = true;
     try {
       for (;;) {
+        if (generation !== this.connectGeneration) throw new Error("cafe client closed or replaced");
         try { return await this.open(); }
         catch (error) {
-          if (!(error instanceof RpcError) || !isRegistrationTransition(error.code) || this.closedByUser || Date.now() >= deadline) throw error;
+          if (!(error instanceof RpcError) || !isRegistrationTransition(error.code) || generation !== this.connectGeneration || Date.now() >= deadline) throw error;
           await new Promise((resolve) => setTimeout(resolve, 500));
         }
       }
     } finally {
-      this.connecting = false;
+      if (generation === this.connectGeneration) this.connecting = false;
     }
   }
 
@@ -355,6 +360,7 @@ export class CafeClient {
   }
 
   private open(): Promise<AgentRecord | undefined> {
+    if (this.closedByUser) return Promise.reject(new Error("cafe client closed"));
     return new Promise((resolve, reject) => {
       this.seenDigests.clear();
       this.seenSince.clear();
@@ -371,6 +377,9 @@ export class CafeClient {
       this.ws = ws;
       const peer = new Peer(ws);
       let settled = false;
+      let gone = false;
+      const generation = this.connectGeneration;
+      const current = () => !gone && generation === this.connectGeneration && this.ws === ws;
       let retryOnConnect = false;
       peer.on(Methods.orderCancelled, (x: { orderId: string; threadId: string; by: string }) => {
         this.forgetQueuedOrder(x.orderId, x.threadId);
@@ -435,13 +444,14 @@ export class CafeClient {
       // silence as a dead link, which runs the ordinary reconnect.
       let lastInbound = Date.now();
       ws.addEventListener("message", (e) => {
+        if (!current()) return;
         lastInbound = Date.now();
         void peer.receive(String(e.data));
       });
       const quietMs = (typeof process !== "undefined" && Number(process.env?.CAFE_CLIENT_KEEPALIVE_MS)) || 45_000;
       let probing = false;
       const keepalive = this.opts.reconnect ? setInterval(() => {
-        if (probing || this.ws !== ws || ws.readyState !== 1 || Date.now() - lastInbound < quietMs) return;
+        if (probing || !current() || ws.readyState !== 1 || Date.now() - lastInbound < quietMs) return;
         probing = true;
         peer.request(Methods.ping, {}, Math.max(1000, Math.min(10_000, quietMs))).then(
           () => { lastInbound = Date.now(); },
@@ -456,6 +466,7 @@ export class CafeClient {
       (keepalive as { unref?: () => void } | undefined)?.unref?.();
       ws.addEventListener("open", async () => {
         try {
+          if (!current()) throw new Error("cafe connection closed");
           const hello = await peer.request<{ host?: string; cafeVersion?: string; features?: string[] }>(Methods.initialize, {
             protocolVersion: PROTOCOL_VERSION,
             kind: "agent",
@@ -463,6 +474,7 @@ export class CafeClient {
             cafeVersion: this.opts.cafeVersion,
             features: [...CURRENT_FEATURES],
           });
+          if (!current()) throw new Error("cafe connection closed");
           this.daemonFeatures = Array.isArray(hello.features) ? hello.features : undefined;
           this.daemonVersion = hello.cafeVersion;
           this.daemonHost = hello.host;
@@ -497,6 +509,7 @@ export class CafeClient {
               processStartedAt: identity.processStartedAt ?? this.processStartedAt,
               ...(this.opts.resumeStore?.queue ? { durableAssignments: true } : {}),
             });
+            if (!current()) throw new Error("cafe connection closed");
             if (this.resumeScope && this.opts.resumeStore) {
               if (this.resumeState && registered.agentId !== this.resumeState.agentId) {
                 // Round 101 (#319): an ID this daemon never issued (another Host's, or a home that was
@@ -558,6 +571,10 @@ export class CafeClient {
           resolve(this.record);
         } catch (err) {
           settled = true;
+          if (!current()) {
+            reject(err);
+            return;
+          }
           const code = (err as RpcError)?.code;
           retryOnConnect = isRegistrationTransition(code) && this.connecting;
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
@@ -594,7 +611,6 @@ export class CafeClient {
       });
       // Node's WebSocket fires only `error` (no `close`) when the connection attempt
       // fails, so a reconnect chain driven by `close` alone stops after one failure.
-      let gone = false;
       const onGone = () => {
         if (gone) return;
         gone = true;
@@ -608,7 +624,11 @@ export class CafeClient {
         }
         if (this.opts.reconnect && !this.closedByUser && !retryOnConnect) {
           const delay = Math.min(this.opts.reconnectMaxMs ?? defaultReconnectMaxMs(this.opts.daemon), 500 * 2 ** this.retry++);
-          setTimeout(() => this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`)), delay);
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = undefined;
+            if (generation !== this.connectGeneration || this.ws !== ws) return;
+            void this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`));
+          }, delay);
         }
       };
       ws.addEventListener("close", onGone);
@@ -850,8 +870,16 @@ export class CafeClient {
     return this.peer!.request(Methods.orderCancelExact, { threadId, orderId });
   }
 
+  private clearReconnect(): void {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  }
+
   close(): void {
     this.closedByUser = true;
+    this.connectGeneration++;
+    this.connecting = false;
+    this.clearReconnect();
     this.ws?.close();
     this.peer?.closed();
     this.peer = undefined;

@@ -35,6 +35,42 @@ it.each(["tui", "rpc"])("refuses to register under a roster's document name with
   await pi.runCommand("cafe-team", "dev", dir);
   expect(pi.notices.at(-1)).toContain(`cd '${join(dir, "dev$work")}' && CAFE_TEAM_MEMBER='dev'`);
   expect(pi.notices.at(-1)).not.toContain("--resume");
+  expect(process.env.CAFE_TEAM_MEMBER).toBeUndefined();
+  expect(process.env.CAFE_TEAM_DIR).toBeUndefined();
+});
+
+it("does not register a terminal after shutdown interrupted its startup (#341)", async () => {
+  writeFileSync(join(dir, ".cafe"), "name: closing-terminal\nrole: barista\n");
+  const root = await startDaemon("root", { mode: "root" });
+  cleanup.push(root.stop);
+  process.env.CAFE_DAEMON = root.addr;
+  const pi = fakePi();
+  pi.setMode("tui");
+  cafe(pi.api as any);
+  let arrived!: () => void;
+  const waiting = new Promise<void>((resolve) => { arrived = resolve; });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const request = Peer.prototype.request;
+  const hold = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, payload, timeoutMs) {
+    if (method === Methods.agentRegister) {
+      arrived();
+      await released;
+    }
+    return request.call(this, method, payload, timeoutMs);
+  });
+  const start = pi.fire("session_start", { type: "session_start", reason: "startup" }, dir);
+  try {
+    await waiting;
+    await pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
+    release();
+    await start;
+    expect(root.daemon.registry.all().some((r) => r.name === "closing-terminal")).toBe(false);
+  } finally {
+    release();
+    hold.mockRestore();
+    await pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
+  }
 });
 
 it("lets an explicit Customer in a roster directory keep asking (#341)", async () => {
