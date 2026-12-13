@@ -1,6 +1,8 @@
 # v4-26: what an observer's "watch" means, and how it records (r52, #289 and #290)
 
-Status: **rev.3** (2026-12-02, r53). rev.2 shipped in r52 after an independent review (the blocker: a
+Status: **rev.4**. The default reporting change for #350 is in §6; it does not change the watch or digest transport.
+
+rev.2 shipped in r52 after an independent review (the blocker: a
 reply is clipped to 600 characters when it is written to the meta, so the preview must come from the
 journal).
 - rev.3: the owner settled §4 (2026-12-02, "按你的建议"): (a) the end question stays; (b) **changed** —

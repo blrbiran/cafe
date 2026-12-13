@@ -264,6 +264,20 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 122 — Observer 流程、频道建议、终端生命周期与验收取证
+
+- **接手。** 先核对 `main...origin/main`、工作树和实际 `/api/health`。外部台账只读；`issuemd` 复核 20 条开放（11 未决、9 部分解决）、0 个结构错误、200 条 W278，本地缺配套归档，由维护者复原。#304 已按同 Host 显式延期关闭；不外推到跨 Host、子单或自动调度。
+- **#350 建议登记默认流程切片，主条不关闭。** r137 的六条是普通 Order，不是 Notice。常规记录不逐条派单；收尾用已有问答一次汇总；只有前门现在需要行动才单独通知。确认或复述不产生第二条通知，独立核实的新事实可以记录。测试覆盖两种权限的 playbook；真实团队仍需以同场景核对回合数、父单延迟和证据完整性。「关联子任务仍跑」不是「前门正在执行无关任务」的证据。不要为 observer 建独立的通用通知协议；#392 只承接需要在忙 Thread 内保存的补充，不替代 #350 的常规审查流程。[规格](../specs/v4-26-observer-watch-and-record.md#6-rev4--350-recording-is-silent-350-2026-12-13)
+- **#333 登记本地同 Home 建议，主条开放。** 空频道失败时，只在 CLI 的当前名册匹配 daemon 已同步的权威目录、队名、频道，且前门可达时，在即时提示／JSON 里优先本队。非同 Home、异目录同名副本、新名册未同步、前门不在线不优先；实际目标与持久路由顺序不变，远端不传本机目录。不改未知频道的零落盘预检。#331/#333 的[统计草案](../superpowers/specs/2026-12-13-cafe-routing-evidence-design.md)经独立评审：先做既有事件的有界证据计数；后续按提交位置、所属 Host、精确 Order 记分母，缺覆盖为未知。未实现四项比例，真实模型样本仍需授权。
+- **#341 部分解决，不开启自动绑定。** 客户端关闭不再执行已预约的重连，迟到握手不得覆盖当前客户端状态。`/cafe-team` 只打印显式启动命令，不往当前进程写成员和名册环境。独立评审发现通用恢复会清/换 proof，`not_issued_here` 在服务端可先分配新 ID，客户端只读还不够。后续要有同一连接的不可变 Home/Host 证据、服务端拒绝新身份/接管的 exact-only 模式，以及实装 Pi/OMP 的切换、重复活会话、文件替换验证；不按 cwd 猜、不用一个共享 nonce 冒充进程排他。[规格](../superpowers/specs/2026-12-13-cafe-tui-session-identity-design.md) · [首片计划](../superpowers/plans/2026-12-13-cafe-tui-session-lifecycle.md)
+- **#386 / #332 / #392 保持原发布边界。** 本机是 Darwin，未发现可用的隔离 systemd user manager；模拟样例不能证明候选部分启用后仍有安全恢复，Linux 探索未合入。下一次先区分 stop、reload、enable、start 的部分成功状态；启动需要新进程能取得写者租约，不能持租约等待 manager 启动它；恢复前必须证明候选不持有运行／待启动权利，再在租约下核对文件映像。分别核对原作业/候选归属、等待启动与 PID、unit enable 状态、配置和 definition；不盲改归属不明的状态。#332 不广告，仍待原生托管自动回退、混版被动复制及原 owner 升级前备份恢复。#392 协议 8/schema 14 仅候选；协调上线、重放校验持久化、缺口修复、旧包拒写未过门。现有候选只让原 Order 的所有者在忙时追加，不能借此赋予 observer 往别人的原单写入的权限。
+- **#321 / #327 登记证据，不追行数。** 测试以真正终止的 Store 子进程验证已提交而尚未索引的正文重开后可查；授权索引与事务语义不改。runner 报单次墙钟（不计重型锁等待），Vitest 成功文件前五可见；不把样本当同机基线，不上单次 +10% 门禁。
+- **其余。** #376 P0 等授权闭库副本和同期所有者证据；不改业务库、复制游标。#293 普通提问者诊断不猜归属；#347 仍需实机长跑/未加载 provider；#335 要物理重启与同路径替换对照；#344 不翻默认；#365/#381 合并约真实 SSH 双 Host 重启。#319 B2 不扩出已证隔离部署；#329/#353/#378 或按正文去重继续后排。
+
+- **验证记录。** 最终复审修复了「`close()` 后立刻重开，旧退避继续注册」与「TUI 在注册进行中退出，旧启动继续注册」两条竞态；定向回归先失败、后通过。全量曾因 `tests/cli.test.ts` 的 #296 description/context 用例清理 scratch Home 时 `ENOTEMPTY`（业务断言未失败），移除了断言不需要的 headless 启动，原有 CLI 断言保留，定向通过。最终 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2` 为 381 文件、2,451 通过、2 跳过，首次墙钟 312.28 s（不计锁等待）。Typecheck、Web 检查与构建、严格规则路由 148/148（零不稳定）、离线实包含已安装 Pi/OMP 只读探针均通过；Discord 外部运行时离线跳过。未跑付费模型、多 Host 压力或 npm 发布。
+- **本机运行。** 确认没有 routing/delivering/working Order 后重启。立即 start 曾读到正在退出的旧 PID，等实际断开后再次 start，新 PID 已确认。回读协议 7/schema 12，`explicit-defer-v1` 有广告、`local-collection-v1` 无广告；Web 快照无 stale，实际 CSS/JS 与构建逐字节一致。没有重开用户 TUI；已在运行的 Pi/OMP 扩展代码需会话重载才能更新。
+- **README 只读调研。** 后续按 GitHub 项目入口设计，不套技术长文写作流程。建议把双语 README 从手册改为项目入口：先说明「问熟悉这个仓库的 agent」，在一屏内讲清前置条件、跑通一次单机首问并给出成功样子；再按任务链接 agents、teams、network、connectors、operations 与贡献。独立参考了本地 Pi、OpenCode、OpenClaw、Ralph Orchestrator、GitHub Agentic Workflows 的公开 README，未联网或跑示例。npm `latest` 未核实，安装命令要按实际发布包验，源码预览单列。移动前核实 tarball 不带哪些专题文件；GitHub 用相对路径，包内链接应指向对应版本的线上文档。本轮未改 README。
+
 ### Round 121 — 延期结果收口、原生作业恢复、运行时实测
 
 - **接手。** 先核对 `main...origin/main`、工作树和 `/api/health`；不从提交号推断部署状态。外部台账只读，当前检查 21 条开放、0 个结构错误、205 条 W278；由维护者补归档并保留指针。源码协议仍为 7，普通 schema 12（可读至 13）。
