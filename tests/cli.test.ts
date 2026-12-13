@@ -166,12 +166,13 @@ describe("team setup guidance", () => {
     cleanup.push(d.stop);
     const roster = join(d.home, "desc-roster");
     for (const dir of ["", "notes"]) mkdirSync(join(roster, dir), { recursive: true });
+    // Roster reads and playbook rendering don't need background workers writing to this Home.
     writeFileSync(join(roster, ".cafe"), [
       "name: desc-team",
       "team:",
       "  members:",
-      "    - { name: orch, duty: orchestrator, dir: ., description: \"Front door for the desc team.\" }",
-      "    - { name: mon, duty: monitor, dir: notes, observer: true, access: write, description: \"Records anomalies in notes/ledger.md\" }",
+      "    - { name: orch, duty: orchestrator, mode: tui, dir: ., description: \"Front door for the desc team.\" }",
+      "    - { name: mon, duty: monitor, mode: tui, dir: notes, observer: true, description: \"Records anomalies in notes/ledger.md\" }",
       "",
     ].join("\n"));
     const sync = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", roster);
