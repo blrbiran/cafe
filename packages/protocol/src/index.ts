@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
+export { linkedChildOutcome } from "./status.ts";
 
 export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
 

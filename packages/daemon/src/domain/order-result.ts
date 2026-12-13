@@ -1,5 +1,4 @@
-import { orderReplyView, projectTaskStatus, type ChildFact, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { linkedChildOutcome } from "@cafe/protocol/status";
+import { linkedChildOutcome, orderReplyView, projectTaskStatus, type ChildFact, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
 /** The linked children of exactly this Order, in the reader's existing selection and order. */
 export interface OrderResultProjectionArgs {
