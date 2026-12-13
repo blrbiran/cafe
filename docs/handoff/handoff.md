@@ -264,6 +264,30 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 126 — 原生回退、审批失败与 MCP 原轮次取证
+
+**接手。** 外部台账只读。`issuemd check` 为 20 条开放（11 未决、9 部分解决）、0 个结构错误、201 条 W278、1 条 W201（#293 正文过长）。缺失归档由维护者处理。r141 已关闭 #393，新版 observer 按原双 ID 撤回 r140 的缺汇报误判。源码协议 7，普通启动 schema 12，`explicit-defer-v1` 已公布，`local-collection-v1` 保持关闭。README 按用户要求本轮略过。
+
+**本轮完成。** MCP 工具描述、待答/取消与待汇报提示带原 Thread/Order 双 ID。夹具两轮由不同提问者发起，把第一轮挤出 SSE 默认页。`cafe_wait` 从已经读取的 exact result 补原轮终答及未验证转述来源，按事件 ID 去重。CLI `wait --help` 说明退出 0 取决于 Order 关闭为 done，委派汇报可以仍在等待。未改退出行为、协商协议、schema 或权限判据。
+
+**可转交的台账建议。**
+
+```text
+#332｜保持部分解决，登记原生 launchd 实包证据。隔离验收包只调整回环绑定、候选版本和候选能力广告。故意使 updater 的候选 snapshot 回 503，两案都先证明候选健康、实际 PID 等于管理器 PID。schema 12 自动恢复旧版；schema 13 保存候选、原单及两份真实落盘终答，拒绝自动和显式降级。旧包在两个克隆上分别经前台、原生作业拒绝 schema 13，事件无变化。带原 operator key 的升级前备份启动旧包，原提问者可用原双 ID 补报。结合 Round 125 混版证据，继续保留系统范围和发布门槛。未覆盖 schema 恰好在两次检查之间改变的分支。
+#386｜保持部分解决。上述是已安装作业的升级回退。它未覆盖 Linux 安装部分成功或被中断后的恢复。已有 OrbStack 用户管理器可查询，非 root 私有命名空间无法挂载标准用户总线路径，未操作该管理器的作业。准备独立账号/VM 后，逐一核对部分 enable/start、配置、定义、原 PID/新 PID 和写者租约。另登记刚启动立即升级时的 launchd 节流现象，见下文。
+#350｜保持开放并登记实装 Pi 1.7.0 RPC 的三态。三次新前门会话由回环脚本模型驱动真实工具，真实 Cafe reviewer 夹具确定性返回等待超时、空终答、拒绝。每次只创建父单和审批单；父单都保留未完成与原审查双 ID。超时后精确读仍 working，后续批准以原双 ID 唤醒并补报；另两案仍 awaiting_report。这里的超时是提问工具停止等待，审批单可继续。真实模型的空答复、超时遵循和可选补充审查待验；真实拒绝与零例行收尾沿用外部台账 r140/r141。#392 独立。
+#293｜保持部分解决，现有版本不做推断归属。实装 Pi 1.7.0 / OMP 19.4.1 的工具调用和同时运行的后台回调能发出除请求 UUID 外相同的取消帧。OMP form 甚至可早于 tool_execution_start。只保留 worker 启动级诊断。待运行时能从弹窗分配点返回可信执行标识、并能绑定精确投递凭证时再设计提问者可见证据。
+#347｜保持部分解决，登记同一 Pi 1.7.0 进程首次加载冷 provider 的证据。隔离副本中先跑 OpenAI completions，移走尚未加载的 Anthropic Messages chunk，切换模型后在 HTTP 前报 module load error。热 OpenAI 仍能答。原字节复原后同 PID 下一问成功。未走 Cafe 受管 Order，也未测长时间运行或 opaque wrapper；保留这两项边界，优先验证受管 Order 的错误分类及下一单。
+#376｜唯一 P0。仍需 Root 源库、受影响接收端各一份授权和独立验证的备份，以及精确双 ID、接收端 peer 标识、采样时间、同期所有者证据。用 legacy-history-evidence.ts 只读核对，不改业务库或接收游标。
+#335 / #365 / #381｜#335 等 APFS 跨物理重启及同路径替换负对照。#365/#381 约一次真实 SSH 双 Host 重启，分别验 TLS-only 映射和原地址优先。
+#331 / #333 / #341 / #344｜保留开放。路由先积累难例及有覆盖的统计分母；真实模型另授权。#341 续接须验证原凭证在拒绝时不变。#344 先证实两个运行时都能固定并复用已解析资源，再考虑默认。
+#319 / #321 / #327 / #329 / #353 / #378｜B2 保持已证隔离边界。#321/#327 可继续积累同机基线与真实中断证据。连接数、文件行数、低收益写页和 Codex 自动接入暂不投入。#348 沿用显式报告幂等规则。
+```
+
+**原生验收复跑。** [独立评审后的规格](../superpowers/specs/2026-12-14-cafe-managed-collection-drill-design.md) · [计划](../superpowers/plans/2026-12-14-cafe-managed-collection-drill.md) · [探针](../../scripts/check-managed-collection.ts)。用 `b7869aa` 的前驱源码和本轮 MCP 修复后的源码分别打包。两次完整矩阵通过，后一次从干净源码重建候选。架构结论按实际演练限定为 native launchd 的独立验收包。第一次在旧作业刚启动时升级撞到 `kickstart` 超时，提前自动回退。生成的 plist `ThrottleInterval` 为 10 秒。探针等旧作业越过该窗口再施加可控 snapshot 失败，避免把节流当成候选健康问题。计划外观察留作独立复现，未修改生产启动策略。核对演练标签均已卸载。
+
+**验证与运行。** `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2` 首跑 289.17 s，386 文件、2,484 通过、2 跳过；定向 25/25、typecheck、Web check/build、严格离线路由 148/148 和离线实包冒烟通过。实包运行了实装 Pi/OMP 探针，Discord 外部 runtime 离线跳过，Vite 保留既有大 chunk 提示。确认没有开放 Order 或 busy 成员后重启本机源码 daemon，回读新 PID、0.2.0、协议 7/schema 12、恢复完成、`explicit-defer-v1` 有广告、`local-collection-v1` 无广告。Web CSS/JS 与构建逐字节一致。未重启系统或用户 TUI，未跑付费模型或发布 npm。
+
 ### Round 125 — 精确 Order 取证、终端等待与混版恢复
 
 - **接手。** 外部台账只读，复核 21 条开放（12 未决、9 部分解决）、0 个结构错误、200 条 W278、1 条 W201（#293 正文过长）。归档由维护者恢复。代码默认协议 7、schema 12，`explicit-defer-v1` 已公布，`local-collection-v1` 仍关闭。用工作树和实际 `/api/health` 分别核对源码与运行端。

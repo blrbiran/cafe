@@ -1,6 +1,6 @@
 # Native managed collection rollback drill
 
-This drill supplies the installed-binary launchd evidence required by the [local collection schema fence](2026-12-12-cafe-lazy-schema-fence-design.md#verification). A failed candidate must restore service when the old release can still open its Home. Once the candidate commits collection policy, it must preserve the Home and explain the refused downgrade.
+This drill supplies the installed-binary launchd evidence required by the [local collection schema fence](2026-12-12-cafe-lazy-schema-fence-design.md#acceptance). A failed candidate must restore service when the old release can still open its Home. Once the candidate commits collection policy, it must preserve the Home and explain the refused downgrade.
 
 ## Approach
 
