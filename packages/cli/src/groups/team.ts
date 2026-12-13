@@ -5,38 +5,17 @@ import { Command } from "commander";
 import { isOrchestratorDuty, waitingText, memberAccess, renderTeamPlaybook, type AgentRecord } from "@cafe/protocol";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
-import { findCafeFile, readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { threadOutcome } from "../team-status.ts";
-import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
+import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
 import { CliError } from "../errors.ts";
 
-import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
+import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
-
-
-async function unboundRosterAgents(rosterDir: string, host: string): Promise<Array<{ address: string; cwd: string }>> {
-  let file: string;
-  let name: string;
-  try {
-    file = realpathSync(join(rosterDir, ".cafe"));
-    const roster = readCafeFile(file);
-    if (!roster.team) return [];
-    name = roster.name;
-  } catch { return []; }
-  const agents = await api<AgentRecord[]>("/api/agents").catch(() => []);
-  return agents.flatMap((agent) => {
-    if (agent.host !== host || agent.role !== "barista" || agent.team || agent.status === "offline" ||
-        (agent.agent !== "pi" && agent.agent !== "omp") || agent.name !== name || !agent.cwd) return [];
-    try {
-      const identityFile = findCafeFile(agent.cwd);
-      return identityFile && realpathSync(identityFile) === file ? [{ address: agent.address, cwd: agent.cwd }] : [];
-    } catch { return []; }
-  });
-}
 
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
@@ -367,13 +346,15 @@ team
     // #341: a session resumed in this roster's directory without a member identity used to register
     // under the roster's document name (`teamlab#1`) and look healthy while receiving no team Orders.
     // Name those sessions instead of leaving `0/5` to be blamed on a worker still starting.
-    const unaffiliated = statusRosterDir && t.host === localHost
-      ? await unboundRosterAgents(statusRosterDir, localHost)
-      : [];
+    const matchUnbound = statusRosterDir && t.host === localHost && isLocalDaemon()
+      ? unboundRosterMatcher([statusRosterDir], localHost)
+      : undefined;
+    const agents = matchUnbound ? await api<AgentRecord[]>("/api/agents").catch(() => []) : [];
+    const unaffiliated = matchUnbound && Array.isArray(agents) ? matchUnbound(agents) : [];
     const unaffiliatedBlock = unaffiliated.length
-      ? ["Pi or oh-my-pi sessions using this roster's name are not team members and receive no team Orders:",
+      ? [unboundRosterDetail,
         ...unaffiliated.map((agent) => `  ${agent.address} (${agent.cwd})`),
-        "  next: use /cafe-team <name> in the session to get a launch command with member identity"]
+        `  next: ${unboundRosterNext}`]
       : [];
     const localRestore = t.host === localHost ? running : undefined;
     const restoreNotes = localRestore ? teamRestoreNotes(localRestore) : [];

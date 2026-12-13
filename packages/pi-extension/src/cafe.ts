@@ -1676,6 +1676,7 @@ export default function cafe(pi: ExtensionAPI) {
                 ...(anonymousCustomer ? ["enrollment: no .cafe (ask-only, cannot receive Orders)"] : []),
                 `daemon: ${daemonAddr()}`,
                 connection,
+                ...(!client?.connected && startupError && startupNext ? [startupNext] : []),
                 `queue: ${queue.length}`,
                 `working on: ${current ? current.handle.order.orderId : "nothing"}`,
               ];

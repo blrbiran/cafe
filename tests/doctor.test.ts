@@ -4,8 +4,8 @@ import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
-import { doctorSummary } from "../packages/cli/src/doctor.ts";
+import { identity, startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
+import { doctorSummary, runDoctor } from "../packages/cli/src/doctor.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup = useCleanup();
@@ -70,6 +70,65 @@ describe("cafe doctor", () => {
     expect(JSON.parse(r.stdout).checks).toContainEqual(expect.objectContaining({
       name: "identity", level: "ok", detail: expect.stringMatching(/widgets.*2 members/), next: `cafe team status --dir '${realpathSync(cwd)}'`,
     }));
+  });
+
+  it.each([
+    { base: "http://127.0.0.1:4777", synced: true, local: true },
+    { base: "http://127.0.0.1:4777", synced: false, local: true },
+    { base: "https://remote.invalid:4777", synced: true, local: false },
+  ])("diagnoses legacy unbound sessions at $base (synced: $synced) (#341)", async ({ base, synced, local }) => {
+    const home = tempDir(cleanup, "cafe-doc-unbound-");
+    const roster = join(home, "team");
+    const other = join(roster, "other");
+    const member = join(roster, "member");
+    const alias = join(home, "team-alias");
+    mkdirSync(member, { recursive: true });
+    mkdirSync(other);
+    const source = "name: lab\nteam:\n  members:\n    - { name: orch, duty: orchestrator, mode: tui }\n";
+    writeFileSync(join(roster, ".cafe"), source);
+    writeFileSync(join(other, ".cafe"), source);
+    symlinkSync(roster, alias, "junction");
+    const entry = {
+      ...identity("lab", { cwd: member, mode: "tui", agent: "pi" }),
+      address: "lab#1@test-box", agentId: "legacy", host: "test-box", status: "idle", registeredAt: 1, lastSeenAt: 1,
+      aliases: [], legacyAliases: [],
+    };
+    const responses: Record<string, unknown> = {
+      "/api/health": { host: "test-box", isRoot: true, protocolVersion: PROTOCOL_VERSION },
+      "/api/team-rosters": synced ? [{ rosterDir: alias, team: "lab", channel: "lab", members: [], file: { state: "matches" } }] : [],
+      "/api/agents": [
+        entry,
+        { ...entry, agent: "omp", address: "lab#2@test-box" },
+        { ...entry, host: "other-box", address: "lab#1@other-box" },
+        { ...entry, cwd: other, address: "lab#3@test-box" },
+        { ...entry, status: "offline", address: "lab#4@test-box" },
+        { ...entry, team: "lab", member: "orch", address: "orch@test-box" },
+        { ...entry, role: "customer", address: "lab#5@test-box" },
+        { ...entry, agent: "codex", address: "lab#6@test-box" },
+      ],
+      "/api/doctor": { checks: [] },
+    };
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => Response.json(responses[new URL(String(input)).pathname]));
+    vi.stubEnv("PATH", "");
+    cleanup.push(() => vi.unstubAllEnvs());
+
+    const result = await runDoctor({ base, home, userHome: home, cwd: synced ? home : roster, fetchImpl });
+
+    expect(result.ok).toBe(true);
+    expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/api/health", "/api/team-rosters", "/api/agents", "/api/doctor",
+    ]);
+    const checks = result.checks.filter((check) => check.name === "team sessions");
+    if (!local) {
+      expect(checks).toEqual([]);
+      return;
+    }
+    expect(checks).toEqual([expect.objectContaining({
+      level: "warn", detail: expect.stringContaining("receive no team Orders"), next: expect.stringContaining("/cafe-team <name>"),
+    })]);
+    const detail = checks[0]!.detail;
+    expect(detail.match(/\blab#\d+@[^\s)]+|\borch@test-box/g)).toEqual(["lab#1@test-box", "lab#2@test-box"]);
+    expect(detail).toContain(member);
   });
 
   it("tells a directory without .cafe to run cafe init", async () => {

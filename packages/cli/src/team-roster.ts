@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type RosterDrift, type TeamRestoreFailure, type TeamSpec } from "@cafe/protocol";
-import { CAFE_FILE_NAME, CafeFileValidationError, readCafeFile } from "@cafe/protocol/cafe-file";
+import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type AgentRecord, type RosterDrift, type TeamRestoreFailure, type TeamSpec } from "@cafe/protocol";
+import { CAFE_FILE_NAME, CafeFileValidationError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { quoteShellArg } from "./shell.ts";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
@@ -152,6 +152,34 @@ function recordingObserverWarnings(members: readonly AccessMember[]): string[] {
     const description = (m as { description?: string }).description ?? "";
     if (!m.observer || memberAccess(m, members).access !== "read-only" || !RECORDING.test(description)) return [];
     return [`warning: ${m.name} is read-only, so it cannot record anything itself. To let it record, set access: write and give it a directory of its own (outside the team directory, or its own git worktree) with cafe team trust-path; otherwise it only reports to ${orchestrator}.`];
+  });
+}
+
+export const unboundRosterDetail = "Pi or oh-my-pi sessions using a roster's name are not team members and receive no team Orders:";
+export const unboundRosterNext = "use /cafe-team <name> in the session to get a launch command with member identity";
+
+/** #341: match legacy registrations only to the same Host and actual .cafe file. */
+export function unboundRosterMatcher(rosterDirs: readonly string[], host: string) {
+  if (!host) return undefined;
+  const namesByFile = new Map<string, string>();
+  for (const dir of rosterDirs) {
+    try {
+      const file = realpathSync(join(dir, CAFE_FILE_NAME));
+      if (namesByFile.has(file)) continue;
+      const doc = readCafeFile(file);
+      if (doc.team) namesByFile.set(file, doc.name);
+    } catch { /* no readable roster at this directory */ }
+  }
+  if (!namesByFile.size) return undefined;
+  const names = new Set(namesByFile.values());
+  return (agents: readonly AgentRecord[]): Array<{ address: string; cwd: string }> => agents.flatMap((agent) => {
+    if (agent.host !== host || agent.role !== "barista" || agent.team || agent.status === "offline" ||
+        (agent.agent !== "pi" && agent.agent !== "omp") || !names.has(agent.name) || !agent.cwd) return [];
+    try {
+      const identityFile = findCafeFile(agent.cwd);
+      return identityFile && namesByFile.get(realpathSync(identityFile)) === agent.name
+        ? [{ address: agent.address, cwd: agent.cwd }] : [];
+    } catch { return []; }
   });
 }
 

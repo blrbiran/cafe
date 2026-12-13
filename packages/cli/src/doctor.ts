@@ -12,7 +12,7 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
-import { copyOfSyncedRoot, discoverTeamRoster, teamRestoreNotes, type SyncedRoster } from "./team-roster.ts";
+import { copyOfSyncedRoot, discoverTeamRoster, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -93,6 +93,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       .then((x: unknown) => (Array.isArray(x) ? x : []))
       .catch(() => [])
     : [];
+  let identityRosterDir: string | undefined;
   try {
     const ignored: string[] = [];
     let id = loadIdentity(opts.cwd, { onIgnoredTuiAccess: (member) => ignored.push(member) });
@@ -109,8 +110,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       const team = id.document.team;
       const count = team.members.length;
       const detail = `${id.file} (team ${team.name}, ${count} ${count === 1 ? "member" : "members"})${copyNote}`;
+      identityRosterDir = dirname(id.file);
       checks.push({ name: "identity", level: ignored.length ? "warn" : "ok", detail: ignored.length ? `${detail}: ${tuiAccessNotice(ignored)}` : detail,
-        next: `cafe team status --dir ${quoteShellArg(dirname(id.file))}` });
+        next: `cafe team status --dir ${quoteShellArg(identityRosterDir)}` });
     } else if (id.file) checks.push({ name: "identity", level: "ok", detail: `${id.file} (${id.cafe.name}, ${id.cafe.role})` });
     else checks.push({ name: "identity", level: "warn", detail: `${opts.cwd} has no .cafe; this session is an anonymous customer`, next: "cafe init" });
   } catch (err) {
@@ -118,6 +120,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const root = roster.rosterDir ? copyOfSyncedRoot({ rosterDir: roster.rosterDir, team: roster.team }, rosters) : undefined;
     if (root) roster = discoverTeamRoster(root.rosterDir);
     if (roster.rosterDir && roster.team) {
+      identityRosterDir = roster.rosterDir;
       const file = join(roster.rosterDir, ".cafe");
       const fallback = roster.skipped.length ? `; ignored unreadable local roster(s): ${roster.skipped.join(" | ")}` : "";
       checks.push({
@@ -148,14 +151,25 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const agents = await get(`${opts.base}/api/agents`, { signal: AbortSignal.timeout(1500), headers })
       .then((r) => (r.ok ? r.json() : []))
       .catch(() => []);
-    const baristas = Array.isArray(agents) ? agents.filter(loadsExtension) : [];
+    const registry = Array.isArray(agents) ? agents : [];
+    const baristas = registry.filter(loadsExtension);
     // #222/#268: the process start only; a missing one is "unknown", never registeredAt (a reconnect moves it).
     const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; processStartedAt?: number }) => ({ mode: a.mode, startedAt: a.processStartedAt ?? undefined })));
     if (advice) checks.push({ name: "freshness", level: "warn", detail: advice, next: "restart that terminal, or leave it to the daemon respawn" });
     // #284: a member whose cafe tools failed the extension's load-time self-check cannot ask, reply
     // or report; never let it pass as an ordinary idle member.
-    const tools = toolProblemCheck(Array.isArray(agents) ? agents : []);
+    const tools = toolProblemCheck(registry);
     if (tools) checks.push(tools);
+    if (registry.length && isLoopbackAddr(opts.base)) {
+      const dirs = rosters.map((roster) => roster.rosterDir);
+      if (identityRosterDir) dirs.push(identityRosterDir);
+      const unbound = unboundRosterMatcher(dirs, daemonInfo.host)?.(registry);
+      if (unbound?.length) checks.push({
+        name: "team sessions", level: "warn",
+        detail: `${unboundRosterDetail} ${unbound.map(({ address, cwd }) => `${address} (${cwd})`).join(", ")}`,
+        next: unboundRosterNext,
+      });
+    }
     // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
     // discovered at the next restart.
     checks.push(...teamRosterChecks(rosters));

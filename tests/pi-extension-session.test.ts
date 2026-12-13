@@ -117,6 +117,26 @@ describe("v4-29 a cancelled Order stays cancelled", () => {
 });
 
 describe("pi extension startup failure", () => {
+  it.each(["pi", "omp"])("shows the unbound team refusal and launch hint in %s /cafe status (#341)", async (runtime) => {
+    process.env.CAFE_HOST_AGENT = runtime;
+    process.env.CAFE_DAEMON = "127.0.0.1:9";
+    writeFileSync(join(dir, ".cafe"), "name: teamlab\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n");
+    const pi = fakePi();
+    pi.setMode("tui");
+    cafe(pi.api as any);
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
+    try {
+      await pi.fire("session_start", { type: "session_start", reason: "startup" }, dir);
+      await pi.runCommand("cafe", "status", dir);
+      expect(pi.notices.at(-1)).toMatch(/not connected.*team teamlab.*no member identity/);
+      expect(pi.notices.at(-1)).toMatch(/Next: run \/cafe-team <name>.*CAFE_TEAM_MEMBER.*CAFE_TEAM_DIR/);
+      await expect(pi.tools.get("cafe_agents").execute("t", {})).rejects.toThrow(/no member identity.*Next: run \/cafe-team <name>/);
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+    }
+  });
+
   it("reports a broken .cafe and does not claim the network is reachable", async () => {
     const bad = tempDir(cleanup, "cafe-ext-bad-");
     writeFileSync(join(bad, ".cafe"), "name: [unclosed\n");
