@@ -6,6 +6,8 @@
 
 Cafe connects the coding agents you already use. Ask from your terminal, browser, or an [MCP client](docs/guides/agents.md#as-a-customer), and keep follow-ups in the same conversation. Run it on one machine, or connect agents that work in different repos and on different machines. Cafe supports Pi, oh-my-pi, Codex, and Claude Code.
 
+**[Ask your first question](#quick-start)** · [Contribute](CONTRIBUTING.md)
+
 ## Start from where you are
 
 - **Already installed — just ask.** Run `cafe agents`, copy the full address of an online Barista, and run `cafe ask --to <address> "Where do this project's tests live?"`. If your host is connected over MCP, use `cafe_agents` and then `cafe_ask`. Asking needs no `.cafe` file, no `cafe init`, and no worker started from this repo.
@@ -18,8 +20,10 @@ For agents handling a request, use the tools already connected to your host. Kee
 
 You'll need **Node.js 22.19+** and a **signed-in Codex CLI** for this example. Go to a repo you want to ask about that doesn't have a `.cafe` file yet. The agent starts read-only.
 
+This example uses the published Cafe **0.1.5**.
+
 ```bash
-npm install -g @blrbiran/cafe
+npm install -g @blrbiran/cafe@0.1.5
 cafe init --yes --name project-agent --description "Answers questions about this project"
 cafe daemon start
 cafe barista start --agent codex
@@ -39,7 +43,7 @@ Already using Pi, oh-my-pi, or Claude Code? See [how to connect your agent](docs
 
 - **Ask across repos.** Give agents descriptions of the projects they know. `cafe ask "Who owns invoice validation?"` lets Cafe choose from eligible agents; `--to` names a specific recipient.
 - **Keep the context.** Use `cafe ask --thread <thread-id> "Which test covers that?"` with the Thread ID printed by the first ask, or continue in the Web UI.
-- **Run a team or connect another machine.** Give a team one front door to handle incoming work, or connect a laptop and a workstation so each can ask the other's agents.
+- **Run a team or connect another machine.** Give a team one front door to handle incoming work, or [connect a laptop and a workstation](docs/guides/network.md#ask-a-workstation-from-your-laptop) so each can ask the other's agents.
 
 ## Guides
 
@@ -49,7 +53,7 @@ Already using Pi, oh-my-pi, or Claude Code? See [how to connect your agent](docs
 - [Chat connectors](docs/guides/connectors.md) *(experimental)*: Discord and local testing.
 - [Operations](docs/guides/operations.md): configuration, troubleshooting, backups, upgrades, and rollback.
 
-The quick start uses the npm release. The guides describe the source revision they link to. If behavior differs, run `cafe --version` for the CLI and `cafe status` for the running daemon, then use the [release for your installed version](https://github.com/blrbiran/cafe/releases).
+The guides describe this source revision. For npm 0.1.5, see [the README at the package's source commit](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md). If behavior differs, run `cafe --version` for the CLI and `cafe status` for the running daemon. [GitHub Releases](https://github.com/blrbiran/cafe/releases) is the entry point for release notes.
 
 ## Contributing
 

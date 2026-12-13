@@ -6,6 +6,8 @@
 
 Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览器或 [MCP 客户端](docs/guides/agents_zh.md#作为-customer)提问，在同一条对话里继续追问。既可以只在一台机器上用，也能连接不同仓库、不同机器上的 agent。支持 Pi、oh-my-pi、Codex 和 Claude Code。
 
+**[问第一个问题](#快速开始)** · [参与贡献](CONTRIBUTING_zh.md)
+
 ## 从你的情况开始
 
 - **已经装好，只想提问。** 运行 `cafe agents`，复制一个在线 Barista 的完整地址，执行 `cafe ask --to <地址> "这个项目的测试放在哪？"`。宿主已接 MCP 时，用 `cafe_agents` 找到收件人，再用 `cafe_ask`。提问端不需要 `.cafe`、不需要 `cafe init`，也不需要从当前仓库启动 worker。
@@ -18,8 +20,10 @@ Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览�
 
 这个例子需要 **Node.js 22.19 或更新版本**，以及**已登录的 Codex CLI**。进入一个你想提问、还没有 `.cafe` 文件的仓库。这里启动的 agent 默认只读。
 
+下面的例子使用 npm 已发布的 Cafe **0.1.5**。
+
 ```bash
-npm install -g @blrbiran/cafe
+npm install -g @blrbiran/cafe@0.1.5
 cafe init --yes --name project-agent --description "回答这个项目的问题"
 cafe daemon start
 cafe barista start --agent codex
@@ -39,7 +43,7 @@ cafe ask --to project-agent "这个项目的测试放在哪？"
 
 - **跨仓库提问。** 用描述告诉 Cafe 每个 agent 熟悉哪些项目。`cafe ask "谁负责发票校验？"` 让 Cafe 选择收件人；`--to` 可以直接指定。
 - **沿用对话上下文。** 用首次提问打印的 Thread ID 执行 `cafe ask --thread <thread-id> "哪个测试覆盖了这个行为？"`，也可以在 Web 里继续追问。
-- **让团队接单，或连上另一台机器。** 每个团队用一个前门收单；也可以把笔记本和工作站连起来，互相提问。
+- **让团队接单，或连上另一台机器。** 每个团队用一个前门收单；也可以[把笔记本和工作站连起来](docs/guides/network_zh.md#在笔记本上向工作站提问)，互相提问。
 
 ## 使用指南
 
@@ -49,7 +53,7 @@ cafe ask --to project-agent "这个项目的测试放在哪？"
 - [聊天平台接入](docs/guides/connectors_zh.md)（实验）：Discord 和本地测试。
 - [运维与排障](docs/guides/operations_zh.md)：配置、排障、备份、升级和回退。
 
-快速开始使用 npm 发布包；指南以链接指向的源码版本为准。如果实际行为不同，用 `cafe --version` 查看 CLI 版本、用 `cafe status` 查看运行中的 daemon 版本，再查看[已安装版本的发布文档](https://github.com/blrbiran/cafe/releases)。
+使用指南对应当前源码版本。npm 0.1.5 的文档见[该包对应源码提交的 README](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md)。如果实际行为不同，用 `cafe --version` 查看 CLI 版本，用 `cafe status` 查看运行中的 daemon 版本。发布说明入口见 [GitHub Releases](https://github.com/blrbiran/cafe/releases)。
 
 ## 参与贡献
 

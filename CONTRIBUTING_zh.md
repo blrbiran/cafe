@@ -2,6 +2,12 @@
 
 [项目首页](README_zh.md) · [English](CONTRIBUTING.md)
 
+## 提交 issue 或 pull request
+
+请在 [GitHub Issues](https://github.com/blrbiran/cafe/issues) 报告问题或提建议。报告 bug 时附上最少复现命令、预期和实际结果、CLI 与 daemon 版本。问题涉及 agent 或跨机连接时，也请附上运行时和机器分工。粘贴输出前删掉令牌及私有仓库信息。请遵守[行为准则](CODE_OF_CONDUCT.md)。安全问题按[安全报告说明](SECURITY.md)处理。
+
+提交 pull request 时写清改动和实际执行的校验。改动 Pages 首页时，从仓库根目录运行 `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs`，检查桌面和手机宽度，打开改动涉及的链接，并运行 `git diff --check`。
+
 ## 开发
 
 需要 Node.js 22.19 或更新版本与 npm。装好依赖后，运行 `npm run cafe -- --help` 确认当前 checkout 的 CLI 可用。Web 界面需单独构建。
