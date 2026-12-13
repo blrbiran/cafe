@@ -52,25 +52,22 @@ describe("single root", () => {
     expect(root.daemon.thread(res.threadId)?.meta.status).toBe("done");
   });
 
-  it("fans out to the top candidates when nobody matches and collects their replies", async () => {
+  it("asks one candidate without spamming the channel when nobody matches", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const a = await barista(root.addr, identity("alpha"));
-    const b = await barista(root.addr, identity("beta"), async (h) => {
+    const a = await barista(root.addr, identity("alpha"), async (h) => {
       await h.ack();
       await h.decline("not mine");
     });
+    const b = await barista(root.addr, identity("beta"));
     cleanup.push(() => a.client.close(), () => b.client.close());
     const c = await customer(root.addr);
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "anyone know zzz?" });
-    expect(res.decision.mode).toBe("multicast");
-    expect(res.decision.targets).toHaveLength(2);
+    expect(res.decision).toMatchObject({ mode: "unicast", targets: [a.rec.agentId], candidates: [] });
     const events = await untilClosed(c, res.threadId, res.orderId);
-    const types = events.map((e) => e.event.type);
-    expect(types).toContain("order.replied");
-    expect(types).toContain("order.declined");
-    expect(events.at(-1)?.event).toEqual({ type: "order.closed", status: "done" });
+    expect(events.flatMap(({ event }) => event.type === "order.delivered" ? [event.agentId] : [])).toEqual([a.rec.agentId]);
+    expect(events.at(-1)?.event).toEqual({ type: "order.closed", status: "failed" });
   });
 
   it("broadcasts only when the customer asks everyone", async () => {
