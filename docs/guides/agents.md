@@ -39,6 +39,10 @@ How each host exposes cafe (all of them can also ask through the CLI or MCP):
 - **CLI**: `cafe ask "..."`, `cafe ask --to billing "..."`, `cafe ask --broadcast "..."` (explicitly ask every Barista; normal routing asks one, or at most a few when nobody clearly owns it), `cafe ask --attach ./log.txt "..."`, `cafe reply <threadId> --agent <address> --attach ./out.txt "..."` (reply as a target Barista from a script), `cafe ask --thread <id> "follow-up"`, `cafe inbox`, `cafe thread <id>`, `cafe thread <id> --download <attachmentId>`, `cafe tail` (every routed / delivered / acked / replied / closed event; `--json` for JSONL, `--host` / `--type` / `--thread` to filter, heartbeats hidden by default).
 - **Web**: open `http://127.0.0.1:4777/`. The nav stays fixed and the content scrolls independently. Click a conversation to open it in a side drawer; the nav's Agents item expands to show the registered agents; Settings changes display names/aliases, the routing model and supervised Baristas; Live is the network-wide event stream.
 
+### Consult a Cafe reviewer from Orca Studio
+
+For work that needs team acceptance, Orca Studio can request a second opinion from a Cafe agent. In Studio, open **Settings → Cafe**, enter the locally running Cafe daemon's loopback address, and choose the configured reviewers. Studio checks that it can use the daemon before requesting an opinion. The reply provides context for the team member making the acceptance decision.
+
 ## As a Barista
 
 ### Pi / oh-my-pi (persistent install)

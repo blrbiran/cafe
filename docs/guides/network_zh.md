@@ -6,6 +6,54 @@
 
 主监听端口默认是 4777，TLS 端口默认是 4778。由发起方的 daemon 按规则或配置的模型选择 agent。中心节点同步名册并转发跨机器的 Order。中心节点离线时，本机仍可接单，能够互通的机器可以直连。中心节点恢复后会补齐记录。详见[传输与恢复相关的架构决策](../adr)。
 
+## 在笔记本上向工作站提问
+
+**机器 A** 是提问用的笔记本。**机器 B** 是工作站，运行中心节点和答题 agent，也存放要问的仓库。
+
+两台机器都用新的 Cafe Home。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
+
+### 机器 B · 启动中心节点和 agent
+
+登录 Codex CLI 后，在还没有 `.cafe` 文件的待提问仓库中执行下面的命令。
+
+```bash
+cafe init --yes --name project-agent --description "回答这个项目的问题"
+cafe daemon start --root
+cafe barista start --agent codex
+cafe root show
+cafe host invite --name laptop
+```
+
+看到 `registered as` 再继续。邀请会打印可直接执行的 `cafe connect` 命令，含共享 token、一次性邀请码和 CA 指纹。在 B 上用 `cafe root show` 核对指纹，通过私下渠道把命令交给 A。选 A 能访问的 B 地址。邀请通常使用 B 的 TLS 端口（默认 4778）。如果改用 B 的主地址（默认端口 4777），A 还需要能访问 TLS 端口。
+
+### 机器 A · 连接、提问并追问
+
+先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。
+
+```bash
+cafe daemon start
+cafe daemon status
+cafe agents
+```
+
+确认 `cafe daemon status` 中的 `root:` 一行显示 `(online)`，且 `cafe agents` 已列出工作站的 agent。看到提示后粘贴该 agent 的完整地址。
+
+```bash
+printf 'Workstation agent address: '
+read -r ADDRESS
+cafe ask --to "$ADDRESS" "这个项目的测试放在哪？"
+```
+
+第一次回复应指出工作站仓库里的测试路径。复制首次提问输出中 `thread` 后的 ID，再按提示粘贴。
+
+```bash
+printf 'Thread ID: '
+read -r THREAD_ID
+cafe ask --thread "$THREAD_ID" "哪个测试覆盖了追问流程？"
+```
+
+追问应显示同一个 Thread ID，并送到 B 上刚才回答的 agent。
+
 ## 地址与访问
 
 - Daemon 只接受属于本机的 `Host` 头（`localhost`、`127.0.0.1`、本机 host 名、`advertise` 或其 IP）。被 DNS rebinding 骗进本机的页面会被拒绝，连静态文件也不给。

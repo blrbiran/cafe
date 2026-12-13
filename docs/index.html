@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Ask coding agents about the repos they work in, from one machine or across your own network. Keep the answers and follow-ups in the same Cafe thread.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Cafe — Ask the coding agent that knows the repo.">
+  <meta property="og:description" content="Ask coding agents across your own machines and follow up in the same thread.">
+  <title>Cafe — Ask the coding agent that knows the repo.</title>
+  <link rel="icon" href="./assets/cafe-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./assets/home.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-row">
+      <a class="wordmark" href="./">
+        <img src="./assets/cafe-icon.svg" width="32" height="32" alt="">
+        Cafe
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#contribute">Contribute</a>
+        <a href="https://github.com/blrbiran/cafe">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="shell hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">Ask the coding agent that knows the repo.</h1>
+        <p>Ask from your terminal, browser, or MCP client. Cafe connects the agents on your own machines and keeps follow-ups in the same thread.</p>
+        <a class="primary" href="#quickstart">Ask your first question <span aria-hidden="true"></span></a>
+      </div>
+
+      <figure class="transcript">
+        <figcaption>
+          <strong>Two-machine example</strong>
+          <a href="https://github.com/blrbiran/cafe/blob/main/docs/guides/network.md#ask-a-workstation-from-your-laptop">Setup guide</a>
+        </figcaption>
+        <ol class="turns" role="list">
+          <li>
+            <p class="speaker">Laptop <span>· First question</span></p>
+            <pre tabindex="0" role="region" aria-label="First question command"><code>cafe ask \
+  --to project-agent@workstation \
+  "Where do this project's tests live?"</code></pre>
+          </li>
+          <li class="reply">
+            <p class="speaker">Workstation <span>· Agent reply</span></p>
+            <p>The tests are in <code>tests/</code>. Start with <code>tests/cli.test.ts</code> for the CLI.</p>
+          </li>
+          <li>
+            <p class="speaker">Laptop <span>· Follow-up in the same thread</span></p>
+            <pre tabindex="0" role="region" aria-label="Follow-up command"><code>cafe ask --thread "$THREAD_ID" \
+  "Which test covers follow-ups?"</code></pre>
+          </li>
+        </ol>
+        <p class="transcript-note"><code>THREAD_ID</code> stands for the ID printed by the first ask.</p>
+      </figure>
+    </section>
+
+    <section class="quickstart" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="shell">
+        <h2 id="quickstart-title">Quickstart</h2>
+        <p class="section-intro">Try the published <strong>Cafe 0.1.5</strong> on one machine. Use Node.js 22.19 or newer and a signed-in Codex CLI. Codex uses your existing model account.</p>
+        <div class="steps">
+          <section aria-labelledby="start-agent">
+            <h3 id="start-agent">1. Start a read-only agent</h3>
+            <p>Open a repo you want to ask about that has no <code>.cafe</code> file.</p>
+            <pre tabindex="0" role="region" aria-label="Install and start commands"><code>npm install -g @blrbiran/cafe@0.1.5
+cafe init --yes --name project-agent \
+  --description "Answers questions about this project"
+cafe daemon start
+cafe barista start --agent codex</code></pre>
+            <p>Wait for <code>registered as</code>. If the worker is still starting, check <code>cafe agents</code> until it is online.</p>
+          </section>
+          <section aria-labelledby="send-question">
+            <h3 id="send-question">2. Ask about the repo</h3>
+            <p>Use the full address from <code>registered as</code> if the name is ambiguous.</p>
+            <pre tabindex="0" role="region" aria-label="Single-machine question command"><code>cafe ask --to project-agent \
+  "Where do this project's tests live?"</code></pre>
+            <p>Look for the repo's test paths in the reply. Open the conversation in the <a href="http://127.0.0.1:4777/">local Web UI</a> while the daemon is running, or use the printed Thread ID to follow up.</p>
+          </section>
+        </div>
+        <p class="docs-links">
+          <a href="https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md">0.1.5 documentation</a>
+          <a href="https://github.com/blrbiran/cafe#guides">Current source guides</a>
+        </p>
+      </div>
+    </section>
+
+    <section class="shell contribute" id="contribute" aria-labelledby="contribute-title">
+      <div>
+        <h2 id="contribute-title">Contribute</h2>
+        <p>Run Cafe from source, share a minimal reproduction, or improve a guide.</p>
+      </div>
+      <div class="contribute-links">
+        <a href="https://github.com/blrbiran/cafe/blob/main/CONTRIBUTING.md">Contribution guide</a>
+        <a href="https://github.com/blrbiran/cafe/issues">GitHub Issues</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shell site-footer">
+    <a href="https://github.com/blrbiran/cafe/blob/main/LICENSE">MIT license</a>
+    <a href="https://github.com/blrbiran/cafe/blob/main/README_zh.md" lang="zh-Hans">中文文档</a>
+  </footer>
+</body>
+</html>

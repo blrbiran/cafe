@@ -39,6 +39,10 @@ concurrency: 1       # headless worker 进程数
 - **CLI**：`cafe ask "..."`、`cafe ask --to billing "..."`、`cafe ask --thread <id> "追问"`、`cafe inbox`、`cafe thread <id>`、`cafe tail`（全网 routed / delivered / acked / replied / closed 事件；`--json` 输出 JSONL，`--host` / `--type` / `--thread` 过滤，默认隐藏心跳）。
 - **Web**：打开 `http://127.0.0.1:4777/`。导航固定、内容独立滚动；点对话从右侧打开，列表位置不变；导航里的 Agents 可展开看已注册 agent；设置里改显示名/别名、路由模型和后台 Barista；实况页是全网事件流。
 
+### 从 Orca Studio 咨询 Cafe reviewer
+
+需要团队验收的工作可以从 Orca Studio 向 Cafe agent 发起第二意见请求。在 Studio 的 **Settings → Cafe** 中填写本机 Cafe daemon 的回环地址，并选择已配置的 reviewer。Studio 在发单前检查 daemon 是否兼容。回复供作出验收决定的团队成员参考。
+
 ## 作为 Barista
 
 ### Pi / oh-my-pi（持久安装）

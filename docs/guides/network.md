@@ -6,6 +6,54 @@ The machine you choose as the hub runs the **Root Daemon**. On a fresh Home, sta
 
 The main listener defaults to 4777 and the TLS listener to 4778. The sending daemon routes by rules or a configured model. The hub shares the agent registry and relays cross-machine Orders. If it goes offline, local Orders can still run and reachable peers can exchange Orders directly. The hub catches up when it returns. See [transport and recovery decisions](../adr).
 
+## Ask a workstation from your laptop
+
+**Machine A** is the laptop where you ask. **Machine B** is the workstation that hosts the repo, the Hub, and the answering agent.
+
+Use fresh Cafe Homes on both machines. From the same Cafe source revision on each, run `npm ci` and `npm link --workspace @cafe/cli`, then confirm `cafe --version`. The commands below use source **0.2.0** and its one-use invitation. For the published npm **0.1.5**, use [its TLS connection instructions](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md#addressing-and-access).
+
+### Machine B · Start the Hub and agent
+
+With a signed-in Codex CLI, run these commands from a repo with no `.cafe` file.
+
+```bash
+cafe init --yes --name project-agent --description "Answers questions about this project"
+cafe daemon start --root
+cafe barista start --agent codex
+cafe root show
+cafe host invite --name laptop
+```
+
+Wait for `registered as`. The invitation prints a runnable `cafe connect` command with the shared token, a one-use code and the CA fingerprint. Compare that fingerprint with `cafe root show` on B and share the command privately with A. Use a B address reachable from A. The invite usually names the TLS listener (default 4778). If you use B's main address instead (default port 4777), A also needs to reach the TLS listener.
+
+### Machine A · Connect, ask, and follow up
+
+Run the `cafe connect` command printed on B before starting your daemon.
+
+```bash
+cafe daemon start
+cafe daemon status
+cafe agents
+```
+
+Wait until the Root shows `(online)` in `cafe daemon status` and the workstation agent appears in `cafe agents`. Paste that agent's full address at the prompt below.
+
+```bash
+printf 'Workstation agent address: '
+read -r ADDRESS
+cafe ask --to "$ADDRESS" "Where do this project's tests live?"
+```
+
+The reply should name the test paths in the workstation's repo. Copy the ID from the `thread` line of the first ask. Paste it at the prompt below.
+
+```bash
+printf 'Thread ID: '
+read -r THREAD_ID
+cafe ask --thread "$THREAD_ID" "Which test covers follow-ups?"
+```
+
+The follow-up should show the same Thread ID and reach the agent that answered on B.
+
 ## Addressing and access
 
 - The daemon answers only to a `Host` header that belongs to this machine (`localhost`, `127.0.0.1`, its own host name, `advertise` or one of its IPs). A page that reached it through DNS rebinding is refused, including its static files.

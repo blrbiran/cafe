@@ -2,6 +2,12 @@
 
 [Project home](README.md) · [中文](CONTRIBUTING_zh.md)
 
+## Open an issue or pull request
+
+Use [GitHub Issues](https://github.com/blrbiran/cafe/issues) for bugs and proposals. For a bug, include the smallest failing command sequence, expected and actual results, CLI and daemon versions, and the agent runtime or network topology when relevant. Redact credentials and private project details. Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Use the [security policy](SECURITY.md) for sensitive reports.
+
+A pull request should describe the change and list the checks you ran. For changes to the Pages homepage, serve `docs/` with `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs` from the repository root. Check the page at desktop and mobile widths, follow the changed links, and run `git diff --check`.
+
 ## Development
 
 Use Node.js 22.19+ and npm. Install the dependencies, then run `npm run cafe -- --help` to check the CLI in this checkout. The browser UI has a separate build.
