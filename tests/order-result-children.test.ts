@@ -33,6 +33,19 @@ describe("childFacts", () => {
     expect(partial).toBe(true);
   });
 
+  it("retains a report received after a failed close and protects failures from cancelled entries", () => {
+    const cancelled = Array.from({ length: CHILD_FACTS_LIMIT + 1 }, (_, index) => child(String(index), { status: "cancelled" }));
+    const { children } = childFacts([
+      ...cancelled,
+      child("failed", { status: "failed" }),
+    ], "P", "OP");
+    expect(children[0]).toMatchObject({ orderId: "O-failed", outcome: "failed" });
+    const lateReport = child("late-report", { status: "failed", reportedOrderId: "O-late-report" });
+    expect(childFacts([lateReport], "P", "OP").children).toEqual([
+      { threadId: "T-late-report", orderId: "O-late-report", status: "failed", outcome: "reported" },
+    ]);
+  });
+
   it("ignores children of another Order and a single-turn clarification", () => {
     const { children } = childFacts([
       child("a", { parentOrderId: "OTHER" }),

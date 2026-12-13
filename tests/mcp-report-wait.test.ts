@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import { runMcp } from "../packages/cli/src/mcp.ts";
-import { barista, identity, startDaemon, useCleanup } from "./helpers.ts";
+import { barista, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
 // #120 (round 60): cafe_ask returned "Ask a follow-up" the moment the front door closed its Order
 // after delegating; the result report that followed never reached the caller. It now waits for the
@@ -63,6 +63,24 @@ describe("cafe_ask waits for a delegated task's report (#120)", () => {
     expect(r.text).not.toMatch(/still running/);
     expect(r.text).toMatch(/delegated work finished, but its result report is not in yet/);
     expect(r.isError).toBe(false);
+  });
+
+  it("names a failed child by both IDs in a closed parent result", async () => {
+    const d = await startDaemon("mcp-linked-failure", { mode: "root" });
+    cleanup.push(d.stop);
+    const dev = await barista(d.addr, identity("dev"), async (h) => { await h.ack(); await h.decline("review blocked"); });
+    cleanup.push(() => dev.client.close());
+    let child: { threadId: string; orderId: string } | undefined;
+    const lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      child = await lead.client.ask({ body: "review", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+      await untilClosed(lead.client, child.threadId, child.orderId);
+      await h.reply("delegated to dev");
+    });
+    cleanup.push(() => lead.client.close());
+    const r = await mcpClient(`http://${d.addr}`, 1)("cafe_ask", { question: "request review", to: "lead", wait_seconds: 1 });
+    expect(child).toBeDefined();
+    expect(r.text).toContain(`Linked task ${child!.threadId} / Order ${child!.orderId} did not answer (failed).`);
   });
 
   // v4-22 rev.3: after the work finished, an MCP asker waits for the report only up to the grace.

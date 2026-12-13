@@ -1,5 +1,5 @@
-import { orderReplyView, type AgentRecord, type ChildFact, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
+import { orderReplyView, type AgentRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 
 /**
@@ -353,7 +353,7 @@ async function followStream(
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
     const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
-      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true; children?: ChildFact[]; childrenPartial?: true }>(
+      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
       ).catch(() => undefined)
       : undefined;
@@ -417,15 +417,12 @@ async function followStream(
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
     ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
+    ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.resultPending ? { resultPending: true } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}),
   }, null, 2));
   else if (!opts.quiet) {
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
-    // E4 (#350): name failed and silent linked children from the exact result we already read.
-    for (const child of result?.children ?? []) {
-      if (child.outcome === "failed" || child.outcome === "silent") deps.log(`linked task ${child.threadId} did not answer (${child.outcome})`);
-    }
-    if (result?.childrenPartial) deps.log(`linked task list is partial; read them with cafe thread ${threadId} --children`);
+    for (const line of linkedTaskEvidenceLines(result)) deps.log(line);
     // #336: the terminal status is unchanged; a positive close-time count is appended as historical
     // evidence. It never becomes "still running" or a promise that a result will arrive.
     const closeNote = orderCloseNote(closeLinkedOpen);

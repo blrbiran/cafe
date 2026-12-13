@@ -94,6 +94,10 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
   return turns.sort((a, b) => (a.order?.turn ?? 0) - (b.order?.turn ?? 0) || a.startedAt - b.startedAt);
 }
 
+function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: string): boolean {
+  return !!agent && projectWorkState(agent, { threadId, orderId, open: true }).kind === "waiting-input";
+}
+
 function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number): { tone: Tone; text: string } {
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
   const finals = turn.replies.filter((r) => r.final && !r.late);
@@ -104,7 +108,7 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     const pending = targets.filter((id) => !finals.some((r) => r.agentId === id) && !turn.declines.some((d) => d.agentId === id) && !turn.skips.some((s) => s.agentId === id));
     if (turn.acked.size === 0) return { tone: "info", text: t.delivering(names(pending.length ? pending : targets)) };
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
-    const waiting = pending.filter((id) => agents[id] && reportedTerminalWait(agents[id]));
+    const waiting = pending.filter((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId));
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
     return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
   }
@@ -255,7 +259,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     ? (last.decision?.targets ?? []).flatMap((id) => {
         const agent = agents[id];
         const waiting = agent && reportedTerminalWait(agent);
-        return waiting && (waiting.threadId !== meta.threadId || waiting.orderId !== last.orderId) && !turnAnswered(last, id)
+        return waiting && waiting.threadId !== meta.threadId && !last.acked.has(id) && !turnAnswered(last, id)
           ? [{ agent, waiting }] : [];
       })
     : [];
@@ -646,7 +650,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => agents[id] && reportedTerminalWait(agents[id])) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
+      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }

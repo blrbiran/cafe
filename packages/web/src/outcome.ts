@@ -1,4 +1,4 @@
-import { reportedTerminalWait } from "@cafe/protocol/work-state";
+import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { isAbortableOrderPrompt, recordedAddresses, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
@@ -164,8 +164,13 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
       if (meta.status === "delivering") return { tone: "info", text: t.delivering(names(targets)) };
       // r55 (v4-25): a target waiting at a dialog in its terminal is not working on this task.
       // Review r55: a target that already answered or declined is not what this task waits on.
-      const waiting = targets.filter((id) => agents[id] && reportedTerminalWait(agents[id]) &&
-        !meta.replies.some((r) => r.agentId === id) && !meta.declines.some((d) => d.agentId === id));
+      const waiting = targets.filter((id) => {
+        const agent = agents[id];
+        if (!agent || meta.replies.some((r) => r.agentId === id) || meta.declines.some((d) => d.agentId === id)) return false;
+        const prompt = reportedTerminalWait(agent);
+        if (prompt?.threadId !== meta.threadId) return !!prompt;
+        return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
+      });
       if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
       return { tone: "info", text: t.working(names(targets), startedAt ? t.dur(now - startedAt) : "…") };
     }

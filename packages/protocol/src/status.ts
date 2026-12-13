@@ -15,9 +15,10 @@ export function isOpenStatus(status: string | undefined): boolean {
 
 /** What the child's current Order recorded. A late reply or report does not reverse a cancellation. */
 export function linkedChildOutcome(child: Pick<ThreadMeta, "status" | "orderId" | "reportedOrderId" | "finalReport" | "replies" | "finalReplyAt" | "resultPending" | "taskStatus">): ChildFact["outcome"] {
-  if (child.status === "cancelled" || child.status === "failed") return child.status;
+  if (child.status === "cancelled") return "cancelled";
   if (isOpenStatus(child.status)) return "open";
   if (child.reportedOrderId === child.orderId || child.finalReport?.orderId === child.orderId) return "reported";
+  if (child.status === "failed") return "failed";
   if (child.resultPending || child.taskStatus === "awaiting_report") return "awaiting_report";
   if (child.finalReplyAt !== undefined || child.replies.some((reply) => !reply.late)) return "replied";
   return "silent";

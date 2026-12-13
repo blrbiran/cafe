@@ -184,6 +184,19 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(d.cancelled).toEqual([]);
   });
 
+  it("retains the exact linked task and coverage in JSON", async () => {
+    const children = [{ threadId: "TC", orderId: "OC", status: "failed", outcome: "failed" }];
+    const d = deps({
+      jsonOut: true,
+      stream: closedStream(),
+      api: async <T>(path: string) => (path.includes("/result")
+        ? { taskStatus: "done", reports: [], children, childrenPartial: true }
+        : path === "/api/threads/T6" ? { meta: { orderId: "O6" } } : []) as T,
+    });
+    await follow("T6", { orderId: "O6" }, d);
+    expect(JSON.parse(d.lines.at(-1)!)).toMatchObject({ children, childrenPartial: true });
+  });
+
   it("--no-wait-report keeps the old early return", async () => {
     const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
     expect(await follow("T6", { orderId: "O6", reportPollMs: 10, waitReport: false }, d)).toBe("done");

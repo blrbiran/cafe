@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
-import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace } from "@cafe/protocol/order-wait";
+import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
@@ -215,7 +215,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
       clearTimeout(timer);
       ctrl.abort();
     }
-    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true }>(
+    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
     ).catch(() => undefined);
     const [first, thread] = await Promise.all([
@@ -242,6 +242,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
     }
     for (const r of replies) lines.push("", `## ${r.source === "operator" ? `operator override for ${r.from}` : r.from}${r.final ? "" : " (progress)"}`, r.text);
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
+    notes.push(...linkedTaskEvidenceLines(result));
     if (notes.length) lines.push("", ...notes);
     if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
     else if (result?.resultPending) {

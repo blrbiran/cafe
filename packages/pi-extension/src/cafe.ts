@@ -1,3 +1,4 @@
+import { linkedTaskEvidenceLines } from "@cafe/protocol/order-wait";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { isOpenStatus } from "@cafe/protocol/status";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
@@ -326,13 +327,6 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
     "An unrelated new question → cafe_ask without escalate. To ask the sender of THIS Order a clarifying question, call cafe_ask with escalate=true (it creates a sub-thread; do not pass threadId). To assign linked work, call cafe_ask with delegate=true and an explicit to.",
     "A new Order defaults to this agent's home channel; pass channel to post elsewhere (channels are scopes, not secrets).",
   ].join("\n");
-}
-
-function linkedResultLines(result: { children?: import("@cafe/protocol").ChildFact[]; childrenPartial?: true }): string[] {
-  const issues = (result.children ?? []).flatMap((child) => child.outcome === "silent" || child.outcome === "failed"
-    ? [`Linked task ${child.threadId} / Order ${child.orderId} did not answer (${child.outcome}).`] : []);
-  if (result.childrenPartial) issues.push("Only some linked tasks are visible here.");
-  return issues;
 }
 
 function resultReplyLines(reply: OrderResultReply): string[] {
@@ -1989,7 +1983,7 @@ export default function cafe(pi: ExtensionAPI) {
           `## ${r.from} asked`,
           r.body + (r.bodyLength ? `\n… ${r.bodyLength} characters in all` : ""),
           ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),
-          ...linkedResultLines(r),
+          ...linkedTaskEvidenceLines(r),
           ...r.replies.flatMap(resultReplyLines),
           ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
           ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
@@ -2000,7 +1994,7 @@ export default function cafe(pi: ExtensionAPI) {
       const r = await c.orderResult(params.threadId, orderId);
       const lines = [
         `Order ${r.orderId} (threadId ${r.threadId}): ${r.resultPending ? "closed with no result yet" : r.status}`,
-        ...linkedResultLines(r),
+        ...linkedTaskEvidenceLines(r),
         ...r.replies.flatMap(resultReplyLines),
         ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
         ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),

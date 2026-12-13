@@ -612,11 +612,16 @@ describe("pi extension", () => {
     const message = String(wait.content[0].text);
     const [, orderId, threadId] = /Order ([A-Z0-9]+) \(threadId ([A-Z0-9]+)\)/.exec(message)!;
     const exact = await root.daemon.orderResult(threadId!, orderId!);
+    const read = await pi.tools.get("cafe_result").execute("exact-review", { threadId, orderId });
+    const evidence = String(read.content[0].text);
+    expect(evidence).toContain(`Order ${orderId} (threadId ${threadId})`);
+    expect(evidence).not.toContain("(result report)");
     if (outcome === "timeout") {
       expect(message).toContain("stopped waiting");
       expect(exact).toMatchObject({ status: "working", replies: [], reports: [] });
     } else if (outcome === "decline") {
       expect(message).toContain("the test evidence is incomplete");
+      expect(evidence).toContain("the test evidence is incomplete");
       expect(exact).toMatchObject({ status: "failed", replies: [], reports: [] });
     } else {
       expect(exact).toMatchObject({ status: "done", replies: [{ text: "" }], reports: [] });

@@ -1,3 +1,4 @@
+import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
@@ -5,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Command } from "commander";
-import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type ChildFact, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
@@ -366,16 +367,12 @@ program
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
-        children?: ChildFact[];
-        childrenPartial?: true;
         order?: { from: string; body: string };
-      }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
+      } & LinkedTaskEvidence>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
       const replies = result.replies ?? [];
       const reports = result.reports ?? [];
       const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((agent) => [agent.agentId, agent]));
       const taskStatus = result.taskStatus ?? null;
-      // E4 (#350): a linked child that failed or closed without an answer is named, not left to prose.
-      const unanswered = (result.children ?? []).filter((child) => child.outcome === "failed" || child.outcome === "silent");
       // #336: a close-time count is historical evidence about this Order, not today's progress.
       const closeNote = orderCloseNote(result.linkedOpen);
       const lines = [
@@ -385,8 +382,7 @@ program
         `task status: ${taskStatus ?? "none"}`,
         ...orderWaitingLines(agents.values(), id, o.order, result.status),
         ...(closeNote ? [closeNote] : []),
-        ...unanswered.map((child) => `linked task ${child.threadId} did not answer (${child.outcome})`),
-        ...(result.childrenPartial ? ["linked task list is partial; read them with cafe thread " + id + " --children"] : []),
+        ...linkedTaskEvidenceLines(result),
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),

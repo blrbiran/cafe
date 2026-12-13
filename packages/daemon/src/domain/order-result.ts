@@ -36,7 +36,7 @@ export function childFacts(children: readonly ThreadMeta[], threadId: string, or
     if (visible && !visible(child)) { hidden = true; continue; }
     count++;
     const outcome = linkedChildOutcome(child);
-    const bucket = outcome === "failed" || outcome === "silent" || outcome === "cancelled" ? issues : other;
+    const bucket = outcome === "failed" || outcome === "silent" ? issues : other;
     if (bucket.length < CHILD_FACTS_LIMIT) bucket.push({ threadId: child.threadId, orderId: child.orderId, status: child.status, outcome });
   }
   return { children: [...issues, ...other.slice(0, CHILD_FACTS_LIMIT - issues.length)], partial: hidden || count > CHILD_FACTS_LIMIT };

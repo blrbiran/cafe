@@ -1,3 +1,4 @@
+import type { ChildFact } from "./index.ts";
 import type { TaskStatus, ThreadEnvelope } from "./index.ts";
 import { CafeSseDecoder } from "./sse.ts";
 
@@ -157,4 +158,17 @@ export function stepReportGrace(
   if (!finished) return { since: undefined, expired: false };
   const started = since ?? now;
   return { since: started, expired: now - started >= graceMs };
+}
+
+export interface LinkedTaskEvidence {
+  children?: ChildFact[];
+  childrenPartial?: true;
+}
+
+/** Exact-result notes for terminal, MCP and extension readers. */
+export function linkedTaskEvidenceLines(result?: LinkedTaskEvidence): string[] {
+  const lines = (result?.children ?? []).flatMap((child) => child.outcome === "failed" || child.outcome === "silent"
+    ? [`Linked task ${child.threadId} / Order ${child.orderId} did not answer (${child.outcome}).`] : []);
+  if (result?.childrenPartial) lines.push("Only some linked tasks are visible here.");
+  return lines;
 }
