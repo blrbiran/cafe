@@ -985,7 +985,18 @@ const ROUTES: Route[] = [
     const orderId = url.searchParams.get("orderId");
     if (!orderId) throw new RpcError("bad_request", "orderId is required");
     const result = await daemon.orderResult(match[1]!, orderId);
-    return result ? send(res, 200, result) : send(res, 404, { error: "not_found" });
+    if (result) return send(res, 200, result);
+    // E1 (#393): a readable Thread with a wrong Order ID names the current one. The HTTP caller
+    // already has the whole Thread's events, so this adds no authority; an unknown Thread stays 404.
+    const latestOrderId = daemon.thread(match[1]!)?.meta.orderId;
+    if (latestOrderId) {
+      return send(res, 400, {
+        error: "order_not_in_thread",
+        message: `Order ${orderId} is not in Thread ${match[1]}. The current Order is ${latestOrderId}; omit orderId to read it.`,
+        latestOrderId,
+      });
+    }
+    return send(res, 404, { error: "not_found" });
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)\/stream$/, handler: async ({ daemon, req, res, url }, match) => {
     return stream(daemon, match[1]!, url.searchParams.get("orderId") ?? undefined, req, res);

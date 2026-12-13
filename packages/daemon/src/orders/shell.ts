@@ -64,6 +64,8 @@ export interface OrderShellDeps<T extends ShellTracking> {
   ackAllowanceMs?(t: T, agentId: string): number;
   /** Set (or clear) the Order the next `assignmentIdOf` call is about. */
   active(t: T | undefined): void;
+  /** E3 (#293): the target is waiting at a dialog bound to this Order (live evidence only). */
+  isWaitingForInput?(order: import("@cafe/protocol").Order, agentId: string): boolean;
 }
 
 export class OrderShell<T extends ShellTracking> {
@@ -111,6 +113,7 @@ export class OrderShell<T extends ShellTracking> {
       ownOrder: true,
       assignmentIdOf: (agentId) => this.deps.assignmentIdOf(agentId),
       timing: this.deps.timing,
+      ...(this.deps.isWaitingForInput ? { isWaitingForInput: this.deps.isWaitingForInput } : {}),
     };
   }
 

@@ -832,6 +832,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           graceMs: this.timing.graceMs,
         },
         assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
+        // E3 (#293): only the live fold asks. A bound dialog on this exact Thread/Order keeps the
+        // target's idle window still, so the existing deadline bounds the terminal wait.
+        isWaitingForInput: (order, agentId) => {
+          if (this.recoveringOrders) return false;
+          const waiting = this.registry.get(agentId)?.waitingFor;
+          return !!waiting && waiting.threadId === order.threadId && waiting.orderId === order.orderId;
+        },
         emit: (t, event) => this.emitEvent(t.order, event, { skipTrack: true }),
         dispatch: (t, agentId) => this.dispatch(t, agentId),
         probe: (t, agentId) => {
@@ -1833,6 +1840,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const meta = this.metaOf(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+        // E1 (#393): an asker that names an ID missing from a Thread it owns gets the current Order
+        // ID instead of a dead end. A request for an Order someone else asked stays generic.
+        if (meta && typeof p.orderId === "string" && !this.findParentOrder(p.orderId, p.threadId) && meta.from.id === peer.meta.agentId) {
+          throw new RpcError("order_not_in_thread", `order_not_in_thread: Order ${p.orderId} is not in Thread ${p.threadId}. The current Order is ${meta.orderId}; omit orderId to read it.`);
+        }
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
       const evidence = await this.readOrderResult(p.threadId, p.orderId, meta);
@@ -1856,7 +1868,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!allowed.has(meta.channel ?? parent?.channel ?? DEFAULT_CHANNEL)) throw hidden();
       const orderId = typeof p.orderId === "string" ? p.orderId : meta.orderId;
       const order = this.findParentOrder(orderId, meta.threadId);
-      if (!order || order.threadId !== meta.threadId) throw hidden();
+      if (!order || order.threadId !== meta.threadId) {
+        // E1 (#393): only an ID this readable Thread proves absent gets corrected. An ID that names
+        // an Order in another Thread keeps the hidden answer: correcting it would confirm that
+        // Order exists somewhere this observer may not read.
+        if (order) throw hidden();
+        const same = orderId === meta.threadId ? " That value is the Thread ID, not an Order ID." : "";
+        throw new RpcError("order_not_in_thread", `order_not_in_thread: Order ${orderId} is not in readable Thread ${meta.threadId}.${same} The current Order is ${meta.orderId}; omit orderId to read it.`);
+      }
       const evidence = await this.readOrderResult(meta.threadId, orderId, meta);
       if (!evidence) throw hidden();
       const { result, declines } = evidence;
