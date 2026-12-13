@@ -85,8 +85,10 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
   addressed to it explicitly (a member name, or `to:` in its channel) is still
   delivered: acknowledge and answer that Order. It receives one channel digest
   per interval (not one message per Order), can send fresh Orders, and should
-  not act on Orders it only saw in a digest. Run it on the Root or the team's
-  Host. The Root publishes the complete digest while online; a child publishes
+  not act on Orders it only saw in a digest. Recording is silent: it wakes the
+  orchestrator only when it must act (a failed Order, a member waiting for
+  input, a mis-route), not once per ledger entry (#350). Run it on the Root or
+  the team's Host. The Root publishes the complete digest while online; a child publishes
   `partial` only while the Root is offline.
 - Channels are **not permissions**. The Web shows channel chips and a Teams page;
   the composer always names its destination (`→ #channel`), defaulting to the

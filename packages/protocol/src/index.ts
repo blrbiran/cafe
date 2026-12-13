@@ -369,6 +369,13 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           : "- You cannot run commands: the digest is your view of the channel. To read an Order in full, call cafe_result({ threadId, orderId }) with the ids from the digest; ask the orchestrator only if that fails."]
         : [`- You learn what happens from one channel digest each interval. List Threads with \`cafe channel threads ${channel}\` or use \`cafe channel threads ${channel} --full\` for full current replies.`]),
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
+      // #350 (r137): "send the orchestrator one line per ledger entry" turned every observation into a
+      // full Order at the front door (six in three minutes, each a 20–60 s model turn) and the front
+      // door's explanatory reply came back as new evidence. Recording and notifying are separate:
+      // write the ledger as you find things, and wake the front door only when it has to act.
+      "- Do not send an Order for each entry you record. Recording is silent: the orchestrator asks what you saw at the end of a run and reads the ledger.",
+      `- Send one short Order to the orchestrator (to: \"${orchestrator}\") only when it must act now: a failed Order, a member stuck waiting for input, or a mis-route that already delivered the wrong content. Batch everything else into that one message.`,
+      "- An acknowledgement or explanation the orchestrator sends you is not a new anomaly. Never record it as evidence and never notify it back; only new channel activity is.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
       // ledger path lives in its own description (per team), never in this shared template.
       ...(self.access === "write"
@@ -379,12 +386,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           confined
             ? "- Your tools are confined to your directory; the ledger must be inside it."
             : `- Your tools are not confined to your directory; only write ${described ? "the ledger named in your roster description" : "the ledger the orchestrator named"}.`,
-          `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
         ]
         : [
-          `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
+          `- Report an anomaly to the orchestrator with to: \"${orchestrator}\"; do not take over the fix.`,
           // v4-26 (#290): a description may promise a record a read-only observer cannot write.
-          "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entry to record.",
+          "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entry to record. Send one batch when asked what you saw, not one message per entry.",
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
       // #300 (r57): the self-correction of a 2017-char reply sat in the part the preview leaves out.
