@@ -1,0 +1,20 @@
+# Native Install Receipt Evidence Plan
+
+**Scope:** Evidence for the [interrupted installation design](../specs/2026-12-14-cafe-interrupted-install-design.md#independent-review-required-proofs-before-implementation). The installer, writer admission, service format and fallback behavior remain unchanged. Use temporary labels, private fixture Homes and native managers in disposable environments. Keep the fixture code as scratch until it yields reusable evidence; do not model the manager in a second state machine.
+
+## 1. Separate submission from effect
+
+- [ ] Establish an authorized scratch launchd environment and an isolated systemd user manager. Keep launchd commands with persistent disabled overrides in a disposable domain. A readable host GUI domain alone does not establish permission to register a fixture.
+- [ ] For each command, record the caller, exact request/target, native evidence, and independent file/job/lease readback. Use gates, not sleeps, for ordering. Run both a killed pre-submission **submitter** control (no request) and a killed outer **lock holder** with an identified, surviving submitter. Sample absent/idle before the latter is released; determine whether a later operation could be overtaken. Do not reuse that state to submit a conflicting operation.
+- [ ] Separate a positively received, outstanding request from a terminal reply and from a durable receipt. Interrupt the still-waiting client only after observing the outstanding native state; separately interrupt after completion but before recording the receipt. If a fresh controller cannot join or identify completion, record that command as unresolved.
+
+## 2. Native receipt controls
+
+- [ ] launchd: use the prior `SIGTERMed`/`bootout --wait` evidence as the visible-removal control. For `bootstrap` with `RunAtLoad`, gate the fixture before its first side effect and separately observe loaded definition, payload entry and command reply. Distinguish `enable`/`disable` reply from persistent override readback. Treat `kickstart -p` as activation corroboration only. Bound every wait; if an operation has not settled, retain the private fixture and report its state.
+- [ ] systemd: subscribe before submission and correlate the returned job path, manager lifetime and terminal `JobRemoved` result for start/stop. Use `ExecStartPre` and a stopped-process gate to observe queued/terminating states. Trace enable/disable and reload method replies separately, then independently check enabled-but-inactive, effective unit, and reload state. Include a new subscriber missing a prior terminal event. Idle or `MainPID=0` alone proves neither submission nor completion.
+
+## 3. Writer handoff and physical generation
+
+- [ ] Use a cooperative fixture that attempts the **actual** Home writer lease before its markers; run an unblocked positive control. Confirm that initial intent does not evict the old writer, and that the writer lease is released before waiting on an admitted candidate's Health. After the install record has been retired, release a delayed stale entrant; it must remain denied while the confirmed generation can still be restarted. Results prove fixture behavior only until a production admission fence exists.
+- [ ] Use identical version and wrapper bytes with distinct loaded payloads. Advance the manager definition only against an already-identified staging image, and exercise byte-identical but different-inode replacement as a negative control. Verify old binaries' role support before selection or stopping the current process. Include startup TLS configuration writes in the role boundary; manager argv must not silently rewrite the configured role.
+- [ ] Retain raw scratch evidence privately and document only reproducible, independently checked results. Choose between native completion barriers, a bounded lock-holding executor for a known survivable operation, and refusal for unresolved cases. Do not ship the product recovery state machine until the relevant native, role and generation boundaries are proved.

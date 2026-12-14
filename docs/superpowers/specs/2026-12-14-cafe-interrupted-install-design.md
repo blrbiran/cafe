@@ -50,6 +50,12 @@ On macOS 26.6.2 (25G83), installed `launchctl help bootout` describes a single-s
 
 When a native request cannot be safely joined or ordered, do not place a conflicting operation behind an absent/idle sample. Keep the existing failure explicit. The next native probe must distinguish (a) a request held before the manager has acknowledged it, (b) a request positively received but not terminal, and (c) a terminal receipt with independent job/file and writer-lease readback. The already-installed upgrade recovery slice does not exercise manager-side install, enable, rollback of role, or a persisted takeover.
 
+### Round 132 — Evidence plan after independent review
+
+[Native install receipt evidence plan](../plans/2026-12-15-native-receipt-evidence-spike.md). A killed sole submitter held before the native call is only a no-submission control. In the late-submission arm, the outer lock holder dies while an identified submitter survives; in the lost-receipt arm, the command has actually reached the manager. Retiring a successful pending install must preserve its generation admission; include a delayed stale entrant after retirement. Keep manager stdout/stderr writes separate from Cafe writer effects in the fixture. Startup's TLS enrollment configuration write and the existing `daemon start --root` write before the managed start decision are separate entry points to account for before adding admission.
+
+The local GUI domain could be read, but the fixture registration permission gate stopped native execution. No native completion, lease handoff, or generation assertion passed in this round. There was no running dedicated systemd guest. The matrix remains an evidence plan; do not ship a simulator as a substitute or change production startup.
+
 ## Slicing and acceptance
 
 1. Establish the precise role contract, native parser/argv, fresh vs legacy migration, and retarget/rollback compatibility. If that slice cannot be released independently, keep it behind the design gate, not a public alternate knob.
