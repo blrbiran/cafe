@@ -264,6 +264,37 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### 下一步候选（Round 129 接手）
+
+**接手现场（2026-12-14）。** 本地 `main` 与 `origin/main` 同步，工作树干净；Round 128 已合入。外部台账重新读取：**12 条开放**（7 未决、3 部分解决、2 观察），0 结构错误、251 条 W278，无 W201。相对 Round 128 接手时：#394/#347/#350/#381 已关，#331 并入；新开 **#395**（`cafe ask` 没有 `--body-file`/stdin，正文只能走 argv，含反引号或多段 Markdown 会被 shell 预处理；P2，输入侧加法，不改协议）。#293/#341 转为观察；#376 仍唯一 P0。协议 7、普通启动 schema 12；`local-collection-v1` 仍关闭。接手前按现场核对 daemon 健康、PID 和当前引用，不照抄旧值。
+
+**建议顺序（未决部分等用户拍板，勿擅自推进需要决定的项）：**
+
+1. **#386 安装中断的持久阶段证据与自动接手。** 已有真实 SIGKILL 证明 enable 后被杀会留下候选配置和 enabled 单元，现有补偿不会自动接手。下一步是设计同锁下的持久安装阶段与原像栅栏，使下次安装凭作业、文件、写者租约和未确认阶段判断恢复或继续，避免人工拼状态与覆盖用户改动。需独立 systemd/launchd 场景的规格和故障矩阵。
+2. **#341 自动续接产品化。** 目前 `omp --resume` 无成员环境会明确拒绝并要求重开。需先做同连接精确拒绝、拒绝时保留原凭证与成员、证明不抢占、同会话双开排他，再切自动续接；收益是消除整队静默离线。
+3. **#344 写权限 worker 扩展隔离。** 现状 374–455 MB、加载名册外扩展。规格已限定首片为“只加载 Cafe 扩展与运行必需工具面”，且 Pi/OMP 已验证能启动；下一步在实装运行时验证工具与能力后再决定是否改默认。
+4. **#395 `cafe ask --body-file`。** 小而有明确用户收益的输入侧修复：`--body-file <path>` / `-`（stdin），与位置参数互斥；空文件/不存在文件不创建 Order；按原字节建 Order；`--json` 回执带 `bodyBytes`/`bodySha256`；帮助提示哪些正文应改用文件。需更新命令树快照，不影响 MCP/协议。
+5. **#332 沉默关窗（等发布门控）。** 已有 `collect: any` 快答后按时间关窗会标 skipped 已 ack 干活的成员。设计：只有从未 ack/心跳者才跳过，`collectionPolicy` 协商，仍走 `local-collection-v1` 发布门槛；保持 `collect: all` 不回退。
+6. **#331/#333 统计口径与真实模型抽样。** 规则单投/弃权已收敛；四项比例先定义 `rewriteRate/fallbackRate/skipRate/noOwnerRate` 的可靠分子分母再统计，不猜分母；真实模型抽样需用户另行授权。
+7. **#392 忙 Thread Notice 评审。** 提示已纠正到原双 ID；投递语义等复制缺口、协调升级与回退方案一起评审，避免第二套流程。
+
+**等用户判断（本轮未擅自执行）：**
+- #386 下一步是先实现持久安装阶段/自动接手，还是先只补原生矩阵、暂不新增持久化？
+- #341 自动续接现在进入实现，还是等 #386 收尾？会改客户端注册/续接语义。
+- #344 是否将写权限 worker 默认改为只加载 Cafe 与必需工具面，还是暂只暴露差异给 doctor？
+- #332 是否本轮开放 `local-collection-v1` 的候选实现，还是维持现状等发布门控齐备？
+
+**建议加载的 skills（供接手 agent）：**
+- `issuemd`：只读查询/核对外部台账（勿手改，由测试者维护）。
+- `superpowers:brainstorming` → `superpowers:writing-plans` → `superpowers:executing-plans`：用于 #386、#341、#332 的设计与实现。
+- `superpowers:test-driven-development`：任何实现任务先写失败测试。
+- `superpowers:verification-before-completion`：提交/合并前跑全量、时序负载对照和发布门槛。
+- `superpowers:systematic-debugging`：遇到失败先定位根因。
+- `cafe`（skills/cafe/SKILL.md）：操作/检查 cafe daemon、root 与线程。
+- `superpowers:finishing-a-development-branch`：收尾合并与推送（需按用户授权执行，不绕过权限拒绝）。
+
+**验证基线（Round 128 末次）：** 全量 387 文件、2,521 通过、2 跳过；定向 91/91；typecheck、Web check/build、离线路由 148/148、离线实包与 Claude 插件本地 6/6 通过。未跑付费模型。
+
 ### Round 128 — 精确 Order 等待取证、原生 systemd 安装与 Pi 新鲜度
 
 **接手。** 外部台账只读。接手实测 21 条开放（12 未决、9 部分解决）、0 结构错误、203 条 W278，未报告 W201；#393 仍已关，新开 #394。协议 7、普通启动 schema 12；`explicit-defer-v1` 公布，`local-collection-v1` 关闭。#376 仍唯一 P0；没有授权备份与同期所有者证据，本轮未打开业务库或调整游标。
