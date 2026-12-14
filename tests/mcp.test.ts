@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
@@ -185,6 +186,53 @@ describe("cafe mcp", () => {
     expect(original.text).toContain("slow answer to think");
     expect(original.text).toContain("claimed relay (unverified): codex@root");
     expect(original.text).not.toContain("another-client@root");
+  });
+
+  it("reports a page-external collect-all answer while the other recipient is still working", async () => {
+    const root = await startDaemon("open-wait", { mode: "root" });
+    cleanup.push(root.stop);
+    let finishSlow!: () => void;
+    const held = new Promise<void>((resolve) => { finishSlow = resolve; });
+    const slow = await barista(root.addr, identity("held"), async (h) => {
+      await h.ack();
+      const stop = keepAlive(h, 50);
+      try { await held; await h.reply("late conclusion"); } finally { stop(); }
+    });
+    const fast = await barista(root.addr, identity("fast"), async (h) => { await h.ack(); await h.reply("early conclusion ☕"); });
+    cleanup.push(() => { finishSlow(); slow.client.close(); fast.client.close(); });
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+    const { threadId, orderId } = await c.ask({ body: "two answers", collect: "all", broadcast: true });
+    const file = root.daemon.thread(threadId)!.meta.file;
+    await waitFor(() => root.daemon.store.readOrderEvents(file, orderId).some((env) => env.event.type === "order.replied" && env.event.final));
+    for (let i = 0; i <= DEFAULT_THREAD_PAGE; i++) root.daemon.store.appendEvent(file, {
+      eventId: randomUUID(), threadId, orderId, host: "open-wait", at: Date.now(),
+      event: { type: "order.replied", agentId: slow.rec.agentId, text: "working on it", final: false },
+    });
+    expect(root.daemon.thread(threadId)!.events.some(({ event }) => event.type === "order.replied" && event.final)).toBe(false);
+    expect(root.daemon.closingEvent(threadId, orderId)).toBeUndefined();
+    const wait = await mcpClient(`http://${root.addr}`).call("cafe_wait", { threadId, orderId, wait_seconds: 0.35 });
+    expect(wait.isError).toBe(false);
+    expect(wait.text.match(/early conclusion ☕/g)).toHaveLength(1);
+    expect(wait.text).toContain("An answer arrived; this Order is still open.");
+    expect(wait.text).not.toContain("Not answered yet");
+    expect(root.daemon.closingEvent(threadId, orderId)).toBeUndefined();
+
+    const cli = spawn(process.execPath, [CAFE, "wait", threadId, "--order", orderId], {
+      env: { ...process.env, CAFE_DAEMON: root.addr, CAFE_HOME: root.home, CAFE_TOKEN: "t0k" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const exited = once(cli, "exit");
+    cleanup.push(async () => { if (cli.exitCode === null && cli.signalCode === null) cli.kill("SIGTERM"); await exited; });
+    let out = "";
+    cli.stdout.setEncoding("utf8").on("data", (text) => { out += text; });
+    await waitFor(() => out.includes("early conclusion ☕") || cli.exitCode !== null, 5_000);
+    expect(out).toContain("early conclusion ☕");
+    expect(root.daemon.closingEvent(threadId, orderId)).toBeUndefined();
+    finishSlow();
+    expect(await exited).toEqual([0, null]);
+    expect(out.match(/early conclusion ☕/g)).toHaveLength(1);
+    expect(out).toContain("late conclusion");
   });
 
   it("reads failures from the selected Order after two failed turns (#347)", async () => {

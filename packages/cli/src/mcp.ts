@@ -182,8 +182,11 @@ export function runMcp(opts: McpOptions): Promise<void> {
   const waitOrder = async (threadId: string, orderId: string, seconds: number) => {
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a.address]));
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");
-    const replies: { eventId?: string; from: string; text: string; final: boolean; source?: string }[] = [];
+    const replies: { eventId?: string; from: string; text: string; final: boolean; source?: string; resultPending?: true }[] = [];
     const notes: string[] = [];
+    const seenFinals = new Set<string>();
+    let evidencePartial = false;
+    let replayEvidence = false;
     const streamedFailureIds = new Set<string>();
     let status: string | undefined;
     let received = false;
@@ -198,9 +201,13 @@ export function runMcp(opts: McpOptions): Promise<void> {
       const events = followOrder({
         orderId,
         signal: ctrl.signal,
+        onEvidencePartial: () => { evidencePartial = true; },
         open: async (after, signal) => {
           const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}&waitEvidence=1${after ? `&after=${encodeURIComponent(after)}` : ""}`, { headers: headers(), signal });
           if (!res.ok || !res.body) throw await orderWaitHttpError(res, `cannot follow thread ${threadId}`);
+          replayEvidence = res.headers?.get("x-cafe-wait-evidence") === "1";
+          const relay = replayEvidence ? res.headers.get("x-cafe-wait-unverified-relay") : undefined;
+          if (relay) unverifiedRelay ??= Buffer.from(relay, "base64url").toString("utf8");
           return res;
         },
       });
@@ -215,7 +222,14 @@ export function runMcp(opts: McpOptions): Promise<void> {
             unverifiedRelay = order.via?.address ?? order.from.address;
           }
         } else if (e.type === "order.acked") received = true;
-        else if (reply) replies.push({ eventId: env.eventId, from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
+        else if (reply) {
+          if (reply.final && env.eventId) {
+            if (seenFinals.has(env.eventId)) continue;
+            seenFinals.add(env.eventId);
+          }
+          replies.push({ eventId: env.eventId, from: who(reply.agentId), text: reply.text, final: reply.final,
+            ...(reply.source ? { source: reply.source } : {}), ...(reply.resultPending ? { resultPending: true } : {}) });
+        }
         else if (e.type === "order.declined" || e.type === "order.failed") {
           notes.push(failureNote(e, who));
           streamedFailureIds.add(env.eventId);
@@ -239,7 +253,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
     ).catch(() => undefined);
     // #120: a front door closes its Order once it has delegated; the answer the caller wants is the
     // result report that follows. Wait for it within the same wait budget.
-    const exact = status || !sawCreation ? await readResult() : undefined;
+    const exact = status || (!sawCreation && !replayEvidence) ? await readResult() : undefined;
     let result = status ? exact : undefined;
     // The shared rule (`@cafe/protocol/order-wait`); MCP does not list linked children, so it decides
     // from the task status alone.
@@ -269,8 +283,14 @@ export function runMcp(opts: McpOptions): Promise<void> {
     if (partial) notes.push(partial);
     notes.push(...linkedTaskEvidenceLines(result));
     if (notes.length) lines.push("", ...notes);
+    if (evidencePartial) lines.push("", `Some earlier replies were omitted from this wait. Read the exact result with cafe thread ${threadId} --order ${orderId}.`);
     const waitInstruction = `Call cafe_wait with threadId "${threadId}" and orderId "${orderId}"`;
-    if (!status) lines.push("", `Not answered yet. ${waitInstruction} to keep waiting, or cafe_cancel with the same IDs to give up.`);
+    if (!status) {
+      const progress = replies.some((reply) => reply.final && !reply.resultPending) ? "An answer arrived; this Order is still open."
+        : replies.some((reply) => reply.resultPending) ? "A member has no result yet; this Order is still open."
+        : evidencePartial ? "The Order is still open and some earlier replies could not be shown." : "Not answered yet.";
+      lines.push("", `${progress} ${waitInstruction} to keep waiting, or cafe_cancel with the same IDs to give up.`);
+    }
     else if (result?.resultPending) {
       lines.push("", `The member has no result yet and can report it later. ${waitInstruction} to check.`);
     }

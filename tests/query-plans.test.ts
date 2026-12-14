@@ -91,6 +91,15 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     expect(text).toContain("events_previous");
   });
 
+  it("selects wait prefixes from exact final metadata without scanning progress", () => {
+    const store = seeded(200);
+    const text = plan(store, `SELECT seq FROM events INDEXED BY events_final_answer
+      WHERE thread_id = ? AND order_id = ? AND final_answer = 1 AND seq > ? AND seq < ?
+      ORDER BY +seq LIMIT ?`, "t", "o1", 0, 200, 33);
+    expect(text).toContain("events_final_answer (thread_id=? AND order_id=? AND final_answer=?)");
+    expect(text).not.toMatch(/SCAN (?:TABLE )?events/);
+  });
+
   it("answers the result markers with a point query", () => {
     const store = seeded(200);
     // The exact statements of readOrderResultMarkers and SqlOrderFacts.finalReply. Round 96: with one

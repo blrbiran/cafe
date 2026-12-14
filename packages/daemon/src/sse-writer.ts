@@ -23,6 +23,8 @@ export interface SseWriter {
   close(): void;
   queuedBytes(): number;
   queuedFrames(): number;
+  /** Whether the existing queue plus a caller's held frames fits the connection budget. */
+  fitsQueue(additionalBytes: number, additionalFrames: number): boolean;
   overflowed(): boolean;
 }
 
@@ -103,9 +105,10 @@ export function createSseWriter(res: ServerResponse, opts: SseWriterOptions = {}
     close();
   };
 
+  const fitsQueue = (size: number, frames: number) => bytes + size <= maxBytes && queue.length + frames <= maxFrames;
   const enqueue = (frame: string): boolean => {
     const size = Buffer.byteLength(frame);
-    if (bytes + size > maxBytes || queue.length + 1 > maxFrames) {
+    if (!fitsQueue(size, 1)) {
       overflowNow();
       return false;
     }
@@ -183,6 +186,7 @@ export function createSseWriter(res: ServerResponse, opts: SseWriterOptions = {}
     close,
     queuedBytes: () => bytes,
     queuedFrames: () => queue.length,
+    fitsQueue,
     overflowed: () => overflow,
   };
 }

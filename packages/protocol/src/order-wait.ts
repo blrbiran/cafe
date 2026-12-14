@@ -36,6 +36,8 @@ export interface FollowOrderOptions {
   reconnectForMs?: number;
   /** Called when a stream ended before the Order closed and a resume is about to be tried. */
   onReconnect?(attempt: number, error?: Error): void;
+  /** Opted-in SSE omitted some archived answers; the exact result is still readable. */
+  onEvidencePartial?(): void;
 }
 
 /**
@@ -81,6 +83,8 @@ export async function* followOrder(opts: FollowOrderOptions): AsyncGenerator<Thr
         if (step === "stop") return;
         if (step.r.done) break;
         for (const frame of decoder.push(step.r.value)) {
+          if (opts.signal.aborted) return;
+          if (frame.event === "wait-evidence-partial") opts.onEvidencePartial?.();
           if (frame.event !== undefined || frame.data === undefined) continue; // `gap` and other notices
           const env = JSON.parse(frame.data) as ThreadEnvelope;
           if (frame.id) after = frame.id;

@@ -1506,7 +1506,14 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const terminal = waitEvidence && until ? daemon.closingEvent(threadId, until) : undefined;
   const prefix = waitEvidence && until && page?.hasMore && replay[0]
     ? daemon.store.readWaitAnswerPrefix(meta.file, until, replay[0].eventId, terminal?.eventId) : undefined;
-  if (waitEvidence) res.setHeader("x-cafe-wait-evidence", "1");
+  if (waitEvidence) {
+    res.setHeader("x-cafe-wait-evidence", "1");
+    // The current Order's displayed relay keeps its warning even if its creation is off-page.
+    if (meta.orderId === until && meta.origin === "agent" && meta.provenanceVerified !== true) {
+      const relay = meta.via?.address ?? meta.from.address;
+      if (relay) res.setHeader("x-cafe-wait-unverified-relay", Buffer.from(relay).subarray(0, 512).toString("base64url"));
+    }
+  }
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;
   const write = (env: ThreadEnvelope, cursor: boolean) => {
@@ -1553,7 +1560,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
     if (!replaying) { onEvent(env); return; }
     if (pending.has(env.eventId)) return;
     const bytes = Buffer.byteLength(envelopeJson(env)) + Buffer.byteLength(env.eventId) + 13;
-    if (pending.size >= 1000 || pendingBytes + bytes > 256 * 1024) {
+    if (!writer.fitsQueue(pendingBytes + bytes, pending.size + 1)) {
       writer.writeFrame('event: gap\ndata: {"reason":"slow_consumer"}\n\n');
       detach();
       writer.endAfterDrain();

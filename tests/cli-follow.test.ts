@@ -90,6 +90,34 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.lines.join("\n")).toMatch(/stopped waiting after 0\.1s; thread T3 is still running/);
   });
 
+  it("returns consumed final answers exactly once when JSON stops on an open Order", async () => {
+    const event = { eventId: "E1", threadId: "T3", orderId: "O3", event: { type: "order.replied" as const, agentId: "A1", text: "early conclusion", final: true } };
+    const d = deps({ stream: scriptedStream([event, event]), jsonOut: true });
+    expect(await follow("T3", { orderId: "O3", waitTimeoutMs: 150 }, d)).toBe("working");
+    expect(d.lines.map((line) => JSON.parse(line))).toEqual([expect.objectContaining({ orderStatus: "open", replies: [{ from: "A1", text: "early conclusion", final: true }] })]);
+    expect(d.cancelled).toEqual([]);
+  });
+
+  it("pins implicit wait and cancel to the originally selected Order", async () => {
+    let streamPath = "";
+    const d = deps({
+      stream: (path, init) => { streamPath = path; return stuckStream()(path, init); },
+      api: async <T>(path: string) => (path === "/api/threads/T3" ? { meta: { orderId: "O3" } } : []) as T,
+    });
+    await expect(follow("T3", { timeoutMs: 150 }, d)).rejects.toThrow(/it is cancelled now/);
+    expect(streamPath).toContain("orderId=O3");
+    expect(d.cancelled).toEqual([{ threadId: "T3", orderId: "O3" }]);
+  });
+
+  it("does not cancel a current Order that was never pinned", async () => {
+    const d = deps({ stream: stuckStream(), api: async <T>(path: string) => {
+      if (path === "/api/agents") return [] as T;
+      return new Promise<T>(() => {});
+    } });
+    await expect(follow("T3", { timeoutMs: 150 }, d)).rejects.toThrow(/before an exact Order was identified; nothing was cancelled/);
+    expect(d.cancelled).toEqual([]);
+  });
+
   it("renders reply addresses from the registry, not raw agent IDs", async () => {
     const d = deps({
       stream: scriptedStream([

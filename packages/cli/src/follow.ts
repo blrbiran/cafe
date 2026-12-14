@@ -54,8 +54,12 @@ export interface FollowOptions {
   reportGraceMs?: number;
 }
 
+type WaitReply = { from: string; text: string; final: boolean; source?: string };
+
 /** Shared between follow() and the stream reader: which phase a stop interrupts. */
 interface FollowState {
+  replies?: WaitReply[];
+  repliesPartial?: boolean;
   awaitingReport?: boolean;
   /** The stream already delivered this Order's close: a stop must never cancel it. */
   closedStatus?: string;
@@ -70,6 +74,13 @@ interface FollowState {
   shownClarifications?: Set<string>;
   /** The Thread's latest Order when the follow started (scopes questions without --order). */
   currentOrderId?: string;
+}
+
+function consumedEvidence(state: FollowState) {
+  return {
+    ...(state.replies?.length ? { replies: state.replies } : {}),
+    ...(state.repliesPartial ? { repliesPartial: true } : {}),
+  };
 }
 
 /** #294: one clarification as the person sees it: who asks, what, and the command that answers it. */
@@ -183,7 +194,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     }
     settle();
   };
-  const state: FollowState = {};
+  const state: FollowState = { currentOrderId: opts.orderId };
   const onInt = () => stop("intr");
   const removeInt = deps.sigint(onInt);
   const timeoutMs = opts.timeoutMs ?? opts.waitTimeoutMs;
@@ -205,32 +216,32 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     // report stops. Nothing is cancelled — the work and its report continue.
     // The same holds whenever the stream already saw the Order close (a stop that lands while the
     // final result is being read): a closed Order is never cancelled.
+    const selected = { ...opts, orderId: state.currentOrderId };
     if (state.awaitingReport || state.closedStatus) {
       const what = state.awaitingReport ? "the result report" : "the final result";
       if (reason === "timeout") {
-        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, opts)}`);
+        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, selected)}`);
       }
-      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}) }, null, 2));
-      else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`${waitCommand(threadId, opts)}\``);
+      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: state.awaitingReport ? "working" : state.closedStatus, orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}), ...consumedEvidence(state) }, null, 2));
+      else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`${waitCommand(threadId, selected)}\``);
       return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
     }
     // #294: a member is waiting for the person's answer. Cancelling now would throw that question
     // away (a cancelled task's clarification can never be answered); stop waiting instead.
-    if (state.awaitingAnswer?.length) return stoppedWithQuestion(threadId, opts, deps, reason!, state.awaitingAnswer);
-    // A stop before the first look must not cancel a question asked a moment ago: look once now
-    // (never for --wait-timeout, which cancels nothing anyway).
-    if (reason !== "wait_timeout") {
-      const open = await openQuestions(threadId, opts, deps, state.currentOrderId);
-      if (open?.length) return stoppedWithQuestion(threadId, opts, deps, reason!, open);
+    if (state.awaitingAnswer?.length) return stoppedWithQuestion(threadId, selected, deps, reason!, state.awaitingAnswer, state);
+    // Never look up the current Order for a mutation after the wait was stopped.
+    if (reason !== "wait_timeout" && selected.orderId) {
+      const open = await openQuestions(threadId, selected, deps);
+      if (open?.length) return stoppedWithQuestion(threadId, selected, deps, reason!, open, state);
     }
-    return await reportStopped(threadId, opts, deps, reason!, timeoutReason);
+    return await reportStopped(threadId, selected, deps, reason!, state);
   } finally {
     if (timer) clearTimeout(timer);
     removeInt();
   }
 }
 
-function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", open: ThreadMeta[]): string {
+function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", open: ThreadMeta[], state: FollowState): string {
   const lines = open.map((child) => clarificationLines(threadId, child)).join("\n");
   const order = opts.orderId ?? open[0]?.parentOrderId;
   const cancel = `cafe cancel ${threadId}${order ? ` --order ${order}` : ""}`;
@@ -238,17 +249,24 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
   if (reason === "timeout") {
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }
-  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", pending: open }, null, 2));
+  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", pending: open, ...consumedEvidence(state) }, null, 2));
   else deps.logError(`\nstopped waiting; thread ${threadId} is waiting for your answer:\n${lines}\n${tail}`);
   return "working";
 }
 
-async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", timeoutReason: "timeout" | "wait_timeout"): Promise<string> {
+async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", evidence: FollowState): Promise<string> {
   if (reason === "wait_timeout") {
     const waitedSeconds = ((opts.waitTimeoutMs ?? 0) / 1000).toFixed(1).replace(/\.0$/, "");
-    if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open" }, null, 2));
-    else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}\``);
+    if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", ...consumedEvidence(evidence) }, null, 2));
+    else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}${opts.orderId ? ` --order ${opts.orderId}` : ""}\``);
     return "working";
+  }
+  if (!opts.orderId) {
+    const message = `stopped waiting on thread ${threadId} before an exact Order was identified; nothing was cancelled`;
+    if (reason === "timeout") throw new Error(message);
+    if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "unknown", ...consumedEvidence(evidence) }, null, 2));
+    else deps.logError(message);
+    return "unknown";
   }
   // The daemon already closed the Order on its own deadline, so this is often just the local
   // stream ending late; say what happened and never leave the person without the thread id. A
@@ -261,11 +279,14 @@ async function reportStopped(threadId: string, opts: FollowOptions, deps: Follow
     cancelled === true
       ? "it is cancelled now"
       : `could not cancel it (${(cancelled as Error).message}) — it may still be running`;
+  const exactRead = `cafe thread ${threadId} --order ${opts.orderId}`;
   if (reason === "timeout") {
-    throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; ${state} — check \`cafe thread ${threadId}\``);
+    throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; ${state} — check \`${exactRead}\``);
   }
-  deps.logError(`\nthread ${threadId}: ${state} — it stays readable with \`cafe thread ${threadId}\``);
-  return cancelled === true ? "cancelled" : "unknown";
+  const status = cancelled === true ? "cancelled" : "unknown";
+  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status, ...consumedEvidence(evidence) }, null, 2));
+  else deps.logError(`\nthread ${threadId}: ${state} — it stays readable with \`${exactRead}\``);
+  return status;
 }
 
 async function followStream(
@@ -278,6 +299,9 @@ async function followStream(
   state: FollowState = {},
 ): Promise<string> {
   const detail = await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined);
+  if (signal.aborted) return "unknown";
+  const targetOrderId = opts.orderId ?? detail?.meta.orderId;
+  state.currentOrderId = targetOrderId;
   if (!deps.jsonOut && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
     deps.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
   }
@@ -288,10 +312,9 @@ async function followStream(
   // end `cafe ask` as "unknown").
   const query = (after?: string) => {
     const params = new URLSearchParams({ waitEvidence: "1" });
-    if (opts.orderId) params.set("orderId", opts.orderId);
+    if (targetOrderId) params.set("orderId", targetOrderId);
     if (after) params.set("after", after);
-    const q = params.toString();
-    return `/api/threads/${threadId}/stream${q ? `?${q}` : ""}`;
+    return `/api/threads/${encodeURIComponent(threadId)}/stream?${params}`;
   };
   const stop = new AbortController();
   aborters.push(() => stop.abort());
@@ -301,17 +324,20 @@ async function followStream(
   let closedOrder: string | undefined;
   /** #336: the followed close's historical count; an earlier turn's close never sets it. */
   let closeLinkedOpen: number | undefined;
-  // The Order whose close ends this follow: explicit --order, else the Thread's latest name.
-  const targetOrderId = opts.orderId ?? detail?.meta.orderId;
-  const repliesByOrder = new Map<string, unknown[]>();
+  const repliesByOrder = new Map<string, WaitReply[]>();
+  const seenFinals = new Set<string>();
   const seenFailures = new Set<string>();
-  state.currentOrderId = detail?.meta.orderId;
-  const stopWatching = watchClarifications(threadId, opts, deps, state, signal, detail?.meta.orderId);
+  const stopWatching = watchClarifications(threadId, opts, deps, state, signal, targetOrderId);
   try {
     const events = followOrder({
       // Without --order the server follows the Thread's latest Order; name it, so a resume knows
       // which close ends the wait (earlier turns' closes are replayed for context).
-      orderId: opts.orderId ?? detail?.meta.orderId,
+      orderId: targetOrderId,
+      onEvidencePartial: () => {
+        if (state.repliesPartial) return;
+        state.repliesPartial = true;
+        if (!deps.jsonOut && !opts.quiet) deps.log(`Some earlier replies were omitted from this wait. Read them with \`cafe thread ${threadId}${targetOrderId ? ` --order ${targetOrderId}` : ""}\`.`);
+      },
       signal: stop.signal,
       open: async (after, s) => {
         const res = await deps.stream(query(after), { signal: s });
@@ -321,18 +347,24 @@ async function followStream(
       onReconnect: (attempt) => { if (attempt === 1 && !deps.jsonOut && !opts.quiet) deps.log(`… lost the stream; reconnecting to thread ${threadId}`); },
     });
     for await (const env of events) {
-      // Earlier turns are replayed; only report on the Order being followed.
-      if (opts.orderId && env.orderId !== opts.orderId) continue;
+      if (signal.aborted) return "working";
+      if (targetOrderId && env.orderId !== targetOrderId) continue;
       const result = orderReplyView(env.event);
       if (result) {
+        if (result.final && env.eventId) {
+          if (seenFinals.has(env.eventId)) continue;
+          seenFinals.add(env.eventId);
+        }
         const replies = repliesByOrder.get(env.orderId) ?? [];
         const { agentId, text, final, source } = result;
         replies.push({ from: agents.get(agentId)?.address ?? agentId, text, final, ...(source ? { source } : {}) });
         repliesByOrder.set(env.orderId, replies);
+        if (env.orderId === targetOrderId) state.replies = replies;
       }
       if (env.event.type === "order.closed") {
         status = env.event.status;
         closedOrder = env.orderId;
+        if (env.orderId === targetOrderId || !targetOrderId) state.closedStatus = status;
         // #336: the count is evidence only for the Order this wait follows. Earlier turns are
         // replayed for context; their close counts must not annotate this Order's result.
         closeLinkedOpen = !targetOrderId || env.orderId === targetOrderId ? env.event.linkedOpen : undefined;
@@ -348,14 +380,15 @@ async function followStream(
   } finally {
     stopWatching();
   }
-  const selectedOrder = opts.orderId ?? closedOrder;
+  if (signal.aborted) return "working";
+  const selectedOrder = targetOrderId ?? closedOrder;
   const closed = status === "done" || status === "failed" || status === "cancelled";
   if (closed) state.closedStatus = status;
   const snapshot = async () => {
     const children = closed && selectedOrder
       ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
       : [];
-    const linked = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId));
+    const linked = children.filter((c) => c.parentThreadId === threadId && (!selectedOrder || c.parentOrderId === selectedOrder));
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
     const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
@@ -372,6 +405,7 @@ async function followStream(
     return { linked, pending, result, taskStatus };
   };
   let snap = await snapshot();
+  if (signal.aborted) return "working";
   // #120: the front door closes its Order once it has delegated; the person's answer is the result
   // report that follows. Keep waiting for it (unless the caller opted out), but never while a
   // linked task needs the person's own answer — that needs them, not a longer wait.
@@ -403,6 +437,7 @@ async function followStream(
       clearTimeout(timer);
       if (tick === "stop" || signal.aborted) return "working";
       snap = await snapshot();
+      if (signal.aborted) return "working";
       if (!deps.jsonOut && !opts.quiet) {
         for (const child of snap.linked) {
           if (reported.has(child.threadId) || snap.pending.includes(child)) continue;
@@ -421,7 +456,7 @@ async function followStream(
     : pending.length ? "working" : status;
   if (deps.jsonOut) deps.log(JSON.stringify({
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
-    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(reports.length ? { reports } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.repliesPartial ? { repliesPartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
@@ -445,7 +480,7 @@ async function followStream(
       // say which one it is instead of a bare `— done`.
       deps.log(result?.resultPending
         ? `… the answer says this run has no result yet; the sender can report it later: ${waitCommand(threadId, { orderId: selectedOrder })}`
-        : `… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, opts)}`);
+        : `… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, { orderId: selectedOrder })}`);
     }
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
     else if (statusLine && !pending.length) deps.log(statusLine);
