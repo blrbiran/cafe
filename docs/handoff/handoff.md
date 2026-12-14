@@ -272,7 +272,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **测试环境注意。** 第一次全量误把 `TMPDIR` 指进本 checkout 的 `node_modules/.cache`：Node 不对其下的临时 TypeScript 安装做类型擦除，而且若干无 `.cafe` 夹具会向上读到项目 `.cafe`。全量 12 项失败（6 文件、296.64 s）；换回标准系统临时目录，不改测试和超时，原 6 文件 83/83。后续用项目标准测试入口及系统临时目录，不把全量夹具放在源码 checkout 下。标准环境最终全量：388 文件，2,551 通过、2 跳过、0 失败，294.23 s（不含锁等待）；最慢 5 文件为 update 64.15 s、CLI 56.18 s、doctor 30.74 s、connector 16.80 s、team-worker-permissions 15.90 s。未改复制或 Store，不跑 stress/page gate；未跑 npm/tag 发布门禁。
 
-**交接与集成。** 本轮按授权快进到本地 `main`、合入后跑定向验证，再用普通方式推送；接手时核对实际本地、远端跟踪引用和工作树，不把本文提交硬编码成 HEAD。既有本机 Root 只读回 protocol 7/schema 12、能力未公布且原 PID 未变；未执行旧作业重启、可信项目注册或原生实包注入。
+**交接与集成。** 按授权快进到本地 `main`；合入后 17 项定向通过（32.16 s）。普通推送被 Auto mode 拦下，未更新远端；理由是交接含外部台账衍生摘要。保留本地提交，不拆分、不换工具重试，接手先核对完整出站范围和授权，并重新读取本地、远端跟踪引用及工作树，不把本文提交硬编码成 HEAD。既有本机 Root 只读回 protocol 7/schema 12、能力未公布且原 PID 未变；未执行旧作业重启、可信项目注册或原生实包注入。目录清理只做本地只读盘点，未删除或移走资料。
 
 **其余进展。** #386 只读对照本机原生帮助：`bootout --wait` 可能无限阻塞，`bootstrap`／`enable` 无对应完成选项，`kickstart -p` 可返回既有 PID；不能当逐命令完成或代际凭据。下一步仍要隔离 launchd/systemd 正向证明请求已接收与完成、租约交接和可执行代际。#344 静态审计实装 Pi 1.7.0：资源发现开关发生在配置包解析之后，显式 skill 固定路径而非内容，offline 仍有本地查找。下一次仅做获批的合成可信项目与 resolver 对照；不读取个人配置、改变 worker 默认或并入 OMP。#335 等隔离 APFS 成对物理重启与替换证据。#376 未得到授权且验证过的双闭库副本及同期证据；未访问业务库、远端 peer、备份或游标。
 
