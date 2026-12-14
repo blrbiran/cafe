@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 128 — 精确 Order 等待取证、原生 systemd 安装与 Pi 新鲜度
+
+**接手。** 外部台账只读。接手实测 21 条开放（12 未决、9 部分解决）、0 结构错误、203 条 W278，未报告 W201；#393 仍已关，新开 #394。协议 7、普通启动 schema 12；`explicit-defer-v1` 公布，`local-collection-v1` 关闭。#376 仍唯一 P0；没有授权备份与同期所有者证据，本轮未打开业务库或调整游标。
+
+**#394 精确等待。** [独立评审后的规格](../superpowers/specs/2026-12-14-cafe-exact-wait-replay-design.md) · [计划](../superpowers/plans/2026-12-14-cafe-exact-wait-replay.md)。CLI/MCP 内部请求精确证据，Connector 和旧 SSE 调用保持既有合同。首次回放、游标缺口用现有 SQLite 索引补精确终答证据，最多检查 32 候选、128 KiB 帧预算，不读取进度正文来找终答；超限或缺证明确提示。补读帧和脱离回放窗口的关单不推进游标。回放与实时队列服从同一背压预算，实时关单不得插队。`wait` 与 `cancel` 纠正可读 Thread 的错 Order ID，不能用纠正建议替换取消目标；Agent/Observer 读取与取消权限不变。CLI 固定开等时选择的 Order、停止等待只带已收到的证据；MCP 区分“收到一份答复”和“Order 已关”。隔离 collect-all 用真实成员接单和 CLI 子进程验收：第一位的终答已出默认页，第二位仍工作，CLI/MCP 都在关单前显示第一份正文且只有一次。
+
+**#386 原生验证。** 新建隔离 Ubuntu 24.04 ARM 来宾与独立 `systemd --user` 255.4。修前真实 `is-enabled` 对未找到单元返回非零、stdout `not-found`、stderr 为空；包装器给空 stderr 填合成错误，误拒新装。修后保留 stdout-only 状态；退出时处理 SIGTERM 后数字状态仍可能来自 `ETIMEDOUT`，不可当正常读回，红绿回归覆盖。真实 manager 对照：enable 前失败、真实 enable 后注入失败均恢复原文件与启用状态；恢复原先 running-but-disabled 作业时配置、定义权限保持，新 PID 与 Health 一致；真实 start 后注入失败，保留候选并匹配 Health；真实 queued + `MainPID=0` 拒绝且不停止、不改文件。真实 enable 完成后对隔离安装器 SIGKILL：配置保持候选 role，作业 enabled、inactive、无排队，已有补偿不会运行。停止前、文件变更、manager 发布与恢复过程如果要做到自动接手，需要持久且同锁的安装阶段证据；未实现。下一片先在首次修改前保存私有原像，在候选可能获执行权之前立持久栅栏，并设计下次接手前的作业、文件和写者租约复核。`MainPID=0` 不能倒推候选从未运行。原生矩阵用 Node 24.22.3、真实 `defaultRunner` 与仅在选中命令前/后注入故障的 runner，复用 [`service-install-linux.test.ts`](../../tests/service-install-linux.test.ts) 的分支边界。专用 unit 文件已清理，隔离来宾已停止，未操作原有 Linux 作业。
+
+**#347 / #350。** 隔离实装 Pi 1.7.0，不作模型请求。受管 worker 的直接可解析包入口：冷 chunk 移走后 `doctor` 报 Pi package freshness，PID 不变、零重启；不透明包装器：只改内部包时不假定知道，替换包装器本身时发 executable freshness 告警，PID 不变。连同 Round 127 同 PID 冷加载恢复、按原单读回失败，足以结清默认受支持路径。真实长跑和追踪任意包装器内部依赖无证据。#350 的用户目标仍按零例行收尾、必需审查未完成时如实交付原双 ID 验收；现有 observer、playbook、子单证据与运行时失败定向 51/51，本轮未改队列策略或跑真实模型。
+
+**验证。** 最终树 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2`：387 文件，2,521 通过、2 跳过、0 失败，294.22 s（不计锁等待）。四路 SSE/多 Host/复制对照：同七文件基线三轮 31/31，候选三轮 38/38（含新增回归）。最终独立复审的三项均先红后绿：不能未绑定就开流、缺失终答引用不能变成空终答、游标缺口必须标明证据不全。typecheck、Web check/build、严格离线路由 148/148、离线实包（含实装 Pi/OMP 只读探针）通过。Claude 插件本地测试 6/6，校验报现有 `setTimeout` 类型和图标提示；Vite 保留既有大 chunk 提示，Discord 第三方运行时离线跳过。本机确认没有开放 Order 或忙成员后重启自有源码 daemon，回读新 PID、0.2.0、协议 7/schema 12、恢复完成、能力广告符合预期。运行端接受精确等待标记，Web CSS/JS 两项与构建逐字一致。未重启用户 TUI 或系统，未跑付费模型、未发布 npm、未推 tag。
+
+**可转交台账建议。**
+
+```text
+#394｜登记错误 ID 诊断、精确回放与 collect-all 打开中读回。先从 CLI / MCP 用原双 ID 验证两成员案例、错 ID、真正旧单及读取范围；Connector 未扩大回放范围。
+#386｜保持部分解决。独立 systemd 实测补齐启动前恢复、启用副作用、running disabled、queued 无 PID 和启动后的保留边界。另记真实 SIGKILL 留下候选；安装中断自动接手仍未实现，不能按返回码猜测候选从未运行。
+#347｜建议收窄并结项：受管 Pi 显示稳定失败类别、私有原始错误、原单读回、同 PID 下一单恢复，且实际 freshness 能区分直接包和不透明包装器。不要要求在 Thread 写入原始异常或推断不透明包装器的内部包版本。
+#350｜按产品切片收窄并结项：两轮真实团队零例行收尾、真实拒绝保留双 ID、实装 Pi 三态确定性路径；真实模型空答或超时的遵循率继续观察，不改变串行队列。
+#376｜唯一 P0，仍等 Root 源库和受影响接收端各一份授权、验证过的备份，加双 ID、接收端 peer、采样时间和同期所有者证据；仅核对副本。
+#341/#293/#344｜不启用猜测续接、弹窗归属或扩展隔离默认。#341 先解决同连接精确拒绝、证明保留及真实双开排他；#293 等可信执行标识；#344 等 Pi/OMP 可复用已解析资源。
+#332/#335/#365/#381/#392｜保留既有发布和实机验收边界。忙 Notice 不等于普通串行 Order；等复制缺口、协调升级和回退评审。
+#331/#333/#319/#321/#327/#329/#353/#378｜单投/弃权既有结论不变；不得猜统计分母。只考虑有用户成本或有同机测量的切片，本轮不做文件行数、低收益写页和非瓶颈轮询，不扩 B2。
+```
+
 ### Round 127 — 托管安装恢复、原单失败取证与路由单投
 
 **接手。** 外部台账只读：20 条开放（11 未决、9 部分解决）、0 个结构错误、201 条 W278、1 条 W201。#393 已关；缺归档由维护者处理。协议 7，正常启动 schema 12，`explicit-defer-v1` 仍公布，`local-collection-v1` 仍关闭。接手时分别查工作树、远端跟踪分支和运行端，不照抄旧 PID。
