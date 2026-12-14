@@ -38,6 +38,12 @@ On macOS 26.6.2 (25G83), an independently run probe used three unique scratch jo
 
 This proves the existing plain command's success is not a quiescence receipt. A fourth fixture tested rejoining. After killing the first waiting client and reading the original PID in `SIGTERMed`, a second `bootout --wait` for the same service remained blocked for more than 600 ms with the same PID and closed gate. It returned 0 after release; the original PID was gone and a separate `print` reported `Could not find service`. This is a candidate acknowledgement for an already visible removal on this build, not an ordering barrier for a request not yet known to the manager. Do not switch production to an unbounded wait. Support across macOS versions, a race before manager receipt, late or lost bootstrap, persistent disabled overrides, and systemd barrier semantics remain required. Existing synchronous compensation still demands its separate manager and file checks.
 
+### Release identity negative control (Round 130)
+
+An offline scratch fixture used the production `switchCurrent` helper and executed a Node launcher that imports its release payload. It published two different generations under the same version directory in sequence, retaining the displaced generation for comparison. The reported version, `current` link target, resolved launcher path and launcher SHA-256 were identical; the directory identity, loaded payload SHA-256 and executed generation changed. The probe did not invoke a service manager. This is relevant to the current updater: apply can replace `releases/<version>` when the same version is reapplied, before it stops the old process.
+
+Do not treat a versioned realpath or a digest of `bin/cafe.js` alone as immutable. Evaluate a generation that cooperating maintenance paths cannot replace while it is admitted or eligible for rollback. Bind the verified executable payload and supported startup contract at staging, and test that startup identifies that same generation before admitting writes. Include a same-version reapply with identical wrapper bytes and different payload in the negative matrix. This does not select a release layout, authorize extending release retention, or prove the manager/lease handoff. The native request barrier remains open.
+
 ## Slicing and acceptance
 
 1. Establish the precise role contract, native parser/argv, fresh vs legacy migration, and retarget/rollback compatibility. If that slice cannot be released independently, keep it behind the design gate, not a public alternate knob.

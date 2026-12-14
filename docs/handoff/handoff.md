@@ -264,6 +264,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 130 — 安装代际负对照、Pi 真单与剩余门槛
+
+**范围。** 本轮只增加设计证据与交接，没有改产品路径、协议、schema、worker 默认或外部台账。无付费模型或发布。不把旧的「领先远端 6 笔」当现场：接手时本地远端引用日志已显示那批提交随一次推送更新。下一轮重新比较 `main`、远端引用和工作树；既有 Root 的运行态仍应独立核对，不能用已健康的旧进程推断新源码已运行。
+
+**#386 保持部分解决。** [Round 130 安装代际负对照](../superpowers/specs/2026-12-14-cafe-interrupted-install-design.md#release-identity-negative-control-round-130)用真实 `switchCurrent` 和隔离合成 release 证明，相同版本、`current` 指向、解析入口和 launcher 哈希可执行不同 payload。现行同版本 apply 会替换版本目录，不能仅以版本路径或 wrapper 哈希授予写者资格。独立评审接受为证据，不是 native barrier 或实现规格。临时 launchd GUI 域注册未获权限，未执行；本轮无可用的专用 systemd 来宾验证。下次先安排隔离原生环境，补逐命令完成凭据与写者租约交接，再确定支持的不可变代际和旧版回退边界。不绕过注册审批，不碰现有 job。
+
+**#344 保持未决。** [Round 130 Pi 证据](../superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md#round-130--pi-restart-resource-controls)：实装 Pi 1.7.0 走真实 supervisor 和 guard。两组共六次 spawn/retry/restore 证明仅加 `--no-extensions` 能抑制 profile 扩展，但同 argv、同入口仍会重读已改的 profile model/skill。单独固定合成 profile 并显式加载 skill，再以回环 Cafe daemon 启动真实写权限成员：初启、自动 retry、daemon stop/start 后的团队 restore 三阶段，各有原双 ID 的一份终答和真实 scratch 写入；假 provider 六次、包管理哨兵零调用。普通未授权项目设置未发生预期覆盖，可信项目对照未获权限，未运行。下一步补可信项目与 resolver 边界、资源变更时的准入；优先使用 Pi 原生控制，不复制个人 profile、凭证或信任库。证据经独立复核，尚不写实施计划、不翻默认；OMP 未做同样验证。
+
+**验证。** 定向 `service-install-linux`、`update`、`team-worker-permissions`、`runtime-probe` 四文件 50 通过／2 跳过，墙钟 37.20 s（不含锁等待）；慢测与失败预算由既有 reporter 输出，不加另一套计时。除此之外是上述隔离证据，本轮无产品差异，不重跑全量、stress、page gate 或发布。没重启现有 Root，没接触业务库、备份或远端 peer。
+
+**台账建议（外部只读）。** #395 以源码复测结项，npm 发布仍独立。#376 唯一 P0，等授权双闭库备份、原双 ID、接收端 peer、采样时间、对齐的源日志标识和同期所有者证据；不放宽身份或回拨游标。#335 保持部分解决，等隔离 APFS 跨物理重启及同路径替换负对照。#332 保持部分解决，`local-collection-v1` 不公布，等候选自动恢复在线的原生实包验证，不改 legacy grace。#341、#293、#333、#353 继续观察，#392 不新建队列，#327 随已有发布日志收尾。
+
 ### Round 129 — CLI 正文取证、安装/续接评审与隔离验证
 
 **接手与边界。** 外部 `cafe_dogfooding/issue-20261119.md` 只读，现场 12 条开放（7 未决、3 部分解决、2 观察），0 结构错误、251 条 W278（外置归档缺失）。#376 唯一 P0。协议 7，普通启动 schema 12，`local-collection-v1` 保持关闭。没有访问 #376 业务库、对端 peer、备份或接收游标。下次按现场读取 Health、监听 PID 和分支引用，勿沿用旧 PID。
