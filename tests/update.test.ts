@@ -51,7 +51,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -88,7 +88,17 @@ if (args[0] === "daemon" && args[1] === "run") {
   const server = createServer((req, res) => {
     if (req.url === "/api/health") return send(res, 200, { ok: true, host: "t", homeId, isRoot: true, pid: process.pid, version, draining: false });
     if (req.url === "/api/snapshot") return send(res, ${opts.failSnapshot ? 503 : 200}, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
-    if (req.method === "POST" && req.url === "/api/shutdown") { send(res, 200, { ok: true }); setTimeout(() => process.exit(0), 20); return; }
+    if (req.method === "POST" && req.url === "/api/shutdown") {
+      ${opts.bumpOnShutdown === undefined ? "" : `
+      const lease = new DatabaseSync(join(home, "daemon-lease.db"));
+      const db = new DatabaseSync(join(home, "cafe.db"));
+      try {
+        lease.exec("BEGIN IMMEDIATE");
+        db.exec("PRAGMA user_version = ${opts.bumpOnShutdown}");
+      } finally { db.close(); lease.close(); }
+      `}
+      send(res, 200, { ok: true }); setTimeout(() => process.exit(0), 20); return;
+    }
     if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, { waitedMs: 0, openThreads: 0, retryable: [] });
     send(res, 404, { error: "not_found" });
   });
@@ -280,6 +290,27 @@ describe("controlled update (#27)", () => {
     expect(r.rolledBack).toBe(true);
     expect(readUpdateState(home).current).toBe("0.0.1");
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
+  }, 30_000);
+
+  it.each(["explicit", "automatic"] as const)("rechecks schema when the candidate commits during %s rollback shutdown", async (mode) => {
+    const { home, work, base } = await setup();
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
+    setDiskSchema(home, 12);
+    const candidate = makeRelease(work, "0.0.2", { schema: 13, bumpOnShutdown: 13, failSnapshot: mode === "automatic" });
+    const applied = await applyUpdate({ home, base, file: candidate, healthTimeoutMs: mode === "explicit" ? 8000 : 2500 });
+    if (mode === "explicit") {
+      expect(applied.ok).toBe(true);
+      expect(diskSchema(join(home, "cafe.db"))).toBe(12);
+      await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(/schema_too_new:.*schema 13.*at most 12/);
+    } else {
+      expect(applied.health.error).toMatch(/snapshot returned HTTP 503/);
+      expect(applied.rolledBack).toBe(false);
+      expect(applied.warning).toMatch(/schema_too_new:.*schema 13.*at most 12/);
+    }
+    expect(diskSchema(join(home, "cafe.db"))).toBe(13);
+    expect((await updateStatus(home, base)).currentTarget).toBe(join(home, "releases", "0.0.2"));
+    expect(readUpdateState(home)).toMatchObject({ current: "0.0.2" });
+    expect(readUpdateState(home).pending).toBeUndefined();
   }, 30_000);
 
   it("rejects a bad package name, a wrong checksum and a protocol mismatch", async () => {
