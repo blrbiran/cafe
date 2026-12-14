@@ -1032,6 +1032,11 @@ export function afterCancelEventIds(
   return late;
 }
 
+/** An acceptance decision does not supply displayable text until its reference is resolved. */
+export function unresolvedAcceptedReply(event: ThreadEventBody): boolean {
+  return event.type === "order.final-accepted" && typeof event.text !== "string";
+}
+
 export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
   // #319 v17 §3.B: a stored `order.final-accepted` may name its answer instead of copying it; readers

@@ -248,6 +248,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
       replies?: OrderResultReply[];
       order?: { unverifiedRelay?: string };
       resultPending?: true;
+      evidencePartial?: true;
     } & LinkedTaskEvidence & OrderFailurePreview>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
     ).catch(() => undefined);
@@ -283,7 +284,8 @@ export function runMcp(opts: McpOptions): Promise<void> {
     if (partial) notes.push(partial);
     notes.push(...linkedTaskEvidenceLines(result));
     if (notes.length) lines.push("", ...notes);
-    if (evidencePartial) lines.push("", `Some earlier replies were omitted from this wait. Read the exact result with cafe thread ${threadId} --order ${orderId}.`);
+    evidencePartial ||= result?.evidencePartial === true;
+    if (evidencePartial) lines.push("", `Some Order evidence was not shown. Check the exact result with cafe thread ${threadId} --order ${orderId}.`);
     const waitInstruction = `Call cafe_wait with threadId "${threadId}" and orderId "${orderId}"`;
     if (!status) {
       const progress = replies.some((reply) => reply.final && !reply.resultPending) ? "An answer arrived; this Order is still open."

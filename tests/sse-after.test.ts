@@ -10,17 +10,18 @@ const cleanup = useCleanup();
 
 const id = (i: number) => String(i).padStart(26, "0");
 
-async function bigThread(n: number, answer?: string) {
+async function bigThread(n: number, answer?: string, missingReference = false) {
   const d = await startDaemon("sa1");
   cleanup.push(d.stop);
   const now = Date.now();
   const file = d.daemon.store.threadFile("big", now);
   d.daemon.store.ensureLogOpen();
   const at = (i: number) => now + i;
-  d.daemon.store.appendEvent(file, { eventId: id(0), threadId: "big", orderId: "o1", host: "sa1", at: at(0), event: { type: "order.created", order: { body: "q" } } } as unknown as ThreadEnvelope);
+  d.daemon.store.appendEvent(file, { eventId: id(0), threadId: "big", orderId: "o1", host: "sa1", at: at(0), event: { type: "order.created", order: { orderId: "o1", threadId: "big", body: "q", from: { address: "cli@sa1" }, origin: "human" } } } as unknown as ThreadEnvelope);
   for (let i = 1; i < n - 1; i++) {
-    const event = answer !== undefined ? { type: "order.replied", agentId: "a", text: i === 1 ? answer : "progress", final: i === 1 }
-      : { type: "order.heartbeat", agentId: "a" };
+    const event = missingReference && i === 1 ? { type: "order.final-accepted", agentId: "a", assignmentId: "assignment", replyEventId: "gone" }
+      : answer !== undefined ? { type: "order.replied", agentId: "a", text: i === 1 ? answer : "progress", final: i === 1 }
+        : { type: "order.heartbeat", agentId: "a" };
     d.daemon.store.appendEvent(file, { eventId: id(i), threadId: "big", orderId: "o1", host: "sa1", at: at(i), event } as ThreadEnvelope);
   }
   d.daemon.store.appendEvent(file, { eventId: id(n - 1), threadId: "big", orderId: "o1", host: "sa1", at: at(n - 1), event: { type: "order.closed", status: "answered" } } as unknown as ThreadEnvelope);
@@ -77,6 +78,25 @@ describe("SSE replay after a cursor (#31)", () => {
     }
     const resumed = await blocks(d.addr, `${opted}&after=${id(224)}`);
     expect(resumed).toEqual([{ data: expect.objectContaining({ eventId: id(224) }) }]);
+  });
+
+  it("reports a replay gap even if all the archived finals were recovered", async () => {
+    const d = await bigThread(225, "existing answer");
+    const got = await blocks(d.addr, "?orderId=o1&waitEvidence=1&after=missing");
+    expect(got[0]).toMatchObject({ event: "wait-evidence-partial" });
+    expect(got.some(({ data }) => (data as ThreadEnvelope).eventId === id(1))).toBe(true);
+  });
+
+  it("marks a missing reference as partial, without displaying an empty answer or losing its cursor", async () => {
+    const d = await bigThread(4, undefined, true);
+    for (const after of ["", `&after=${id(0)}`]) {
+      const got = await blocks(d.addr, `?orderId=o1&waitEvidence=1${after}`);
+      expect(got.find(({ cursor }) => cursor === id(1))).toMatchObject({ event: "wait-evidence-partial" });
+      expect(got.some(({ data }) => (data as ThreadEnvelope).event?.type === "order.final-accepted")).toBe(false);
+      expect(got.at(-1)?.cursor).toBe(id(3));
+    }
+    const result = await (await fetch(`http://${d.addr}/api/threads/big/result?orderId=o1`)).json();
+    expect(result).toMatchObject({ replies: [], evidencePartial: true });
   });
 
   it("announces omitted oversized evidence before visible replay", async () => {

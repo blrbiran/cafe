@@ -59,7 +59,7 @@ type WaitReply = { from: string; text: string; final: boolean; source?: string }
 /** Shared between follow() and the stream reader: which phase a stop interrupts. */
 interface FollowState {
   replies?: WaitReply[];
-  repliesPartial?: boolean;
+  evidencePartial?: boolean;
   awaitingReport?: boolean;
   /** The stream already delivered this Order's close: a stop must never cancel it. */
   closedStatus?: string;
@@ -79,7 +79,7 @@ interface FollowState {
 function consumedEvidence(state: FollowState) {
   return {
     ...(state.replies?.length ? { replies: state.replies } : {}),
-    ...(state.repliesPartial ? { repliesPartial: true } : {}),
+    ...(state.evidencePartial ? { evidencePartial: true } : {}),
   };
 }
 
@@ -298,9 +298,13 @@ async function followStream(
   aborters: Array<() => void>,
   state: FollowState = {},
 ): Promise<string> {
-  const detail = await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined);
+  const detail = await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch((error: unknown) => {
+    if (!opts.orderId) throw error;
+    return undefined;
+  });
   if (signal.aborted) return "unknown";
   const targetOrderId = opts.orderId ?? detail?.meta.orderId;
+  if (!targetOrderId) throw new Error(`no exact Order could be identified for thread ${threadId}`);
   state.currentOrderId = targetOrderId;
   if (!deps.jsonOut && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
     deps.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
@@ -334,9 +338,9 @@ async function followStream(
       // which close ends the wait (earlier turns' closes are replayed for context).
       orderId: targetOrderId,
       onEvidencePartial: () => {
-        if (state.repliesPartial) return;
-        state.repliesPartial = true;
-        if (!deps.jsonOut && !opts.quiet) deps.log(`Some earlier replies were omitted from this wait. Read them with \`cafe thread ${threadId}${targetOrderId ? ` --order ${targetOrderId}` : ""}\`.`);
+        if (state.evidencePartial) return;
+        state.evidencePartial = true;
+        if (!deps.jsonOut && !opts.quiet) deps.log(`Some earlier Order evidence was not shown. Check \`cafe thread ${threadId} --order ${targetOrderId}\`.`);
       },
       signal: stop.signal,
       open: async (after, s) => {
@@ -456,7 +460,7 @@ async function followStream(
     : pending.length ? "working" : status;
   if (deps.jsonOut) deps.log(JSON.stringify({
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
-    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.repliesPartial ? { repliesPartial: true } : {}), ...(reports.length ? { reports } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),

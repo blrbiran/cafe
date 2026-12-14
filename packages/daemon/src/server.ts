@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, DEFAULT_THREAD_PAGE, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, DEFAULT_THREAD_PAGE, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -1430,6 +1430,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
 
 /** The most events an SSE `after=` resume replays; beyond that the client is told about a gap (#31). */
 const SSE_AFTER_MAX = 5_000;
+const SSE_WAIT_PARTIAL = 'event: wait-evidence-partial\ndata: {}\n\n';
 
 /** One bounded writer per SSE connection; the caps can be lowered in tests. */
 function newSseWriter(res: ServerResponse): SseWriter {
@@ -1519,7 +1520,10 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const write = (env: ThreadEnvelope, cursor: boolean) => {
     if (connection.finished) return;
     // Journaled rows can be cursors. A synthesized close or an out-of-window close is not one.
-    writer.writeEvent(env, { id: cursor && env.event.type !== "order.heartbeat" && !env.eventId.endsWith(":previous") });
+    const id = cursor && env.event.type !== "order.heartbeat" && !env.eventId.endsWith(":previous");
+    if (waitEvidence && env.orderId === until && unresolvedAcceptedReply(env.event)) {
+      writer.writeFrame(`${id ? `id: ${env.eventId}\n` : ""}${SSE_WAIT_PARTIAL}`);
+    } else writer.writeEvent(env, { id });
     if (writer.overflowed()) {
       detach();
       return;
@@ -1570,8 +1574,9 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
     pendingBytes += bytes;
     pending.set(env.eventId, { env, bytes });
   });
-  if (prefix?.partial) writer.writeFrame('event: wait-evidence-partial\ndata: {}\n\n');
-  if (after && !resumed?.found) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
+  const cursorGap = after && !resumed?.found;
+  if (waitEvidence && (prefix?.partial || cursorGap)) writer.writeFrame(SSE_WAIT_PARTIAL);
+  if (cursorGap) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
   for (const json of prefix?.answers ?? []) {
     await writer.drain();
     if (connection.finished) return;

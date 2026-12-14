@@ -109,6 +109,18 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.cancelled).toEqual([{ threadId: "T3", orderId: "O3" }]);
   });
 
+  it("does not open a stream when an implicit wait failed to identify its Order", async () => {
+    const d = deps({
+      stream: () => { throw new Error("a stream should not be opened"); },
+      api: async <T>(path: string) => {
+        if (path === "/api/agents") return [] as T;
+        throw new Error("Thread read unavailable");
+      },
+    });
+    await expect(follow("T3", {}, d)).rejects.toThrow(/Thread read unavailable/);
+    expect(d.cancelled).toEqual([]);
+  });
+
   it("does not cancel a current Order that was never pinned", async () => {
     const d = deps({ stream: stuckStream(), api: async <T>(path: string) => {
       if (path === "/api/agents") return [] as T;

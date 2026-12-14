@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -2820,7 +2820,7 @@ export class Store {
         partial = true; continue;
       }
       const hydrated = this.hydrate(env);
-      if ((hydrated.event.type === "order.final-accepted" && hydrated.event.text === undefined) || !orderReplyView(hydrated.event)?.final) {
+      if (unresolvedAcceptedReply(hydrated.event) || !orderReplyView(hydrated.event)?.final) {
         partial = true; continue;
       }
       const json = JSON.stringify(hydrated);

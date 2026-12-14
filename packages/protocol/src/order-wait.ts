@@ -84,7 +84,11 @@ export async function* followOrder(opts: FollowOrderOptions): AsyncGenerator<Thr
         if (step.r.done) break;
         for (const frame of decoder.push(step.r.value)) {
           if (opts.signal.aborted) return;
-          if (frame.event === "wait-evidence-partial") opts.onEvidencePartial?.();
+          if (frame.event === "wait-evidence-partial") {
+            // An opted-in server can replace an unreadable journal record with a partial notice.
+            if (frame.id) after = frame.id;
+            opts.onEvidencePartial?.();
+          }
           if (frame.event !== undefined || frame.data === undefined) continue; // `gap` and other notices
           const env = JSON.parse(frame.data) as ThreadEnvelope;
           if (frame.id) after = frame.id;

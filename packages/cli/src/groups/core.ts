@@ -364,6 +364,7 @@ program
         status?: ThreadMeta["status"];
         taskStatus?: ThreadMeta["taskStatus"];
         resultPending?: true;
+        evidencePartial?: true;
         linkedOpen?: number;
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
@@ -387,6 +388,7 @@ program
         ...linkedTaskEvidenceLines(result),
         ...(result.failures ?? []).map((event) => describe({ event }, agents)),
         ...(failureNote ? [failureNote] : []),
+        ...(result.evidencePartial ? ["Some answer evidence is unavailable on this Host."] : []),
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
@@ -404,6 +406,7 @@ program
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
         ...(result.failures?.length ? { failures: result.failures } : {}),
         ...(result.failuresPartial ? { failuresPartial: true } : {}),
+        ...(result.evidencePartial ? { evidencePartial: true } : {}),
         replies,
         reports,
       });

@@ -1,4 +1,4 @@
-import { linkedChildOutcome, orderReplyView, projectTaskStatus, type ChildFact, type OrderFailureEvidence, type OrderFailurePreview, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { linkedChildOutcome, orderReplyView, projectTaskStatus, unresolvedAcceptedReply, type ChildFact, type OrderFailureEvidence, type OrderFailurePreview, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
 const FAILURE_LIMIT = 32;
 const FAILURE_REASON_LIMIT = 1024;
@@ -69,7 +69,9 @@ export function childFacts(children: readonly ThreadMeta[], threadId: string, or
  */
 export function projectOrderResult(args: OrderResultProjectionArgs) {
   const { threadId, orderId, meta, events, authorized } = args;
+  let evidencePartial = false;
   const replies = events.flatMap(({ event, at, eventId }) => {
+    if (unresolvedAcceptedReply(event)) { evidencePartial = true; return []; }
     const reply = orderReplyView(event);
     if (!reply?.final) return [];
     const address = args.replyAddress(reply.agentId);
@@ -104,7 +106,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
   // WS readers already project their own authorized declines; only HTTP readers need this preview.
   const failure = authorized ? undefined : failurePreview(events, threadId, orderId);
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failure, ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failure, ...(evidencePartial ? { evidencePartial: true as const } : {}), ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
