@@ -2789,6 +2789,49 @@ export class Store {
     return env ? orderCloseView(env, orderId) : undefined;
   }
 
+  /** Older, durable answers only. Return encoded records; the HTTP caller owns their framing. */
+  readWaitAnswerPrefix(file: string, orderId: string, before: string, terminal?: string): { answers: string[]; partial: boolean } {
+    const threadId = this.requireThreadId(file);
+    const position = this.db.prepare("SELECT seq FROM events WHERE thread_id = ? AND event_id = ?");
+    const upper = (position.get(threadId, before) as { seq: number } | undefined)?.seq;
+    if (upper === undefined) return { answers: [], partial: true };
+    const end = terminal === undefined ? undefined
+      : position.get(threadId, terminal.replace(/:previous$/, "")) as { seq: number } | undefined;
+    const start = this.db.prepare(`SELECT MAX(seq) AS seq FROM events
+      WHERE thread_id = ? AND order_id = ? AND type IN ('order.created', 'order.replaced')`).get(threadId, orderId) as { seq: number | null };
+    if (start.seq === null) return { answers: [], partial: false };
+    // The existing index seeks this exact pair and visits only finals. +seq sorts the positions
+    // (the index orders by timestamp before seq), not the progress rows or encoded answers.
+    const limit = 32;
+    const positions = this.db.prepare(`SELECT seq FROM events INDEXED BY events_final_answer
+      WHERE thread_id = ? AND order_id = ? AND final_answer = 1 AND seq > ? AND seq < ?
+      ORDER BY +seq LIMIT ?`).all(threadId, orderId, start.seq, Math.min(upper, end?.seq ?? upper), limit + 1) as { seq: number }[];
+    const row = this.db.prepare("SELECT json FROM events WHERE seq = ? AND length(CAST(json AS BLOB)) <= ?");
+    const source = this.db.prepare("SELECT 1 AS fits FROM events WHERE event_id = ? AND thread_id = ? AND order_id = ? AND length(CAST(json AS BLOB)) <= ?");
+    // Reserve framing bytes for all answers ("data: " plus two linefeeds).
+    let budget = 128 * 1024 - 8 * limit;
+    let partial = positions.length > limit;
+    const answers: string[] = [];
+    for (const { seq } of positions.slice(0, limit)) {
+      const data = row.get(seq, budget) as { json: string } | undefined;
+      const env = data && parseEnvelope(data.json);
+      if (!env) { partial = true; continue; }
+      if (env.event.type === "order.final-accepted" && env.event.text === undefined && !source.get(env.event.replyEventId, threadId, orderId, budget)) {
+        partial = true; continue;
+      }
+      const hydrated = this.hydrate(env);
+      if ((hydrated.event.type === "order.final-accepted" && hydrated.event.text === undefined) || !orderReplyView(hydrated.event)?.final) {
+        partial = true; continue;
+      }
+      const json = JSON.stringify(hydrated);
+      const size = Buffer.byteLength(json);
+      if (size > budget) { partial = true; continue; }
+      answers.push(json);
+      budget -= size;
+    }
+    return { answers, partial };
+  }
+
   /**
    * The events of one Order, oldest first, from its latest creation onward (#31: recovery re-arms the
    * latest Order of a Thread without parsing the whole Thread). A replacement naming this Order as

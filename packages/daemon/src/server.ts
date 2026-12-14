@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, DEFAULT_THREAD_PAGE, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -21,6 +21,7 @@ import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
+import { envelopeJson } from "./wire.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
@@ -1481,29 +1482,37 @@ function openSse(daemon: Daemon, req: IncomingMessage, res: ServerResponse) {
 }
 
 async function stream(daemon: Daemon, threadId: string, orderId: string | undefined, req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const thread = daemon.thread(threadId);
-  if (!thread) {
+  const url = new URL(req.url ?? "/", "http://x");
+  const waitEvidence = url.searchParams.get("waitEvidence") === "1";
+  const legacy = waitEvidence ? undefined : daemon.thread(threadId);
+  const meta = waitEvidence ? daemon.metaOf(threadId) : legacy?.meta;
+  if (!meta) {
     // Without this, SSE opens a 200 stream that never closes: `cafe wait <typo>` hangs forever.
     send(res, 404, { error: "not_found", message: `no thread '${threadId}'` });
     return;
   }
-  // Follow one Order (default: the Thread's latest) until it closes; earlier turns are replayed for context.
-  const until = orderId ?? thread.meta.orderId;
-  const url = new URL(req.url ?? "/", "http://x");
-  const waitEvidence = url.searchParams.get("waitEvidence") === "1";
+  const until = orderId ?? meta.orderId;
   const wrong = orderId !== undefined ? wrongOrderInThread(daemon, threadId, orderId) : undefined;
   if (wrong) {
     if (waitEvidence) send(res, 400, wrong);
     else send(res, 404, { error: "not_found", message: "no matching Order on this Thread" });
     return;
   }
+  const after = url.searchParams.get("after");
+  const resumed = after ? daemon.store.readEventsAfter(meta.file, after, SSE_AFTER_MAX) : undefined;
+  const page = resumed?.found ? undefined : legacy ?? daemon.store.readEventsPage(meta.file, DEFAULT_THREAD_PAGE, undefined, { heartbeats: false });
+  const replay = page?.events ?? resumed!.events;
+  // Snapshot before subscribing and before the first await: any later publication belongs to live.
+  const terminal = waitEvidence && until ? daemon.closingEvent(threadId, until) : undefined;
+  const prefix = waitEvidence && until && page?.hasMore && replay[0]
+    ? daemon.store.readWaitAnswerPrefix(meta.file, until, replay[0].eventId, terminal?.eventId) : undefined;
+  if (waitEvidence) res.setHeader("x-cafe-wait-evidence", "1");
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;
-  const write = (env: ThreadEnvelope) => {
+  const write = (env: ThreadEnvelope, cursor: boolean) => {
     if (connection.finished) return;
-    // Round 97 (protocol 3): each journaled event carries its id, the `after=` resume cursor. A live-only
-    // heartbeat and the synthesized close of a replaced Order (`…:previous`) are not cursors.
-    writer.writeEvent(env, { id: env.event.type !== "order.heartbeat" && !env.eventId.endsWith(":previous") });
+    // Journaled rows can be cursors. A synthesized close or an out-of-window close is not one.
+    writer.writeEvent(env, { id: cursor && env.event.type !== "order.heartbeat" && !env.eventId.endsWith(":previous") });
     if (writer.overflowed()) {
       detach();
       return;
@@ -1520,7 +1529,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   // life on live traffic; this one is capped, so a long stream holds a fixed amount of memory.
   const emitted = new Set<string>();
   const EMITTED_MAX = 4096;
-  const onEvent = (env: ThreadEnvelope) => {
+  const onEvent = (env: ThreadEnvelope, cursor = true) => {
     if (env.threadId !== threadId || emitted.has(env.eventId)) return;
     emitted.add(env.eventId);
     if (emitted.size > EMITTED_MAX) {
@@ -1531,36 +1540,57 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
         emitted.delete(id);
       }
     }
-    write(orderCloseView(env, until) ?? env);
+    write(orderCloseView(env, until) ?? env, cursor);
   };
-  // Only journaled events can serve as resume cursors. Replay still includes historical heartbeats.
-  const onLiveEvent = (env: ThreadEnvelope) => {
-    if (env.event.type !== "order.heartbeat") onEvent(env);
-  };
-  connection.subscribe(onLiveEvent);
-  // Resume from a cursor by reading after it, not by slicing the default page: a cursor older than the
-  // page would otherwise replay the page and drop everything between the cursor and the page (#31).
-  // A cursor the Thread does not have (or one with more than SSE_AFTER_MAX events behind it) is
-  // announced as a named `gap` event, then the page is replayed for context.
-  const after = url.searchParams.get("after");
-  let replay = thread.events;
-  if (after) {
-    const r = daemon.store.readEventsAfter(thread.meta.file, after, SSE_AFTER_MAX);
-    if (r.found) replay = r.events;
-    else if (!connection.finished) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
+  // Opted-in waits cannot allow a live close or a new cursor to overtake the snapshotted page.
+  // Bound publications held while backpressure delays replay. End on overflow so the reader resumes
+  // from its own last complete frame, not from any position we have merely queued.
+  const pending = new Map<string, { env: ThreadEnvelope; bytes: number }>();
+  let pendingBytes = 0;
+  let replaying = waitEvidence;
+  connection.subscribe((env) => {
+    if (env.threadId !== threadId || env.event.type === "order.heartbeat") return;
+    if (!replaying) { onEvent(env); return; }
+    if (pending.has(env.eventId)) return;
+    const bytes = Buffer.byteLength(envelopeJson(env)) + Buffer.byteLength(env.eventId) + 13;
+    if (pending.size >= 1000 || pendingBytes + bytes > 256 * 1024) {
+      writer.writeFrame('event: gap\ndata: {"reason":"slow_consumer"}\n\n');
+      detach();
+      writer.endAfterDrain();
+      pending.clear();
+      return;
+    }
+    pendingBytes += bytes;
+    pending.set(env.eventId, { env, bytes });
+  });
+  if (prefix?.partial) writer.writeFrame('event: wait-evidence-partial\ndata: {}\n\n');
+  if (after && !resumed?.found) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
+  for (const json of prefix?.answers ?? []) {
+    await writer.drain();
+    if (connection.finished) return;
+    writer.writeFrame(`data: ${json}\n\n`);
   }
   for (const env of replay) {
     await writer.drain();
-    if (connection.finished) break;
+    if (connection.finished) return;
     onEvent(env);
   }
-  // The page above is bounded: when the turn being followed closed before that page starts, its
-  // `order.closed` is missing and the stream would keep the caller waiting forever (#31/#60). A replay
-  // that did include the close has already finished the stream here.
-  if (!connection.finished && until) {
-    const closed = daemon.closingEvent(threadId, until);
-    if (closed) onEvent(closed);
+  if (connection.finished) return;
+  // A terminal outside the page closes the selected wait without moving its resume position.
+  const closed = waitEvidence ? terminal : until && daemon.closingEvent(threadId, until);
+  if (closed) {
+    if (waitEvidence) await writer.drain();
+    onEvent(closed, !waitEvidence);
   }
+  while (pending.size && !connection.finished) {
+    await writer.drain();
+    if (connection.finished) return;
+    const first = pending.values().next().value!;
+    pending.delete(first.env.eventId);
+    pendingBytes -= first.bytes;
+    onEvent(first.env);
+  }
+  replaying = false;
 }
 
 /** SSE: every Thread event on the network, filtered. Heartbeats are hidden unless asked for. */

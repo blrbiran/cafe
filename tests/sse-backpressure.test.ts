@@ -14,6 +14,7 @@ class FakeResponse extends EventEmitter {
   ended = false;
   writableEnded = false;
   destroyed = false;
+  setHeader(): this { return this; }
   writeHead(): this { return this; }
   write(chunk: string): boolean {
     this.chunks.push(chunk);
@@ -37,7 +38,11 @@ class FakeRequest extends EventEmitter {
 class FakeDaemon extends EventEmitter {
   streamCounts = { sse: 0 };
   replay: ThreadEnvelope[] = [];
-  store = { readEventsAfter: () => ({ found: false, events: [] as ThreadEnvelope[] }) };
+  store = {
+    readEventsAfter: () => ({ found: false, events: [] as ThreadEnvelope[] }),
+    readEventsPage: () => ({ events: this.replay, hasMore: false, hiddenHeartbeats: 0 }),
+  };
+  metaOf(): { orderId: string; file: string } { return { orderId: "o1", file: "/nonexistent" }; }
   thread(): { meta: { orderId: string; file: string }; events: ThreadEnvelope[] } {
     return { meta: { orderId: "o1", file: "/nonexistent" }, events: this.replay };
   }
@@ -125,6 +130,39 @@ describe("bounded SSE handlers", () => {
     res.emit("drain");
     expect(res.chunks.at(-1)).toContain('"type":"order.closed"');
     expect(res.ended).toBe(true);
+  });
+
+  it("drains the opted-in replay before a queued live close", async () => {
+    const daemon = new FakeDaemon();
+    daemon.replay = [envelope(1), envelope(2)];
+    const res = new FakeResponse();
+    res.accept = false;
+    const req = new FakeRequest("/api/threads/t1/stream?waitEvidence=1");
+    const sending = stream(daemon as unknown as Daemon, "t1", undefined, req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    await Promise.resolve();
+    daemon.emit("thread", { ...envelope(3), event: { type: "order.closed", status: "done" } });
+    expect(res.chunks.map((chunk) => chunk.split("\n")[0])).toEqual(["id: e1"]);
+    res.accept = true;
+    res.emit("drain");
+    await sending;
+    expect(res.chunks.map((chunk) => chunk.split("\n")[0])).toEqual(["id: e1", "id: e2", "id: e3"]);
+    expect(res.ended).toBe(true);
+  });
+
+  it("ends an opted-in replay on live buffer overflow without emitting a later cursor", async () => {
+    const daemon = new FakeDaemon();
+    daemon.replay = [envelope(1), envelope(2)];
+    const res = new FakeResponse();
+    res.accept = false;
+    const req = new FakeRequest("/api/threads/t1/stream?waitEvidence=1");
+    const sending = stream(daemon as unknown as Daemon, "t1", undefined, req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    await Promise.resolve();
+    daemon.emit("thread", envelope(3, "x".repeat(256 * 1024)));
+    res.accept = true;
+    res.emit("drain");
+    await sending;
+    expect(res.ended).toBe(true);
+    expect(res.chunks.map((chunk) => chunk.split("\n")[0])).toEqual(["id: e1", "event: gap"]);
   });
 
   it("bounds the global event stream too", async () => {
