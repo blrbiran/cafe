@@ -174,7 +174,6 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
     // discovered at the next restart.
     checks.push(...teamRosterChecks(rosters));
-    checks.push(...rosters.flatMap((roster) => teamRestoreNotes(roster).map((note) => ({ name: "team restore", level: "warn" as const, ...note }))));
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
@@ -299,18 +298,31 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   return { ok: checks.every((c) => c.level !== "fail"), checks };
 }
 
-/** v4-31: one check per running team on this Host: ok when its .cafe file matches, warn otherwise. */
-export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: string; wanted?: string[]; stopped?: string[]; desired?: string[]; held?: string[]; file?: RosterDrift }>): DoctorCheck[] {
-  return rosters.filter((r) => r.file && (r.wanted?.length || r.desired || r.file.state !== "matches")).map((r) => r.file!.state === "matches"
-    ? { name: "team roster", level: r.held?.length ? "warn" as const : "ok" as const,
-      detail: `${r.team ?? r.rosterDir}: the .cafe file matches the running team${r.stopped?.length ? `; stopped by you: ${r.stopped.join(", ")}` : ""}${r.held?.length ? `; held after a safety stop: ${r.held.join(", ")}` : ""}`,
-      ...(r.held?.length ? { next: `cafe team sync --dir ${quoteShellArg(r.rosterDir)}` } : r.stopped?.length ? { next: `cafe team start --dir ${quoteShellArg(r.rosterDir)} ${r.stopped.map(quoteShellArg).join(" ")}` } : {}),
+/** A matching file is not a healthy team if startup stopped before restoring its workers. */
+export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" | "team" | "stopped" | "desired" | "held" | "restoreFailures"> & { wanted?: string[]; file?: RosterDrift }>): DoctorCheck[] {
+  return rosters.flatMap((r): DoctorCheck[] => {
+    const restore: DoctorCheck[] = teamRestoreNotes(r).map((note) => ({ name: "team restore", level: "warn", ...note }));
+    const file = r.file;
+    if (!file || (!r.wanted?.length && !r.desired && file.state === "matches")) return restore;
+    // Keep independent drift and hold warnings, but don't also mark a blocked team green.
+    if (file.state === "matches") {
+      const stopped = r.stopped?.length ? `; stopped by you: ${r.stopped.join(", ")}` : "";
+      if (restore.length && !r.held?.length) {
+        restore[0]!.detail += stopped;
+        return restore;
+      }
+      return [{
+        name: "team roster", level: r.held?.length ? "warn" : "ok",
+        detail: `${r.team ?? r.rosterDir}: the .cafe file matches the running team${stopped}${r.held?.length ? `; held after a safety stop: ${r.held.join(", ")}` : ""}`,
+        ...(r.held?.length ? { next: `cafe team sync --dir ${quoteShellArg(r.rosterDir)}` } : r.stopped?.length ? { next: `cafe team start --dir ${quoteShellArg(r.rosterDir)} ${r.stopped.map(quoteShellArg).join(" ")}` } : {}),
+      }, ...restore];
     }
-    : {
-      name: "team roster", level: "warn" as const,
-      detail: `${r.team ?? r.rosterDir}: ${r.file!.state === "differs" ? "the .cafe file differs from the running team" : rosterDriftSummary(r.file!)}${r.file!.state === "differs" ? ` (${rosterDriftSummary(r.file!)})` : ""}; a daemon restart keeps the running team`,
+    return [{
+      name: "team roster", level: "warn",
+      detail: `${r.team ?? r.rosterDir}: ${file.state === "differs" ? `the .cafe file differs from the running team (${rosterDriftSummary(file)})` : rosterDriftSummary(file)}; a daemon restart keeps the running team`,
       next: `cafe team sync --dir ${r.rosterDir} to apply the file (it stops members the file no longer names), or restore the file`,
-    });
+    }, ...restore];
+  });
 }
 
 /**

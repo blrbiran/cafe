@@ -190,7 +190,10 @@ it("explains a blocked writer after an isolated daemon restart (#335)", async ()
   const json = await run(team, home, after.addr, "--json", "team", "status", "lab");
   expect(JSON.parse(json.stdout).restoreFailures).toEqual([{ code: "directory_changed", blocker: "writer", members: ["writer"] }]);
   const doctor = await run(team, home, after.addr, "--json", "doctor");
-  expect(JSON.parse(doctor.stdout).checks).toContainEqual(expect.objectContaining({ name: "team restore", level: "warn" }));
+  const checks = JSON.parse(doctor.stdout).checks;
+  expect(checks).toContainEqual(expect.objectContaining({ name: "team restore", level: "warn",
+    detail: expect.stringContaining("lab: could not restore writer"), next: expect.stringContaining("cafe team sync") }));
+  expect(checks).not.toContainEqual(expect.objectContaining({ name: "team roster", level: "ok", detail: expect.stringMatching(/^lab:/) }));
   expect(await (await fetch(`http://${after.addr}/api/teams`)).json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ restoreFailures: expect.anything() })]));
   expect(after.daemon.supervisor?.list()).toEqual([]);
 
@@ -207,6 +210,22 @@ describe("v4-31 helpers", () => {
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "other", channel: "lab" } }, [synced(root)])).toBeUndefined();
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();
     expect(copyOfSyncedRoot({ rosterDir: root, team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();
+  });
+  it("keeps unrelated drift and intentional stops distinct from failed restore", () => {
+    const blocked = { ...synced("/blocked", "blocked"), desired: ["writer"], stopped: ["manual"],
+      restoreFailures: [{ code: "directory_changed" as const, blocker: "writer", members: ["writer"] }] };
+    const stopped = { ...synced("/stopped", "stopped"), stopped: ["dev"] };
+    const checks = teamRosterChecks([
+      { ...blocked, file: { ...blocked.file, state: "missing" } }, stopped,
+    ]);
+    expect(checks.map(({ name, level }) => [name, level])).toEqual([
+      ["team roster", "warn"], ["team restore", "warn"], ["team roster", "ok"],
+    ]);
+    expect(checks[1]!.detail).not.toContain("manual");
+    expect(checks[2]!.detail).toContain("stopped by you: dev");
+    const matched = teamRosterChecks([blocked]);
+    expect(matched).toHaveLength(1);
+    expect(matched[0]).toMatchObject({ name: "team restore", level: "warn", detail: expect.stringContaining("stopped by you: manual") });
   });
   it("doctor warns per running team whose file differs or is missing", () => {
     const checks = teamRosterChecks([

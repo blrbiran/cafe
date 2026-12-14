@@ -198,7 +198,7 @@ export interface SyncedRoster {
 }
 
 /** Use trusted recovery instructions rather than copying a runtime exception into the CLI. */
-export function teamRestoreNotes(roster: SyncedRoster): Array<{ detail: string; next: string }> {
+export function teamRestoreNotes(roster: Pick<SyncedRoster, "rosterDir" | "team" | "restoreFailures">): Array<{ detail: string; next: string }> {
   const dir = quoteShellArg(roster.rosterDir);
   return (roster.restoreFailures ?? []).map(({ code, blocker, members }) => {
     const target = blocker ? ` for ${blocker}` : "";
