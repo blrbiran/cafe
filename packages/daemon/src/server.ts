@@ -571,6 +571,17 @@ function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise
   } };
 }
 
+/** Use only after the HTTP read gate; Agent and Observer have separate, narrower scopes. */
+function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
+  const latestOrderId = daemon.currentOrderId(threadId);
+  if (!latestOrderId || latestOrderId === orderId || daemon.hasOrder(threadId, orderId)) return;
+  return {
+    error: "order_not_in_thread",
+    message: `That Order is not in this Thread. Use the current Order ID ${latestOrderId} to read it, or check which turn you intended to select.`,
+    latestOrderId,
+  };
+}
+
 /**
  * Round 92 (#319 v9 D): the route table, in the order the old `api()` if-chain tested them. Exact
  * paths are looked up in a map; patterns are tried in order after them — no exact path is also
@@ -986,16 +997,8 @@ const ROUTES: Route[] = [
     if (!orderId) throw new RpcError("bad_request", "orderId is required");
     const result = await daemon.orderResult(match[1]!, orderId);
     if (result) return send(res, 200, result);
-    // E1 (#393): a readable Thread with a wrong Order ID names the current one. The HTTP caller
-    // already has the whole Thread's events, so this adds no authority; an unknown Thread stays 404.
-    const latestOrderId = daemon.currentOrderId(match[1]!);
-    if (latestOrderId && latestOrderId !== orderId && !daemon.hasOrder(match[1]!, orderId)) {
-      return send(res, 400, {
-        error: "order_not_in_thread",
-        message: `That Order is not in this Thread. Use the current Order ID ${latestOrderId} or check which turn you intended to read.`,
-        latestOrderId,
-      });
-    }
+    const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
+    if (wrong) return send(res, 400, wrong);
     return send(res, 404, { error: "not_found" });
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)\/stream$/, handler: async ({ daemon, req, res, url }, match) => {
@@ -1059,6 +1062,10 @@ const ROUTES: Route[] = [
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
+    if (typeof orderId === "string" && orderId) {
+      const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
+      if (wrong) return send(res, 400, wrong);
+    }
     return send(res, 200, await daemon.cancel(match[1]!, orderId, {
       loopback,
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
@@ -1482,8 +1489,12 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   }
   // Follow one Order (default: the Thread's latest) until it closes; earlier turns are replayed for context.
   const until = orderId ?? thread.meta.orderId;
-  if (orderId !== undefined && orderId !== thread.meta.orderId && !daemon.hasOrder(threadId, orderId)) {
-    send(res, 404, { error: "not_found", message: "no matching Order on this Thread" });
+  const url = new URL(req.url ?? "/", "http://x");
+  const waitEvidence = url.searchParams.get("waitEvidence") === "1";
+  const wrong = orderId !== undefined ? wrongOrderInThread(daemon, threadId, orderId) : undefined;
+  if (wrong) {
+    if (waitEvidence) send(res, 400, wrong);
+    else send(res, 404, { error: "not_found", message: "no matching Order on this Thread" });
     return;
   }
   const connection = openSse(daemon, req, res);
@@ -1531,7 +1542,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   // page would otherwise replay the page and drop everything between the cursor and the page (#31).
   // A cursor the Thread does not have (or one with more than SSE_AFTER_MAX events behind it) is
   // announced as a named `gap` event, then the page is replayed for context.
-  const after = new URL(req.url ?? "/", "http://x").searchParams.get("after");
+  const after = url.searchParams.get("after");
   let replay = thread.events;
   if (after) {
     const r = daemon.store.readEventsAfter(thread.meta.file, after, SSE_AFTER_MAX);

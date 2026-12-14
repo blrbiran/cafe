@@ -164,6 +164,10 @@ describe("cafe mcp", () => {
     const wait = await m.call("cafe_wait", { threadId, orderId });
     expect(wait.text).toContain("status: done");
     expect(wait.text).toContain("slow answer to think");
+    const wrong = await m.call("cafe_wait", { threadId, orderId: threadId });
+    expect(wrong.isError).toBe(true);
+    expect(wrong.text).toContain("order_not_in_thread");
+    expect(wrong.text).toContain(orderId);
 
     const next = mcpClient(base);
     await next.request("initialize", { clientInfo: { name: "another-client" } });

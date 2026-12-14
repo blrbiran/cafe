@@ -60,7 +60,9 @@ export async function* followOrder(opts: FollowOrderOptions): AsyncGenerator<Thr
     } catch (error) {
       if (opts.signal.aborted) return;
       // The first connection decides whether the Thread exists; later ones may meet a restart.
-      if (attempt === 0 || (error as { status?: number }).status === 404) throw error;
+      // A wrong exact ID is permanent just like an unknown Thread.
+      const problem = error as { status?: number; code?: string };
+      if (attempt === 0 || problem.status === 404 || problem.code === "order_not_in_thread") throw error;
       failingSince ??= Date.now();
       if (Date.now() - failingSince > (opts.reconnectForMs ?? 60_000)) return;
       opts.onReconnect?.(attempt, error as Error);

@@ -39,6 +39,28 @@ async function blocks(addr: string, query: string): Promise<Array<{ event?: stri
 }
 
 describe("SSE replay after a cursor (#31)", () => {
+  it("corrects an exact wait or cancel without substituting another Order", async () => {
+    const d = await bigThread(3);
+    const other = await d.daemon.createOrder({ kind: "order", body: "other Thread" });
+    const base = `http://${d.addr}/api/threads`;
+    const expected = { error: "order_not_in_thread", latestOrderId: "o1" };
+    for (const wrong of ["big", "missing", other.orderId]) {
+      const stream = await fetch(`${base}/big/stream?orderId=${wrong}&waitEvidence=1`);
+      expect(stream.status).toBe(400);
+      expect(await stream.json()).toMatchObject(expected);
+      const cancel = await fetch(`${base}/big/orders/${wrong}/cancel`, { method: "POST" });
+      expect(cancel.status).toBe(400);
+      expect(await cancel.json()).toMatchObject(expected);
+    }
+    const closed = await fetch(`${base}/big/orders/o1/cancel`, { method: "POST" });
+    expect(await closed.json()).toMatchObject({ error: "stale_order" });
+    for (const path of ["big/stream?orderId=missing", "unknown/stream?orderId=missing&waitEvidence=1"]) {
+      const res = await fetch(`${base}/${path}`);
+      expect(res.status).toBe(404);
+      expect(await res.json()).not.toHaveProperty("latestOrderId");
+    }
+    expect(d.daemon.thread("big", { heartbeats: true })?.events).toHaveLength(3);
+  });
   it("replays every event after a cursor older than the default page", async () => {
     const d = await bigThread(300);
     const got = await blocks(d.addr, `?after=${id(50)}`);

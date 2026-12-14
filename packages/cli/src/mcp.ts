@@ -8,6 +8,7 @@ import { protocolMismatch } from "@cafe/protocol/version";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
 import { failureGapNote, failureNote, unseenFailures } from "./order-failures.ts";
+import { orderWaitHttpError } from "./errors.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
 export const MAX_WAIT_S = 100;
@@ -198,8 +199,8 @@ export function runMcp(opts: McpOptions): Promise<void> {
         orderId,
         signal: ctrl.signal,
         open: async (after, signal) => {
-          const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}${after ? `&after=${encodeURIComponent(after)}` : ""}`, { headers: headers(), signal });
-          if (!res.ok || !res.body) throw Object.assign(new ToolError(`cannot follow thread ${threadId}: ${res.status}`), { status: res.status });
+          const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}&waitEvidence=1${after ? `&after=${encodeURIComponent(after)}` : ""}`, { headers: headers(), signal });
+          if (!res.ok || !res.body) throw await orderWaitHttpError(res, `cannot follow thread ${threadId}`);
           return res;
         },
       });

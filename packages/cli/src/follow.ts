@@ -2,6 +2,7 @@ import { orderReplyView, type AgentRecord, type OrderFailurePreview, type Routin
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
+import { orderWaitHttpError } from "./errors.ts";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -286,7 +287,7 @@ async function followStream(
   // `after=<last event id>` when the stream ends before the Order closed (a daemon restart used to
   // end `cafe ask` as "unknown").
   const query = (after?: string) => {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ waitEvidence: "1" });
     if (opts.orderId) params.set("orderId", opts.orderId);
     if (after) params.set("after", after);
     const q = params.toString();
@@ -314,7 +315,7 @@ async function followStream(
       signal: stop.signal,
       open: async (after, s) => {
         const res = await deps.stream(query(after), { signal: s });
-        if (!res.ok || !res.body) throw Object.assign(new Error(`cannot stream thread ${threadId}: ${res.status}`), { status: res.status });
+        if (!res.ok || !res.body) throw await orderWaitHttpError(res, `cannot stream thread ${threadId}`);
         return res;
       },
       onReconnect: (attempt) => { if (attempt === 1 && !deps.jsonOut && !opts.quiet) deps.log(`… lost the stream; reconnecting to thread ${threadId}`); },
