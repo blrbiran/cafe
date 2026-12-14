@@ -44,6 +44,12 @@ An offline scratch fixture used the production `switchCurrent` helper and execut
 
 Do not treat a versioned realpath or a digest of `bin/cafe.js` alone as immutable. Evaluate a generation that cooperating maintenance paths cannot replace while it is admitted or eligible for rollback. Bind the verified executable payload and supported startup contract at staging, and test that startup identifies that same generation before admitting writes. Include a same-version reapply with identical wrapper bytes and different payload in the negative matrix. This does not select a release layout, authorize extending release retention, or prove the manager/lease handoff. The native request barrier remains open.
 
+### Native receipt inventory (Round 131, read-only)
+
+On macOS 26.6.2 (25G83), installed `launchctl help bootout` describes a single-service `--wait` and explicitly warns that it may block indefinitely; the installed man page omits the flag. `help bootstrap` and `help enable` expose no analogous completion option. The man page says `kickstart -p` can report a new **or existing** PID. A PID can corroborate activation, but it cannot attest a new process, loaded payload, or writer admission; do not use `-k` just to generate a different PID. `print-disabled` is a separate readback for a persistent setting, not acknowledgement of a particular submitted enable/disable request. Treat help as evidence of the installed interface, not proof of manager ordering after caller death or a stable minimum supported macOS version. No job command was submitted in this inventory.
+
+When a native request cannot be safely joined or ordered, do not place a conflicting operation behind an absent/idle sample. Keep the existing failure explicit. The next native probe must distinguish (a) a request held before the manager has acknowledged it, (b) a request positively received but not terminal, and (c) a terminal receipt with independent job/file and writer-lease readback. The already-installed upgrade recovery slice does not exercise manager-side install, enable, rollback of role, or a persisted takeover.
+
 ## Slicing and acceptance
 
 1. Establish the precise role contract, native parser/argv, fresh vs legacy migration, and retarget/rollback compatibility. If that slice cannot be released independently, keep it behind the design gate, not a public alternate knob.

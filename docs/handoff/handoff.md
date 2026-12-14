@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 131 — 托管回退拒绝后的有条件恢复
+
+**切片与边界。** [独立评审规格](../superpowers/specs/2026-12-14-cafe-forward-recovery-after-fenced-rollback-design.md) · [计划](../superpowers/plans/2026-12-14-cafe-forward-recovery-after-fenced-rollback.md)。#332 的自动／显式回退共用停机前及写者租约下的 schema 检查。新增恢复仅覆盖同次、不同版本、已见证原 PID 和候选 PID 的 launchd 自动回退；只有停机关联到候选的 PID 与 Home、第二次检查确认旧版不兼容、候选本身可开当前 schema 时才有资格。既有声明的作业必须明确已加载、停机且未禁用，回环端口须正向拒绝连接，才至多请求一次原生启动；已在线的正确替代进程只确认，不再次启动。Manager 与 Health 在完整 snapshot 前后核对 PID，同时保留备份、`current`、`lastGood`、原健康失败和原始回退拒绝。没有进程自证代际的旧作业、同版 apply、显式回退、systemd 和 standalone 不新增恢复动作，不把版本路径或 wrapper 哈希当代际凭据。可选的本机 shutdown PID/Home 头与回执不改变无头调用；协议、业务 schema、legacy grace 以及能力广告不变。
+
+**复审与证据。** 规格评审后收窄原生范围；实现独立复审发现 5 个反例，均先红后绿：错 PID 回执、HTTP 404 仍占真实端口、最后一读报告已禁用、预算过期、snapshot 只有 200 头却截断。最终相关专项 16/16；真实隔离 daemon 的正／负 PID、Home 停机回执 1/1；最终 typecheck 通过。模拟 manager 用真子进程和 SQLite 租约，不等于原生实包通过。现有实包脚本验证早期拒绝，不验证该次停机竞态；批准后用隔离作业和可信包，代理无损转发 guarded shutdown 头；只向原候选 PID 注入 snapshot 失败，在转发它的 shutdown 前用真实合成 Order 跨到 schema 13，核对 PID 更替、`current`、快照及原双 ID，再验显式仍拒绝。`local-collection-v1` 保持关闭，不碰既有作业。
+
+**测试环境注意。** 第一次全量误把 `TMPDIR` 指进本 checkout 的 `node_modules/.cache`：Node 不对其下的临时 TypeScript 安装做类型擦除，而且若干无 `.cafe` 夹具会向上读到项目 `.cafe`。全量 12 项失败（6 文件、296.64 s）；换回标准系统临时目录，不改测试和超时，原 6 文件 83/83。后续用项目标准测试入口及系统临时目录，不把全量夹具放在源码 checkout 下。标准环境最终全量：388 文件，2,551 通过、2 跳过、0 失败，294.23 s（不含锁等待）；最慢 5 文件为 update 64.15 s、CLI 56.18 s、doctor 30.74 s、connector 16.80 s、team-worker-permissions 15.90 s。未改复制或 Store，不跑 stress/page gate；未跑 npm/tag 发布门禁。
+
+**交接与集成。** 本轮按授权快进到本地 `main`、合入后跑定向验证，再用普通方式推送；接手时核对实际本地、远端跟踪引用和工作树，不把本文提交硬编码成 HEAD。既有本机 Root 只读回 protocol 7/schema 12、能力未公布且原 PID 未变；未执行旧作业重启、可信项目注册或原生实包注入。
+
+**其余进展。** #386 只读对照本机原生帮助：`bootout --wait` 可能无限阻塞，`bootstrap`／`enable` 无对应完成选项，`kickstart -p` 可返回既有 PID；不能当逐命令完成或代际凭据。下一步仍要隔离 launchd/systemd 正向证明请求已接收与完成、租约交接和可执行代际。#344 静态审计实装 Pi 1.7.0：资源发现开关发生在配置包解析之后，显式 skill 固定路径而非内容，offline 仍有本地查找。下一次仅做获批的合成可信项目与 resolver 对照；不读取个人配置、改变 worker 默认或并入 OMP。#335 等隔离 APFS 成对物理重启与替换证据。#376 未得到授权且验证过的双闭库副本及同期证据；未访问业务库、远端 peer、备份或游标。
+
+**给台账维护者的建议（账本仅只读复核）。**
+
+```text
+#376｜P0 未决。证据到齐做原双 ID 只读对账；事件同一性、历史所有者和分派证据分别判断，不回拨游标。
+#386｜部分解决。登记本机原生命令帮助，非实测凭据；等隔离完成／接手及代际绑定证据。
+#332｜部分解决。登记同次不同版本 launchd 自动回退的源码/夹具；真实原生停机竞态和候选重新上线未验，能力继续关闭。
+#344｜未决。登记 Pi 1.7.0 resolver 的静态顺序；等获批可信项目、资源复用与包解析的运行验证，OMP 独立。
+#335｜部分解决。等隔离 APFS 跨物理重启及同路径替换成对验证，不让旧授权跟随新对象。
+#341 / #293 / #333 / #353｜继续观察。续接看同连接和双开排他；弹窗等可信执行标识；路由按具体双 ID；Codex 手工挂接示例加 --agent codex。
+#392｜P3 保持未决，必要时只补授权的关联 Notice 提示，不声称忙成员能即时看到，不加队列。
+#327｜随下次发布附墙钟与最慢文件，不新增预算体系；#395 维持源码层已修，npm 发布独立。
+```
+
 ### Round 130 — 安装代际负对照、Pi 真单与剩余门槛
 
 **范围。** 本轮只增加设计证据与交接，没有改产品路径、协议、schema、worker 默认或外部台账。无付费模型或发布。不把旧的「领先远端 6 笔」当现场：接手时本地远端引用日志已显示那批提交随一次推送更新。下一轮重新比较 `main`、远端引用和工作树；既有 Root 的运行态仍应独立核对，不能用已健康的旧进程推断新源码已运行。
