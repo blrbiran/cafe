@@ -274,6 +274,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **验证。** 定向 `service-install-linux`、`update`、`team-worker-permissions`、`runtime-probe` 四文件 50 通过／2 跳过，墙钟 37.20 s（不含锁等待）；慢测与失败预算由既有 reporter 输出，不加另一套计时。除此之外是上述隔离证据，本轮无产品差异，不重跑全量、stress、page gate 或发布。没重启现有 Root，没接触业务库、备份或远端 peer。
 
+**集成与推送。** 产出已快进合入本地 `main`。本轮授权下的普通推送被自动权限检查拒绝，理由是出站交接可能含外部台账的非公开细节；没有更新远端。下一轮先审查完整出站范围与发布许可，不拆分或换工具重试被拦操作。
+
 **台账建议（外部只读）。** #395 以源码复测结项，npm 发布仍独立。#376 唯一 P0，等授权双闭库备份、原双 ID、接收端 peer、采样时间、对齐的源日志标识和同期所有者证据；不放宽身份或回拨游标。#335 保持部分解决，等隔离 APFS 跨物理重启及同路径替换负对照。#332 保持部分解决，`local-collection-v1` 不公布，等候选自动恢复在线的原生实包验证，不改 legacy grace。#341、#293、#333、#353 继续观察，#392 不新建队列，#327 随已有发布日志收尾。
 
 ### Round 129 — CLI 正文取证、安装/续接评审与隔离验证
