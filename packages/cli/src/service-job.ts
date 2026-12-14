@@ -83,8 +83,13 @@ export const defaultRunner: ServiceJobRunner = (cmd) => {
     });
     return { ok: true, stdout, stderr: "" };
   } catch (error) {
-    const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
-    return { ok: false, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "").trim() || e.message || "" };
+    const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string; status?: number | null; code?: string; signal?: NodeJS.Signals | null };
+    const stdout = String(e.stdout ?? "");
+    // A normal nonzero exit can report its state entirely on stdout (systemctl is-enabled).
+    // A timed-out child can still exit with a numeric status if it handles SIGTERM.
+    const exited = typeof e.status === "number" && e.status > 0 && e.code === undefined && !e.signal;
+    const fallback = exited && stdout.trim() ? "" : e.message ?? "";
+    return { ok: false, stdout, stderr: String(e.stderr ?? "").trim() || fallback };
   }
 };
 
