@@ -143,8 +143,9 @@ The team `.cafe` is the live roster, not a branch-owned source snapshot. In a Gi
   is `default`, empty, or not `[a-z0-9_-]{1,64}`, parsing fails with a message
   asking for an explicit `team.channel`.
 - `agent` defaults to `team.agent` then `pi`. `mode: tui` is valid for any agent:
-  the person starts that session themselves (codex via `cafe barista run --tui`,
-  pi/Claude via `/cafe-team`). `team start` never auto-starts a TUI member; it
+  the person starts that session themselves (for Codex, attach the running session with
+  `cafe barista run --agent codex --tui --dir <memberDir> --member <name> --team-dir <rosterDir>`;
+  for Pi/Claude, use `/cafe-team`). `team start` never auto-starts a TUI member; it
   only prints the command. Headless members are auto-started for any `agent`.
 - Top-level fields keep their current meaning for a plain (non-member)
   `cafe barista start`. A plain start registers the top-level identity exactly
