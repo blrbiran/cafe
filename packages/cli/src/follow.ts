@@ -2,7 +2,7 @@ import { orderReplyView, type AgentRecord, type OrderFailurePreview, type Routin
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
-import { orderWaitHttpError } from "./errors.ts";
+import { orderWaitHttpError, type AskReceipt } from "./errors.ts";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -33,6 +33,9 @@ export interface FollowDeps {
 }
 
 export interface FollowOptions {
+  /** Submission facts only `ask` can supply; `wait` has no local input to attest. */
+  receipt?: AskReceipt;
+  stdinConsumed?: boolean;
   quiet?: boolean;
   orderId?: string;
   timeoutMs?: number;
@@ -174,9 +177,11 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
  * command hung forever and left a permanently `working` Order. The race makes the exit
  * unconditional; the abort and `reader.return()` still release the socket.
  */
+function writeResult(deps: FollowDeps, opts: FollowOptions, result: Record<string, unknown>): void {
+  deps.log(JSON.stringify({ ...result, ...opts.receipt }, null, 2));
+}
+
 export async function follow(threadId: string, opts: FollowOptions, deps: FollowDeps): Promise<string> {
-  // The registry turns reply/decline agentIds into readable addresses; a failure must not stop the follow.
-  const agents = new Map((await deps.api<AgentRecord[]>("/api/agents").catch(() => [])).map((a) => [a.agentId, a]));
   const abort = new AbortController();
   let reason: "timeout" | "wait_timeout" | "intr" | undefined;
   // Everything that must happen the moment the caller stops waiting, whoever notices first.
@@ -203,7 +208,11 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     ? setTimeout(() => stop(timeoutReason), timeoutMs)
     : undefined;
   try {
-    const streamed = followStream(threadId, opts, agents, abort.signal, deps, aborters, state).then(
+    const streamed = (async () => {
+      // Address enrichment is optional and must never run ahead of the stop handlers or budget.
+      const agents = new Map((await deps.api<AgentRecord[]>("/api/agents", { signal: abort.signal }).catch(() => [])).map((a) => [a.agentId, a]));
+      return abort.signal.aborted ? "working" : followStream(threadId, opts, agents, abort.signal, deps, aborters, state);
+    })().then(
       (status) => ({ kind: "stream" as const, status }),
       (err: unknown) => ({ kind: "error" as const, err }),
     );
@@ -222,7 +231,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
       if (reason === "timeout") {
         throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, selected)}`);
       }
-      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: state.awaitingReport ? "working" : state.closedStatus, orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}), ...consumedEvidence(state) }, null, 2));
+      if (deps.jsonOut) writeResult(deps, opts, { threadId, status: state.awaitingReport ? "working" : state.closedStatus, orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}), ...consumedEvidence(state) });
       else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`${waitCommand(threadId, selected)}\``);
       return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
     }
@@ -249,7 +258,7 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
   if (reason === "timeout") {
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }
-  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", pending: open, ...consumedEvidence(state) }, null, 2));
+  if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "working", orderStatus: "open", pending: open, ...consumedEvidence(state) });
   else deps.logError(`\nstopped waiting; thread ${threadId} is waiting for your answer:\n${lines}\n${tail}`);
   return "working";
 }
@@ -257,14 +266,14 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
 async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", evidence: FollowState): Promise<string> {
   if (reason === "wait_timeout") {
     const waitedSeconds = ((opts.waitTimeoutMs ?? 0) / 1000).toFixed(1).replace(/\.0$/, "");
-    if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", ...consumedEvidence(evidence) }, null, 2));
+    if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "working", orderStatus: "open", ...consumedEvidence(evidence) });
     else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}${opts.orderId ? ` --order ${opts.orderId}` : ""}\``);
     return "working";
   }
   if (!opts.orderId) {
     const message = `stopped waiting on thread ${threadId} before an exact Order was identified; nothing was cancelled`;
     if (reason === "timeout") throw new Error(message);
-    if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "unknown", ...consumedEvidence(evidence) }, null, 2));
+    if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "unknown", ...consumedEvidence(evidence) });
     else deps.logError(message);
     return "unknown";
   }
@@ -284,7 +293,7 @@ async function reportStopped(threadId: string, opts: FollowOptions, deps: Follow
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; ${state} — check \`${exactRead}\``);
   }
   const status = cancelled === true ? "cancelled" : "unknown";
-  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status, ...consumedEvidence(evidence) }, null, 2));
+  if (deps.jsonOut) writeResult(deps, opts, { threadId, status, ...consumedEvidence(evidence) });
   else deps.logError(`\nthread ${threadId}: ${state} — it stays readable with \`${exactRead}\``);
   return status;
 }
@@ -458,14 +467,14 @@ async function followStream(
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
     ? taskStatus
     : pending.length ? "working" : status;
-  if (deps.jsonOut) deps.log(JSON.stringify({
+  if (deps.jsonOut) writeResult(deps, opts, {
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
     ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
     ...(result?.resultPending ? { resultPending: true } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}),
-  }, null, 2));
+  });
   else if (!opts.quiet) {
     for (const failure of unseenFailures(result?.failures, seenFailures)) {
       const line = deps.describe({ event: failure }, agents);

@@ -90,6 +90,34 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.lines.join("\n")).toMatch(/stopped waiting after 0\.1s; thread T3 is still running/);
   });
 
+  it.each(["interrupt", "timeout"] as const)("keeps an ask receipt if %s stops a stalled registry read", async (stop) => {
+    let fire: (() => void) | undefined;
+    let registryStarted!: () => void;
+    const started = new Promise<void>((resolve) => { registryStarted = resolve; });
+    let signal: AbortSignal | undefined;
+    const d = deps({
+      api: <T>(path: string, init?: RequestInit) => {
+        if (path !== "/api/agents") return Promise.resolve([] as T);
+        signal = init?.signal ?? undefined;
+        registryStarted();
+        return new Promise<T>(() => {});
+      },
+      sigint: (fn) => ((fire = fn), () => {}),
+      stream: stuckStream(), jsonOut: true,
+    });
+    const receipt = { threadId: "T3", orderId: "O3", bodyBytes: 3, bodySha256: "a".repeat(64) };
+    const followResult = follow("T3", { orderId: "O3", receipt, ...(stop === "timeout" ? { waitTimeoutMs: 40 } : {}) }, d);
+    await started;
+    if (stop === "interrupt") fire?.();
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([followResult, new Promise((resolve) => { watchdog = setTimeout(() => resolve("still blocked"), 1000); })]);
+      expect(result).toBe(stop === "interrupt" ? "cancelled" : "working");
+      expect(d.lines.map((line) => JSON.parse(line))).toEqual([expect.objectContaining(receipt)]);
+      expect(signal?.aborted).toBe(true);
+    } finally { clearTimeout(watchdog); }
+  });
+
   it("returns consumed final answers exactly once when JSON stops on an open Order", async () => {
     const event = { eventId: "E1", threadId: "T3", orderId: "O3", event: { type: "order.replied" as const, agentId: "A1", text: "early conclusion", final: true } };
     const d = deps({ stream: scriptedStream([event, event]), jsonOut: true });

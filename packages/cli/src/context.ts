@@ -13,7 +13,7 @@ import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
 import { protocolMismatch, type Feature } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
-import { follow as followRun } from "./follow.ts";
+import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
@@ -553,7 +553,7 @@ export function describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string,
 }
 
 /** Follow a Thread over SSE until it closes. Returns the final status (#258 moved to follow.ts). */
-export function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; timeoutMs?: number; waitTimeoutMs?: number; warnings?: string[]; waitReport?: boolean; reportGraceMs?: number } = {}): Promise<string> {
+export function follow(threadId: string, opts: FollowOptions = {}): Promise<string> {
   return followRun(threadId, opts, {
     api: (path, init) => api(path, init),
     // #258: a streaming request must not carry `redirect: "error"`. On a reused keep-alive connection
@@ -568,7 +568,7 @@ export function follow(threadId: string, opts: { quiet?: boolean; orderId?: stri
     sigint: (fn) => { process.once("SIGINT", fn); return () => { process.off("SIGINT", fn); }; },
     cancel: (threadId, orderId) => cancelOrder(threadId, orderId),
     // #294: on an interactive terminal the person can answer a member's question where they wait.
-    ...(!JSON_OUT && process.stdin.isTTY && process.stdout.isTTY ? { prompt: promptLine, answer: submitAnswer } : {}),
+    ...(!opts.stdinConsumed && !JSON_OUT && process.stdin.isTTY && process.stdout.isTTY ? { prompt: promptLine, answer: submitAnswer } : {}),
   });
 }
 

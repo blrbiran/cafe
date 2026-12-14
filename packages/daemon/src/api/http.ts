@@ -1,7 +1,7 @@
 import { gzipSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
-import { DEFAULT_CHANNEL } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
 
 /**
@@ -122,18 +122,16 @@ export function tokenOf(req: IncomingMessage): string | undefined {
 }
 
 // Large content belongs in the separately bounded artifact upload endpoint.
-export const MAX_JSON_BYTES = 1024 * 1024;
-
 export async function readJson(req: IncomingMessage): Promise<any> {
   const tooLarge = () => new RpcError("body_too_large", "JSON body exceeds 1 MiB; upload large content as an attachment");
-  if (Number(req.headers["content-length"]) > MAX_JSON_BYTES) throw tooLarge();
+  if (Number(req.headers["content-length"]) > MAX_HTTP_JSON_BYTES) throw tooLarge();
   const chunks: Buffer[] = [];
   let bytes = 0;
   // Leave the socket open long enough to deliver a 413 if a chunked request exceeds the limit.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = chunk as Buffer;
     bytes += buf.length;
-    if (bytes > MAX_JSON_BYTES) throw tooLarge();
+    if (bytes > MAX_HTTP_JSON_BYTES) throw tooLarge();
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks, bytes).toString("utf8");

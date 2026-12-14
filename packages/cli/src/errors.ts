@@ -15,6 +15,17 @@ export class CliError extends Error {
   }
 }
 
+export type AskReceipt = { threadId: string; orderId: string; bodyBytes: number; bodySha256: string };
+
+/** A local routing/wait error after the daemon returned the IDs of an accepted submission. */
+export class AskSubmittedError extends Error {
+  readonly receipt: AskReceipt;
+  constructor(cause: unknown, receipt: AskReceipt) {
+    super("ask failed after submission", { cause });
+    this.receipt = receipt;
+  }
+}
+
 /** Turn a daemon HTTP error body into one human line, without repeating its code. */
 export function formatApiError(body: { error?: unknown; message?: unknown }, status: number): string {
   const code = String(body.error ?? status);

@@ -4,6 +4,9 @@ export { linkedChildOutcome } from "./status.ts";
 
 export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
 
+/** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
+export const MAX_HTTP_JSON_BYTES = 1024 * 1024;
+
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
 /** Duty matching is case/whitespace insensitive everywhere (v4-13 §7); `.cafe` normalizes on read,

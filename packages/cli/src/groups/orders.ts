@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { Command } from "commander";
+import { checkAskJsonSize, preflightAskBody, readAskBodyFile } from "../ask-body.ts";
 import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
-import { CliError } from "../errors.ts";
+import { AskSubmittedError, CliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
 
@@ -13,7 +15,8 @@ export function registerOrders(program: Command): void {
 program
   .command("ask")
   .description("send an Order and wait for replies")
-  .argument("<body...>", "the question or task")
+  .argument("[body...]", "the question or task (or use --body-file)")
+  .option("--body-file <path>", "read a UTF-8 Markdown brief without shell expansion (- for stdin)")
   .option("--to <address>", "explicit Address (name, name@host, name#n@host); skips routing")
   .option("--broadcast", "ask every eligible Barista (skips routing; only when you mean it)")
   .option("--thread <threadId>", "follow-up in an existing thread (goes to whoever answered there)")
@@ -36,11 +39,20 @@ program
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
+    const bodyFile = o.bodyFile as string | undefined;
+    if (bodyFile !== undefined && words.length) {
+      command.error("error: choose either --body-file or a positional body, not both", { exitCode: 2, code: "commander.conflictingArgument" });
+    }
+    if (bodyFile === undefined && !words.length) {
+      command.error("error: missing required argument 'body' (or use --body-file)", { code: "commander.missingArgument" });
+    }
     if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
     if (o.waitTimeout !== undefined && (!Number.isFinite(o.waitTimeout) || o.waitTimeout <= 0 || o.waitTimeout * 1000 > 2_147_483_647)) {
       throw new Error("--wait-timeout must be a positive number of seconds no greater than 2147483");
     }
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
+    const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
+    preflightAskBody(body);
     await ensureDaemon();
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
     const health = await requireProtocol();
@@ -88,56 +100,62 @@ program
         if (hint) headers["x-cafe-roster-hint"] = hint;
       } catch { /* An unreadable roster must not prevent asking. */ }
     }
+    const payload = JSON.stringify({
+      body,
+      to: o.to,
+      broadcast: o.broadcast || undefined,
+      threadId: o.thread,
+      ...(parentOrderId ? { parentOrderId } : {}),
+      ...(parentThreadId ? { parentThreadId } : {}),
+      ...(o.escalate ? { escalate: true } : {}),
+      ...(o.channel ? { channel: o.channel } : {}),
+      collect,
+      ...(localCollection ? { collection: "local-collection-v1" } : {}),
+      kind: o.notice ? "notice" : "order",
+      deadlineMs: o.deadline,
+      ...(replaceOrderId ? { replaceOrderId } : {}),
+      as: o.as,
+      origin: o.origin,
+      ...(o.via ? { via: { address: o.via } } : {}),
+      ...(attachments.length ? { attachments } : {}),
+    });
+    checkAskJsonSize(payload);
     const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number }>("/api/orders", {
-      method: "POST",
-      headers,
-      redirect: "error",
-      body: JSON.stringify({
-        body: words.join(" "),
-        to: o.to,
-        broadcast: o.broadcast || undefined,
-        threadId: o.thread,
-        ...(parentOrderId ? { parentOrderId } : {}),
-        ...(parentThreadId ? { parentThreadId } : {}),
-        ...(o.escalate ? { escalate: true } : {}),
-        ...(o.channel ? { channel: o.channel } : {}),
-        collect,
-        ...(localCollection ? { collection: "local-collection-v1" } : {}),
-        kind: o.notice ? "notice" : "order",
-        deadlineMs: o.deadline,
-        ...(replaceOrderId ? { replaceOrderId } : {}),
-        as: o.as,
-        origin: o.origin,
-        ...(o.via ? { via: { address: o.via } } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      }),
+      method: "POST", headers, redirect: "error", body: payload,
     });
-    if (res.decision?.targets?.length === 0) {
-      // An immediate routing failure is not "thread created"; say so and exit non-zero (#39 review).
-      // #278: say everything the person needs on the failure path too (the warnings used to be
-      // printed only on success).
-      const { alternatives, failure, noOwner, reason } = res.decision;
-      const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\`` : "";
-      throw new CliError(failure ?? (noOwner ? "no_owner" : "failed"),
-        `not delivered: ${reason}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
-        alternatives === undefined ? undefined : { alternatives });
+    const receipt: AskReceipt | undefined = jsonOut() && res.threadId && res.orderId ? {
+      threadId: res.threadId, orderId: res.orderId,
+      bodyBytes: Buffer.byteLength(body), bodySha256: createHash("sha256").update(body).digest("hex"),
+    } : undefined;
+    try {
+      if (res.decision?.targets?.length === 0) {
+        // An immediate routing failure is still non-zero, even if the failed Order was recorded.
+        const { alternatives, failure, noOwner, reason } = res.decision;
+        const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\`` : "";
+        throw new CliError(failure ?? (noOwner ? "no_owner" : "failed"),
+          `not delivered: ${reason}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
+          alternatives === undefined ? undefined : { alternatives });
+      }
+      if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, { ...res, ...receipt, ...(warnings.length ? { warnings } : {}) });
+      if (res.collectionPolicy?.version === "local-collection-v1") {
+        warnings.push("After the first answer, Cafe may keep waiting for members who acknowledged the question, until the deadline.");
+      }
+      if (!jsonOut()) console.log(`thread ${res.threadId}`);
+      const status = await follow(res.threadId, {
+        orderId: res.orderId,
+        receipt,
+        stdinConsumed: bodyFile === "-",
+        ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
+        ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
+        ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
+        ...(warnings.length ? { warnings } : {}),
+        waitReport: o.waitReport !== false,
+        reportGraceMs: o.reportWait * 1000,
+      });
+      process.exitCode = status === "done" || status === "working" ? 0 : 1;
+    } catch (error) {
+      throw receipt ? new AskSubmittedError(error, receipt) : error;
     }
-    // The capability check above already refused a daemon that cannot honour these fields.
-    if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
-    if (res.collectionPolicy?.version === "local-collection-v1") {
-      warnings.push("After the first answer, Cafe may keep waiting for members who acknowledged the question, until the deadline.");
-    }
-    if (!jsonOut()) console.log(`thread ${res.threadId}`);
-    const status = await follow(res.threadId, {
-      orderId: res.orderId,
-      ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
-      ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
-      ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
-      ...(warnings.length ? { warnings } : {}),
-      waitReport: o.waitReport !== false,
-      reportGraceMs: o.reportWait * 1000,
-    });
-    process.exitCode = status === "done" || status === "working" ? 0 : 1;
   });
 
 program

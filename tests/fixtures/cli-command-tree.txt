@@ -15,7 +15,7 @@ Commands:
   protocol-version                                     print the wire protocol version (used by the updater's compatibility check)
   schema-version                                       print the highest cafe.db schema this release opens (used by the updater's rollback check)
   daemon                                               manage the local daemon
-  ask [options] <body...>                              send an Order and wait for replies
+  ask [options] [body...]                              send an Order and wait for replies
   answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
   wait [options] <threadId>                            follow an Order and wait for its report when applicable (exit 0 for an Order closed as done, even if a report is pending)
   reply [options] <threadId> <text...>                 submit an operator override on an open Order, attributed to one of its target Baristas
@@ -294,14 +294,16 @@ Options:
   -h, --help  display help for command
 
 === cafe ask
-Usage: cafe ask [options] <body...>
+Usage: cafe ask [options] [body...]
 
 send an Order and wait for replies
 
 Arguments:
-  body                        the question or task
+  body                        the question or task (or use --body-file)
 
 Options:
+  --body-file <path>          read a UTF-8 Markdown brief without shell
+                              expansion (- for stdin)
   --to <address>              explicit Address (name, name@host, name#n@host);
                               skips routing
   --broadcast                 ask every eligible Barista (skips routing; only
