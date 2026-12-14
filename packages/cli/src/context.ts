@@ -56,6 +56,7 @@ export function base(): string {
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
 export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
+  init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
   // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
   // every audit found the next missing one. A local request now proves the answering daemon belongs

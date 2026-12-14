@@ -107,8 +107,8 @@ function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta, cu
 }
 
 /** #294: the clarifications of the followed Order still waiting for the person, read now. */
-async function openQuestions(threadId: string, opts: FollowOptions, deps: FollowDeps, currentOrderId?: string): Promise<ThreadMeta[] | undefined> {
-  const children = await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => undefined);
+async function openQuestions(threadId: string, opts: FollowOptions, deps: FollowDeps, currentOrderId?: string, signal?: AbortSignal): Promise<ThreadMeta[] | undefined> {
+  const children = await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`, { signal }).catch(() => undefined);
   return Array.isArray(children) ? children.filter((c) => answerable(threadId, opts, c, currentOrderId)) : undefined;
 }
 
@@ -143,7 +143,7 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
     });
   };
   const poll = async () => {
-    const open = await openQuestions(threadId, opts, deps, currentOrderId);
+    const open = await openQuestions(threadId, opts, deps, currentOrderId, done.signal);
     if (done.signal.aborted) return;
     if (open) {
       state.awaitingAnswer = open;
@@ -307,7 +307,8 @@ async function followStream(
   aborters: Array<() => void>,
   state: FollowState = {},
 ): Promise<string> {
-  const detail = await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch((error: unknown) => {
+  const read = <T>(path: string) => deps.api<T>(path, { signal });
+  const detail = await read<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch((error: unknown) => {
     if (!opts.orderId) throw error;
     return undefined;
   });
@@ -399,20 +400,20 @@ async function followStream(
   if (closed) state.closedStatus = status;
   const snapshot = async () => {
     const children = closed && selectedOrder
-      ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
+      ? await read<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
       : [];
     const linked = children.filter((c) => c.parentThreadId === threadId && (!selectedOrder || c.parentOrderId === selectedOrder));
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
     const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
-      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence & OrderFailurePreview>(
+      ? await read<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence & OrderFailurePreview>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
       ).catch(() => undefined)
       : undefined;
     // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
     // Older daemons only project the latest turn in the Thread detail.
     const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
-      ? await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
+      ? await read<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
       : undefined;
     const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
     return { linked, pending, result, taskStatus };

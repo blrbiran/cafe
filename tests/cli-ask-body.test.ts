@@ -1,15 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { barista, identity, startDaemon, tempDir } from "./helpers.ts";
 
 const bin = join(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
-function run(home: string, addr: string, args: string[], input?: Buffer, keepPipeOpen = false, delayReadMs = 0) {
+function run(home: string, addr: string, args: string[], input?: Buffer, keepPipeOpen = false, backpressure = false) {
   return new Promise<{ status: number | null; json: Record<string, any> }>((resolve, reject) => {
     const child = spawn(process.execPath, [bin, ...args, "--json"], {
       env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: addr, CAFE_TOKEN: addr ? "t0k" : "" },
@@ -18,9 +20,10 @@ function run(home: string, addr: string, args: string[], input?: Buffer, keepPip
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    if (delayReadMs) {
+    if (backpressure) {
       child.stdout.pause();
-      setTimeout(() => child.stdout.resume(), delayReadMs).unref();
+      // Wait for the error write to start, not a fixed interval since process spawn.
+      child.stdout.once("readable", () => { setTimeout(() => child.stdout.resume(), 150).unref(); });
     }
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.stdin.on("error", () => {}); // Early argument rejection can close a still-writing pipe.
@@ -84,19 +87,47 @@ it("keeps the receipt after a waiting error that occurs after accepted argv inpu
   expect(result.json).toMatchObject({ error: "failed", threadId: expect.any(String), orderId: expect.any(String), ...digest(Buffer.from("plain argv")) });
 });
 
-it("flushes the complete receipt and error to a slow stdout pipe", async () => {
-  const d = await startDaemon("cli-ask-pipe", { mode: "root", bind: "127.0.0.1" });
-  cleanup.push(d.stop);
-  const question = "Which branch? " + "x".repeat(700_000) + " end-of-question";
-  const worker = await barista(d.addr, identity("review"), async (h) => {
-    await h.ack();
-    await worker.client.ask({ body: question, escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+/** Fake only the transport boundary: real CLI fetch, abort, signal and pipe/process lifecycle. */
+async function waitFixture(opts: { holdDetail?: boolean; question?: string }) {
+  const home = tempDir(cleanup);
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url!);
+    req.resume();
+    const send = (data: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+    if (req.url === "/api/health") return send({ ok: true, protocolVersion: PROTOCOL_VERSION });
+    if (req.url === "/api/orders") return send({ threadId: "T1", orderId: "O1" });
+    if (req.url === "/api/agents") return send([]);
+    if (req.url === "/api/threads/T1") return opts.holdDetail ? undefined : send({ meta: { orderId: "O1" } });
+    if (req.url === "/api/threads?parent=T1" && opts.question !== undefined) return send([{
+      threadId: "C1", orderId: "Q1", parentThreadId: "T1", parentOrderId: "O1", turns: 1,
+      from: { address: "review@fixture" }, clarification: { question: opts.question },
+    }]);
+    if (req.url?.startsWith("/api/threads/T1/stream?")) {
+      res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+      return;
+    }
+    res.writeHead(404).end();
   });
-  cleanup.push(() => worker.client.close());
-  const result = await run(d.home, d.addr, ["ask", "--to", "review", "--timeout", "0.8", "parent question"], undefined, false, 2000);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
+  return { home, addr: `127.0.0.1:${(server.address() as { port: number }).port}`, requests };
+}
+
+it("flushes the complete receipt and error to a slow stdout pipe", async () => {
+  const d = await waitFixture({ question: "Which branch? " + "x".repeat(700_000) + " end-of-question" });
+  const result = await run(d.home, d.addr, ["ask", "--timeout", "1", "parent question"], undefined, false, true);
   expect(result.status).toBe(1);
-  expect(result.json).toMatchObject({ error: "failed", threadId: expect.any(String), orderId: expect.any(String), ...digest(Buffer.from("parent question")) });
+  expect(result.json).toMatchObject({ error: "failed", threadId: "T1", orderId: "O1", ...digest(Buffer.from("parent question")) });
   expect(result.json.message).toContain("end-of-question");
+});
+
+it("exits after a passive wait timeout even when Thread detail never returns", async () => {
+  const d = await waitFixture({ holdDetail: true });
+  const result = await run(d.home, d.addr, ["ask", "--wait-timeout", "0.5", "pending"]);
+  expect(result).toMatchObject({ status: 0, json: { threadId: "T1", orderId: "O1", status: "working", ...digest(Buffer.from("pending")) } });
+  expect(d.requests).toContain("/api/threads/T1");
+  expect(d.requests.some((url) => url.endsWith("/cancel"))).toBe(false);
 });
 
 it.skipIf(process.platform === "win32")("rejects an oversized argv body before trying to upload an attachment", async () => {
@@ -121,6 +152,8 @@ it("rejects invalid inputs before initializing the Cafe Home", async () => {
   const empty = join(home, "empty");
   const invalid = join(home, "invalid");
   const escaped = join(home, "escaped");
+  const tooLargeWithEnvelope = join(home, "near-limit");
+  writeFileSync(tooLargeWithEnvelope, Buffer.alloc(1024 * 1024 - 11, 0x61));
   writeFileSync(empty, "");
   writeFileSync(invalid, Buffer.from([0xc3, 0x28]));
   writeFileSync(escaped, "\x00".repeat(180_000));
@@ -133,6 +166,7 @@ it("rejects invalid inputs before initializing the Cafe Home", async () => {
     [["ask", "--body-file", join(home, "missing")], 1, "body_read_failed"],
     [["ask", "--body-file", invalid], 1, "invalid_body_encoding"],
     [["ask", "--body-file", escaped], 1, "body_too_large"],
+    [["ask", "--body-file", tooLargeWithEnvelope, "--attach", join(home, "missing")], 1, "body_too_large"],
   ];
   if (process.platform !== "win32") {
     const fifo = join(home, "no-writer");

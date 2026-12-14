@@ -3,11 +3,6 @@ import { open } from "node:fs/promises";
 import { MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
 import { CliError } from "./errors.ts";
 
-export function preflightAskBody(body: string): void {
-  // A JSON escape costs at most six bytes per UTF-16 unit. Skip re-encoding short inputs.
-  if (body.length * 6 + '{"body":""}'.length > MAX_HTTP_JSON_BYTES) checkAskJsonSize(JSON.stringify({ body }));
-}
-
 export function checkAskJsonSize(payload: string): void {
   if (Buffer.byteLength(payload) > MAX_HTTP_JSON_BYTES) {
     throw new CliError("body_too_large", "--body-file or argument exceeds the 1 MiB JSON request budget; use --attach for large content");

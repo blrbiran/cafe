@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Command } from "commander";
-import { checkAskJsonSize, preflightAskBody, readAskBodyFile } from "../ask-body.ts";
+import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
 import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
@@ -52,11 +52,26 @@ program
     }
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
     const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
-    preflightAskBody(body);
+    const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
+    const request = {
+      body,
+      to: o.to,
+      broadcast: o.broadcast || undefined,
+      threadId: o.thread,
+      ...(o.escalate ? { escalate: true } : {}),
+      ...(o.channel ? { channel: o.channel } : {}),
+      collect,
+      kind: o.notice ? "notice" : "order",
+      deadlineMs: o.deadline,
+      as: o.as,
+      origin: o.origin,
+      ...(o.via ? { via: { address: o.via } } : {}),
+    };
+    const basePayload = JSON.stringify(request);
+    checkAskJsonSize(basePayload);
     await ensureDaemon();
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
     const health = await requireProtocol();
-    const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
     const localCollection = collect === "any" && health.features?.includes("local-collection-v1");
     let replaceOrderId: string | undefined;
     if (o.replace) {
@@ -100,26 +115,18 @@ program
         if (hint) headers["x-cafe-roster-hint"] = hint;
       } catch { /* An unreadable roster must not prevent asking. */ }
     }
-    const payload = JSON.stringify({
-      body,
-      to: o.to,
-      broadcast: o.broadcast || undefined,
-      threadId: o.thread,
+    const deferred = {
       ...(parentOrderId ? { parentOrderId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
-      ...(o.escalate ? { escalate: true } : {}),
-      ...(o.channel ? { channel: o.channel } : {}),
-      collect,
       ...(localCollection ? { collection: "local-collection-v1" } : {}),
-      kind: o.notice ? "notice" : "order",
-      deadlineMs: o.deadline,
       ...(replaceOrderId ? { replaceOrderId } : {}),
-      as: o.as,
-      origin: o.origin,
-      ...(o.via ? { via: { address: o.via } } : {}),
       ...(attachments.length ? { attachments } : {}),
-    });
-    checkAskJsonSize(payload);
+    };
+    let payload = basePayload;
+    if (Object.keys(deferred).length) {
+      payload = JSON.stringify({ ...request, ...deferred });
+      checkAskJsonSize(payload);
+    }
     const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number }>("/api/orders", {
       method: "POST", headers, redirect: "error", body: payload,
     });
