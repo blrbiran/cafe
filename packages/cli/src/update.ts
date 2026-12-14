@@ -5,10 +5,12 @@ import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
 import { homeId } from "../../daemon/src/config.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
+import { restoreOnline, witnessRecovery, type RecoveryWitness, type UpdateHealth } from "./update-managed-recovery.ts";
 
 /**
  * Controlled update / rollback (#27, v4-2). The updater runs in the CLI, not in
@@ -112,13 +114,32 @@ function logEntry(state: UpdateState, e: UpdateLogEntry): UpdateLogEntry[] {
   return [...state.log, e].slice(-50);
 }
 
-async function health(base: string, expectedHomeId?: string): Promise<{ version?: string; pid?: number; draining?: boolean; homeId?: string } | undefined> {
+async function readSmallJson(res: Response): Promise<Record<string, unknown> | undefined> {
+  if (!res.ok || !res.body) { await res.body?.cancel(); return undefined; }
+  const stream = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
   try {
-    const res = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(2000) });
-    if (!res.ok) return undefined;
-    const body = (await res.json()) as { version?: string; pid?: number; draining?: boolean; homeId?: string };
-    if (expectedHomeId && body.homeId !== expectedHomeId) return undefined;
-    return body;
+    for (;;) {
+      const { done, value } = await stream.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_HTTP_JSON_BYTES) { await stream.cancel(); return undefined; }
+      chunks.push(value);
+    }
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } finally { stream.releaseLock(); }
+}
+
+async function health(base: string, expectedHomeId?: string, timeoutMs = 2000): Promise<UpdateHealth | undefined> {
+  try {
+    const body = await readSmallJson(await fetch(`${base}/api/health`, { redirect: "error", signal: AbortSignal.timeout(timeoutMs) }));
+    if (!body || (expectedHomeId && body.homeId !== expectedHomeId)) return undefined;
+    const { version, pid, homeId, draining } = body;
+    return { version: typeof version === "string" ? version : undefined,
+      pid: typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined,
+      homeId: typeof homeId === "string" ? homeId : undefined, draining: typeof draining === "boolean" ? draining : undefined };
   } catch {
     return undefined;
   }
@@ -141,16 +162,25 @@ function runCli(dir: string, args: string[], probeHome: string): string {
     env: { ...process.env, TMPDIR: probeHome, TMP: probeHome, TEMP: probeHome, CAFE_HOME: probeHome, CAFE_DAEMON: "", CAFE_TOKEN: "", CAFE_DISCOVERY: "0" },
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5000,
+    killSignal: "SIGKILL",
   }).trim();
 }
 
-async function stopDaemon(base: string): Promise<void> {
+async function stopDaemon(base: string, expected?: { pid: number; homeId: string }): Promise<boolean> {
+  let acknowledged = false;
   try {
-    await fetch(`${base}/api/shutdown`, { method: "POST", signal: AbortSignal.timeout(3000) });
+    const headers = expected && { "x-cafe-expected-pid": String(expected.pid), "x-cafe-expected-home": expected.homeId };
+    const body = await readSmallJson(await fetch(`${base}/api/shutdown`, { headers, method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) }));
+    acknowledged = body?.ok === true && (!expected || (body.pid === expected.pid && body.homeId === expected.homeId));
   } catch {
-    // already gone
+    // Already gone, or the stop cannot be attributed to this request.
   }
-  for (let i = 0; i < 100 && (await health(base)); i++) await new Promise((r) => setTimeout(r, 100));
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline && await health(base, undefined, Math.max(1, Math.min(2000, Math.floor(deadline - performance.now()))))) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return acknowledged;
 }
 
 function startDaemon(dir: string, home: string): void {
@@ -344,6 +374,13 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
 
   const before = await health(base, homeId(home));
   const from = before?.version ?? state.current;
+  let recovery: FallbackRecovery | undefined;
+  if (ensureRunning && jobLock?.job.platform === "darwin" && before?.pid && before.version && before.version !== to) {
+    const original = jobLock.inspect(home);
+    if (original.kind === "owned" && original.loaded && original.enabled && original.active && original.mainPid === before.pid) {
+      recovery = { job: jobLock, oldPid: before.pid, timeoutMs: healthTimeoutMs };
+    }
+  }
   let drained: ApplyResult["drained"];
   if (before) {
     try {
@@ -381,18 +418,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
     try {
-      // Reject a known incompatible fallback without stopping a potentially usable daemon. An
-      // answering candidate can fail only the snapshot check and still hold the writer lease.
-      assertReleaseCanOpen(home, join(releasesDir(home), back), back, to);
-      if (await health(base, homeId(home))) await stopDaemon(base);
-      await waitDaemonLeaseFree(home);
-      const lease = acquireDaemonLease(home);
-      try {
-        assertReleaseCanOpen(home, join(releasesDir(home), back), back, to);
-        switchCurrent(home, back);
-      } finally {
-        lease();
-      }
+      await switchRollback(home, base, to, back, started.ok ? recovery : undefined);
     } catch (error) {
       const refusal = (error as Error).message;
       writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
@@ -450,20 +476,7 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   const releaseDir = back && join(releasesDir(home), back);
   if (!back || !releaseDir || !existsSync(releaseDir)) throw new Error("no last-known-good release to roll back to");
   const migratedTo = state.current ?? back;
-  assertReleaseCanOpen(home, releaseDir, back, migratedTo);
-  const before = await health(base, homeId(home));
-  // The local database is authoritative, including while the daemon is stopped.
-  if (before) await stopDaemon(base);
-  await waitDaemonLeaseFree(home);
-  // Hold the lease across the schema decision and the switch: a daemon that starts in between could
-  // commit a policy event (raising the schema to 13) after a stale read said 12.
-  const lease = acquireDaemonLease(home);
-  try {
-    assertReleaseCanOpen(home, releaseDir, back, migratedTo);
-    switchCurrent(home, back);
-  } finally {
-    lease();
-  }
+  const before = await switchRollback(home, base, migratedTo, back);
   const started = startRelease(home, back, jobLock, ensureRunning);
   const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   writeUpdateState(home, {
@@ -473,6 +486,59 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
     log: logEntry(state, { at: Date.now(), action: "rollback", ok: hr.ok, from: before?.version, to: back, error: hr.error }),
   });
   return { ok: hr.ok, from: before?.version, to: back, switched: true, health: hr, rolledBack: hr.ok };
+}
+
+type FallbackRecovery = { job: LockedServiceJob; oldPid: number; timeoutMs: number };
+
+async function switchRollback(home: string, base: string, candidate: string, back: string, recovery?: FallbackRecovery): Promise<UpdateHealth | undefined> {
+  const releaseDir = join(releasesDir(home), back);
+  // Don't stop an answering candidate if the predecessor is already incompatible.
+  assertReleaseCanOpen(home, releaseDir, back, candidate);
+  const expectedHome = homeId(home);
+  const before = await health(base, expectedHome);
+  let witness: RecoveryWitness | undefined;
+  if (recovery && before?.version === candidate && before.draining === false && before.pid && before.pid !== recovery.oldPid) {
+    try {
+      witness = witnessRecovery(home, candidate, recovery.job, before.pid);
+      if (witness) {
+        const local = `http://127.0.0.1:${witness.port}`;
+        if (base !== local && (await health(local, expectedHome))?.pid !== witness.pid) witness = undefined;
+      }
+    } catch { /* No verified candidate observation: retain the existing rollback behavior. */ }
+  }
+  const acknowledged = before ? await stopDaemon(base, witness && { pid: witness.pid, homeId: expectedHome }) : false;
+  await waitDaemonLeaseFree(home);
+  const release = acquireDaemonLease(home);
+  let refusal: SchemaTooNew;
+  let unverified: string | undefined;
+  try {
+    assertReleaseCanOpen(home, releaseDir, back, candidate);
+    switchCurrent(home, back);
+    return before;
+  } catch (error) {
+    if (!(error instanceof SchemaTooNew) || !witness || !recovery) throw error;
+    refusal = error;
+    if (!acknowledged) unverified = "shutdown was not acknowledged";
+    else {
+      try {
+        witness.verifySelection();
+        const ceiling = targetSchema(home, join(releasesDir(home), candidate));
+        if (ceiling === undefined || ceiling < refusal.schema) unverified = "cannot verify that the candidate can open the current database";
+      } catch (error) { unverified = (error as Error).message; }
+    }
+  } finally {
+    release();
+  }
+  const result = unverified !== undefined ? { error: unverified } : await restoreOnline(witness, {
+    base, version: candidate, homeId: expectedHome, timeoutMs: recovery.timeoutMs,
+  }, (timeout) => health(base, undefined, timeout));
+  const recoveryNote = "pid" in result ? `candidate ${candidate} is online (PID ${result.pid})` : `candidate ${candidate} was not verified online: ${result.error}`;
+  throw new Error(`${refusal.message}; ${recoveryNote}`, { cause: refusal });
+}
+
+class SchemaTooNew extends Error {
+  readonly schema: number;
+  constructor(schema: number, message: string) { super(message); this.schema = schema; }
 }
 
 function diskSchema(file: string): number | undefined {
@@ -499,7 +565,7 @@ function assertReleaseCanOpen(home: string, releaseDir: string, release: string,
   }
   if (schema !== undefined && target !== undefined && target < schema) {
     const backup = compatibleBackup(home, migratedTo, target);
-    throw new Error(
+    throw new SchemaTooNew(schema,
       `schema_too_new: this database is at schema ${schema} and release ${release} opens at most ${target}; an older release cannot open it. ` +
         (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
     );

@@ -64,6 +64,23 @@ async function listening(dir: string, proc: ReturnType<typeof cli>) {
   return `http://127.0.0.1:${port}`;
 }
 
+it("acknowledges shutdown only for the expected PID and Home when guarded", async () => {
+  const dir = home();
+  configure(dir);
+  const proc = cli(dir, "daemon", "run", "--port", "0");
+  const base = await listening(dir, proc);
+  const initial = await (await fetch(`${base}/api/health`)).json() as { pid: number; homeId: string };
+  const stop = (pid: number, homeId: string) => fetch(`${base}/api/shutdown`, {
+    method: "POST", headers: { "x-cafe-expected-pid": String(pid), "x-cafe-expected-home": homeId },
+  });
+  expect((await stop(initial.pid + 1, initial.homeId)).status).toBe(409);
+  expect((await stop(initial.pid, "not-the-home")).status).toBe(409);
+  const ack = await stop(initial.pid, initial.homeId);
+  expect(ack.status).toBe(200);
+  expect(await ack.json()).toEqual({ ok: true, pid: initial.pid, homeId: initial.homeId });
+  expect((await proc.exit).code).toBe(0);
+});
+
 it("rejects a contender before first config or business writes without a PID marker", async () => {
   const dir = home();
   const alias = join(home(), "alias");

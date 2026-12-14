@@ -1340,8 +1340,16 @@ const ROUTES: Route[] = [
     if (!daemon.isRoot && fresh.root && fresh.root !== daemon.config.root) daemon.setRoot(fresh.root);
     return send(res, 200, applied);
   } },
-  { method: "POST", path: "/api/shutdown", handler: async ({ res }) => {
-    send(res, 200, { ok: true });
+  { method: "POST", path: "/api/shutdown", handler: async ({ daemon, req, res }) => {
+    const expectedPid = req.headers["x-cafe-expected-pid"];
+    const expectedHome = req.headers["x-cafe-expected-home"];
+    if (expectedPid !== undefined || expectedHome !== undefined) {
+      const id = homeId(daemon.store.home);
+      if (expectedPid !== String(process.pid) || expectedHome !== id) {
+        throw new RpcError("conflict", "the daemon changed before shutdown; no shutdown was scheduled");
+      }
+      send(res, 200, { ok: true, pid: process.pid, homeId: id });
+    } else send(res, 200, { ok: true });
     setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
     return;
   } },

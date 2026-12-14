@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LABEL, assertServiceInstallable, installManagedService, installService, retargetInstalledService, serviceFile, servicePath, startOrRunDaemon, uninstallService } from "../packages/cli/src/service.ts";
 import { lockServiceJob, serviceJob } from "../packages/cli/src/service-job.ts";
 import type { ServiceJobRunner, ServiceJobRunnerResult } from "../packages/cli/src/service-job.ts";
+import { readFileImage } from "../packages/daemon/src/proc/file-image.ts";
 
 const spec = { node: "/opt/node/bin/node", bin: "/repo/packages/cli/bin/cafe.js", cafeHome: "/u/.cafe", path: "/opt/node/bin:/usr/bin", home: "/u" };
 
@@ -42,6 +43,50 @@ function fakeLaunchd(file: string, home: string, initial?: { home: string; node:
   };
   return { runner, commands, file, home, loaded: () => loaded };
 }
+
+describe("guarded idle launchd start", () => {
+  it.each([
+    { state: "not running", overrides: '"someone.else" => disabled', expected: true },
+    { state: "not running", overrides: `"${LABEL}" => enabled`, expected: true },
+    { state: "waiting", overrides: '', expected: false },
+    { state: "not running\npid = 123", overrides: '', expected: false },
+    { state: "not running", overrides: `"${LABEL}" => disabled`, expected: "disabled" },
+    { state: "not running", overrides: `"${LABEL}" => unknown`, expected: "readback" },
+    { state: "not running", overrides: '', change: true, expected: "changed" },
+    { state: "not running", overrides: '', disabledAfterReadback: true, expected: "disabled" },
+    { state: "not running", overrides: '', budgetExpires: true, expected: "deadline" },
+  ])("uses only affirmative idle and override evidence ($state, $expected)", ({ state, overrides, expected, change, disabledAfterReadback, budgetExpires }) => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-guarded-job-"));
+    const f = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
+    mkdirSync(dirname(f.file), { recursive: true });
+    writeFileSync(f.file, f.content);
+    const original = readFileImage(f.file)!;
+    const fake = fakeLaunchd(f.file, home, { home, node: spec.node, bin: spec.bin, path: spec.path });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    let disabled = false;
+    const opts = { platform: "darwin" as const, accountHome: home, lockDir: join(home, "locks"), runner: (cmd: string[]) => {
+      if (cmd[1] === "print-disabled") {
+        if (change) writeFileSync(f.file, f.content + "\n");
+        if (disabledAfterReadback) disabled = true;
+        if (budgetExpires) clock.mockReturnValue(1000);
+        return ok(`disabled services = {\n\t${overrides}\n\t}`);
+      }
+      const result = fake.runner(cmd);
+      return { ...result, stdout: result.stdout.replace("state = not running", `state = ${state}${disabled ? "\ndisabled = true" : ""}`) };
+    } };
+    const { locked, release } = lockServiceJob(serviceJob(home, opts)!, opts);
+    try {
+      const start = () => locked.startIdleLaunchd(home, original, () => {}, 1000);
+      if (typeof expected === "boolean") expect(start()).toBe(expected);
+      else expect(start).toThrow(new RegExp(expected));
+    } finally {
+      release();
+      clock.mockRestore();
+      rmSync(home, { recursive: true, force: true });
+      expect(fake.commands.filter((cmd) => cmd[1] === "kickstart")).toHaveLength(expected === true ? 1 : 0);
+    }
+  });
+});
 
 describe("autostart service files", () => {
   it("writes a launchd agent that restarts only after a crash", () => {

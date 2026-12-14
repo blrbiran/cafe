@@ -31,7 +31,7 @@ export interface ServiceJobRunnerResult {
   stderr: string;
 }
 
-export type ServiceJobRunner = (cmd: string[]) => ServiceJobRunnerResult;
+export type ServiceJobRunner = (cmd: string[], timeoutMs?: number) => ServiceJobRunnerResult;
 
 export interface ServiceJobOptions {
   platform?: NodeJS.Platform;
@@ -72,13 +72,14 @@ export function safeAccountHome(): string {
 export const LAUNCHD_THROTTLE_SECONDS = 10;
 const MANAGER_QUERY_TIMEOUT_MS = 5_000;
 
-export const defaultRunner: ServiceJobRunner = (cmd) => {
+export const defaultRunner: ServiceJobRunner = (cmd, budget) => {
   // launchctl can wait for the remaining ThrottleInterval of a recently stopped job.
   // Give that bounded wait time to finish instead of declaring the release failed halfway through.
   const timeout = MANAGER_QUERY_TIMEOUT_MS + (cmd[0] === "launchctl" && cmd[1] === "kickstart" ? LAUNCHD_THROTTLE_SECONDS * 1000 : 0);
   try {
     const stdout = execFileSync(cmd[0]!, cmd.slice(1), {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout,
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: Math.min(timeout, budget ?? timeout),
+      ...(budget === undefined ? {} : { killSignal: "SIGKILL" as const }),
       env: { ...process.env, LC_ALL: "C" },
     });
     return { ok: true, stdout, stderr: "" };
@@ -95,7 +96,7 @@ export const defaultRunner: ServiceJobRunner = (cmd) => {
 
 export type ServiceJobObservation =
   | { kind: "absent"; job: ServiceJobIdentity; detail: string }
-  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string }
+  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string; launchdIdle?: true }
   | { kind: "foreign"; job: ServiceJobIdentity; home?: string; detail: string }
   | { kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true };
 
@@ -103,7 +104,7 @@ type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; pa
 type Manager =
   | { kind: "failed"; detail: string }
   | { kind: "absent" }
-  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean; linux?: { fileState: string; running: boolean; queued: boolean; dropIns: boolean } };
+  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean; launchdIdle?: true; linux?: { fileState: string; running: boolean; queued: boolean; dropIns: boolean } };
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
@@ -305,6 +306,8 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner, forInsta
       active: /^\s*state = running/m.test(text) && !!pid,
       enabled: !/^\s*disabled = true/m.test(text),
       mainPid: pid && pid > 0 ? pid : undefined,
+      ...([...text.matchAll(/^\s*state = ([^\r\n]+)/gm)].map((m) => m[1].trim()).join(";") === "not running" &&
+        !/^\s*pid\s*=/m.test(text) ? { launchdIdle: true as const } : {}),
       drift: false,
     };
   }
@@ -438,6 +441,7 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
     kind: "owned", job, home: disk.home, detail: "the definition and the manager agree", loaded: true,
     enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid,
     node: manager.node ?? disk.node, path: manager.path ?? disk.path, bin: manager.bin ?? disk.bin,
+    ...(manager.launchdIdle ? { launchdIdle: true } : {}),
   };
 }
 
@@ -486,17 +490,34 @@ function linuxInstallState(job: ServiceJobIdentity, runner: ServiceJobRunner, ho
     ...(state.running && !state.queued ? { runningPid: manager.mainPid } : {}) };
 }
 
+/** A complete override map plus the generated, default-enabled definition determines enablement. */
+function assertLaunchdEnabled(stdout: string, label: string): void {
+  const rows = stdout.trim().split(/\r?\n/).map((line) => line.trim());
+  const invalid = () => new Error("launchd disabled override readback is not recognized");
+  if (rows.shift() !== "disabled services = {" || rows.pop() !== "}") throw invalid();
+  const overrides = new Map<string, string>();
+  for (const row of rows) {
+    if (!row) continue;
+    const match = /^"([^"\\]+)"\s*=>\s*(enabled|disabled)$/.exec(row);
+    if (!match || overrides.has(match[1])) throw invalid();
+    overrides.set(match[1], match[2]);
+  }
+  if (overrides.get(label) === "disabled") throw new Error("the launchd job is disabled; no recovery start was requested");
+}
+
 export interface LockedServiceJob {
   readonly job: ServiceJobIdentity;
   inspectLinuxInstall(home: string, expected: FileImage | undefined, transition?: { prior?: FileImage }): LinuxInstallState;
   linuxInstallCommand(op: "daemon-reload" | "start" | "stop" | "enable" | "disable"): void;
-  inspect(cafeHome: string): ServiceJobObservation;
+  inspect(cafeHome: string, deadline?: number): ServiceJobObservation;
   install(cafeHome: string, definition: { file: string; content: string }): void;
   unloadLaunchdForInstall(cafeHome: string, expected: FileImage | undefined): void;
   requireUnloadedLaunchd(expected: FileImage | undefined): void;
   bootstrapUnloadedLaunchd(expected: FileImage, beforeBootstrap?: () => void): void;
   uninstall(cafeHome: string): boolean;
   start(cafeHome: string): "started" | "absent";
+  /** For an unchanged Cafe-generated definition only. Never kicks a transitioning or active job. */
+  startIdleLaunchd(cafeHome: string, expected: FileImage, verifySelection: () => void, deadline: number): boolean;
   retarget(cafeHome: string, definition: { file: string; content: string }): "retargeted" | "absent";
 }
 
@@ -508,13 +529,18 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
   const release = acquireSidecarLock(directory, name, "service job lock");
   if (!release) throw new Error(`service_job_busy: another operation is changing ${job.label}`);
   const runner = opts.runner ?? defaultRunner;
-  const run = (cmd: string[], ignore = false) => {
-    const result = runner(cmd);
+  const beforeDeadline = (deadline: number): ServiceJobRunner => (cmd) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error("launchd recovery deadline expired");
+    return runner(cmd, remaining);
+  };
+  const run = (cmd: string[], ignore = false, using = runner) => {
+    const result = using(cmd);
     if (!result.ok && !ignore) throw new Error(`${cmd.join(" ")} failed: ${result.stderr.trim() || result.stdout.trim() || "unknown error"}`);
     return result;
   };
-  const requireOwned = (cafeHome: string) => {
-    const observation = observeServiceJob(job, cafeHome, runner);
+  const requireOwned = (cafeHome: string, using = runner) => {
+    const observation = observeServiceJob(job, cafeHome, using);
     if (observation.kind === "owned") return observation;
     if (observation.kind === "absent") return undefined;
     throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
@@ -562,7 +588,7 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       if (job.platform !== "linux") throw new Error("expected a systemd install");
       run(["systemctl", "--user", op, ...(op === "daemon-reload" ? [] : [job.label])]);
     },
-    inspect: (cafeHome) => observeServiceJob(job, cafeHome, runner),
+    inspect: (cafeHome, deadline) => observeServiceJob(job, cafeHome, deadline === undefined ? runner : beforeDeadline(deadline)),
     install(cafeHome, definition) {
       if (definition.file !== job.file) throw new Error(`service_job_mismatch: ${definition.file} is not ${job.file}`);
       const before = requireOwned(cafeHome);
@@ -627,6 +653,24 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       if (job.platform === "darwin") run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
       else run(["systemctl", "--user", "start", job.label]);
       return "started";
+    },
+    startIdleLaunchd(cafeHome, expected, verifySelection, deadline) {
+      if (job.platform !== "darwin") throw new Error("expected a launchd recovery job");
+      const target = `${job.domain}/${job.label}`;
+      const using = beforeDeadline(deadline);
+      const idle = () => {
+        const state = requireOwned(cafeHome, using);
+        if (!state?.loaded) throw new Error("the launchd job is no longer loaded");
+        if (!state.enabled) throw new Error("the launchd job is disabled");
+        return state.launchdIdle === true;
+      };
+      if (!idle()) return false;
+      assertLaunchdEnabled(run(["launchctl", "print-disabled", job.domain], false, using).stdout, job.label);
+      if (!idle()) return false;
+      assertFileImage(job.file, expected);
+      verifySelection();
+      run(["launchctl", "kickstart", target], false, using);
+      return true;
     },
     retarget(cafeHome, definition) {
       if (definition.file !== job.file) throw new Error(`service_job_mismatch: ${definition.file} is not ${job.file}`);
