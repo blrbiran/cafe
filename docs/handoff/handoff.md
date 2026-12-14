@@ -268,13 +268,27 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **范围。** 只改文档、设计证据和验收计划；没有改 daemon、协议、业务 schema、生产 worker 默认或外部台账。源码测试、离线实包构建和隔离真实运行按各自范围验收。Root 只读回同一监听进程，协议 7、schema 12、恢复完成，`local-collection-v1` 未公布；不重启既有作业，不发布包或 tag。
 
-**验证。** 最终分支全量 388 文件，2,551 通过、2 跳过、0 失败（223.23 s；最慢 update 77.185 s、CLI 74.740 s、doctor 38.910 s）。typecheck、Web check/build 通过。离线 `test:release --skip-build` 20 项均 ok，含 Pi/OMP 只读探针，scratch 已清理。`routing:eval` 规则 74/74；另定向 collection/identity/team/service 351 项通过。未运行真实 launchd/systemd 注入、npm/tag 发布、付费模型或压力/page gate；没有改外部台账。
+**验证。** `docs/teams` 批次后全量 388 文件，2,551 通过、2 跳过、0 失败（223.23 s；最慢 update 77.185 s、CLI 74.740 s、doctor 38.910 s）。`docs/native` 和 `docs(pi)` 后的合并套件复跑 388 文件，2,551 通过、2 跳过、0 失败（201.64 s；最慢 update 62.416 s、CLI 57.688 s、doctor 30.876 s）。最后一笔仅追加交接台账建议，没有改产品源码、配置、测试或外部台账。typecheck、Web check/build 通过。离线 `test:release --skip-build` 20 项均 ok，含 Pi/OMP 只读探针，scratch 已清理。`routing:eval` 规则 74/74；另定向 collection/identity/team/service 351 项通过。未运行真实 launchd/systemd 注入、npm/tag 发布、付费模型或压力/page gate。
 
 **#386 / #332。** 独立评审后的 [安装中断证据计划](../superpowers/specs/2026-12-14-cafe-interrupted-install-design.md#round-132--evidence-plan-after-independent-review) · [计划](../superpowers/plans/2026-12-15-native-receipt-evidence-spike.md) 分开已杀唯一提交者、外层锁持有者退出但提交者尚活、请求已收未完成、终态回复未持久化；确认并退休 pending 记录后仍需拒绝延迟旧代际。不能把原生作业输出当 Cafe 写者效果。GUI 域可读，但随机标签夹具的原生注册被权限检查拒绝，未重试；无在运行的专用 systemd 来宾。未实现接手或提交独立 manager 模拟器。[#332 原生第三臂](../superpowers/specs/2026-12-14-cafe-managed-collection-drill-design.md#additional-native-arm-schema-advances-during-the-guarded-shutdown) · [实施计划](../superpowers/plans/2026-12-15-cafe-native-forward-recovery-drill.md)：已构建并核验可信回环前后包的版本、协议与上限；候选正常启动仍是 schema 12。下次先补被审查认可的 PID 级 snapshot 注入与 guarded shutdown 透传，在候选停机请求内提交合成 Order 跨至 13；核对原 PID 退出、替代进程接手、原双 ID 和显式回退仍拒绝。本轮未改原生脚本、没有跑实包作业。
 
 **#344。** [运行证据](../superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md#round-132--offline-trusted-project-and-package-controls)：Pi 1.7.0 七个离线隔离启动对照通过。忽略／批准项目改变模型选择；本地包的 skill 保留而扩展命令被抑制；全局本地／缺包各触发一次 `npm root -g`，没有 install、update 或 registry lookup。直接用已安装发行入口和沙箱内可信项目开关，未注册用户信任、复制个人 profile 或读业务库。选定的项目包臂又跑真实 daemon、team sync、supervisor 与 guard：初启、杀掉自身 guard 后的自动 retry、daemon stop/start 后的 restore 分别完成真实 scratch Order（原双 ID、一份终答、一次写入），且旧两单恢复后仍可精确读回。固定启动参数、同包版本与同路径下，两次项目内容改动均进入新的 provider 请求；npm 哨兵零调用。故本轮证明的是原生参数不能固定已应用资源，而非可上线的 pinning 方案。首三次运行分别暴露 harness 语法、名册 `bin` 不允许绝对路径、成员 status 是 `idle` 而非 `online`；修正为 scratch `pi` wrapper 与 `idle` 后通过。另跑一个仅 fake-global 包的臂，但它的初始 `HOME` 未隔离且保留项目包副本，故零 npm 调用不能作为全局回退证据，已标 `inconclusive`。OMP、生产默认和凭据隔离未改。
 
 **其余台账。** #376 没有授权双闭库副本、原双 ID、peer、采样时间、源日志标识或同期所有者证据；未读取业务库、远端 peer、备份或游标。#335 等隔离 APFS 跨物理重启和同路径替换成对证据；未改目录身份、grant 或 reservation 产品逻辑。#341 仍为明确拒绝与重开指引，自动续接门未过。#293 等可信执行标识。#333 没有新的具体误派；#392、#327、#353 按本轮取舍：只修了可执行示例，Notice 与测试预算不扩机制。
+
+**给台账维护者的建议（账本仅只读复核）。**
+
+```text
+#376｜P0 未决。仍未取得两份授权闭库副本与同期证据，未访问业务库或游标。证据到齐先按一个原双 ID 对账；事件同一性、所有权和指派证据分开判定，不回拨或放宽校验。
+#386｜部分解决。Round 132 收窄安装中断证据矩阵；本机 GUI 只读可访问，但随机标签注册被权限门槛拒绝，未执行原生 takeover。继续要求逐命令提交/完成凭据、写者租约交接和同版异代负对照，不用模拟结果关单。
+#332｜部分解决。离线可信包已复核 schema 上限与既有源码路径；本轮未运行带 shutdown-race 的原生第三臂。`local-collection-v1` 继续关闭，等隔离实包证明候选停机竞态、PID 更替、原双 ID 与显式拒绝。
+#344｜未决。Pi 1.7.0 七项离线对照通过；真实项目包在 retry/restore 后重读改动的设置与同版本包 skill，npm 哨兵零调用。故现有参数未固定已应用资源。另臂 global fallback 未隔离 HOME，记 inconclusive；默认不改，等 resolver 边界和 OMP 独立证据。
+#335｜部分解决。恢复诊断与 grant/TUI 冲突处理保持现状；等隔离 APFS 跨物理重启和同路径替换成对证据。自动恢复和 sync 空 restarted 仍是目标，人工 trust/release 只作逃生口。
+#341 / #293 / #333｜继续观察。自动续接仍等同连接身份、双开排他和不消费凭证证据；弹窗等可信执行标识；具体误派再用现有事件诊断。本轮无相关产品改动。
+#353｜已满足文档判据。Round 132 将团队 Codex 示例补全为 `cafe barista run --tui --agent codex --dir <memberDir> --member <name> --team-dir <rosterDir>`；可自动关闭，自动挂接条件不变。
+#392｜保持 P3。忙单拒绝已有精确双 ID，不新增同 Thread 队列；是否直接提示 linked Notice 文案另行验收，本轮无改动。
+#327 / #395｜不扩机制。本轮全量留墙钟与最慢文件；#395 维持源码已修，npm 发布独立。
+```
 
 ### Round 131 — 托管回退拒绝后的有条件恢复
 
