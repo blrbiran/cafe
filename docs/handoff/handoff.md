@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 134 — 恢复诊断、托管角色与原生验收准备
+
+**已做。** #335 的 `doctor` 对已有结构化 restore failure 的队伍不再同时打印名册匹配的绿项。保留独立的 roster drift、手动停用和安全 hold；`team status` 与 `doctor` 仍复用同一个恢复原因渲染器。隔离 daemon 同路径替换的回归先红后绿。未改目录身份、权限、reservation、launch hash 或 restore 产品决策。
+
+**#332。** [现有原生验收计划](../superpowers/plans/2026-12-15-cafe-native-forward-recovery-drill.md) 已有 [三臂实包夹具](../../scripts/check-managed-collection.ts)。第三臂绑定候选 PID、保留成对 shutdown 守卫，在有界停机窗口验证从 12 到 13 的正常订单提交，随后检查真实应答、替代 PID、原单和集合单、备份及显式回退拒绝。独立评审后补了失联/预算反例、真实慢答的持久 grace 证据，以及干净退出、原生命令成功和单次启动计数的归因要求；只有转发完整成功的替代快照才可计入。回环传输测试与更新/Schema 回归只证明本地构件，未注册 launchd 作业或跑第三臂。下次授权后先跑这一组；`local-collection-v1` 仍关闭，默认 CLI/Web 的体感行为另验，不能把本机显式路径当作全面覆盖。
+
+**#386。** [独立评审后的角色规格](../superpowers/specs/2026-12-15-cafe-managed-service-role-design.md) · [取证计划](../superpowers/plans/2026-12-15-cafe-managed-service-role-evidence.md)。已把角色语义与中断接手拆开。隔离源码负对照：Root 启动覆盖不改变原 child 配置；普通改显示名却把运行角色回写成 Root。其他阻断是同版异代在停机前替换发布路径、旧 CLI 对未加载新定义的处理，以及实际 TLS 签发和过渡写入。先证新 Home 的实际签发能力、同 PID/Home/角色、已知发布对的回退与有效作业定义，再定是否能独立交付；未改产品作业格式或自动接手。launchd 隔离注册与专用 systemd 来宾都待安排。
+
+**验证。** 最终分支的隔离全量为 389 文件、2,553 通过、2 跳过、0 失败；墙钟 195.85 s（不含锁等待），最慢为 update 62.268 s、CLI 55.642 s、doctor 29.472 s。前一次全量遇到评审新增的停机预算红测，同一反例修正后转绿。定向更新/Schema 36 项、归属与配置 111 项、离线路由 74/74；项目与 opt-in 脚本类型检查通过。未跑原生、付费、新发布、复制压力或 page gate。接手重新比较本地与远端引用并只读检查当前 Root，不使用历史 PID。生产协议、业务 schema 和能力默认均未更改。
+
+**其余证据门槛。** #344 需要针对已安装 Pi 发行入口的授权；沿 Round 133 的可信项目、fake-global、prepared profile 三臂验收，不更换入口或用夹具代替真运行。真九单之后再定 sync 原子采纳、撤权和认证读取/刷新/写回；OMP 和生产默认不变。#335 的目录身份继续等隔离 APFS 物理重启的同一对象正对照和同路径替换负对照。#376 等授权双闭库副本、一个原双 ID、接收端和同期证据；不读业务库，不回拨游标，不批量回填。
+
+**给台账维护者的建议。**
+
+```text
+#376｜P0 未决。先对账一个原双 ID。事件等价、所有权和指派分开，以空接收端重放及已有缺口幂等补齐分别验收。
+#335｜P1 部分解决。恢复失败不再伴随同队绿色检查；目录身份与自动迁移仍等隔离 APFS 跨重启证据。
+#386｜P1 部分解决。预览和部分补偿已覆盖；角色规格、取证计划已完成，角色副作用和原生自动接手未实现。
+#332｜P2 部分解决。第三臂已实现到脚本，回环传输有正负控制；不计为原生通过，不开能力，不改 legacy grace。
+#344｜P2 未决。现有三臂夹具保留，未跑授权的实装 Pi；认证和 OMP 独立，生产默认不动。
+#327 / #333｜墙钟和慢测随现有发布证据留档；路由等具体无法解释的误派。不增加预算表或线上比率。
+#293 / #341｜继续观察。以后分别用实际下一单交付和同连接、双开排他验收，不按状态或合成凭证关闭。
+#392 / #353 / #395｜维持 P3 未决、延后、已修。不扩 Notice 队列，不做实验 Codex 自动挂接，不重做正文保真。
+```
+
 ### Round 133 — Pi 固定资源验证与尚缺证据
 
 **范围。** 优先推进 #344。产出 [独立评审后的规格](../superpowers/specs/2026-12-15-cafe-pi-applied-resource-drill-design.md)、[计划](../superpowers/plans/2026-12-15-cafe-pi-applied-resource-drill.md) 和 opt-in 验证脚本。目标是 `team sync` 确定资源、初启/retry/restore 复用上一份仍授权的已应用资源。工作区内容保持实时。工具、skill 和模型输入的固定靠运行时实测，`--agent-dir` 同时改变 `auth.json` 与 `models.json` 的读取位置，已有认证与刷新语义仍须另证。本轮未变更 daemon 产品路径、协议、业务 schema、worker 默认或台账。当前 Root 只读 Health 为协议 7、schema 12、恢复完成，`local-collection-v1` 未公布。
