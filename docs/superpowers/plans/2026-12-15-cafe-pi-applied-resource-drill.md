@@ -39,5 +39,6 @@
 
 **Files:** `docs/superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md`, `docs/handoff/handoff.md`.
 
-- [ ] Record the verified version, observed inputs/results and evidence limits. Keep credentials, paths, synthetic archives and raw output out of tracked docs.
-- [ ] Recheck verification at the merge target. Record the latest operator-dependent blockers, ledger recommendations and Git status by reference rather than a fixed HEAD.
+- [x] Record the verified standalone version, local evidence and blocked lifecycle verdict in the existing worker design. Keep actual credentials, personal paths and raw output out of tracked docs.
+- [x] Record the operator-dependent blockers and ledger recommendations in Round 133 of the handoff. The receiving agent checks live Git references and Health.
+- [ ] Close the lifecycle gate only after the authorized installed-runtime run. The recorded local verification is independent of that gate.

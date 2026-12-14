@@ -264,6 +264,28 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 133 — Pi 固定资源验证与尚缺证据
+
+**范围。** 优先推进 #344。产出 [独立评审后的规格](../superpowers/specs/2026-12-15-cafe-pi-applied-resource-drill-design.md)、[计划](../superpowers/plans/2026-12-15-cafe-pi-applied-resource-drill.md) 和 opt-in 验证脚本。目标是 `team sync` 确定资源、初启/retry/restore 复用上一份仍授权的已应用资源。工作区内容保持实时。工具、skill 和模型输入的固定靠运行时实测，`--agent-dir` 同时改变 `auth.json` 与 `models.json` 的读取位置，已有认证与刷新语义仍须另证。本轮未变更 daemon 产品路径、协议、业务 schema、worker 默认或台账。当前 Root 只读 Health 为协议 7、schema 12、恢复完成，`local-collection-v1` 未公布。
+
+**验收。** 隔离套件 388 文件，2,551 通过、2 跳过、0 失败，墙钟 220.22 s（最慢 CLI 71.386 s、update 65.332 s、doctor 30.753 s）。typecheck 通过，离线路由 74/74，安装预览、Linux 补偿、目录恢复诊断另跑 45 项。回环模型夹具通过本地 HTTP 正向及错误 skill 路径、错误调用 ID、错误凭据、写入有字节但回执失败五项检查。仓库自有假 worker 证明隔离 daemon 的 IPC、`team sync`、带 owner capability 的 Order 提交、SIGTERM 后自动 retry 和新 daemon 进程 restore。macOS 沙箱独立证明指定回环端口可达、另一端口被拒。代码审查后收紧了 Home 读例外、实际 worker 端口策略、精确终答身份、每次启动的 npm 归因和进程清理。以上均不构成真实 Pi 生命周期验收，未运行发版、压力或 page gate。
+
+**接手。** #344 的真实三臂被自动权限检查拦截，理由是执行已安装的 Pi 1.7.0 发行入口需要针对该动作的授权。未重试或换入口。授权后运行 [`node scripts/check-pi-applied-resources.ts <已安装 Pi 的规范化 bundle/cli.js 绝对路径>`](../../scripts/check-pi-applied-resources.ts)，用可信项目、fake-global 唯一来源和已准备 profile 各跑初启、retry、restore，保留原双 ID、一份终答和一次 scratch 写入。需证明路径及正文、实际模型、工具、凭据类别、新旧进程和 npm 归因，再决定实际资源保存及生效方式。#332 和 #386 仍等隔离 launchd 注册，#386 的 Linux 臂另需专用 systemd 来宾。#335 等隔离 APFS 真重启及同路径替换对照。#376 等授权的双闭库副本、原双 ID 和同期证据。交接提交会推进引用，接手先现查 `git status --short --branch`、分支差异和 Health。
+
+**给台账维护者的建议。**
+
+```text
+#376｜P0 未决。先用一对授权闭库样本对账一个原双 ID。origin_seq 比较同一事件的两份记录，所有权和指派另证。拒绝可诊断，已越过游标的有效旧记录需有界补齐。
+#335｜P1 部分解决。目录恢复诊断定向复核通过，自动连续性仍缺真实 APFS 双对照。按 team start、restore 和无变化 sync 的结果验收。
+#386｜P1 部分解决。安装预览和已知未执行候选的补偿已覆盖。角色写入副作用与中断接手分开验收，等隔离 launchd/systemd 的提交、完成、旧代际证据。
+#332｜P2 部分解决。把 grace 判据明确应用到新策略，保留旧语义兼容。能力关闭，等 PID 级注入和真实 shutdown 回执的原生第三臂。
+#344｜P2 未决。已评审三臂方案并核对本地夹具。真实 Pi 发行入口被权限检查拦截，global-only 和固定资源的真实生命周期都待跑。生产认证、OMP 和默认不变。
+#327｜随发布留证。本轮全量已记墙钟和最慢文件，逐文件预算表及夹具压缩无需排入。
+#293 / #333 / #341｜保持观察。分别等可信执行标识、现有事件解释不了的具体误派、真实运行时同连接身份和排他证据。
+#392｜保留 P3。拒绝已给原双 ID。若补提示，先验证关联权限和目标。没有频繁阻塞证据时不扩队列。
+#353 / #395｜沿用台账的延后 / 已修。手工 Codex 团队示例已有完整参数，正文保真由现有回归覆盖。
+```
+
 ### Round 132 — 原生试验门槛与 Pi 可信项目实测
 
 **范围。** 只改文档、设计证据和验收计划；没有改 daemon、协议、业务 schema、生产 worker 默认或外部台账。源码测试、离线实包构建和隔离真实运行按各自范围验收。Root 只读回同一监听进程，协议 7、schema 12、恢复完成，`local-collection-v1` 未公布；不重启既有作业，不发布包或 tag。
