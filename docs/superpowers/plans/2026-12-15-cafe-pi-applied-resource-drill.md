@@ -29,12 +29,11 @@
 
 **Files:** Create `scripts/check-pi-applied-resources.ts` and `scripts/pi-resource-drill-provider.ts`.
 
-- [ ] Expose `node scripts/check-pi-applied-resources.ts <absolute installed bundle entry>`. Verify the initial missing-entry command is nonzero before implementation. Reject a noncanonical release, unsupported platform or version without trying a fallback binary.
-- [ ] Create isolated scratch daemons as subprocesses with `runDaemon({ bind: "127.0.0.1", port: 0 })`. Report readiness after the real startup completes. Supply a private PATH `pi` shim for each arm. The shim executes only the installed entry under the Home/file/network restrictions and records its effective arm settings. Check an unapproved loopback port while proving the fixture ports work.
-- [ ] Implement `startProvider()` and its per-Order expectation in `scripts/pi-resource-drill-provider.ts`. Assert model, auth, tool schemas, current context, canonical `<location>` and actual read result. Request a single relative write, check its output and reply once. Propagate failed assertions to the runner before accepting any result.
-- [ ] Prepare the three profiles and source fixtures. Before each recovered launch change the trusted project/global resources, with the same package version and paths. The prepared arm continues using the first synthetic selection; check context freshness and the expected lookup log for each phase.
-- [ ] Drive `/api/team-sync`, worker observation, `/api/orders` and `/api/threads/<threadId>/result?orderId=<orderId>` through the real entry points. Require completed exact results, old-group exit, changed daemon and worker PID after restore, and both earlier Order results after restore.
-- [ ] Exercise the missing-entry and wrong-entry usage cases, typecheck, and run the opt-in drill on the installed Pi. Require nine proved phases, with prepared input stable and both mutable controls observing their expected drift. Review source and rerun after any changes.
+- [x] Expose `node scripts/check-pi-applied-resources.ts <absolute installed bundle entry>`. Missing-entry and wrong-entry cases exit nonzero without launching a binary.
+- [x] Implement isolated daemon subprocesses and the private Pi shim. Verify the real daemon IPC, team sync, auto retry and restore with the repository's fake worker. The worker policy admits exactly the daemon and provider ports and checks an unrelated loopback port. The worker policy is installed before first sync and reused on the same ephemeral port after restart.
+- [x] Implement `startProvider()` and its per-Order expectation in `scripts/pi-resource-drill-provider.ts`. Local HTTP checks cover completion and refusal on wrong credential, skill path, read call ID, and failed write with bytes present.
+- [x] Prepare the three profiles and source fixtures. Each launch has a separate npm lookup identity. Require the exact final event and worker identity on original Thread/Order readback. Code review tightened the Home read boundary, owner authorization, exact worker policy probe, process cleanup, response validation and per-launch npm attribution.
+- [ ] Run the opt-in drill on the installed Pi. Require nine proved phases, with prepared input stable and both mutable controls observing expected drift. The automated approval check blocked this invocation and requires explicit authorization for the installed entry. Repository-local checks and earlier version readback do not satisfy the native lifecycle step.
 
 ### Task 2: Record results and integration
 
