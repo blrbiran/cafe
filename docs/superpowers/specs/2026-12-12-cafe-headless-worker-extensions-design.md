@@ -249,3 +249,16 @@ This draft commits no flag beyond the observed table, no wire field, no new defa
 ### Round 125 — Inherited profile changes across identical launches
 
 The Pi 1.7.0 and OMP 19.4.1 CLI probes used private profiles, no model, the packaged Cafe extension, and the extension's tool inventory hook. Adding a local canary to the profile between otherwise identical launches changed Pi's registered tools from 15 to 16 and OMP's from 28 to 29. The explicit-only control omitted the canary and exposed 13 tools in Pi and 28 in OMP. These are tool registrations in those profiles. They do not measure memory or enumerate every capability. Keep inherited behavior for existing write workers. To reproduce a launch on retry, first prove the runtime can reuse the same resolved profile and resources. An argv hash cannot make that promise.
+
+### Round 129 — Paired measurement and capability checks
+
+Apple M1 Pro, macOS 26.6.2 arm64, Node 24.22.3. Pi 1.7.0 and OMP 19.4.1 each used eight pairs of fresh scratch profiles and randomized inherited / explicit-only RPC launches. All 32 measurement launches succeeded. Startup means successful `get_state` and the Cafe startup capability probe; RSS and `phys_footprint` are runtime-only at readiness plus two seconds, before any prompt. Figures are group medians, not warm-session or production supervisor measurements.
+
+| Runtime | Startup ms, inherited → explicit | RSS MiB | Physical MiB |
+|---|---:|---:|---:|
+| Pi | 538 → 409 | 180.5 → 150.9 | 141.1 → 108.0 |
+| OMP | 2270 → 2277 | 671.6 → 667.6 | 107.8 → 99.0 |
+
+All Pi pairs favored explicit-only on those three measures (median paired savings 135 ms, 31.0 MiB RSS and 34.4 MiB physical). OMP paired differences crossed zero, so the arm did not establish a performance win. A separate argv check proved the applied flags. Pi suppressed three extension canaries (the project canary was absent also from its inherited baseline); OMP suppressed four. Across both arms the Cafe tool registrations, profile skill and scratch built-in write survived. Pi's loopback provider saw the Cafe tool schemas, and Pi's configured mock MCP child was absent under explicit-only. OMP's configured direct-stdio MCP child still started in both arms, and its loopback provider did not expose Cafe or MCP schemas in either arm. The trial did not use a live Cafe registration, exercise a production supervisor retry/restore, or measure first real Order latency. No paid model or external requests were used.
+
+Do not switch defaults from this evidence. Prioritize the Pi production-shaped capability and pinned-resource retry matrix; OMP first needs a verified safe MCP boundary and model-facing tool acceptance. The test fixtures and per-run data are local scratch evidence, not shipped resources.
