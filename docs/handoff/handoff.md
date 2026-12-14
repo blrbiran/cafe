@@ -264,7 +264,25 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### 下一步候选（Round 129 接手）
+### Round 129 — CLI 正文取证、安装/续接评审与隔离验证
+
+**接手与边界。** 外部 `cafe_dogfooding/issue-20261119.md` 只读，现场 12 条开放（7 未决、3 部分解决、2 观察），0 结构错误、251 条 W278（外置归档缺失）。#376 唯一 P0。协议 7，普通启动 schema 12，`local-collection-v1` 保持关闭。没有访问 #376 业务库、对端 peer、备份或接收游标。下次按现场读取 Health、监听 PID 和分支引用，勿沿用旧 PID。
+
+**#395 已实现。** [`cafe ask`](../../packages/cli/src/groups/orders.ts) 接受 `--body-file PATH` 与 `--body-file -`，原位置参数继续有效，两种输入互斥。非阻塞打开命名文件后验证描述符，无写端的 FIFO 不读；文件与 stdin 有字节上限，严格 UTF-8 保留 BOM、CRLF 和行尾，拒绝坏编码、空文件、缺文件且不启动 daemon、上传或发单。发单仍走同一 API；编码及完整请求继续受 1 MiB JSON 上限。`ask --json` 在拿到双 ID 后输出正文 `bodyBytes`/`bodySha256`，覆盖异步、等待、停止等待及已建单后失败；没有确认创建的失败和普通 `wait` 不生成回执。CLI 回执不声明每位成员看见的是同一正文。独立规格审查后先红后绿；独立代码审查另外复现并修正 registry 请求挡住 Ctrl-C/等待计时、大错误输出在慢管道截断、超限 argv 先做附件工作及来源校验优先级。集成复核又为详情、精确快照和澄清轮询接通停止信号，实际 CLI 子进程超时能退出且不取消；在接触 daemon 前按已知完整封套计算上限，需附件/解析元数据的请求在 POST 前复核。没有新增 wire/schema 能力或 MCP 参数。见[设计](../superpowers/specs/2026-12-14-cafe-ask-body-file-design.md)和[计划](../superpowers/plans/2026-12-14-cafe-ask-body-file.md)。
+
+**#386 保持部分解决，未改安装/恢复产品路径。** [方向稿和独立评审门槛](../superpowers/specs/2026-12-14-cafe-interrupted-install-design.md)。本轮明确三项实施阻塞：旧 manager 请求可能比安装器活得久，短暂 idle/absent 不是完成栅栏；待接管的锁交接必须区分预停机意图、写者准入和确认；`current` 可变，回退必须证明实际二进制支持角色/准入，不能仅信 argv、PID 或 Health。原像替换要在 rename 前登记目标 inode，托管角色还须考虑 TLS、`root/connect` 和旧版重定向。独立 macOS 26.6.2 隔离实测：普通 `bootout` 返回 0 时旧 fixture 仍活着并处于 `SIGTERMed`；同一作业 `bootout --wait` 正常完成可提供该版本的移除确认；杀掉等候的命令不取消 native removal。复测已进入 `SIGTERMed` 的原作业，第二个 `bootout --wait` 等原 PID 退出后成功，独立读回确认作业消失；不能推广到管理器尚未收到的命令。新稿明确不把这些证据用于中断后的 bootstrap/enable 或系统级回退。下一步验证逐命令的可重接 barrier 与早晚候选的实际版本，证明后再写实施计划。不得在真实 job 上试错。
+
+**#341 保持观察，未开启自动续接。** [独立评审后的规格边界](../superpowers/specs/2026-12-14-cafe-exact-tui-resume-design.md)：先只为可信的首次显式签发建严格范围，旧无范围证明留显式路径；同一 daemon 的新旧注册入口共用 slot/身份保护，首次发送凭证前从可信本机来源核对同连接 Host/Home；拒绝不变更凭证、队列或成员。评审指出旧明文握手、Host enrollment/暂时证书、旧端回退、启用前通知与队列、同进程重连与新 TUI 生命周期仍需隔离验证。先做稳定身份来源与实装 socket 夹具，不发布无消费方的协议字段或貌似安全的客户端回退。
+
+**#344 已做实装对照，不翻默认。** [原始度量口径和结果](../superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md#round-129--paired-measurement-and-capability-checks)。Pi 1.7.0、OMP 19.4.1 每种运行时八对，32/32。Pi 显式扩展 arm 启动 538→409 ms、RSS 180.5→150.9 MiB、物理占用 141.1→108.0 MiB；每对改善，必要的 scratch 写工具、Cafe 工具和 profile skill 保留。OMP 支持排除扩展，但配置的 direct-stdio MCP 两臂仍运行，未证 fake provider 能调用 Cafe 工具，配对性能差穿零。先在生产形态的隔离 Pi 证明工具与资源固定重用、retry/restore，OMP 继续等 MCP 和模型侧确认。未跑付费模型。
+
+**#332 补发布证据，能力保持关闭。** 复跑源码双版本隔离对照：候选 owner schema 13、旧被动接收端 schema 12，原双 ID 两边均读回两份终答；原所有者凭证在恢复后的旧端可读，后续轮次不出现在旧备份。新增 updater 两个回归，在模拟候选关停时于写者租约下把真实 fixture SQLite schema 从 12 切到 13；显式和自动回退均拒绝换 `current`，保留候选指针且清理/不写 pending。测试证明第二次读回保护数据，不证明这个竞态下候选自动重新在线；其余发布范围和原生验收门槛仍保留。未改 legacy grace。
+
+**验证与集成。** 初版完整 `gate:release` 六项均过：全量 388 文件、2,533 通过 / 2 跳过；多 Host 对照每侧 33 文件 / 188 测试，三轮均无失败（候选总 99.3 s、基线 102.4 s，不将一次对照当作提速）；写页门槛 182.642 pages/Order 两侧一致；authority drill 11/11。最终复核只动 CLI 边界后，定向 42/42、typecheck、最终全量 388 文件 / 2,534 通过 / 2 跳过（296.17 s）、Web check/build、严格离线路由 148/148、离线实包（含 Pi/OMP 只读探针）、Claude 插件本地 6/6 均过。现有 Web 大 chunk 与 Claude 插件 `setTimeout`/图标提示保留，Discord 外部运行时离线跳过。验证不等于 npm/tag 发布。不把交接文档自身的提交写成固定 HEAD；接手时用本地和远端引用核验用户授权的快进与普通推送状态。
+
+**下一步取舍。** #376 只等两份授权且验证过的闭库备份、精确双 ID、接收端 peer、采样时间和同期所有者证据。#335 等隔离 APFS 跨物理重启与同路径替换负对照，不在使用中主机重启。#333/#331 按现有事件做单单诊断，缺可靠覆盖不造率，真实模型另授权。#392 如果实际频繁阻塞，先只提示现有授权 linked Notice 命令，队列顺序不变；同 Thread 投递方案仍等复制与升级评审。#293 等可信运行时执行标识；#353 手工桥继续；#327 随发布留日志，暂不做逐文件门槛、测试夹具批量重写等低收益工作。
+
+### 下一步候选（Round 129 接手时的留档）
 
 **接手现场（2026-12-14）。** 本地 `main` 与 `origin/main` 同步，工作树干净；Round 128 已合入。外部台账重新读取：**12 条开放**（7 未决、3 部分解决、2 观察），0 结构错误、251 条 W278，无 W201。相对 Round 128 接手时：#394/#347/#350/#381 已关，#331 并入；新开 **#395**（`cafe ask` 没有 `--body-file`/stdin，正文只能走 argv，含反引号或多段 Markdown 会被 shell 预处理；P2，输入侧加法，不改协议）。#293/#341 转为观察；#376 仍唯一 P0。协议 7、普通启动 schema 12；`local-collection-v1` 仍关闭。接手前按现场核对 daemon 健康、PID 和当前引用，不照抄旧值。
 
