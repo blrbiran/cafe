@@ -268,7 +268,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **范围。** 优先推进 #344。产出 [独立评审后的规格](../superpowers/specs/2026-12-15-cafe-pi-applied-resource-drill-design.md)、[计划](../superpowers/plans/2026-12-15-cafe-pi-applied-resource-drill.md) 和 opt-in 验证脚本。目标是 `team sync` 确定资源、初启/retry/restore 复用上一份仍授权的已应用资源。工作区内容保持实时。工具、skill 和模型输入的固定靠运行时实测，`--agent-dir` 同时改变 `auth.json` 与 `models.json` 的读取位置，已有认证与刷新语义仍须另证。本轮未变更 daemon 产品路径、协议、业务 schema、worker 默认或台账。当前 Root 只读 Health 为协议 7、schema 12、恢复完成，`local-collection-v1` 未公布。
 
-**验收。** 隔离套件 388 文件，2,551 通过、2 跳过、0 失败，墙钟 220.22 s（最慢 CLI 71.386 s、update 65.332 s、doctor 30.753 s）。typecheck 通过，离线路由 74/74，安装预览、Linux 补偿、目录恢复诊断另跑 45 项。回环模型夹具通过本地 HTTP 正向及错误 skill 路径、错误调用 ID、错误凭据、写入有字节但回执失败五项检查。仓库自有假 worker 证明隔离 daemon 的 IPC、`team sync`、带 owner capability 的 Order 提交、SIGTERM 后自动 retry 和新 daemon 进程 restore。macOS 沙箱独立证明指定回环端口可达、另一端口被拒。代码审查后收紧了 Home 读例外、实际 worker 端口策略、精确终答身份、每次启动的 npm 归因和进程清理。以上均不构成真实 Pi 生命周期验收，未运行发版、压力或 page gate。
+**验收。** 全量隔离套件在开发分支和合回 `main` 后均为 388 文件、2,551 通过、2 跳过、0 失败。墙钟分别为 220.22 s、191.76 s；合并后最慢 update 61.828 s、CLI 55.100 s、doctor 29.833 s，仅用于留档。typecheck 通过，离线路由 74/74，安装预览、Linux 补偿、目录恢复诊断另跑 45 项。回环模型夹具通过本地 HTTP 正向及错误 skill 路径、错误调用 ID、错误凭据、写入有字节但回执失败五项检查。仓库自有假 worker 证明隔离 daemon 的 IPC、`team sync`、带 owner capability 的 Order 提交、SIGTERM 后自动 retry 和新 daemon 进程 restore。macOS 沙箱独立证明指定回环端口可达、另一端口被拒。代码审查后收紧了 Home 读例外、实际 worker 端口策略、精确终答身份、每次启动的 npm 归因和进程清理。以上均不构成真实 Pi 生命周期验收，未运行发版、压力或 page gate。
 
 **接手。** #344 的真实三臂被自动权限检查拦截，理由是执行已安装的 Pi 1.7.0 发行入口需要针对该动作的授权。未重试或换入口。授权后运行 [`node scripts/check-pi-applied-resources.ts <已安装 Pi 的规范化 bundle/cli.js 绝对路径>`](../../scripts/check-pi-applied-resources.ts)，用可信项目、fake-global 唯一来源和已准备 profile 各跑初启、retry、restore，保留原双 ID、一份终答和一次 scratch 写入。需证明路径及正文、实际模型、工具、凭据类别、新旧进程和 npm 归因，再决定实际资源保存及生效方式。#332 和 #386 仍等隔离 launchd 注册，#386 的 Linux 臂另需专用 systemd 来宾。#335 等隔离 APFS 真重启及同路径替换对照。#376 等授权的双闭库副本、原双 ID 和同期证据。交接提交会推进引用，接手先现查 `git status --short --branch`、分支差异和 Health。
 
@@ -276,7 +276,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ```text
 #376｜P0 未决。先用一对授权闭库样本对账一个原双 ID。origin_seq 比较同一事件的两份记录，所有权和指派另证。拒绝可诊断，已越过游标的有效旧记录需有界补齐。
-#335｜P1 部分解决。目录恢复诊断定向复核通过，自动连续性仍缺真实 APFS 双对照。按 team start、restore 和无变化 sync 的结果验收。
+#335｜P1 部分解决。目录恢复诊断定向复核通过。本轮在自有 APFS 暂存目录观察到同路径替换保持 volume UUID 与 dev，但 inode 与 birthtime 均改变，原目录仍可独立读回。此为同启动负对照，跨物理重启的正对照仍缺。最终按 team start、restore 和无变化 sync 的结果验收。
 #386｜P1 部分解决。安装预览和已知未执行候选的补偿已覆盖。角色写入副作用与中断接手分开验收，等隔离 launchd/systemd 的提交、完成、旧代际证据。
 #332｜P2 部分解决。把 grace 判据明确应用到新策略，保留旧语义兼容。能力关闭，等 PID 级注入和真实 shutdown 回执的原生第三臂。
 #344｜P2 未决。已评审三臂方案并核对本地夹具。真实 Pi 发行入口被权限检查拦截，global-only 和固定资源的真实生命周期都待跑。生产认证、OMP 和默认不变。
