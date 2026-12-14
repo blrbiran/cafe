@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,6 +16,7 @@ import { defaultRunner, lockServiceJob, observeServiceJob, serviceJob } from "..
 import { serviceFile } from "../packages/cli/src/service.ts";
 import { applyUpdate, currentTarget, readUpdateState, rollbackUpdate, switchCurrent } from "../packages/cli/src/update.ts";
 import { homeId } from "../packages/daemon/src/config.ts";
+import { guardedFixtureShutdown } from "./managed-collection-shutdown.ts";
 
 // Use trusted scratch packages built with the literal loopback bind from the drill design.
 const [olderFile, olderHash, candidateFile, candidateHash, extra] = process.argv.slice(2);
@@ -51,7 +52,7 @@ function packageFixture(file: string, hash: string, ceiling: number) {
   return { directory, hash, file, version };
 }
 
-function databaseFacts(home: string, selection?: { threadId: string; orderId: string }) {
+function databaseFacts(home: string, selection?: { threadId: string; orderId: string }, slowAfterGrace = false) {
   const db = new DatabaseSync(join(home, "cafe.db"), { readOnly: true });
   try {
     db.exec("BEGIN");
@@ -60,15 +61,29 @@ function databaseFacts(home: string, selection?: { threadId: string; orderId: st
     if (selection) {
       const events = db.prepare("SELECT json FROM events WHERE thread_id = ? AND order_id = ? ORDER BY seq")
         .all(selection.threadId, selection.orderId)
-        .map((row) => (JSON.parse(String(row.json)) as ThreadEnvelope).event);
-      assert(events.some((event) => (event.type === "order.created" || event.type === "order.routed") && event.collectionPolicy?.version === "local-collection-v1"));
-      const close = events.findIndex((event) => event.type === "order.closed");
+        .map((row) => JSON.parse(String(row.json)) as ThreadEnvelope);
+      const policy = events.flatMap(({ event }) => event.type === "order.created" || event.type === "order.routed" ? [event.collectionPolicy] : [])
+        .find((policy) => policy?.version === "local-collection-v1");
+      assert(policy);
+      const close = events.findIndex(({ event }) => event.type === "order.closed");
       assert(close >= 0);
-      const finals = events.slice(0, close).flatMap((event) => {
+      const byId = new Map(events.map((row) => [row.eventId, row]));
+      const finals = events.slice(0, close).flatMap(({ at, event }) => {
         const reply = orderReplyView(event);
-        return reply?.final ? [reply.text] : [];
+        if (!reply?.final) return [];
+        if (event.type !== "order.final-accepted" || event.text !== undefined) return [{ at, text: reply.text, agentId: reply.agentId }];
+        const original = byId.get(event.replyEventId)?.event;
+        assert(original?.type === "order.replied" && original.final && original.agentId === event.agentId && original.assignmentId === event.assignmentId);
+        return [{ at, text: original.text, agentId: original.agentId }];
       });
-      assert.deepEqual(finals, ["fast", "slow"]);
+      assert.deepEqual(finals.map((reply) => reply.text).sort(), ["fast", "slow"]);
+      if (slowAfterGrace) {
+        const [fast, slow] = finals;
+        assert.equal(fast?.text, "fast");
+        assert.equal(slow?.text, "slow");
+        assert(events.some(({ event, at }) => event.type === "order.acked" && event.agentId === slow.agentId && at <= fast.at));
+        assert(slow.at > fast.at + policy.graceMs, "early-fenced slow final did not cross the recorded grace window");
+      }
     }
     return { schema, events: createHash("sha256").update(JSON.stringify(rows)).digest("hex"), count: rows.length };
   } finally { db.close(); }
@@ -90,7 +105,8 @@ async function until<T>(read: () => Promise<T | undefined> | T | undefined, desc
 }
 
 async function json<T>(base: string, path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(base + path, { ...init, headers: jsonHeaders, signal: AbortSignal.timeout(2000), redirect: "error" });
+  const signal = init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(2000)]) : AbortSignal.timeout(2000);
+  const res = await fetch(base + path, { ...init, headers: jsonHeaders, signal, redirect: "error" });
   assert.equal(res.status, 200, path);
   return await res.json() as T;
 }
@@ -140,61 +156,106 @@ async function managedHealth(f: Fixture, job: ReturnType<typeof boot>, version: 
     const value = await json<Health>(f.base, "/api/health").catch(() => undefined);
     return value?.version === version ? value : undefined;
   }, `health for ${version}`);
-  assert.equal(health.homeId, homeId(f.home));
-  const observed = observeServiceJob(job, f.home);
-  assert(observed.kind === "owned" && observed.loaded && observed.active, observed.detail);
-  assert.equal(observed.bin, bin);
-  assert.equal(observed.mainPid, health.pid);
-  const listeners = execFileSync("lsof", ["-nP", "-a", "-p", String(health.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], { encoding: "utf8" });
-  assert.deepEqual(listeners.split("\n").filter((line) => line.startsWith("n")), [`n127.0.0.1:${f.port}`]);
+  assertBoundListener(f, job, health, bin);
   await json(f.base, "/api/snapshot");
   return health;
 }
 
-async function answer(f: Fixture, collect = false) {
+function remainingMs(deadline: number) {
+  const remaining = Math.floor(deadline - performance.now());
+  assert(remaining > 0, "candidate observation budget expired");
+  return remaining;
+}
+
+function assertBoundListener(f: Fixture, job: ReturnType<typeof boot>, health: Health, bin: string, deadline?: number) {
+  assert.equal(health.homeId, homeId(f.home));
+  const observed = observeServiceJob(job, f.home, deadline === undefined ? defaultRunner : (cmd) => defaultRunner(cmd, remainingMs(deadline)));
+  assert(observed.kind === "owned" && observed.loaded && observed.active, observed.detail);
+  assert.equal(observed.bin, bin);
+  assert.equal(observed.mainPid, health.pid);
+  const listeners = execFileSync("lsof", ["-nP", "-a", "-p", String(health.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], {
+    encoding: "utf8", timeout: deadline === undefined ? 2000 : remainingMs(deadline),
+  });
+  assert.deepEqual(listeners.split("\n").filter((line) => line.startsWith("n")), [`n127.0.0.1:${f.port}`]);
+}
+
+async function responders(f: Fixture, collect: boolean, slowMs: number, lifetime?: AbortSignal) {
   const clients: CafeClient[] = [];
   const callbacks: Promise<void>[] = [];
   let callbackError: unknown;
+  const delayedFinal = collect && slowMs > 0;
+  let confirmSlowAck!: () => void;
+  let confirmFastFinal!: () => void;
+  const slowAck = new Promise<void>((resolve) => { confirmSlowAck = resolve; });
+  const fastFinal = new Promise<void>((resolve) => { confirmFastFinal = resolve; });
+  const release = () => { confirmSlowAck(); confirmFastFinal(); };
+  const stopClients = () => { release(); for (const client of clients) client.close(); };
+  const close = async () => {
+    lifetime?.removeEventListener("abort", stopClients);
+    stopClients();
+    await Promise.all(callbacks);
+  };
+  lifetime?.addEventListener("abort", stopClients, { once: true });
   try {
     for (const name of collect ? ["fast", "slow"] : ["original"]) {
+      lifetime?.throwIfAborted();
       const client = new CafeClient({ daemon: `127.0.0.1:${f.port}`, token });
       clients.push(client);
       client.onOrder((h) => {
         callbacks.push((async () => {
           await h.ack();
-          if (name === "slow") await setTimeout(2400);
+          if (delayedFinal && name === "slow") {
+            confirmSlowAck();
+            await fastFinal;
+            await setTimeout(slowMs, undefined, { signal: lifetime });
+          } else if (delayedFinal) await slowAck;
+          lifetime?.throwIfAborted();
+          if (callbackError) return;
           await h.reply(name, true);
-        })().catch((error) => { callbackError ??= error; }));
+          if (name === "fast") confirmFastFinal();
+        })().catch((error) => { callbackError ??= error; release(); }));
       });
       await client.connect({ name, description: name, tags: [], scope: [], cwd: f.home, role: "barista", mode: "headless", concurrency: 1 });
     }
-    const created = await json<{ threadId: string; orderId: string; collectionPolicy?: { version: string } }>(f.base, "/api/orders", {
-      method: "POST", body: JSON.stringify(collect
-        ? { body: "collect both members", broadcast: true, collect: "any", collection: "local-collection-v1" }
-        : { body: "previous release evidence", to: "original" }),
-    });
-    if (collect) assert.equal(created.collectionPolicy?.version, "local-collection-v1");
-    const settled = await until(async () => {
-      const result = await json<Result>(f.base, exact(created));
-      return result.status === "done" ? result : undefined;
-    }, "exact answer");
-    await Promise.all(callbacks);
-    if (callbackError) throw callbackError;
-    assert.deepEqual(settled.replies.map((r) => r.text).sort(), collect ? ["fast", "slow"] : ["original"]);
-    return created;
-  } finally {
-    for (const client of clients) client.close();
-    await Promise.all(callbacks);
-  }
+  } catch (error) { await close(); throw error; }
+  return {
+    close,
+    async submit(signal?: AbortSignal) {
+      const created = await json<{ threadId: string; orderId: string; collectionPolicy?: { version: string } }>(f.base, "/api/orders", {
+        method: "POST", signal, body: JSON.stringify(collect
+          ? { body: "collect both members", broadcast: true, collect: "any", collection: "local-collection-v1" }
+          : { body: "previous release evidence", to: "original" }),
+      });
+      if (collect) assert.equal(created.collectionPolicy?.version, "local-collection-v1");
+      const settled = await until(async () => {
+        if (callbackError) throw callbackError;
+        const result = await json<Result>(f.base, exact(created), { signal });
+        return result.status === "done" ? result : undefined;
+      }, "exact answer");
+      if (callbackError) throw callbackError;
+      assert.deepEqual(settled.replies.map((r) => r.text).sort(), collect ? ["fast", "slow"] : ["original"]);
+      return created;
+    },
+  };
 }
+
+async function answer(f: Fixture, collect = false, signal?: AbortSignal) {
+  const clients = await responders(f, collect, 2400, signal);
+  try { return await clients.submit(signal); } finally { await clients.close(); }
+}
+
+type Answer = Awaited<ReturnType<typeof answer>>;
 
 const older = packageFixture(olderFile, olderHash, 12);
 const candidate = packageFixture(candidateFile, candidateHash, 13);
 assert.notEqual(older.version, candidate.version);
-let fencedEvidence: { snapshot: string; backup: string; operatorKeyFile: string; original: Awaited<ReturnType<typeof answer>> } | undefined;
+let fencedEvidence: { snapshot: string; backup: string; operatorKeyFile: string; original: Answer } | undefined;
 try {
-  for (const fenced of [false, true]) {
-    const f = await prepare(fenced ? "fenced" : "control");
+  for (const arm of ["control", "early-fenced", "shutdown-race"] as const) {
+    const early = arm === "early-fenced";
+    const race = arm === "shutdown-race";
+    const fenced = early || race;
+    const f = await prepare(early ? "fenced" : arm);
     const olderRelease = join(f.home, "releases", older.version);
     mkdirSync(olderRelease, { recursive: true });
     execFileSync("tar", ["-xzf", older.file, "-C", olderRelease, "--strip-components=1"]);
@@ -206,43 +267,143 @@ try {
     const before = await managedHealth(f, job, older.version, bin);
     assert.equal(before.schema.version, 12);
     const original = await answer(f);
-    let observedCandidate: Promise<{ health: Health; collection?: Awaited<ReturnType<typeof answer>> }> | undefined;
+    type Candidate = { health: Health; collection?: Answer; ready?: Awaited<ReturnType<typeof responders>> };
+    let observedCandidate: Promise<Candidate> | undefined;
+    let candidateEvidence: Candidate | undefined;
+    let ready: Awaited<ReturnType<typeof responders>> | undefined;
+    let guardedWork: Promise<void> | undefined;
+    const proxyLife = new AbortController();
+    let raceCollection: Answer | undefined;
+    let shutdownReceipt: { ok: true; pid: number; homeId: string } | undefined;
+    let guarded = false;
+    let successorSnapshot = false;
+    let faultError: unknown;
     let injected = 0;
-    const proxy = createServer(async (req, res) => {
+    const commands: string[][] = [];
+    const starts: Array<{ command: string[]; ok: boolean; priorRuns: number }> = [];
+    const targetJob = `${domain}/${job.label}`;
+    const jobOptions = { ...f.jobOptions, runner: (cmd: string[], budget?: number) => {
+      commands.push(cmd);
+      const recovery = race && shutdownReceipt && cmd[0] === "launchctl" && cmd[1] === "kickstart" && cmd.at(-1) === targetJob;
+      if (!recovery) return defaultRunner(cmd, budget);
+      const deadline = performance.now() + (budget ?? 15_000);
+      // Only a clean exit excludes the definition's KeepAlive-on-failure path. An idle sample alone
+      // cannot distinguish launchd's retry from an updater command that found it already active.
+      const prior = defaultRunner(["launchctl", "print", targetJob], Math.min(5000, remainingMs(deadline)));
+      const runs = /^\s*runs = (\d+)\s*$/m.exec(prior.stdout)?.[1];
+      const cleanIdle = prior.ok && /^\s*state = not running\s*$/m.test(prior.stdout) &&
+        /^\s*last exit code = 0\s*$/m.test(prior.stdout) && !/^\s*pid\s*=/m.test(prior.stdout) && runs !== undefined;
+      if (!cleanIdle) return { ok: false, stdout: "", stderr: "could not attribute fixture recovery: no clean idle exit witness" };
+      const result = defaultRunner(cmd, remainingMs(deadline));
+      starts.push({ command: cmd, ok: result.ok, priorRuns: Number(runs) });
+      return result;
+    } };
+    async function handle(req: IncomingMessage, res: ServerResponse) {
       try {
         assert(["/api/health", "/api/snapshot", "/api/drain", "/api/shutdown"].includes(req.url ?? ""));
-        const observed = await json<Health>(f.base, "/api/health");
+        const hasGuard = req.headers["x-cafe-expected-pid"] !== undefined || req.headers["x-cafe-expected-home"] !== undefined;
+        if (req.url === "/api/shutdown" && hasGuard) {
+          assert(req.method === "POST" && candidateEvidence && injected > 0, "guarded shutdown before candidate observation");
+          const { health, ready } = candidateEvidence;
+          const caller = new AbortController();
+          res.once("close", () => caller.abort(new Error("updater stopped waiting for the shutdown response")));
+          const receipt = await guardedFixtureShutdown(f.base, health, req.headers, (signal, deadline) => {
+            assert(!guarded, "duplicate guarded shutdown");
+            guarded = true;
+            return guardedWork = (async () => {
+              if (!race) return;
+              assert(ready);
+              const observed = await json<Health>(f.base, "/api/health", { signal });
+              assert.equal(observed.pid, health.pid);
+              assert.equal(observed.schema.version, 12);
+              assertBoundListener(f, job, observed, bin, deadline);
+              remainingMs(deadline);
+              signal.throwIfAborted();
+              raceCollection = await ready.submit(signal);
+              assert.equal(databaseFacts(f.home, raceCollection).schema, 13);
+            })();
+          }, { caller: AbortSignal.any([caller.signal, proxyLife.signal]), headers: jsonHeaders });
+          caller.signal.throwIfAborted();
+          assert(!res.destroyed, "the updater's response socket is gone");
+          if (receipt.status === 200) {
+            const body = JSON.parse(receipt.body);
+            assert.equal(body.ok, true);
+            assert.equal(body.pid, health.pid);
+            assert.equal(body.homeId, health.homeId);
+            shutdownReceipt = body;
+          }
+          res.writeHead(receipt.status, { "content-type": "application/json" }).end(receipt.body);
+          return;
+        }
+        const observed = await json<Health>(f.base, "/api/health", { signal: proxyLife.signal });
         assert.equal(observed.homeId, homeId(f.home));
+        if (race && req.url === "/api/shutdown" && observed.version === candidate.version) {
+          throw new Error("the candidate shutdown lacked its guard pair");
+        }
+        let replacement = false;
         if (req.url === "/api/snapshot" && observed.version === candidate.version) {
           observedCandidate ??= (async () => {
             const health = await managedHealth(f, job, candidate.version, bin);
+            assert.equal(health.pid, observed.pid);
             assert.equal(health.schema.version, 12);
             assert(health.features.includes("local-collection-v1"));
-            const collection = fenced ? await answer(f, true) : undefined;
-            assert.equal(databaseFacts(f.home, collection).schema, fenced ? 13 : 12);
-            return { health, collection };
+            ready = race ? await responders(f, true, 0, proxyLife.signal) : undefined;
+            const collection = early ? await answer(f, true, proxyLife.signal) : undefined;
+            proxyLife.signal.throwIfAborted();
+            assert.equal(databaseFacts(f.home, collection, early).schema, early ? 13 : 12);
+            return candidateEvidence = { health, collection, ready };
           })();
-          await observedCandidate;
-          injected++;
-          res.writeHead(503).end("fixture snapshot failure");
-          return;
+          const { health } = await observedCandidate;
+          if (observed.pid === health.pid) {
+            injected++;
+            res.writeHead(503).end("fixture snapshot failure");
+            return;
+          }
+          assert(race && shutdownReceipt && observed.schema.version === 13, "candidate changed before guarded recovery");
+          assertBoundListener(f, job, observed, bin);
+          replacement = true;
         }
-        const body: Buffer[] = [];
-        for await (const chunk of req) body.push(chunk);
-        const upstream = await fetch(f.base + req.url, { method: req.method, headers: jsonHeaders, redirect: "error",
-          ...(body.length ? { body: Buffer.concat(body) } : {}), signal: AbortSignal.timeout(3000) });
-        res.writeHead(upstream.status, { "content-type": "application/json" }).end(await upstream.text());
+        try {
+          const body: Buffer[] = [];
+          for await (const chunk of req) body.push(chunk);
+          const upstream = await fetch(f.base + req.url, { method: req.method, headers: jsonHeaders, redirect: "error",
+            ...(body.length ? { body: Buffer.concat(body) } : {}), signal: AbortSignal.any([proxyLife.signal, AbortSignal.timeout(3000)]) });
+          const text = await upstream.text();
+          if (res.destroyed) return;
+          if (replacement && upstream.ok) res.once("finish", () => { successorSnapshot = true; });
+          res.writeHead(upstream.status, { "content-type": "application/json" }).end(text);
+        } catch (error) {
+          if (!replacement) throw error;
+          // The updater may retry readiness. A transport error is not a success or an identity fault.
+          if (!res.destroyed) res.writeHead(502).end(String(error));
+        }
       } catch (error) {
-        res.writeHead(502).end(String(error));
+        // Refused connection can be normal while the updater is checking for process exit.
+        if (req.url !== "/api/health") faultError ??= error;
+        if (!res.destroyed) res.writeHead(502).end(String(error));
       }
+    }
+    const requests = new Set<Promise<void>>();
+    const proxy = createServer((req, res) => {
+      const task = handle(req, res);
+      requests.add(task);
+      void task.then(() => requests.delete(task), (error) => { requests.delete(task); faultError ??= error; });
     });
     const proxyPort = await listen(proxy);
-    cleanups.push(() => { proxy.closeAllConnections(); return new Promise<void>((ok) => proxy.close(() => ok())); });
+    cleanups.push(async () => {
+      proxyLife.abort(new Error("fixture proxy is shutting down"));
+      const closed = new Promise<void>((ok) => proxy.close(() => ok()));
+      proxy.closeAllConnections();
+      await closed;
+      await Promise.allSettled([...requests, guardedWork]);
+      await ready?.close();
+    });
     const base = `http://127.0.0.1:${proxyPort}`;
     // The actual plist has a 10-second ThrottleInterval. Let the original process age across
     // that interval so the health fault exercises an answering candidate, not launchd throttling.
     await setTimeout(Math.max(0, 10_500 - (performance.now() - startedAt)));
-    const result = await applyUpdate({ home: f.home, base, file: candidate.file, sha256: candidate.hash, healthTimeoutMs: 12_000, serviceJobOptions: f.jobOptions });
+    const result = await applyUpdate({ home: f.home, base, file: candidate.file, sha256: candidate.hash, healthTimeoutMs: 16_000, serviceJobOptions: jobOptions });
+    if (faultError) throw faultError;
     assert(observedCandidate && injected > 0, `candidate did not reach the fault gate: ${JSON.stringify(result)}`);
     const evidence = await observedCandidate;
     assert.notEqual(evidence.health.pid, before.pid);
@@ -260,25 +421,40 @@ try {
     assert.equal(state.pending, undefined);
     const after = await managedHealth(f, job, selected, bin);
     assert.equal(after.schema.version, fenced ? 13 : 12);
-    assert.equal(after.pid === evidence.health.pid, fenced);
+    assert.equal(after.pid === evidence.health.pid, early);
     assert.deepEqual((await json<Result>(f.base, exact(original))).replies.map((r) => r.text), ["original"]);
+    if (race) {
+      assert.deepEqual(shutdownReceipt, { ok: true, pid: evidence.health.pid, homeId: evidence.health.homeId });
+      assert.throws(() => process.kill(evidence.health.pid, 0), { code: "ESRCH" });
+      assert(successorSnapshot, "the updater did not read the replacement snapshot");
+      assert(starts.length === 1 && starts[0]!.ok, `no attributable launchd start after the guarded receipt: ${JSON.stringify(commands)}`);
+      const native = defaultRunner(["launchctl", "print", targetJob]);
+      assert(native.ok);
+      assert.equal(Number(/^\s*runs = (\d+)\s*$/m.exec(native.stdout)?.[1]), starts[0]!.priorRuns + 1);
+      assert.equal(Number(/^\s*pid = (\d+)\s*$/m.exec(native.stdout)?.[1]), after.pid);
+      assert(result.warning?.includes(`candidate ${candidate.version} is online (PID ${after.pid})`));
+    }
     if (fenced) {
-      assert(evidence.collection);
-      assert.deepEqual((await json<Result>(f.base, exact(evidence.collection))).replies.map((r) => r.text).sort(), ["fast", "slow"]);
+      const collection = early ? evidence.collection : raceCollection;
+      assert(collection);
+      assert.deepEqual((await json<Result>(f.base, exact(collection))).replies.map((r) => r.text).sort(), ["fast", "slow"]);
       assert.match(result.warning ?? "", /schema_too_new/);
       assert(result.warning?.includes(result.backup));
       const beforeRefusal = databaseFacts(f.home);
-      await assert.rejects(rollbackUpdate({ home: f.home, base: f.base, serviceJobOptions: f.jobOptions }), (error: Error) =>
+      await assert.rejects(rollbackUpdate({ home: f.home, base: f.base, serviceJobOptions: jobOptions }), (error: Error) =>
         error.message.includes("schema_too_new") && error.message.includes(result.backup!));
       assert.equal(currentTarget(f.home), join(f.home, "releases", selected));
       assert.deepEqual(readUpdateState(f.home), state);
       assert.deepEqual(databaseFacts(f.home), beforeRefusal);
       assert.equal((await managedHealth(f, job, selected, bin)).pid, after.pid);
-      const snapshot = join(scratch, "schema13.db");
-      assert.equal((await backupDatabase(f.home, snapshot)).schemaVersion, 13);
-      fencedEvidence = { snapshot, backup: result.backup, operatorKeyFile: join(f.home, "operator.key"), original };
+      if (early) {
+        const snapshot = join(scratch, "schema13.db");
+        assert.equal((await backupDatabase(f.home, snapshot)).schemaVersion, 13);
+        fencedEvidence = { snapshot, backup: result.backup, operatorKeyFile: join(f.home, "operator.key"), original };
+      }
     }
-    console.log(JSON.stringify({ fenced, schema: after.schema.version, injected, rolledBack: result.rolledBack, pidVerified: true, exactOriginalResult: true }));
+    console.log(JSON.stringify({ arm, schema: after.schema.version, injected, rolledBack: result.rolledBack, pidVerified: true, exactOriginalResult: true,
+      ...(race ? { shutdownReceipt, replacementPid: after.pid, starts, commands } : {}) }));
   }
 
   assert(fencedEvidence);

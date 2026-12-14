@@ -22,3 +22,7 @@
 
 - [ ] Exercise proxy routing, guard forwarding and timeout/drift rejection on loopback before native work. Use `tests/update.test.ts` for the existing decision controls; do not add another parallel launchd state machine.
 - [ ] Run the packed-native drill with the real manager. Record the exact archive hashes, source revisions, all three arm outputs, guarded response, native command trace, replacement PID evidence and cleanup. Confirm the live Cafe job and production feature advertisement were not changed. A blocked, failed or unattributed arm is not a pass; runtime or packaging tests do not substitute for native evidence.
+
+## Round 134 status
+
+The three-arm fixture and guarded proxy are implemented. Isolated loopback tests cover the original header pair, wrong or partial guard, callback drift and loss of budget before forwarding; these are transport controls, not native receipts. The existing updater and schema tests remain the decision controls. No fixture registration or real-manager acceptance was performed. Keep the advertised capability unchanged.
