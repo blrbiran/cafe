@@ -272,6 +272,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **接手。** #344 的真实三臂被自动权限检查拦截，理由是执行已安装的 Pi 1.7.0 发行入口需要针对该动作的授权。未重试或换入口。授权后运行 [`node scripts/check-pi-applied-resources.ts <已安装 Pi 的规范化 bundle/cli.js 绝对路径>`](../../scripts/check-pi-applied-resources.ts)，用可信项目、fake-global 唯一来源和已准备 profile 各跑初启、retry、restore，保留原双 ID、一份终答和一次 scratch 写入。需证明路径及正文、实际模型、工具、凭据类别、新旧进程和 npm 归因，再决定实际资源保存及生效方式。#332 和 #386 仍等隔离 launchd 注册，#386 的 Linux 臂另需专用 systemd 来宾。#335 等隔离 APFS 真重启及同路径替换对照。#376 等授权的双闭库副本、原双 ID 和同期证据。交接提交会推进引用，接手先现查 `git status --short --branch`、分支差异和 Health。
 
+**推送门槛。** 当轮产出已快进合入本地 `main`。普通 push 尝试一次，自动权限检查认为待推历史中的外部 dogfooding 台账摘要不宜发布；远端引用经只读确认未更新。未重试、未换工具、未重写历史。后续先决定把内部交接与可发布产出分开，或由用户审阅并明确批准待推历史；只从最新文件删文字不能移除前序提交中的内容。
+
 **给台账维护者的建议。**
 
 ```text
