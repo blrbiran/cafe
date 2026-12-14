@@ -276,7 +276,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **验证。** 最终树 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2`：387 文件，2,521 通过、2 跳过、0 失败，294.22 s（不计锁等待）。四路 SSE/多 Host/复制对照：同七文件基线三轮 31/31，候选三轮 38/38（含新增回归）。最终独立复审的三项均先红后绿：不能未绑定就开流、缺失终答引用不能变成空终答、游标缺口必须标明证据不全。typecheck、Web check/build、严格离线路由 148/148、离线实包（含实装 Pi/OMP 只读探针）通过。Claude 插件本地测试 6/6，校验报现有 `setTimeout` 类型和图标提示；Vite 保留既有大 chunk 提示，Discord 第三方运行时离线跳过。本机确认没有开放 Order 或忙成员后重启自有源码 daemon，回读新 PID、0.2.0、协议 7/schema 12、恢复完成、能力广告符合预期。运行端接受精确等待标记，Web CSS/JS 两项与构建逐字一致。未重启用户 TUI 或系统，未跑付费模型、未发布 npm、未推 tag。
 
-**集成待办。** 成果已提交到 `round-128-order-evidence`。最后一次刷新 GitHub `origin/main` 遇到 TLS 握手失败；之后本地快进合并被自动权限检查拒绝，未绕过。`main` 和远端未收到本轮提交。获得允许后先刷新远端，确认无分叉，再快进合并已验分支，复核同一树后推送。不要强推。源码 daemon 已从同一工作目录跑过更新后的代码，下一位 agent 仍要按现场 PID、健康状态和当前引用核对。
+**集成。** 成果已从 `round-128-order-evidence` 快进合入 `main` 并推送；合入前远端无分叉，合入后同一树定向 91/91 通过。早先刷新 GitHub 与快进合并都曾被自动权限检查或 TLS 握手失败拦下，用户明确指示后完成；以后遇到同类拒绝不要绕过，等用户授权或修复网络。源码 daemon 已从同一工作目录跑过更新后的代码，下一位 agent 仍要按现场 PID、健康状态和当前引用核对。
 
 **可转交台账建议。**
 
