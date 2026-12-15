@@ -26,3 +26,14 @@
 ## Round 134 status
 
 The three-arm fixture and guarded proxy are implemented. Isolated loopback tests cover the original header pair, wrong or partial guard, callback drift and loss of budget before forwarding; these are transport controls, not native receipts. The existing updater and schema tests remain the decision controls. No fixture registration or real-manager acceptance was performed. Keep the advertised capability unchanged.
+
+## Round 135 package readiness
+
+The two packages were rebuilt offline from private copies of the schema-12 predecessor and the reviewed shutdown-race candidate, with fixture-only loopback binding. The packed CLIs report protocol 7 with open ceilings 12 and 13. Both served Health at startup schema 12 in their own loopback foreground processes. The candidate alone advertised the collection policy. The three-arm invocation was blocked before launchd registration; the native package and environment gate remains open for the manager step.
+
+Use the ignored `output/round135-native.CM3HxD` fixture directory if its archives still match these digests. The normal published feature set is not part of the fixture.
+
+```text
+blrbiran-cafe-0.2.0.tgz                   cbe9f4212c2dc8f3fcfb24244d7b6f08242dc01534166ea3b42016c0f279cdd7
+blrbiran-cafe-0.2.0-round135.fixture.tgz  d648ed4ad20fa0b1ddd8878ee74119df4a667a66134a00c69be8d4c907fa493e
+```

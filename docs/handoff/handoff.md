@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 135 — 中断恢复诊断、有效启动角色、原生包预检
+
+**#335 已做。** [独立评审规格](../superpowers/specs/2026-12-15-cafe-interrupted-roster-recovery-status-design.md) · [计划](../superpowers/plans/2026-12-15-cafe-interrupted-roster-recovery-status.md)。主管恢复以已有 durable intent 为准，补齐本机端等待旧组退出与验证、提交失败的投影。`team status` 和 `doctor` 共用诊断；旧等待不会归给新 intent，本机诊断不会归给远端名册。人工停用、安全 hold、终端占用及运行中的成员保持原意。恢复成功后清除观察，提示按实际围栏走 `team sync`。目录身份、授权与 hash 迁移继续等隔离 APFS 跨物理重启的同一对象和同路径替换正负对照。
+
+**#386 已做。** [独立评审规格](../superpowers/specs/2026-12-15-cafe-effective-startup-role-design.md) · [计划](../superpowers/plans/2026-12-15-cafe-effective-startup-role.md)。把有效启动角色从持久配置分开，TLS 和 Health 使用同一有效角色。普通保存保留磁盘的角色，含进程启动后已完成的显式 `config set mode`。角色读取只校验该字段，Root 地址写失败时保持活动地址，发现循环记录并重试。隔离验证覆盖 scratch CA 与签名私钥匹配、临时 Root 不改 child fallback、无覆盖重新启动为 child。托管作业 argv、实际签发过渡、已知实包回退、同版工件代际和原生接手仍按各自门槛，安装格式未改。
+
+**#332 原生前置。** [三臂计划及校验和](../superpowers/plans/2026-12-15-cafe-native-forward-recovery-drill.md#round-135-package-readiness)。前代与候选实包在忽略的 `output/round135-native.CM3HxD` 重建；打包 CLI 实报协议 7、上限 12 / 13。独立回环前台进程均读回启动 schema 12，只有候选夹具公布集合能力。三臂命令在注册随机标签前被自动审批拒绝。下次需明确授权在 GUI 域注册及清理本轮脚本的隔离作业；原生停机竞态、替代 PID、原双 ID 和显式拒绝仍待验。普通 CLI/Web 用户结果另验。生产能力仍关闭。
+
+**#344 / #376 阻塞。** 已确认安装的 Pi 1.7.0 发行入口。真实九单执行需要对已安装 `dist/bundle/cli.js` 的单独明确授权，自动审批拒绝启动；已就绪的[计划](../superpowers/plans/2026-12-15-cafe-pi-applied-resource-drill.md)无需改路径或替代成模拟结果。九单之后分别评审资源应用、撤权和认证，OMP 另验。#376 没有经授权的双闭库副本、原双 ID、peer、采样时间、源日志标识与同期所有者证据；用现有离线工具优先对账一单，业务库和游标未访问。
+
+**验证与集成。** 两份规格分别经独立 subagent 评审后编计划，两项实现再次独立复审。初始五条回归先红后绿；复审指出的五个反例也先红后绿。整合定向 70/70、项目 typecheck 通过。合并门禁全量 389 文件、2,562 通过、2 跳过、0 失败，墙钟 201.84 s（不含锁等待）；最慢为 update 62.991 s、CLI 57.757 s、doctor 31.456 s。现查生产 Root 仍为同一监听进程，协议 7、schema 12、恢复完成，集合能力关闭；没有 restart、npm 发布、压力/page gate 或修改外部台账。接手用实际本地和远端引用判断发布状态，不能从交接提交推断。
+
+**给台账维护者的建议。**
+
+```text
+#376｜P0 未决。等经授权的双闭库副本和同期证据，优先对账一个原 Thread/Order；分别验事件等价、所有权和指派。
+#335｜P1 部分解决。中断 sync 恢复可区分等待和阻塞，本机诊断不混入远端名册。目录身份与授权自动恢复待隔离 APFS 配对验收。
+#386｜P1 部分解决。临时启动角色、磁盘 fallback 和显式持久编辑相互独立。托管角色、实包回退和原生中断接手未完成。
+#332｜P2 部分解决。前后代实包的协议、上限、回环启动已核；未注册 launchd 或跑第三臂。能力关闭，普通 CLI/Web 慢答仍另验。
+#344｜P2 未决。实装 Pi 入口已确认，九单等单独授权。认证与 OMP 继续独立。
+#327 / #333｜沿用慢测与墙钟的发布留证，路由等具体误派再诊断。不增人工预算表和线上率。
+#293 / #341｜观察。以同一成员下一单交付、同连接身份与双开排他作关闭证据。
+#392 / #353 / #395｜维持未决、延后、源码已修。忙 Notice 暂不排同 Thread 队列；保留 Codex 手工路径与正文保真。
+```
+
 ### Round 134 — 恢复诊断、托管角色与原生验收准备
 
 **已做。** #335 的 `doctor` 对已有结构化 restore failure 的队伍不再同时打印名册匹配的绿项。保留独立的 roster drift、手动停用和安全 hold；`team status` 与 `doctor` 仍复用同一个恢复原因渲染器。隔离 daemon 同路径替换的回归先红后绿。未改目录身份、权限、reservation、launch hash 或 restore 产品决策。
