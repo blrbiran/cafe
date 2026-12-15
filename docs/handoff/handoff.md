@@ -264,6 +264,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 137 — 澄清证据、追问和升级工件交接
+
+**本轮完成。** #397 的 CLI/Web 使用同一澄清判定。持久接纳优先于滞后的轮次和快照；已接纳或作废的表单不再提示同一问题。`cafe answer` 按确切子会话点查并沿用原答复鉴权，子项超出首屏仍能答。#401 仅增加精确本机手动删除诊断：旧父轮次确有墓碑才撤下未答澄清，Root 合并也不能把它重新变成待答；已经接纳的答复优先，保留期清理和缺副本不是手动删除证据。
+
+**追问和输入。** #398 允许在线且亲自给出上一轮终答的 observer 接续。新单、广播、只收到未回答与代答路径保留限制。名册移除适用于发起追问的成员；Root 的旧离线接收者不盖过可达的原目标。#403 的对象型管理入口统一校验；保留原空 body、413、鉴权次序和 Order 字段错误契约。TLS 正常续期先验证地址再消费挑战，错误选择纠正后可继续。
+
+**升级工件。** [已评审切片](../superpowers/plans/2026-12-15-cafe-immutable-release-preflight.md)。输入包私有快照绑定校验和与解包，版本/协议探针、复制和最终发布都比对完整目录身份。当前版本目录只增不覆盖。同版相同工件保留目录和首份迁移前备份，同版不同内容在排水前拒绝。工件最终验证与发布、备份、pending 和指针切换均持真实写者租约；候选启动前交还。晚到的工件拒绝不留下 pending 或占用首份备份。适用现有相互配合的更新器，保留版本目录与回退兼容。在线排水与停机绑定、旧前驱离线判据、自动恢复接单、任意可选代际和原生接手仍待交付。
+
+**验证。** 合并门禁全量 389 文件、2,645 通过、2 跳过，墙钟 209.67 s。最后一处升级拒绝顺序变更后，完整更新测试 40/40，项目 typecheck、Web 类型与构建、离线路由 74/74。Web 构建仍有体积提示。源码经独立复核；隔离跨 Host 路径覆盖 Root 回读和旧轮次墓碑。真实构建的包在隔离 Home 通过首次启用、同工件再次应用、目录复用和回环读回的 PID 更替，协议 7、schema 12。这不是原生 manager 或 #332 第三臂的通过。生产 Root 未重启，现查协议 7、schema 12、恢复完成、集合能力关闭。Git 发布状态重新查本地和远端引用；发布不代表现场已部署。
+
+**接手优先项。** #376 是唯一 P0。等授权的源、接收端闭库副本和同期身份/日志证据，先用现有工具对账一个原双 ID，不读业务库、不回拨游标。#397 待 [请求人 inbox 计划](../superpowers/plans/2026-12-15-cafe-requester-clarification-inbox.md)，按原请求人及精确父 Order 分页前选入，不逐行补查，不跨越独立的集合 schema 门槛。#399/#401 写侧按[已评审规格](../superpowers/specs/2026-12-15-cafe-delegated-stop-design.md)先证明历史子轮次关系、提交围栏和跨 Host owner 回执；孤儿诊断不等于删前保护。#400 先做同一实例、同一尝试的预协商排水/停机回执，之后才接入未提交停机时的自动过期。#335、#386、#332、#344 继续各自的隔离 APFS、原生 manager 与已安装运行时门槛；没有执行待授权步骤，也没有修改外部 issue 台账。
+
+**给台账维护者的建议。**
+
+```text
+#397｜部分解决。复测 Web 已接纳状态、Root 慢副本、旧版待答和首屏外答复；默认 inbox 的原请求人选入仍开放。
+#398｜源码已修，建议复测后关闭。已答在线 observer 可接续；真离线、仅收到/中途回复、代答和名册移除为反例。
+#403｜源码已修，建议复测后关闭。对象型管理请求统一拒绝非对象；保留空请求、413、旧字段错误；错误续期地址可用原挑战纠正。
+#400｜部分解决。数值校验、工件及写者交接已完成；旧版在线排水和停机绑定、自动过期、通用代际未完成。
+#401｜部分解决。确切本机手动删除、已接纳优先和 Root 合并已验；删除准入与跨 Host 依赖保护仍开放。
+#399｜未决。旧轮次孙任务与远端 owner 回执都不能用当前级联替代。
+#376｜P0 未决。等授权样本，只读对账一单；分别验空库重放和已有缺口的有界补齐。
+#335 / #386 / #332 / #344｜保留各自原生验收条件。
+#293 / #341 / #333｜观察。#392 暂不增加同会话排队机制。
+```
+
 ### Round 136 — 输入边界、等待与任务读侧
 
 **已交付的源码范围。** `ask`、`wait`、`daemon drain`、`update apply` 和频道列表在 I/O 前验证相关数值，时间单位和零值按语义分别处理。HTTP 解析不再把失败当成空请求；过大请求继续返回 413，语法错误返回稳定的 `bad_request`，管理请求对象先验证后执行。保留真正空 body 的旧契约、频道零值无界和旧 drain 小数兼容。`wait --wait-timeout` 只结束本地等待；首次精确结果回读未完成时，即使前门 Order 已 done 也不冒报成功；保留已有 ask 取消语义。
