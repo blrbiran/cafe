@@ -18,7 +18,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
+it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
@@ -92,11 +92,20 @@ it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a 
   }
   await root.stop();
   await waitFor(() => !owner.daemon.rootOnline && !remote.daemon.rootOnline);
-  if (mode === "stale" || mode === "revived") await remote.stop();
+  const revive = mode === "revived" || mode === "drained-retry";
+  const staleWorker = mode === "stale" || revive;
+  if (staleWorker) await remote.stop();
   const path = `/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`;
   const input = { clarificationOrderId: clarification.orderId, text: "include it" };
   const denied = await post(path, input, "b".repeat(64));
   expect(await denied.json()).toMatchObject({ error: "not_owner" });
+  if (mode === "drained") {
+    await owner.daemon.drain(0);
+    expect(await (await post(path, input)).json()).toMatchObject({ error: "daemon_draining" });
+    expect(owner.daemon.thread(clarification.threadId)?.meta).toMatchObject({ orderId: clarification.orderId, turns: 1 });
+    expect(received).toEqual([]);
+    return;
+  }
 
   let failedAssignment = false;
   const append = owner.daemon.store.appendEvent.bind(owner.daemon.store);
@@ -115,17 +124,17 @@ it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a 
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ message: "fixture blocked first answer assignment" });
   } else expect(response.status, await response.clone().text()).toBe(200);
-  const retry = await post(path, input);
+  const retry = mode === "drained-retry" ? response : await post(path, input);
   expect(retry.status, await retry.clone().text()).toBe(200);
   const answer = await retry.json() as Created;
   if (mode === "retry") expect(failedAssignment).toBe(true);
-  if (mode === "stale" || mode === "revived") {
+  if (staleWorker) {
     await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed", 5000);
     const events = owner.daemon.thread(answer.threadId)!.events.filter((e) => e.orderId === answer.orderId);
     expect(events.map(({ event }) => event)).toEqual(expect.arrayContaining([expect.objectContaining({ type: "order.failed", reason: "root_unreachable" }), { type: "order.closed", status: "failed" }]));
     expect(events.some(({ event }) => event.type === "order.acked" || event.type === "order.replied")).toBe(false);
     expect(received).toEqual([]);
-    if (mode === "revived") {
+    if (revive) {
       const revived = await startDaemon("clar-worker", { home: join(temp, "worker"), config: { port: remote.server.port, root: root.addr, security: remote.daemon.config.security }, timing });
       cleanup.push(revived.stop);
       const recoveredClient = new CafeClient({ daemon: revived.addr, resumeStore: managedAgentResumeStore(resumeFile) });
@@ -133,6 +142,13 @@ it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a 
       const recoveredRecord = await recoveredClient.connect(identity("tester"));
       const recoveredWorker = { client: recoveredClient, rec: recoveredRecord! };
       expect(recoveredWorker.rec.agentId).toBe(worker.rec.agentId);
+      if (mode === "drained-retry") {
+        await owner.daemon.drain(0);
+        expect(await (await post(path, input)).json()).toMatchObject({ error: "daemon_draining" });
+        expect(owner.daemon.thread(answer.threadId)?.meta.status).toBe("failed");
+        expect(received).toEqual([]);
+        return;
+      }
       const repeated = await post(path, input);
       expect(repeated.status, await repeated.clone().text()).toBe(200);
       expect(await repeated.json()).toMatchObject({ orderId: answer.orderId });
@@ -144,5 +160,12 @@ it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a 
     const events = owner.daemon.thread(answer.threadId)!.events.filter((e) => e.orderId === answer.orderId).map(({ event }) => event);
     expect(events.find((event) => event.type === "order.closed"), JSON.stringify(events)).toMatchObject({ status: "done" });
     await expect(owner.daemon.orderResult(answer.threadId, answer.orderId)).resolves.toMatchObject({ status: "done", replies: [{ text: "used the answer" }] });
+    if (mode === "direct") {
+      await owner.daemon.drain(0);
+      const replay = await post(path, input);
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toMatchObject({ orderId: answer.orderId });
+      expect(received).toEqual([answer.orderId]);
+    }
   }
 }, 30_000);

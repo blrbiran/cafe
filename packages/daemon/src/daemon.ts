@@ -3457,7 +3457,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!key) return this.createOrderInner(p, peer, ownerKey, principal, localRosterHint);
     if (!principal) throw new RpcError("caller_identity_required", "an authenticated caller is required for idempotency");
     const now = Date.now();
-    this.pruneIdempotent(now);
     // The Map is already per Daemon/Home. Network enrollment may change hostId in place.
     const scopedKey = JSON.stringify([principal.kind, principal.principalId, key]);
     const requestHash = createHash("sha256").update(canonicalJson(p)).digest("hex");
@@ -3467,6 +3466,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (hit.result) return hit.result;
       if (hit.pending) return hit.pending;
     }
+    // Readback and requests refused by the drain fence cannot evict an admitted result.
+    // Make space only when an admissible new request needs a slot.
+    this.assertOrderAdmission();
+    this.pruneIdempotent(now);
     const entry: IdempotentOrder = { at: now, expiresAt: now + IDEMPOTENCY_WINDOW_MS, requestHash };
     this.idempotentOrders.set(scopedKey, entry);
     // Idempotent responses are shared across requests. Never cache a request-local display hint.
@@ -3501,6 +3504,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
     if (!parsed.success) return undefined;
     const digest = ownershipDigest(parsed.data);
+    // Already-admitted keyed retries can still resolve their owner during a drain. A new
+    // credential must not acquire a durable principal for an Order we are about to reject.
+    if (this.draining) {
+      const principalId = this.store.principals.get("human", digest);
+      if (principalId) return { kind: "human", principalId };
+      this.assertOrderAdmission();
+    }
     const principalId = this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
     return { kind: "human", principalId };
   }
@@ -3517,8 +3527,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  private assertOrderAdmission(): void {
+    if (this.stopped || this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+  }
+
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
-    if (this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+    this.assertOrderAdmission();
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
     // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
     const label = (p.as ?? "cli").replace(/[#@]/g, "_") || "cli";
@@ -3746,7 +3760,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let replacementPolicy: CollectionPolicy | undefined;
     const negotiateCollection = p.collection === LOCAL_COLLECTION_FEATURE && this.features().includes(LOCAL_COLLECTION_FEATURE);
     const assertReplacementCaller = () => {
-      if (this.stopped || this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+      this.assertOrderAdmission();
       if (peer?.isClosed || (agentId && this.agents.get(agentId) !== peer)) {
         throw new RpcError("not_order_owner", "the original requester connection is no longer active");
       }
@@ -3941,12 +3955,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return successor ? { id: successor.agentId, address: successor.address, host: successor.host } : undefined;
   }
 
-  answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: unknown; text: unknown }, ownerKey?: string): CreatedOrder {
+  async answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: unknown; text: unknown }, ownerKey?: string): Promise<CreatedOrder> {
     const key = OwnershipKey.safeParse(ownerKey);
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text || text.length > 12_000) throw new RpcError("bad_request", "answer text must be 1–12000 characters");
+    const { clarificationOrderId } = input;
+    if (typeof clarificationOrderId !== "string" || !clarificationOrderId) {
+      throw new RpcError("not_found", "no matching clarification in this conversation");
+    }
+    // Do not fetch or materialize remote evidence for an input that could never be answered.
+    await this.catchUpClarification(parentThreadId, threadId);
     const meta = this.metaOf(threadId);
-    if (!meta?.clarification || meta.clarification.orderId !== input.clarificationOrderId || meta.parentThreadId !== parentThreadId) {
+    if (!meta?.clarification || meta.clarification.orderId !== clarificationOrderId || meta.parentThreadId !== parentThreadId) {
       throw new RpcError("not_found", "no matching clarification in this conversation");
     }
     const parent = this.linkedParent(meta);
@@ -3963,7 +3983,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
     const decision = this.clarificationAnswerRoute(meta.from);
-    // JSONL is the acceptance record. The metadata write can lag a journal append at a crash.
+    // The committed SQLite event is the acceptance fact, even if the Thread projection lags.
     const committed = this.facts.clarificationAnswer(meta.file);
     if (committed?.event.type === "order.created" || meta.turns > 1) {
       const answer = committed?.event.type === "order.created" ? committed.event.order : undefined;
@@ -3979,6 +3999,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("conflict", "this clarification already has an answer");
     }
     if (!this.closingEvent(threadId, meta.clarification.orderId)) throw new RpcError("conflict", "the clarification is still being published; retry shortly");
+    this.assertOrderAdmission();
     // #208: a member that restarted has a new agentId but the same roster identity. Resolve the
     // requester by (team, channel, member) and answer its current instance rather than the stale one.
     const requester = this.liveRequester(meta.from);
@@ -4018,7 +4039,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(parentAssignmentId && recipientHostId ? { parentOwnerAttestation: {
-        attestationId: ulid(), parentOrderId: parent.orderId, parentThreadId, clarificationOrderId: input.clarificationOrderId,
+        attestationId: ulid(), parentOrderId: parent.orderId, parentThreadId, clarificationOrderId,
         recipientAgentId: requesterId, recipientHostId, parentAssignmentId, answerRequestId: orderId,
         answerHash: createHash("sha256").update(text).digest("hex"),
       } } : {}),
@@ -4053,6 +4074,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Resume an already committed answer after a transient dispatch failure; never create a new answer. */
   private retryFailedClarification(meta: ThreadMeta, answer: Order): CreatedOrder {
+    this.assertOrderAdmission();
     const requester = this.liveRequester(answer.clarificationRecipient!);
     if (!requester || requester.id !== answer.clarificationRecipient!.id) {
       throw new RpcError("requester_offline", "the member who asked is offline; the recorded answer can be retried when that member returns");

@@ -71,6 +71,46 @@ describe("HTTP caller identity and idempotency", () => {
     expect(await create("connector")).toEqual(reprovisioned);
   });
 
+  it("does not enroll new human callers while draining but serves admitted retries", async () => {
+    const d = await startDaemon("caller-draining");
+    cleanups.push(d.stop);
+    const base = `http://${d.addr}`;
+    const owner = "a".repeat(64);
+    const other = "b".repeat(64);
+    const post = (key: string, idempotencyKey: string) => fetch(`${base}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": key },
+      body: JSON.stringify({ body: "same payload", idempotencyKey }),
+    });
+    const first = await post(owner, "one");
+    expect(first.status).toBe(200);
+    const admitted = await first.json();
+    const drained = await fetch(`${base}/api/drain`, { method: "POST", body: '{"timeoutMs":0}' });
+    expect(drained.status).toBe(200);
+
+    const retry = await post(owner, "one");
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(admitted);
+    for (const key of [owner, other]) {
+      const refused = await post(key, "two");
+      expect(await refused.json()).toMatchObject({ error: "daemon_draining" });
+    }
+    const digest = createHash("sha256").update(other).digest("hex");
+    expect(d.daemon.store.principals.get("human", digest)).toBeUndefined();
+  });
+
+  it("keeps a previously admitted result in a full retry cache during drain", async () => {
+    const d = await startDaemon("caller-draining-capacity");
+    cleanups.push(d.stop);
+    const owner = "a".repeat(64);
+    const create = (id: number) => d.daemon.createOrder({ body: "status notice", kind: "notice", idempotencyKey: `cache-${id}` }, undefined, owner);
+    const first = await create(0);
+    for (let n = 1; n < 1_000; n++) await create(n);
+    await d.daemon.drain(0);
+    await expect(create(1_000)).rejects.toMatchObject({ code: "daemon_draining" });
+    await expect(create(0)).resolves.toEqual(first);
+  });
+
   it("rejects a changed canonical payload under the same caller key", async () => {
     const d = await startDaemon("caller-conflict");
     cleanups.push(d.stop);

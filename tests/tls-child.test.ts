@@ -140,7 +140,7 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     await waitFor(() => child.daemon.thread(parent.threadId)?.meta.status === "working");
     const question = await held.client.ask({ body: "Check older syntax too?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
     await waitFor(() => !!child.daemon.closingEvent(question.threadId, question.orderId));
-    const answer = child.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, owner);
+    const answer = await child.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, owner);
     await waitFor(() => root.daemon.thread(question.threadId)?.events.some((env) => env.orderId === answer.orderId && env.event.type === "order.delivered") ?? false);
     const publication = root.daemon.thread(question.threadId)?.events.find((env) => env.orderId === answer.orderId && env.event.type === "order.created");
     const peerRequest = Peer.prototype.request;

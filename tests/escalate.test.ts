@@ -244,12 +244,12 @@ describe("explicit escalation (v4-11)", () => {
     const namesake = await barista(restored.addr, identity("tester"));
     cleanup.push(() => namesake.client.close());
     const input = { clarificationOrderId: clarification.orderId, text: "yes" };
-    expect(() => restored.daemon.answerClarification(parent.threadId, clarification.threadId, input, owner)).toThrow(/offline/);
+    await expect(restored.daemon.answerClarification(parent.threadId, clarification.threadId, input, owner)).rejects.toThrow(/offline/);
     const impostor = new CafeClient({ daemon: restored.addr });
     cleanup.push(() => impostor.close());
     await expect(impostor.connect(identity("tester", { resumeAgentId: worker.agentId }))).rejects.toMatchObject({ code: "bad_identity" });
     await client.connect(identity("tester"));
-    const answer = restored.daemon.answerClarification(parent.threadId, clarification.threadId, input, owner);
+    const answer = await restored.daemon.answerClarification(parent.threadId, clarification.threadId, input, owner);
     expect(answer.decision.targets).toEqual([worker.agentId]);
     await waitFor(() => handled.includes("yes"));
     await waitFor(() => restored.daemon.thread(clarification.threadId)?.meta.clarification?.acknowledged === true);
@@ -286,7 +286,7 @@ describe("explicit escalation (v4-11)", () => {
     await waitFor(() => first.daemon.thread(parent.threadId)?.meta.status === "done");
     const question = await worker.ask({ body: "Include old syntax?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
     const input = { clarificationOrderId: question.orderId, text: "include it" };
-    const answer = first.daemon.answerClarification(parent.threadId, question.threadId, input, owner);
+    const answer = await first.daemon.answerClarification(parent.threadId, question.threadId, input, owner);
     await waitFor(() => answerHandle?.order.orderId === answer.orderId);
     await root.stop();
     await waitFor(() => !worker.connected);
@@ -299,7 +299,7 @@ describe("explicit escalation (v4-11)", () => {
     expect(await originalAck).toBeUndefined();
     await waitFor(() => restored.daemon.thread(question.threadId)?.meta.clarification?.acknowledged === true);
     expect(answerCount).toBe(1);
-    expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner).orderId).toBe(answer.orderId);
+    await expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).resolves.toMatchObject({ orderId: answer.orderId });
     await waitFor(() => restored.daemon.thread(question.threadId)?.meta.status === "done");
   });
 
@@ -324,7 +324,7 @@ describe("explicit escalation (v4-11)", () => {
     // Round 93 (events/journal core §3.4): the event and its metadata commit together, so the crash
     // is modelled after the commit — the process dies before anything consumes the recorded answer.
     const write = vi.spyOn(first.daemon as never as { consumeRecordedEvent: () => void }, "consumeRecordedEvent").mockImplementationOnce(() => { throw new Error("simulated index interruption"); });
-    expect(() => first.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).toThrow("simulated index interruption");
+    await expect(first.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).rejects.toThrow("simulated index interruption");
     write.mockRestore();
     const original = first.daemon.thread(question.threadId)!.meta.orderId;
     await root.restart();
@@ -339,7 +339,7 @@ describe("explicit escalation (v4-11)", () => {
       return append(file, env);
     });
     cleanup.push(() => { interrupted.mockRestore(); });
-    expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner).orderId).toBe(original);
+    await expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).resolves.toMatchObject({ orderId: original });
     await waitFor(() => received.length === 1, FAST.ackTimeoutMs / 2);
     // v14 L9: the recorded answer carries its assignment, so resuming it writes no new assignment.
     expect(failures).toBe(0);
@@ -365,12 +365,12 @@ describe("explicit escalation (v4-11)", () => {
       return bytes;
     });
     try {
-      expect(() => d.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).toThrow("simulated journal interruption");
+      await expect(d.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).rejects.toThrow("simulated journal interruption");
     } finally {
       interrupted.mockRestore();
       worker.client.close();
     }
-    const answer = d.daemon.answerClarification(parent.threadId, question.threadId, input, owner);
+    const answer = await d.daemon.answerClarification(parent.threadId, question.threadId, input, owner);
     await waitFor(() => d.daemon.thread(question.threadId)?.events.some(({ orderId, event }) =>
       orderId === answer.orderId && event.type === "order.closed" && event.status === "failed") ?? false);
   });
@@ -393,14 +393,10 @@ describe("explicit escalation (v4-11)", () => {
       if (env.threadId === question.threadId && env.event.type === "order.created") offset = 2000;
       return bytes;
     });
-    const answer = (() => {
-      try {
-        return d.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, owner);
-      } finally {
-        routing.mockRestore();
-        clock.mockRestore();
-      }
-    })();
+    const answer = await d.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, owner).finally(() => {
+      routing.mockRestore();
+      clock.mockRestore();
+    });
     const events = d.daemon.thread(question.threadId)!.events.filter(({ orderId }) => orderId === answer.orderId);
     expect(events.some(({ event }) => event.type === "order.delivered")).toBe(false);
     await waitFor(() => d.daemon.thread(question.threadId)!.events.some(({ orderId, event }) => orderId === answer.orderId && event.type === "order.closed" && event.status === "failed"));
@@ -447,7 +443,7 @@ describe("explicit escalation (v4-11)", () => {
     await waitFor(() => humanQuestion?.threadId !== undefined && workerQuestionId !== undefined);
     expect(d.daemon.thread(parent.threadId)?.meta.status).toBe("working");
     expect(humanQuestion!.decision).toMatchObject({ needsHuman: true });
-    d.daemon.answerClarification(parent.threadId, humanQuestion!.threadId, { clarificationOrderId: humanQuestion!.orderId, text: "include legacy" }, owner);
+    await d.daemon.answerClarification(parent.threadId, humanQuestion!.threadId, { clarificationOrderId: humanQuestion!.orderId, text: "include legacy" }, owner);
     await waitFor(() => d.daemon.thread(parent.threadId)?.meta.status === "done");
     expect(d.daemon.thread(parent.threadId)?.meta.replies[0]?.text).toBe("Result: tested with decision: include legacy");
   });

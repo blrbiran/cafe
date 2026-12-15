@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { startDaemon } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -113,6 +113,23 @@ describe("HTTP management JSON objects", () => {
     const empty = await fetch(path, { method: "POST" });
     expect(empty.status).toBe(400);
     expect(await empty.json()).toEqual({ error: "bad_request", message: "answer text must be 1–12000 characters" });
+  });
+
+  it("rejects malformed clarification fields before attempting to fetch remote evidence", async () => {
+    const d = await startDaemon("json-clarification-fields", { mode: "root", bind: "127.0.0.1" });
+    cleanup.push(d.stop);
+    const catchUp = vi.spyOn(d.daemon, "catchUpClarification").mockRejectedValueOnce(new Error("fixture: evidence transfer unavailable"));
+    try {
+      const res = await fetch(`http://${d.addr}/api/threads/parent/clarifications/child/answer`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clarificationOrderId: "published", text: 42 }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request", message: "answer text must be 1–12000 characters" });
+      expect(catchUp).not.toHaveBeenCalled();
+    } finally {
+      catchUp.mockRestore();
+    }
   });
 
   it("checks the operator credential before validating the invite body", async () => {
