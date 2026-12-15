@@ -1,6 +1,6 @@
 # Teams and channels
 
-[Project home](../../README.md) · [中文](teams_zh.md)
+[Project home](../../README.md) · [中文](teams_zh.md) · [Run one team goal](team-goals.md)
 
 A `.cafe` may declare one team. **It must list exactly one orchestrator**: the
 team's front door. Each member is one process with its own duty, directory and

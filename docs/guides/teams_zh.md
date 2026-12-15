@@ -1,6 +1,6 @@
 # 团队与频道
 
-[项目首页](../../README_zh.md) · [English](teams.md)
+[项目首页](../../README_zh.md) · [English](teams.md) · [让团队完成一个目标](team-goals_zh.md)
 
 一份 `.cafe` 可以声明一个 team。**必须有且只有一个 orchestrator**：它是团队
 唯一的前台。每个成员是一个独立进程，有自己的职责、目录和 channel；

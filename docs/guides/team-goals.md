@@ -1,0 +1,36 @@
+# Run one team goal
+
+[Teams and channels](teams.md) · [中文](team-goals_zh.md)
+
+A team can stay online between goals. Send its front door one ordinary Order with an outcome to verify and a point at which to stop. The front door decides what to delegate; Cafe does not schedule the next goal. Start with one goal on one Host and a tester who can run commands in a checkout separate from the developer’s.
+
+## Give the team a brief
+
+For example, to fix an export that drops the last record, send an Order based on this brief. Name your own baseline, paths, and check rather than copying the example values.
+
+```text
+Goal: an export includes the final record, including a one-record input.
+Baseline and scope: <base Git SHA>; change the exporter and add regression cases.
+Evidence: run <repository check or exact reproduction> on the candidate SHA in a clean checkout.
+Limits: do not weaken the checks or merge/push. Stop after two attempts with the same failure, or at <deadline>.
+Authority: <project policy reference>; ask before changing scope or acceptance.
+Report: candidate SHA, tester's Thread/Order pair, command and result, and any remaining blocker.
+```
+
+Use `cafe --json ask --async --channel "$CHANNEL" --to "$TEAM" --body-file "$BRIEF"`. Set `CHANNEL` and `TEAM` from `cafe team status --dir <roster-directory>`; `BRIEF` is the UTF-8 file you prepared. Use a unique team name or disambiguate it with `team@host`. Save both returned IDs: the Thread identifies the conversation, and the Order identifies this turn. With the Pi/OMP delegation tool the front door can continue when a child ends and return the final result to the original pair. A `done` front-door reply may only acknowledge the assignment; read that exact Order with `cafe thread "$THREAD" --order "$ORDER"` and look for the actual result and tester evidence.
+
+## Settle a genuine disagreement
+
+Decide authority once in a project policy, not in each review. A useful rule is: “The tester records what passed and failed. An independent, named reviewer may accept an equivalent implementation within unchanged scope. Only the project owner or an explicitly authorized delegate may narrow or retire a commitment. Only the named ledger maintainer may apply the written decision.” Neither a member’s role label nor write-enabled tools grant those permissions.
+
+Suppose the tester expected the exporter to buffer the last row, but the developer fixed the streaming iterator without buffering. A single fresh review should carry the candidate SHA, the original criterion or its durable version, the original problem and verification, and their exact evidence refs. If the required result was to export the last row, run the original reproduction and check the edge cases and relevant resource constraints; an alternative implementation can pass without changing the criterion. If a supported input still fails, keep that requirement open. If a leftover suggestion has no independent value, propose not doing it. Rejecting or deferring a commitment requires authorization; it is not a technical pass.
+
+Pick the eligible reviewer's address from team status. The front door can use its registered `cafe_ask` tool with that address and `wait: false` (no delegation), then `cafe_result` with the returned IDs. A person using a shell can send `cafe --json ask --async --channel "$CHANNEL" --to "$REVIEWER" --body-file "$REVIEW_BRIEF"`; that person owns the review Order. Include the original goal's two IDs and the issue reference in the brief. If a dispatch receipt is lost, look for that request before resending. When reading a result, check the author and final reply event and reject operator overrides. In CLI JSON these facts are in `replies`, not the member name in `reports`. Treat unverifiable provenance as unverified review. A digest, a member name attached to a manual report, an override, or silence is not independent review. A read-only observer needs independently obtained evidence; they cannot run the test. The front door must explicitly wait for required reviews: an independently addressed review is not automatically a child or covered by the parent's cancel. Repetition of the same objection, without relevant new code, evidence or authority, does not merit a new call.
+
+If you use an issue ledger, keep the original report and dissent. The authorized writer records the decision, the evidence and any leftover commitment. For issuemd, use its preview, guarded apply, `check` and exact issue readback. Before any criteria change, preserve the prior wording or a durable exact version. If criteria and closure are separate writes, reread and preview each one. If the criterion, tested code or authority changed, review the affected decision; a fresh concurrency token does not authorize the old one. If a receipt is missing, read the exact issue before retrying or claiming closure; the write or an earlier step may have landed. Keep an unconfirmed ledger update separate from the implementation result.
+
+## Park the goal
+
+When verified, blocked, stopped or out of budget, the front door stops assigning work and returns that conclusion on the original Order. Record the IDs and state of any unfinished children and separate required reviews. If asked to interrupt a separate review that is still open, its own requester can use `cafe cancel "$REVIEW_THREAD" --order "$REVIEW_ORDER"` on the issuing Host. Record a missing confirmation as unresolved. A late result is evidence, not permission to resume. Start a new authorized Order referencing the previous one if new evidence or a new goal warrants more work.
+
+These are team rules, not enforcement of a goal deadline across processes. [`--wait-timeout`, cancellation and team process stop](teams.md) are different actions; do not infer interruption from ending a wait or closing the front door. Do not promise supervisor restart will recover the agent’s decision or safely resume a closed goal. A standing schedule or cross-goal plan belongs outside Cafe.
