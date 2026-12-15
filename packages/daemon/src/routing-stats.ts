@@ -6,9 +6,11 @@ export interface RoutingStats {
   unicast: number;
   multicast: number;
   broadcast: number;
-  /** Threads from before `mode` was recorded on the meta. */
+  /** No recorded mode for this turn, including Orders still routing and older metadata. */
   unknownMode: number;
-  /** Average number of targets per Order (fan-out). */
+  /** Recorded routing decisions with no selected recipient (not necessarily failed Orders). */
+  noTargets?: number;
+  /** Average targets per sampled latest turn that selected at least one recipient. */
   avgFanout: number;
   avgFirstReplyMs?: number;
   avgCloseMs?: number;
@@ -34,17 +36,26 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
   let failedThreads = 0;
   let doneThreads = 0;
   let fanout = 0;
+  let routed = 0;
+  let noTargets = 0;
   let downgraded = 0;
   let firstTotal = 0;
   let firstN = 0;
   let closeTotal = 0;
   let closeN = 0;
   for (const m of threads) {
-    if (m.mode === "unicast") unicast++;
+    // targets is cumulative across turns. An explicitly empty latest turn is not a legacy row.
+    const pending = m.status === "routing";
+    const selected = pending ? 0 : m.targetStates?.length ?? m.targets.length;
+    if (pending || !m.mode || (selected === 0 && m.targetStates !== undefined && !m.router)) unknownMode++;
+    else if (!selected) noTargets++;
+    else if (m.mode === "unicast") unicast++;
     else if (m.mode === "multicast") multicast++;
-    else if (m.mode === "broadcast") broadcast++;
-    else unknownMode++;
-    fanout += m.targets.length;
+    else broadcast++;
+    if (selected) {
+      routed++;
+      fanout += selected;
+    }
     if (m.routingDowngraded) downgraded++;
     if (!CLOSED.has(m.status)) open++;
     else if (m.status === "failed") failedThreads++;
@@ -67,7 +78,8 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     open,
     failedThreads,
     doneThreads,
-    avgFanout: threads.length ? oneDecimal(fanout / threads.length) : 0,
+    noTargets,
+    avgFanout: routed ? oneDecimal(fanout / routed) : 0,
     downgraded,
     ...(firstN ? { avgFirstReplyMs: Math.round(firstTotal / firstN) } : {}),
     ...(closeN ? { avgCloseMs: Math.round(closeTotal / closeN) } : {}),
@@ -80,7 +92,8 @@ const seconds = (ms: number) => (ms >= 1_000 ? `${(ms / 1_000).toFixed(1)}s` : `
 export function formatRoutingStats(s: RoutingStats): string {
   if (!s.threads) return "routing: no threads yet";
   const parts = [`unicast ${s.unicast}`, `multicast ${s.multicast}`, `broadcast ${s.broadcast}`];
-  if (s.unknownMode) parts.push(`older ${s.unknownMode}`);
+  if (s.unknownMode) parts.push(`${s.unknownMode} without a recorded route`);
+  if (s.noTargets) parts.push(`${s.noTargets} without recipients`);
   parts.push(`avg fanout ${s.avgFanout}`);
   if (s.downgraded) parts.push(`${s.downgraded} downgraded`);
   if (s.avgFirstReplyMs !== undefined) parts.push(`first reply ${seconds(s.avgFirstReplyMs)}`);

@@ -15,9 +15,24 @@ describe("routingStats", () => {
       meta({ threadId: "d" }), // older Thread with no mode
     ]);
     expect(s).toMatchObject({ threads: 4, unicast: 1, multicast: 1, broadcast: 1, unknownMode: 1, open: 1 });
-    expect(s.avgFanout).toBe(1.5); // (1 + 2 + 3 + 0) / 4
+    expect(s.avgFanout).toBe(2); // (1 + 2 + 3) / 3 selected routes
     expect(s.avgFirstReplyMs).toBe(750); // (1000 + 500) / 2
     expect(s.avgCloseMs).toBe(2500); // (2000 + 3000) / 2
+  });
+
+  it("does not count empty routes or previous-turn targets as broadcasts", () => {
+    const s = routingStats([
+      meta({ mode: "broadcast", router: "followup", status: "failed", targetStates: [], targets: ["earlier"] }),
+      meta({ mode: "broadcast", status: "failed", targets: [] }),
+      meta({ mode: "broadcast", status: "failed", targets: ["x", "y", "earlier"], targetStates: [{ agentId: "x", state: "failed" }, { agentId: "y", state: "failed" }] }),
+    ]);
+    expect(s).toMatchObject({ broadcast: 1, noTargets: 2, avgFanout: 2, failedThreads: 3 });
+    expect(formatRoutingStats(s)).toContain("2 without recipients");
+  });
+
+  it.each(["routing", "failed"] as const)("ignores inherited mode without a decision for a %s follow-up", (status) => {
+    const s = routingStats([meta({ mode: "broadcast", status, targets: ["earlier"], targetStates: [] })]);
+    expect(s).toMatchObject({ broadcast: 0, noTargets: 0, unknownMode: 1, avgFanout: 0 });
   });
 
   it("counts terminal Thread failures separately from undelivered Orders (#234)", () => {
