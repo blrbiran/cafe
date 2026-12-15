@@ -28,4 +28,4 @@ Older payload still sends failures; the open count and partial warning survive; 
 - [x] Run `npm test -- tests/web-observer-badge.test.tsx -t 'historical outcomes'`; both cases failed on old roster badges.
 - [x] Remove the two historical badges in `Teams.tsx`, their unused `failedThreads` i18n entries and an unused Thread-state subscription; preserve waiting, roster warnings, channel action and refresh behavior.
 - [x] Run `npm test -- tests/web-observer-badge.test.tsx tests/web-activity-deps.test.tsx tests/teams-api.test.ts` and `npm run check --workspace @cafe/web`; the original server outcome counts and fetch control remain covered.
-- [ ] Review the resulting diff and commit the spec, plan, regression and code as one product slice.
+- [x] The product slice was committed and independently reviewed; no React regression findings. Historical counts are unchanged at the API.

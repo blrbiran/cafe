@@ -4,7 +4,7 @@ A team card and its drawer answer whether the team has people online and work in
 
 ## Alternatives
 
-- Keep the badge with an “all time” label: less ambiguous but still permanently colors a healthy roster and cannot lead to an action.
+- Keep the badge with a “retained history” label: less ambiguous but still permanently colors a healthy roster and cannot lead to an action.
 - Replace it with a recent number everywhere: requires a new bounded query and expiry semantics on the roster path. This has different update triggers and is not a roster fact.
 - **Remove historical outcomes from the current roster surface.** Team actions already open the channel, where conversation outcomes retain their meaning. A later channel diagnostics surface can have a separate, accurately labeled recent count if the read path supports it.
 
