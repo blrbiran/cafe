@@ -227,6 +227,47 @@ describe("v4-31 helpers", () => {
     expect(matched).toHaveLength(1);
     expect(matched[0]).toMatchObject({ name: "team restore", level: "warn", detail: expect.stringContaining("stopped by you: manual") });
   });
+  it("reports the local sync fence even when all applied members are stopped", () => {
+    const roster = { ...synced("/waiting", "waiting"), desired: [], stopped: ["dev"],
+      syncRecovery: { state: "waiting" as const, members: [] } };
+    expect(teamRosterChecks([roster])).toMatchObject([{
+      name: "team restore", level: "warn", detail: expect.stringContaining("cannot verify the old processes have exited"),
+    }]);
+  });
+  it("retries a blocked sync with sync itself, not a fenced team start or relocation", () => {
+    for (const code of ["terminal_reservation", "directory_unavailable"] as const) {
+      const roster = { ...synced("/blocked", "blocked"), desired: ["writer"],
+        syncRecovery: { state: "blocked" as const, reason: { code }, members: ["writer"] } };
+      const [check] = teamRosterChecks([roster]);
+      expect(check?.next).toContain("cafe team sync --dir '/blocked'");
+      expect(check?.next).not.toMatch(/cafe team (start|relocate)/);
+    }
+  });
+  it("keeps a local recovery report separate from a remote published roster", async () => {
+    const home = realpathSync(tempDir(cleanup, "cafe-sync-local-status-"));
+    const local = { ...synced(home), syncRecovery: { state: "waiting", members: ["writer"] } };
+    const remote = { team: "lab", channel: "lab", host: "remote", online: 0, total: 1, openThreads: 0,
+      authoritative: true, roster: [{ name: "writer", mode: "headless", status: "offline", run: "starting" }] };
+    const server = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      switch (req.url) {
+        case "/api/health": return res.end(JSON.stringify({ ok: true, host: "local", protocolVersion: PROTOCOL_VERSION }));
+        case "/api/team-rosters": return res.end(JSON.stringify([local]));
+        case "/api/teams": return res.end(JSON.stringify([remote]));
+        default: res.statusCode = 404; return res.end("{}");
+      }
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("expected a TCP address");
+    const status = await run(home, home, `127.0.0.1:${address.port}`, "--json", "team", "status", "--dir", home);
+    expect(status.status, status.stderr).toBe(0);
+    const json = JSON.parse(status.stdout);
+    expect(json).not.toHaveProperty("syncRecovery");
+    expect(json).toMatchObject({ host: "remote", roster: [{ run: "starting" }],
+      localRecovery: { host: "local", rosterDir: home, syncRecovery: local.syncRecovery } });
+  });
   it("doctor warns per running team whose file differs or is missing", () => {
     const checks = teamRosterChecks([
       { rosterDir: "/r/a", team: "a", wanted: ["dev"], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } },

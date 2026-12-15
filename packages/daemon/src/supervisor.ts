@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
-import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec } from "@cafe/protocol";
+import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
 import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
@@ -271,6 +271,7 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
 export class Supervisor {
   private workers: Worker[] = [];
   private readonly skippedTeamRestores = new Map<string, Map<string, Omit<TeamRestoreFailure, "members">>>();
+  private readonly interruptedTeamRestores = new Map<string, TeamSyncRecoveryState>();
   private readonly store: Store;
   private readonly ownsStore: boolean;
   private readonly logDir: string;
@@ -326,6 +327,7 @@ export class Supervisor {
   ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
     const result = { ...(await this.reapStale()), notes: [] as string[] };
     this.skippedTeamRestores.clear();
+    this.interruptedTeamRestores.clear();
     for (const [rosterDir, state] of Object.entries(this.syncStates())) {
       const { spec } = state;
       if (!spec.name || !skipRemoved?.(spec, !!state.intent)) continue;
@@ -334,13 +336,23 @@ export class Supervisor {
     const states = this.syncStates();
     for (const [dir, state] of Object.entries(states)) {
       if (!state.intent || this.isRelocatedRoot(dir)) continue;
-      const remaining = state.intent.affectedGroups.filter((group) => probeGroup(group.pid) !== "gone");
-      if (remaining.length) continue;
+      const waiting = () => {
+        this.interruptedTeamRestores.set(dir, { state: "waiting" });
+        result.skipped.push(`${dir}: previous team processes are not confirmed stopped`);
+      };
+      const blocked = (error: unknown) => {
+        this.interruptedTeamRestores.set(dir, { state: "blocked", reason: restoreBlock(error) });
+        result.skipped.push(`${dir}: sync recovery failed: ${String((error as Error).message)}`);
+      };
+      if (state.intent.affectedGroups.some((group) => probeGroup(group.pid) !== "gone")) {
+        waiting();
+        continue;
+      }
       const pendingSpec = state.pendingSpec;
       if (pendingSpec || state.intent.phase === "committing") {
         try { validateRoster?.(dir, pendingSpec ?? state.spec); }
         catch (error) {
-          result.skipped.push(`${dir}: ${String((error as Error).message)}`);
+          blocked(error);
           continue;
         }
       }
@@ -359,11 +371,15 @@ export class Supervisor {
           latest[dir] = current;
           this.writeSyncStates(latest);
         } catch (error) {
-          result.skipped.push(`${dir}: commit recovery failed: ${(error as Error).message}`);
+          blocked(error);
         }
       } else if (pendingSpec) {
-        const outcome = await this.syncTeam(dir, pendingSpec, () => validateRoster?.(dir, pendingSpec)).catch(() => undefined);
-        if (!outcome || outcome.pending.length) result.skipped.push(`${dir}: team reconciliation still stopping`);
+        try {
+          const outcome = await this.syncTeam(dir, pendingSpec, () => validateRoster?.(dir, pendingSpec));
+          if (outcome.pending.length) waiting();
+        } catch (error) {
+          blocked(error);
+        }
       } else {
         // v4-32: a recovered safety stop stays held until a committed sync (it was never a person's stop).
         state.held = [...new Set([...(state.held ?? []), ...state.intent.affectedGroups.map((group) => group.member)])];
@@ -456,7 +472,7 @@ export class Supervisor {
   }
 
   /** v4-31/v4-32: this Host's synced rosters, for drift reports and discovery. */
-  syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; desired: string[]; stopped: string[]; held: string[]; terminal: string[]; run: Record<string, MemberRunState>; restoreFailures?: TeamRestoreFailure[] }> {
+  syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; desired: string[]; stopped: string[]; held: string[]; terminal: string[]; run: Record<string, MemberRunState>; restoreFailures?: TeamRestoreFailure[]; syncRecovery?: TeamSyncRecovery }> {
     let states: Record<string, TeamSyncState>;
     try { states = this.syncStates(); } catch { return []; }
     return Object.entries(states)
@@ -473,23 +489,33 @@ export class Supervisor {
           else byReason.set(reason, [member]);
         }
         const restoreFailures = Array.from(byReason, ([reason, members]) => ({ ...reason, members }));
+        const interrupted = state.intent ? this.interruptedTeamRestores.get(dir) : undefined;
+        const affected: string[] = [];
+        const intended = interrupted && state.pendingSpec
+          ? new Set(state.pendingSpec.members.filter((member) => member.mode !== "tui").map((member) => member.name)) : undefined;
+        const wanted = interrupted ? new Set(desired) : undefined;
+        const run = Object.fromEntries(state.spec.members.filter((member) => member.mode !== "tui").map((member) => {
+          const name = member.name;
+          const worker = this.workers.find((entry) => entry.rosterDir === dir && entry.member === name);
+          let status: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
+            : state.stopped?.includes(name) ? "stopped"
+            : state.held?.includes(name) ? "held"
+            : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
+            : skipped?.has(name) ? "failed" : "starting";
+          if (interrupted && wanted?.has(name) && (!intended || intended.has(name)) &&
+              (status === "starting" || status === "failed")) {
+            affected.push(name);
+            status = interrupted.state === "waiting" ? "held" : "failed";
+          }
+          return [name, status];
+        }));
         return {
-          rosterDir: dir, spec: state.spec,
-          desired,
+          rosterDir: dir, spec: state.spec, desired, run,
           ...(restoreFailures.length ? { restoreFailures } : {}),
+          ...(interrupted ? { syncRecovery: { ...interrupted, members: affected } } : {}),
           stopped: (state.stopped ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
           held: (state.held ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
           terminal: this.terminalHeld(dir),
-          run: Object.fromEntries(state.spec.members.filter((member) => member.mode !== "tui").map((member) => {
-            const name = member.name;
-            const worker = this.workers.find((entry) => entry.rosterDir === dir && entry.member === name);
-            const run: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
-              : state.stopped?.includes(name) ? "stopped"
-              : state.held?.includes(name) ? "held"
-              : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
-              : skipped?.has(name) ? "failed" : "starting";
-            return [name, run];
-          })),
         };
       });
   }
@@ -518,7 +544,10 @@ export class Supervisor {
       if (remaining.length !== saved.length) this.store.state.replaceList("barista_specs", remaining);
       this.store.state.replaceMap("team_sync", states);
     });
-    for (const dir of directories) this.skippedTeamRestores.delete(dir);
+    for (const dir of directories) {
+      this.skippedTeamRestores.delete(dir);
+      this.interruptedTeamRestores.delete(dir);
+    }
     return [...directories];
   }
 
@@ -1061,6 +1090,7 @@ export class Supervisor {
         phase, affectedGroups, staleTuiReservationIds: [],
       }, pendingSpec: targetSpec };
       this.writeSyncStates(latestStates);
+      this.interruptedTeamRestores.delete(dir);
       for (const worker of selected) this.onTeamMemberStopping?.(dir, worker.member!);
       for (const worker of selected) this.kill(worker);
       this.workers = this.workers.filter((worker) => !selected.includes(worker));
@@ -1168,7 +1198,13 @@ export class Supervisor {
       targetHash: committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [],
     }, pendingSpec: team };
     this.writeSyncStates(commitStates);
-    this.commitRosterWriteScopes(dir, team);
+    try { this.commitRosterWriteScopes(dir, team); }
+    catch (error) {
+      // The new durable intent supersedes any observation of the old stop phase.
+      this.interruptedTeamRestores.set(dir, { state: "blocked", reason: restoreBlock(error) });
+      throw error;
+    }
+    this.interruptedTeamRestores.delete(dir);
     const desiredNow = new Set(this.desiredMembers(state, dir));
     const restart = team.members.filter((member) => restartNames.has(member.name) && desiredNow.has(member.name));
     // v4-31 (review): never throw past the commit; a member that cannot restart is reported.
@@ -1204,6 +1240,7 @@ export class Supervisor {
     committedState.pendingSpec = undefined;
     committedStates[dir] = committedState;
     this.writeSyncStates(committedStates);
+    this.interruptedTeamRestores.delete(dir);
     return { committedHash, restarted, stopped: [...stopped], started, pending: [], desired: [...desiredNow], ...(notStarted.length ? { notStarted } : {}) };
   }
 
@@ -1243,6 +1280,7 @@ export class Supervisor {
         pendingSpec: undefined,
       };
       this.writeSyncStates(states);
+      this.interruptedTeamRestores.delete(canonical);
       for (const worker of unsafe) if (worker.member) this.onTeamMemberStopping?.(canonical, worker.member);
     }
     for (const worker of unsafe) this.kill(worker);

@@ -299,7 +299,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
 }
 
 /** A matching file is not a healthy team if startup stopped before restoring its workers. */
-export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" | "team" | "stopped" | "desired" | "held" | "restoreFailures"> & { wanted?: string[]; file?: RosterDrift }>): DoctorCheck[] {
+export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" | "team" | "stopped" | "desired" | "held" | "restoreFailures" | "syncRecovery"> & { wanted?: string[]; file?: RosterDrift }>): DoctorCheck[] {
   return rosters.flatMap((r): DoctorCheck[] => {
     const restore: DoctorCheck[] = teamRestoreNotes(r).map((note) => ({ name: "team restore", level: "warn", ...note }));
     const file = r.file;

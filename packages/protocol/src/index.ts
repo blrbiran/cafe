@@ -156,6 +156,10 @@ export interface TeamRestoreFailure {
   members: string[];
 }
 
+/** Observation of a fenced sync at startup. Local-only, not a roster or lifecycle transition. */
+export type TeamSyncRecoveryState = { state: "waiting" } | { state: "blocked"; reason: Omit<TeamRestoreFailure, "members"> };
+export type TeamSyncRecovery = TeamSyncRecoveryState & { members: string[] };
+
 export const TeamAgent = z.enum(["pi", "omp", "codex", "claude"]);
 const TeamBin = z.enum(["pi", "omp"]);
 

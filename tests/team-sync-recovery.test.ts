@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -189,6 +191,55 @@ describe("team sync recovery", () => {
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["one"]);
     expect(readState(home, "team-sync.json")[Object.keys(states)[0]!]!.intent).toBeUndefined();
+  });
+
+  it.each(["blocked", "waiting"] as const)("reports a %s interrupted sync without starting workers", async (state) => {
+    const { home, roster, makeSupervisor } = fixture();
+    const initial = makeSupervisor();
+    const configured = rosterSpec([member("one", "one"), member("two", "two")]);
+    initial.startTeam(roster, configured);
+    await initial.shutdown();
+
+    const states = readState(home, "team-sync.json");
+    const key = Object.keys(states)[0]!;
+    const saved = states[key]!;
+    saved.stopped = ["two"];
+    saved.intent = { rosterRootId: saved.rosterRootId, fromPath: key, committedHash: saved.committedHash, targetHash: saved.committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [] };
+    let stop: (() => Promise<unknown>) | undefined;
+    if (state === "waiting") {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+      const exit = once(child, "exit");
+      stop = () => { child.kill(); return exit; };
+      const stopChild = stop;
+      cleanup.push(async () => { await stopChild(); });
+      expect(probeGroup(child.pid!)).toBe("present");
+      saved.intent.affectedGroups.push({ member: "one", pid: child.pid });
+    }
+    saved.pendingSpec = configured;
+    writeState(home, "team-sync.json", states);
+    const restored = makeSupervisor();
+    let validated = 0;
+    await restored.restore(() => { validated++; throw new Error("private roster error"); });
+    expect(validated).toBe(state === "blocked" ? 1 : 0);
+    expect(restored.list()).toEqual([]);
+    expect(restored.syncedRosters()[0]).toMatchObject({
+      syncRecovery: { state, members: ["one"], ...(state === "blocked" ? { reason: { code: "see_log" } } : {}) },
+      run: { one: state === "blocked" ? "failed" : "held", two: "stopped" },
+      held: [],
+    });
+    expect(readState(home, "team-sync.json")[key]!.intent).toBeDefined();
+    await stop?.();
+    if (state === "waiting") {
+      const replacement = rosterSpec([member("one", "one", "updated"), member("two", "two")]);
+      vi.spyOn(restored, "commitRosterWriteScopes").mockImplementationOnce(() => { throw new Error("new commit failed"); });
+      await expect(restored.syncTeam(roster, replacement)).rejects.toThrow("new commit failed");
+      expect(readState(home, "team-sync.json")[key]!.intent.targetHash).not.toBe(saved.intent.targetHash);
+      expect(restored.syncedRosters()[0]).toMatchObject({ syncRecovery: { state: "blocked", reason: { code: "see_log" } } });
+    }
+    const reconciled = await restored.syncTeam(roster, configured);
+    expect(reconciled.pending).toEqual([]);
+    expect(restored.syncedRosters()[0]).not.toHaveProperty("syncRecovery");
+    expect(restored.list().map((entry) => entry.member)).toEqual(["one"]);
   });
 
   it("preserves an intentional stop issued while sync waits for the old group", async () => {

@@ -296,7 +296,9 @@ team
         return out([
           `team ${name}: no roster published yet${notes.length ? "" : " (run cafe team sync or cafe team start)"}`,
           ...notes.map((note) => `${note.detail}\n  next: ${note.next}`),
-        ].join("\n"), notes.length ? { team: name, restoreFailures: running?.restoreFailures } : null);
+        ].join("\n"), notes.length ? {
+          team: name, restoreFailures: running?.restoreFailures, syncRecovery: running?.syncRecovery,
+        } : null);
       }
     }
     const accessFields = (memberName: string) => {
@@ -305,11 +307,14 @@ team
       const { access } = memberAccess(local, localMembers!);
       return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!, local.bin ?? local.agent ?? localTeamAgent ?? "pi") };
     };
+    const localSync = t.host === localHost ? running?.syncRecovery : undefined;
+    const fencedMembers = new Set(localSync?.members);
+    const effectiveRun = (m: { name: string; run?: unknown }) => fencedMembers.has(m.name) ? running?.run?.[m.name] ?? m.run : m.run;
     const rows = t.roster.map((m: any) => ({
       member: m.name,
       duty: m.duty ?? "-",
       mode: m.run === "terminal" ? "tui" : m.mode,
-      run: m.run,
+      run: effectiveRun(m),
       dir: m.dir,
       status: m.status ?? "offline",
       address: m.address ?? "-",
@@ -341,7 +346,7 @@ team
       starting: "background worker is starting or waiting to retry",
       failed: "background worker could not start — retry with cafe team start",
     };
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${memberRunNotes[r.run as keyof typeof memberRunNotes] ? ` (${memberRunNotes[r.run as keyof typeof memberRunNotes]})` : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${!fencedMembers.has(r.member) && memberRunNotes[r.run as keyof typeof memberRunNotes] ? ` (${memberRunNotes[r.run as keyof typeof memberRunNotes]})` : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
     const drift = running && running.file.state !== "matches" ? running.file : undefined;
     // #341: a session resumed in this roster's directory without a member identity used to register
     // under the roster's document name (`teamlab#1`) and look healthy while receiving no team Orders.
@@ -356,25 +361,34 @@ team
         ...unaffiliated.map((agent) => `  ${agent.address} (${agent.cwd})`),
         `  next: ${unboundRosterNext}`]
       : [];
-    const localRestore = t.host === localHost ? running : undefined;
+    const localRestore = t.host === localHost || !name ? running : undefined;
     const restoreNotes = localRestore ? teamRestoreNotes(localRestore) : [];
+    const recovery = {
+      ...(localRestore?.restoreFailures?.length ? { restoreFailures: localRestore.restoreFailures } : {}),
+      ...(localRestore?.syncRecovery ? { syncRecovery: localRestore.syncRecovery } : {}),
+    };
+    const remoteFallback = t.host !== localHost && localRestore && restoreNotes.length > 0;
     const diagnostics = {
       ...(unaffiliated.length ? { unaffiliated } : {}),
-      ...(localRestore?.restoreFailures?.length ? { restoreFailures: localRestore.restoreFailures } : {}),
+      ...(remoteFallback ? { localRecovery: { host: localHost, rosterDir: localRestore.rosterDir, ...recovery } } : recovery),
     };
     out(
       [
         heading(t),
         ...(drift ? rosterDriftBlock(statusRosterDir!, drift) : []),
         ...unaffiliatedBlock,
+        ...(remoteFallback ? [`Recovery on ${localHost}, roster ${quoteShellArg(localRestore.rosterDir)}:`] : []),
         ...restoreNotes.map((note) => `${note.detail}\n  next: ${note.next}`),
         ...lines,
       ].join("\n"),
       // v4-24: a local roster's members carry their effective access in JSON too.
-      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), ...diagnostics, roster: t.roster.map((m: any) => {
-        const { accessNote: _note, ...fields } = m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
-        return { ...m, ...fields };
-      }) } : { ...t, ...diagnostics },
+      {
+        ...t, ...(localMembers && running ? { rosterDrift: running.file } : {}), ...diagnostics,
+        roster: t.roster.map((m: any) => {
+          const { accessNote: _note, ...fields } = localMembers && m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
+          return { ...m, ...fields, ...(fencedMembers.has(m.name) ? { run: effectiveRun(m) } : {}) };
+        }),
+      },
     );
   });
 team
