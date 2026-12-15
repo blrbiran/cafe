@@ -1836,9 +1836,6 @@ export default function cafe(pi: ExtensionAPI) {
           if ((err as { code?: string }).code === "thread_busy") {
             throw new Error(`Thread ${params.threadId} still has an open Order; wait for its replies (cafe-reply messages) before following up.`);
           }
-          if ((err as { code?: string }).code === "unknown_parent") {
-            throw new Error("Nothing to escalate: this session is not handling a cafe Order right now. Ask a fresh question without escalate.");
-          }
           throw err;
         }
       };

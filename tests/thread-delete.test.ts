@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.js";
+import * as fs from "node:fs";
+import type { OrderHandle } from "@cafe/protocol/client";
+import { describe, expect, it, vi } from "vitest";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.js";
+
+vi.mock("node:fs", { spy: true });
 
 // #166: there was no way to delete one Thread by id, and a hand-edited DB left ghost search rows.
 describe("delete a finished Thread by id (#166)", () => {
@@ -24,4 +28,127 @@ describe("delete a finished Thread by id (#166)", () => {
       await d.stop();
     }
   });
+});
+
+const cleanup = useCleanup();
+const ownerKey = "a".repeat(64);
+
+async function linkedFixture() {
+  const d = await startDaemon("linked-delete", { mode: "root" });
+  cleanup.push(d.stop);
+  const lead = await barista(d.addr, identity("lead"));
+  cleanup.push(() => lead.client.close());
+  const handles = new Map<string, OrderHandle>();
+  const worker = await barista(d.addr, identity("worker"), async (h) => {
+    await h.ack();
+    handles.set(h.order.orderId, h);
+  });
+  cleanup.push(() => worker.client.close());
+  const parent = await d.daemon.createOrder({ kind: "order", body: "parent", to: "lead" }, undefined, ownerKey);
+  await waitFor(() => d.daemon.closingEvent(parent.threadId, parent.orderId)?.event.type === "order.closed");
+  const linked = { parentThreadId: parent.threadId, parentOrderId: parent.orderId };
+  const ask = (body: string) => d.daemon.createOrder({ kind: "order", body, to: "worker", ...linked }, undefined, ownerKey);
+  const remove = () => d.daemon.deleteThread(parent.threadId);
+  return { d, lead, parent, linked, handles, ask, remove };
+}
+
+it("acknowledges a manual deletion only after its exact tombstone is visible", async () => {
+  const { d, parent, remove } = await linkedFixture();
+  let parentSeenByEarlierCommit = false;
+  d.daemon.store.group(() => {
+    d.daemon.store.setKv("fixture-group", true);
+    d.daemon.store.afterCommit(() => { parentSeenByEarlierCommit = !!d.daemon.store.threads.get(parent.threadId); });
+  });
+  expect(d.daemon.store.inGroup).toBe(true);
+  expect(remove().threadId).toBe(parent.threadId);
+  expect(parentSeenByEarlierCommit).toBe(true);
+  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(true);
+  expect(d.daemon.store.inTransaction).toBe(false);
+});
+
+it("preserves the committed parent fence when the mirror size cannot be read", async () => {
+  const { d, parent, ask, remove } = await linkedFixture();
+  const file = d.daemon.store.threads.get(parent.threadId)!.file;
+  await waitFor(() => fs.existsSync(file));
+  const readStat = (await vi.importActual<typeof fs>("node:fs")).statSync;
+  const fault = vi.mocked(fs.statSync).mockImplementation((path, options) => {
+    if (path === file) throw Object.assign(new Error("fixture could not stat mirror"), { code: "EIO" });
+    return readStat(path, options);
+  });
+  try {
+    expect(remove()).toMatchObject({ threadId: parent.threadId });
+  } finally {
+    fault.mockRestore();
+  }
+  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(true);
+  await expect(ask("late linked work")).rejects.toMatchObject({ code: "unknown_parent" });
+});
+
+it("does not let warm exact parent evidence admit a new linked Order", async () => {
+  const { d, lead, parent, ask, remove } = await linkedFixture();
+  // A real acknowledged parent is still cached in this incarnation after its journal is removed.
+  remove();
+  await expect(ask("late linked work")).rejects.toMatchObject({
+    code: "unknown_parent", message: `cannot find parent order ${parent.orderId} in thread ${parent.threadId}`,
+  });
+  await expect(lead.client.ask({ body: "late question", parentOrderId: parent.orderId, escalate: true }))
+    .rejects.toMatchObject({ code: "unknown_parent", message: `cannot find parent order ${parent.orderId}` });
+  expect(d.daemon.store.threads.listByParent(parent.threadId, 10)).toEqual([]);
+});
+
+it("does not inherit a deleted parent into a linked follow-up", async () => {
+  const { d, ask, remove, handles } = await linkedFixture();
+  const child = await ask("first child");
+  await waitFor(() => handles.has(child.orderId));
+  await handles.get(child.orderId)!.reply("complete");
+  await waitFor(() => d.daemon.closingEvent(child.threadId, child.orderId)?.event.type === "order.closed");
+  remove();
+  await expect(d.daemon.createOrder({ kind: "order", body: "late follow-up", threadId: child.threadId, to: "worker" }, undefined, ownerKey))
+    .rejects.toMatchObject({ code: "unknown_parent" });
+  expect(d.daemon.store.threads.get(child.threadId)).toMatchObject({ orderId: child.orderId, turns: 1 });
+});
+
+it.each([true, false])("orders the deletion and replacement commits (delete first: %s)", async (deleteFirst) => {
+  const { d, parent, ask, remove, handles } = await linkedFixture();
+  const child = await ask("before replacement");
+  await waitFor(() => handles.has(child.orderId));
+
+  // Gate only the asynchronous replacement preflight, then run the actual route and journal writes.
+  const daemon = d.daemon as unknown as { route(order: unknown, prior: unknown, broadcast: boolean): Promise<unknown> };
+  const route = daemon.route.bind(daemon);
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const proceed = new Promise<void>((resolve) => { release = resolve; });
+  const gate = vi.spyOn(daemon, "route").mockImplementation(async (...args) => {
+    enter();
+    await proceed;
+    return route(...args);
+  });
+  const pending = d.daemon.createOrder({ kind: "order", body: "replacement", to: "worker", threadId: child.threadId, replaceOrderId: child.orderId }, undefined, ownerKey);
+  try {
+    await Promise.race([entered, pending.then(() => { throw new Error("replacement skipped its preflight"); })]);
+    if (deleteFirst) remove();
+    release();
+    if (deleteFirst) {
+      await expect(pending).rejects.toMatchObject({ code: "unknown_parent" });
+      expect(d.daemon.store.threads.get(child.threadId)).toMatchObject({ orderId: child.orderId, turns: 1 });
+      const events = d.daemon.thread(child.threadId)!.events;
+      expect(events.some(({ event }) => event.type === "order.replaced" || event.type === "order.cancelled")).toBe(false);
+      await handles.get(child.orderId)!.reply("original finishes");
+      await waitFor(() => d.daemon.closingEvent(child.threadId, child.orderId)?.event.type === "order.closed");
+      expect(await d.daemon.orderResult(child.threadId, child.orderId)).toMatchObject({ status: "done" });
+    } else {
+      const replacement = await pending;
+      expect(d.daemon.thread(child.threadId)?.events).toContainEqual(expect.objectContaining({ orderId: replacement.orderId, event: expect.objectContaining({ type: "order.replaced" }) }));
+      remove();
+      expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(true);
+      expect(d.daemon.store.threads.get(child.threadId)).toMatchObject({ orderId: replacement.orderId, turns: 2 });
+      expect(d.daemon.thread(child.threadId)?.events).toContainEqual(expect.objectContaining({ orderId: replacement.orderId, event: expect.objectContaining({ type: "order.replaced" }) }));
+    }
+  } finally {
+    release();
+    await pending.catch(() => {});
+    gate.mockRestore();
+  }
 });

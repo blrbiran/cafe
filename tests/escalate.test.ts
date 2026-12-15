@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Order } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { restartableRoot, rootChild } from "./harness/pair.ts";
@@ -6,6 +7,27 @@ import { restartableRoot, rootChild } from "./harness/pair.ts";
 const cleanup = useCleanup();
 
 type Delegated = { orderId: string; threadId: string; decision: { mode: string; targets: string[]; reason: string; failure?: string } };
+
+it("reconciles a question's exact parent before reading the owner and recording its answer", async () => {
+  const d = await startDaemon("exact-question-parent", { mode: "root" });
+  cleanup.push(d.stop);
+  const dev = await barista(d.addr, identity("dev"));
+  cleanup.push(() => dev.client.close());
+  const ask = (body: string, key: string) => d.daemon.createOrder({ kind: "order", body, to: "dev" }, undefined, key);
+  const earlier = await ask("first parent", "a".repeat(64));
+  const ownerKey = "b".repeat(64);
+  const exact = await ask("exact parent", ownerKey);
+  await waitFor(() => [earlier, exact].every(({ threadId, orderId }) => d.daemon.closingEvent(threadId, orderId)?.event.type === "order.closed"));
+  const question = await dev.client.ask({ body: "which option?", escalate: true, parentThreadId: exact.threadId, parentOrderId: exact.orderId });
+  const cached = d.daemon.thread(earlier.threadId)?.events.find(({ event }) => event.type === "order.created")?.event;
+  if (cached?.type !== "order.created") throw new Error("fixture has no earlier creation");
+  // Model a retained cache hint for an earlier publication, without changing any authoritative row.
+  (d.daemon as unknown as { parentLinks: Map<string, Order> }).parentLinks.set(question.threadId, cached.order);
+  const answer = await d.daemon.answerClarification(exact.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "first option" }, ownerKey);
+  expect(d.daemon.thread(question.threadId)?.events).toContainEqual(expect.objectContaining({ orderId: answer.orderId, event: expect.objectContaining({
+    type: "order.created", order: expect.objectContaining({ parentThreadId: exact.threadId, parentOrderId: exact.orderId }),
+  }) }));
+});
 
 describe("escalation context (#187)", () => {
   it("carries the original task through a second hop", async () => {

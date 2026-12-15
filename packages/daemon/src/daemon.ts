@@ -3543,14 +3543,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Provenance-only parentOrderId keeps its legacy meaning: it may be an ID this Host no longer
     // indexes. A linked child or an escalation must resolve to a real parent.
     if ((p.escalate || p.parentThreadId) && p.parentOrderId && !parent) {
-      const knownThread = p.parentThreadId && (this.metas.has(p.parentThreadId) || this.store.threads.get(p.parentThreadId));
-      throw new RpcError("unknown_parent", knownThread
-        ? `parent Thread ${p.parentThreadId} exists but its Order ${p.parentOrderId} could not be read here; run cafe thread ${p.parentThreadId} --order ${p.parentOrderId} on the Host that created it`
-        : `cannot find parent order ${p.parentOrderId}${p.parentThreadId ? ` in thread ${p.parentThreadId}` : ""}`);
+      throw this.missingLinkedParent(p.parentOrderId, p.parentThreadId);
     }
     if (p.parentThreadId && parent!.threadId !== p.parentThreadId) {
       throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
     }
+    if (parent && (p.parentThreadId || p.escalate)) this.assertLinkedParentAvailable(parent, p.parentThreadId);
     // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
     // escalation/clarification is created after its parent Order closes by design, so it is exempt.
     if (parent && p.parentThreadId && !p.escalate) {
@@ -3598,15 +3596,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const linkedFollowup = !!(prior?.parentOrderId && prior.parentThreadId);
     const needsResolvedParent = !!effectiveParentThreadId || !!p.escalate || linkedFollowup;
     if (needsResolvedParent && effectiveParentOrderId && !linkedParent) {
-      const knownThread = effectiveParentThreadId && (this.metas.has(effectiveParentThreadId) || this.store.threads.get(effectiveParentThreadId));
-      throw new RpcError("unknown_parent", knownThread
-        ? `parent Thread ${effectiveParentThreadId} exists but its Order ${effectiveParentOrderId} could not be read here; run cafe thread ${effectiveParentThreadId} --order ${effectiveParentOrderId} on the Host that created it`
-        : `cannot find parent order ${effectiveParentOrderId}${effectiveParentThreadId ? ` in thread ${effectiveParentThreadId}` : ""}`);
+      throw this.missingLinkedParent(effectiveParentOrderId, effectiveParentThreadId);
     }
     if (effectiveParentThreadId && !effectiveParentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
     if (effectiveParentThreadId && linkedParent?.threadId !== effectiveParentThreadId) {
       throw new RpcError("unknown_parent", `parent order ${effectiveParentOrderId} is not in thread ${effectiveParentThreadId}`);
     }
+    if (linkedFollowup && linkedParent && !p.parentThreadId) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
     const linkedTask = !!effectiveParentThreadId && !p.escalate;
     const agentId = peer?.meta.agentId as string | undefined;
     const parentAgentDelivery = !!(!linkedFollowup && peer && agentId && this.agents.get(agentId) === peer && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
@@ -3805,6 +3801,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (staged && canonicalJson(staged.map(attachmentMetadata)) !== canonicalJson(attachments)) {
         throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
       }
+      // The parent could be deleted while routeNew awaited. Cached authority is not a commit fence.
+      if (linkedTask && linkedParent) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
       const predecessors = this.replacementPredecessors(order.threadId, replacing.order.orderId);
       // From here through append there is no await. The legacy staging writes are still not atomic.
       if (staged) this.artifacts.move(staged, threadId);
@@ -3969,6 +3967,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta?.clarification || meta.clarification.orderId !== clarificationOrderId || meta.parentThreadId !== parentThreadId) {
       throw new RpcError("not_found", "no matching clarification in this conversation");
     }
+    const parentOrderId = meta.parentOrderId;
+    const notOwner = () => new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
+    if (parentOrderId && this.store.manuallyDeletedOrder(parentThreadId, parentOrderId)) {
+      const formerOwner = this.store.getKv<string>(`human-owner:${parentOrderId}`);
+      if (formerOwner && key.success && ownershipDigest(key.data) === formerOwner) {
+        // The parent delivery is gone. The local owner key and exact durable question can explain
+        // the removal, but do not authorize new work or a historical submit replay.
+        const question = this.facts.clarificationQuestion(meta.file, clarificationOrderId)?.event;
+        if (question?.type === "order.created" && question.order.needsHuman &&
+            question.order.threadId === threadId && question.order.orderId === clarificationOrderId &&
+            question.order.parentThreadId === parentThreadId && question.order.parentOrderId === parentOrderId) {
+          throw new RpcError("clarification_expired", "the parent Order record was removed on this Host; this clarification cannot be answered here");
+        }
+      }
+      throw notOwner();
+    }
     const parent = this.linkedParent(meta);
     const digest = parent && this.store.getKv<string>(`human-owner:${parent.orderId}`);
     // #244: the owner credential is the authorization; delivery is only the link back to the asker.
@@ -3976,9 +3990,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // reachability, so accept either form. Without this, every clarification from an older journal
     // failed `not_owner` even on the Host that asked the question.
     const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
-    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) {
-      throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
-    }
+    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) throw notOwner();
     if (this.parentCancelled(parent)) {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
@@ -4210,6 +4222,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta) return undefined;
     const found = this.facts.creation(meta.file, orderId);
     return found?.event.type === "order.created" || found?.event.type === "order.replaced" ? found.event.order : undefined;
+  }
+
+  private missingLinkedParent(orderId: string, threadId?: string): RpcError {
+    const knownThread = threadId && (this.metas.has(threadId) || this.store.threads.get(threadId));
+    return new RpcError("unknown_parent", knownThread
+      ? `parent Thread ${threadId} exists but its Order ${orderId} could not be read here; run cafe thread ${threadId} --order ${orderId} on the Host that created it`
+      : `cannot find parent order ${orderId}${threadId ? ` in thread ${threadId}` : ""}`);
+  }
+
+  private assertLinkedParentAvailable(parent: Pick<Order, "threadId" | "orderId">, threadHint?: string): void {
+    if (this.store.manuallyDeletedOrder(parent.threadId, parent.orderId)) throw this.missingLinkedParent(parent.orderId, threadHint);
   }
 
   private async route(order: Order, previousTurn?: ThreadMeta, broadcast = false): Promise<RoutingDecision> {
@@ -6725,7 +6748,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private linkedParent(meta: ThreadMeta): Order | undefined {
     if (!meta.parentOrderId || !meta.parentThreadId) return undefined;
     const cached = this.parentLinks.get(meta.threadId);
-    if (cached) return cached;
+    if (cached?.threadId === meta.parentThreadId && cached.orderId === meta.parentOrderId) return cached;
     const parent = this.findParentOrder(meta.parentOrderId, meta.parentThreadId);
     const humanOwnerLink = meta.parentOwnerVerified === true && meta.origin === "human" && meta.from.id.startsWith("cli:") && parent?.from.id.startsWith("cli:");
     if (parent?.threadId !== meta.parentThreadId || (!humanOwnerLink && !this.wasDelivered(parent, meta.from.id, meta.from.host))) return undefined;
@@ -7676,6 +7699,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Thread (cancel it first) and a Thread this Host did not create, so a stray id cannot remove
    * another Host's history. */
   deleteThread(threadId: string): { threadId: string; bytes: number } {
+    // Judge the committed state and do not acknowledge a deletion whose marker is still queued.
+    this.store.flushBeforeDurableWrite();
     const meta = this.metaOf(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.

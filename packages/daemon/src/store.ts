@@ -1521,6 +1521,14 @@ export class Store {
     return true;
   }
 
+  /** Finish any preceding group before deciding a synchronous operation that must return after COMMIT. */
+  flushBeforeDurableWrite(): void {
+    if (this.closed) throw new Error("the store is closed");
+    if (!this.db.isTransaction) return;
+    if (!this.grouped || this.savepoints > 0) throw new Error("a durable write cannot run inside an open transaction body");
+    if (!this.commitGroup()) throw new Error("the open group failed to commit");
+  }
+
   /**
    * Round 96 (#319 v12 §3.4): run `fn` and have it committed by the time this returns — for the
    * daemon's own state, where a process side effect (spawn, kill, a reply naming the result) follows
@@ -1531,11 +1539,7 @@ export class Store {
    * caller would act before its write is durable.
    */
   durably<T>(fn: () => T): T {
-    if (this.closed) throw new Error("the store is closed");
-    if (this.db.isTransaction) {
-      if (!this.grouped || this.savepoints > 0) throw new Error("a durable write cannot run inside an open transaction body");
-      if (!this.commitGroup()) throw new Error("the open group failed to commit");
-    }
+    this.flushBeforeDurableWrite();
     this.state.writing = true;
     try {
       return this.transaction(fn);
@@ -3195,20 +3199,30 @@ export class Store {
       // this epoch's `hi`, or a peer that saw them would look like proof of a lost tail.
       this.recordOpenEpochHi();
       // #319 v16 §3.1 (M6): rowids are never reused, so the mirror and search watermarks need no clamp.
+      // Local admission reads the exact tombstone in memory. Publish it at COMMIT, independently
+      // of mirror file accounting or cleanup, neither of which can undo the journal deletion.
+      this.afterCommit(() => {
+        for (const m of metas) {
+          this.mirrorFiles.delete(m.threadId);
+          const kept = this.tombstones.get(m.threadId);
+          const orders = manualOrders.get(m.threadId);
+          const wantManual = reason === "manual" || kept?.reason === "manual";
+          const merged = new Set([...(kept?.orders ?? []), ...(orders ?? [])]);
+          this.tombstones.set(m.threadId, { deletedAt, reason: wantManual ? "manual" : "retention", orders: merged });
+          this.repairs.delete(m.threadId);
+        }
+      });
     });
-    for (const [, file] of doomed) if (existsSync(file)) bytes += statSync(file).size;
+    let unreadable = 0;
+    for (const [, file] of doomed) {
+      if (!existsSync(file)) continue;
+      try { bytes += statSync(file).size; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadable++; }
+    }
+    if (unreadable) this.logMessage?.(`store: ${unreadable} deleted mirror file sizes were unavailable`);
     // Round 95 (#319 v11 §3.1): the mirror removes the files once the rows' deletion has committed,
     // after any write to them already under way, and rewrites a Thread recreated with the same id.
     this.afterCommit(() => {
-      for (const m of metas) {
-        this.mirrorFiles.delete(m.threadId);
-        const kept = this.tombstones.get(m.threadId);
-        const orders = manualOrders.get(m.threadId);
-        const wantManual = reason === "manual" || kept?.reason === "manual";
-        const merged = new Set([...(kept?.orders ?? []), ...(orders ?? [])]);
-        this.tombstones.set(m.threadId, { deletedAt, reason: wantManual ? "manual" : "retention", orders: merged });
-        this.repairs.delete(m.threadId);
-      }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);
     });
     return bytes;

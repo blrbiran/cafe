@@ -88,6 +88,12 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     owner.daemon.store.putThread({ ...before, orderId: "newer-parent-order", turns: before.turns + 1 });
     const merged = (await owner.daemon.childView(parent.threadId, 10)).children.find((child) => child.threadId === clarification.threadId);
     expect(merged?.clarification).toMatchObject({ state: "expired", expiredReason: "parent_deleted" });
+    const answerPath = `/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`;
+    const attempted = { clarificationOrderId: clarification.orderId, text: "include it" };
+    expect(await (await post(answerPath, attempted, "b".repeat(64))).json()).toMatchObject({ error: "not_owner" });
+    expect(await (await post(answerPath, attempted)).json()).toMatchObject({ error: "clarification_expired" });
+    expect(owner.daemon.store.threads.get(clarification.threadId)).toMatchObject({ orderId: clarification.orderId, turns: 1 });
+    expect(received).toEqual([]);
     return;
   }
   await root.stop();

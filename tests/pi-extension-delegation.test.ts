@@ -68,6 +68,13 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     await expect(pi.tools.get("cafe_ask").execute("x", { body: "hi", to: "worker", delegate: true })).rejects.toThrow(/parent Thread and Order/);
   });
 
+  it("keeps an unavailable parent a blocker instead of suggesting fresh unlinked work", async () => {
+    const { pi } = await setup();
+    await expect(pi.tools.get("cafe_ask").execute("missing-parent", {
+      body: "continue", to: "worker", delegate: true, parentThreadId: "absent-thread", parentOrderId: "absent-order",
+    })).rejects.toMatchObject({ code: "unknown_parent", message: expect.stringContaining("absent-order") });
+  });
+
   // #260: one child close used to produce two triggerTurn messages (the delegation wake with no body,
   // plus the regular `asked` path with the body). One close must wake exactly once, carrying the body.
   it("wakes the front door exactly once per delegated child close, with the child's reply text", async () => {
