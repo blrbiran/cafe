@@ -170,9 +170,9 @@ program
   .argument("<clarificationThreadId>")
   .argument("<text...>")
   .action(async (parent: string, child: string, words: string[]) => {
-    const children = await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(parent)}`);
-    const question = children.find((c) => c.threadId === child)?.clarification;
-    if (!question) throw new Error("clarification not found in that conversation");
+    const { meta } = await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(child)}?limit=1`);
+    const question = meta.clarification;
+    if (meta.parentThreadId !== parent || !question) throw new CliError("not_found", "clarification not found in that conversation");
     const result = await api<{ orderId: string }>(`/api/threads/${encodeURIComponent(parent)}/clarifications/${encodeURIComponent(child)}/answer`, {
       method: "POST",
       headers: { "x-cafe-order-owner": orderOwnerKey() },

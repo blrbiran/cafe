@@ -214,6 +214,57 @@ describe("a clarification is answerable without protected assignment evidence (#
   }, 30_000);
 });
 
+it.each([
+  { reason: "manual", answered: false, expected: { state: "expired", expiredReason: "parent_deleted" } },
+  { reason: "retention", answered: false, expected: { state: "awaiting", expiredReason: undefined } },
+  { reason: "manual", answered: true, expected: { state: "accepted", expiredReason: undefined } },
+] as const)("projects the exact deleted parent's clarification ($reason, answered=$answered) (#401)", async ({ reason, answered, expected }) => {
+  const d = await startDaemon("clarification-parent-deleted", { mode: "root" });
+  cleanup.push(d.stop);
+  const owner = randomBytes(32).toString("hex");
+  const post = (path: string, data: unknown) => fetch(`http://${d.addr}${path}`, {
+    method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner }, body: JSON.stringify(data),
+  });
+  const member = await barista(d.addr, identity("dev"), async (h) => {
+    await h.ack();
+    if (!h.order.clarificationRecipient) {
+      await member.client.ask({ body: "which syntax?", escalate: true, parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+    }
+    await h.reply("done");
+  });
+  cleanup.push(() => member.client.close());
+  const created = await post("/api/orders", { body: "check parser", to: "dev" });
+  expect(created.status).toBe(200);
+  const parent = await created.json() as { threadId: string; orderId: string };
+  const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as import("@cafe/protocol").ThreadMeta[];
+  await waitFor(() => d.daemon.thread(parent.threadId)?.meta.status === "done", 6000);
+  const question = (await children()).find((c) => c.clarification)!;
+  expect(question.clarification!.state).toBe("awaiting");
+  if (answered) {
+    const response = await post(`/api/threads/${parent.threadId}/clarifications/${question.threadId}/answer`, { clarificationOrderId: question.clarification!.orderId, text: "C syntax" });
+    expect(response.status, await response.clone().text()).toBe(200);
+    await waitFor(() => d.daemon.thread(question.threadId)?.meta.status === "done", 6000);
+  }
+  if (reason === "manual") {
+    const removed = await fetch(`http://${d.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+    expect(removed.status, await removed.clone().text()).toBe(200);
+  } else {
+    d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], "retention");
+  }
+  const view = async (id: string) => (await (await fetch(`http://${d.addr}/api/threads/${id}?limit=1`)).json()).meta.clarification;
+  for (const projected of [await view(question.threadId), (await children()).find((c) => c.threadId === question.threadId)?.clarification]) {
+    expect({ state: projected?.state, expiredReason: projected?.expiredReason }).toEqual(expected);
+  }
+  if (reason === "manual" && !answered) {
+    // The tombstone is still present for this Thread ID; it does not name this newer parent Order.
+    const threadId = "clarification-of-newer-run";
+    d.daemon.store.putThread({ ...question, threadId, file: d.daemon.store.threadFile(threadId, question.createdAt), parentOrderId: "newer-parent-order" });
+    const newer = await view(threadId);
+    expect(newer.state).toBe("awaiting");
+    expect(newer.expiredReason).toBeUndefined();
+  }
+});
+
 // #294: cancelling the parent made its clarification permanently unanswerable, yet every view kept
 // offering `cafe answer`. The list must say so (one predicate with the answer path), and a late
 // reply on the cancelled Order is recorded but marked as arriving after the cancel.

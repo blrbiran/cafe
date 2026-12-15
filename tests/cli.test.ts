@@ -739,6 +739,14 @@ describe("thread child results", () => {
     expect(waiting.stdout).toContain(`cafe answer ${threadId} ${child}`);
     const rows = await cafeAsync(cliHome, d.addr, "threads");
     expect(rows.stdout.split("\n").find((line) => line.includes(child))).toContain("needs your answer");
+    // The clarification is no longer on the parent's first child page.
+    const original = d.daemon.store.threads.get(child)!;
+    for (let n = 1; n <= 201; n++) {
+      const threadId = `newer-child-${n}`;
+      const createdAt = original.createdAt + n;
+      d.daemon.store.putThread({ ...original, threadId, orderId: `newer-order-${n}`, createdAt,
+        file: d.daemon.store.threadFile(threadId, createdAt), clarification: undefined });
+    }
     const answer = await cafeAsync(cliHome, d.addr, "answer", threadId, child, "yes");
     expect(answer.status, answer.stderr).toBe(0);
     expect(answer.stdout).toContain("Answer accepted");

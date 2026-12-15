@@ -1312,7 +1312,7 @@ export const ThreadMeta = z.object({
      * #294: why an `expired` clarification cannot be answered. `parent_cancelled` is final (the
      * task it belongs to was cancelled); `asker_offline` (or absent) clears when the asker returns.
      */
-    expiredReason: z.enum(["asker_offline", "parent_cancelled"]).optional(),
+    expiredReason: z.enum(["asker_offline", "parent_cancelled", "parent_deleted"]).optional(),
   }).optional(),
   from: Party,
   /** Provenance of the first question; absent on older Threads. */
@@ -1442,6 +1442,14 @@ export const ThreadMeta = z.object({
   }).optional(),
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
+
+/** A committed answer can be visible before the Thread's turn counter catches up. */
+export function clarificationProgress(t: Pick<ThreadMeta, "clarification"> & Partial<Pick<ThreadMeta, "turns">>): "awaiting" | "accepted" | "expired" | undefined {
+  const q = t.clarification;
+  if (!q) return undefined;
+  if (q.state === "accepted" || (t.turns ?? 1) > 1) return "accepted";
+  return q.state ?? "awaiting";
+}
 
 /**
  * v4-31 (#301): how a roster's `.cafe` file differs from the running team (the last `cafe team sync`).

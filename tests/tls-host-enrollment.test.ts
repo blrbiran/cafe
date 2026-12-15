@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { request as httpsPostRequest } from "node:https";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { hostIdFromCertificate } from "../packages/daemon/src/tls/certs.ts";
+import { hostIdFromCertificate, signHostRenewal } from "../packages/daemon/src/tls/certs.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 import { httpsRequest } from "./tls-helpers.ts";
 
@@ -124,6 +124,35 @@ describe("Root Host enrollment identity", () => {
     expect(retry.status).toBe(200);
     expect(retry.body.cert).toBe(first.body.cert);
     expect(retry.body.retry).toBe(true);
+
+    const rootPost = (path: string, body: unknown) => postTls({ host: "127.0.0.1", port: root.server.tlsPort!, path, ca,
+      headers: { authorization: "Bearer t0k" }, body });
+    const challenge = await rootPost("/api/tls/challenge", { hostId: invite.hostId });
+    expect(challenge.status).toBe(200);
+    const nonce = challenge.body.nonce as string;
+    const proof = { hostId: invite.hostId, nonce, signature: signHostRenewal(pair.privateKey, invite.hostId, nonce), publicKey: pair.publicKey };
+    // An invalid selection is a validation error and can be corrected under the same renewal challenge.
+    const wrongType = await rootPost("/api/tls/leaf", { ...proof, sans: [123] });
+    expect(wrongType).toMatchObject({ status: 400, body: { error: "bad_request" } });
+    const noAddresses = await rootPost("/api/tls/leaf", { ...proof, sans: [] });
+    expect(noAddresses).toMatchObject({ status: 400, body: { error: "bad_request" } });
+    const valid = await rootPost("/api/tls/leaf", { ...proof, sans: body.sans });
+    expect(valid.status, JSON.stringify(valid.body)).toBe(200);
+    expect(hostIdFromCertificate(valid.body.cert)).toBe(invite.hostId);
+  }, 30_000);
+
+  it.each(["/api/tls/renew", "/api/tls/challenge", "/api/tls/leaf"])("requires an object on %s over TLS", async (path) => {
+    const root = await startDaemon("tls-json", {
+      mode: "root", bind: "127.0.0.1",
+      config: { security: { mode: "tls", tls: { port: 0 } } },
+    });
+    cleanup.push(root.stop);
+    const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
+    const response = await postTls({
+      host: "127.0.0.1", port: root.server.tlsPort!, path, ca,
+      headers: { authorization: "Bearer t0k" }, body: null,
+    });
+    expect(response).toEqual({ status: 400, body: { error: "bad_request", message: "expected a JSON object" } });
   }, 30_000);
 
   it("does not issue a Host leaf to a token-only caller without a one-use invite", async () => {

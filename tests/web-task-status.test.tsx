@@ -298,6 +298,12 @@ describe("clarification answerability (#244)", () => {
     expect(outcome(dictFor("en"), meta, {}, undefined, 10)).toEqual({ tone: "warn", text: dictFor("en").clarificationWithdrawn });
   });
 
+  it("shows an accepted clarification even before the new turn is visible (#397)", () => {
+    const meta = clarify({ clarification: { orderId: "q", question: "?", state: "accepted" } });
+    expect(bucketOf(meta)).toBe("answered");
+    expect(outcome(dictFor("en"), meta, {}, undefined, 10).text).toBe(dictFor("en").clarificationAccepted);
+  });
+
   it("leaves an answered clarification (turns > 1) unaffected", () => {
     const meta = clarify({ turns: 2, clarification: { orderId: "q", question: "?", state: "accepted" }, replies: [{ agentId: "lead", address: "lead@solo", text: "1024", at: 3 }] });
     expect(bucketOf(meta)).toBe("answered");
@@ -309,6 +315,23 @@ describe("clarification state survives a raw Thread push (#244)", () => {
     const previous = parent({ clarification: { orderId: "q", question: "?", state: "expired" } });
     const raw = parent({ clarification: { orderId: "q", question: "?" } });
     expect(mergeProjectedMeta(previous, raw, "raw").clarification?.state).toBe("expired");
+  });
+
+  it("retains a committed answer across a partial stale copy of the same question (#397)", () => {
+    const prior = parent({ clarification: { orderId: "q", question: "?", state: "accepted" } });
+    const stale = parent({ clarification: { orderId: "q", question: "?", state: "awaiting" }, childrenPartial: true });
+    expect(mergeProjectedMeta(prior, stale, "projected").clarification?.state).toBe("accepted");
+    const different = { ...stale, clarification: { orderId: "different", question: "??", state: "awaiting" as const } };
+    expect(mergeProjectedMeta(prior, different, "projected").clarification?.state).toBe("awaiting");
+  });
+
+  it("keeps the exact parent-deletion reason across a raw push (#401)", () => {
+    const previous = parent({ status: "done", clarification: { orderId: "q", question: "?", state: "expired", expiredReason: "parent_deleted" } });
+    const raw = { ...previous, clarification: { orderId: "q", question: "?" } };
+    const projected = mergeProjectedMeta(previous, raw, "raw");
+    expect(projected.clarification?.expiredReason).toBe("parent_deleted");
+    expect(bucketOf(projected)).toBe("expired");
+    expect(outcome(dictFor("en"), projected, {}, undefined, 10).text).toContain("parent record was deleted");
   });
 
   it("does not invent a state for a Thread that never had one", () => {

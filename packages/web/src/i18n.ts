@@ -84,6 +84,7 @@ const zh = {
   clarificationFailed: "成员未收到答复",
   clarificationExpired: "这条澄清已过期：提问的成员已离线，答复送不到。请在原会话里重新提问。",
   clarificationWithdrawn: "这条澄清已作废：它所属的任务已被取消，不再需要回答。",
+  clarificationParentDeleted: "这条澄清无法回答：它所属的任务记录已在此节点删除。",
   // v4-25: a member waiting at a dialog in its own terminal (recorded by pi, never guessed).
   waiting: "等人回答",
   waitingLine: (title: string | undefined, since: string) => `在终端里等人回答${title ? `：「${title}」` : ""} · ${since} 起`,
@@ -719,6 +720,7 @@ const en: Dict = {
   clarificationFailed: "The member did not receive your answer",
   clarificationExpired: "This clarification has expired: the member who asked is offline, so an answer cannot reach it. Ask again in the original conversation.",
   clarificationWithdrawn: "This clarification is withdrawn: the task it belongs to was cancelled, so it no longer needs an answer.",
+  clarificationParentDeleted: "This clarification cannot be answered: its parent record was deleted here.",
   waiting: "Waiting for an answer",
   waitingLine: (title: string | undefined, since: string) => `Waiting for an answer in its terminal${title ? `: "${title}"` : ""} · since ${since}`,
   waitingWho: (who: string, title: string | undefined, since: string) => `${who} is waiting for an answer in its terminal${title ? `: "${title}"` : ""} · since ${since}`,

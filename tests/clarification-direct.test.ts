@@ -18,7 +18,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronized clarification with Root offline (%s)", async (mode) => {
+it.each(["direct", "retry", "stale", "revived", "deleted"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
@@ -78,6 +78,18 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
   }, 5000);
 
   await drainWorker();
+  if (mode === "deleted") {
+    const question = (await root.daemon.childView(parent.threadId, 10)).children.find((child) => child.threadId === clarification.threadId);
+    expect(question?.clarification?.state).toBe("awaiting");
+    const before = owner.daemon.store.threads.get(parent.threadId)!;
+    const removed = await fetch(`http://${owner.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    // A newer Order can rebuild the Thread while the exact older deletion remains local.
+    owner.daemon.store.putThread({ ...before, orderId: "newer-parent-order", turns: before.turns + 1 });
+    const merged = (await owner.daemon.childView(parent.threadId, 10)).children.find((child) => child.threadId === clarification.threadId);
+    expect(merged?.clarification).toMatchObject({ state: "expired", expiredReason: "parent_deleted" });
+    return;
+  }
   await root.stop();
   await waitFor(() => !owner.daemon.rootOnline && !remote.daemon.rootOnline);
   if (mode === "stale" || mode === "revived") await remote.stop();

@@ -1,5 +1,5 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { isAbortableOrderPrompt, recordedAddresses, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
+import { clarificationProgress, isAbortableOrderPrompt, recordedAddresses, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
@@ -62,14 +62,11 @@ export function bucketOf(t: ThreadMeta): Bucket {
   // v4-22 rev.3: an Agent-asked task now waits for its report too, but the Agent is the one waiting,
   // not the person: it stays out of "needs attention" (it was "answered" before rev.3).
   if (t.taskStatus === "awaiting_report" && t.origin !== "agent") return "needs_report";
-  // #244: a clarification is only "waiting for you" while it can still be answered. Once its asker
-  // is gone the daemon reports `state: "expired"`, and it must leave In progress — otherwise it
-  // stays there forever (an escalation's events end when it closes). A missing `state` is an older
-  // daemon, which keeps today's behaviour.
-  // #294: a clarification whose task was cancelled is not waiting for anyone; it is a cancellation.
-  if (t.clarification && t.turns === 1 && t.clarification.state === "expired") return t.clarification.expiredReason === "parent_cancelled" ? "cancelled" : "expired";
-  if (t.taskStatus === "working" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
+  const clarification = clarificationProgress(t);
+  if (clarification === "expired") return t.clarification?.expiredReason === "parent_cancelled" ? "cancelled" : "expired";
+  if (t.taskStatus === "working" || t.taskStatus === "unknown" || isActive(t.status) || clarification === "awaiting") return "active";
   if (t.status === "cancelled") return "cancelled";
+  if (clarification === "accepted" && t.turns === 1 && t.status === "done") return "answered";
   // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
   if (t.kind === "notice") return "notice";
   if (followupAnswer(t)) return "answered";
@@ -138,9 +135,8 @@ export function askerOf(
  * `live` supplies the turn start (for follow-ups) and the current targets.
  */
 export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
-  // #244: an expired clarification is not waiting for the person and not running; say so plainly.
-  if (meta.clarification && meta.turns === 1 && meta.clarification.state === "expired") return { tone: "warn", text: expiredText(t, meta.clarification) };
-  if (meta.clarification && meta.turns === 1) return { tone: "warn", text: t.needsHuman };
+  const question = meta.turns === 1 ? clarificationOutcome(t, meta) : undefined;
+  if (question) return question;
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
     if (meta.resultPending) return { tone: "warn", text: t.taskResultPending };
@@ -226,9 +222,25 @@ export function whyText(
   }
 }
 
+/** Use the current answer state even when rendering the original question's historical turn. */
+export function clarificationOutcome(t: Dict, meta: ThreadMeta): { tone: Tone; text: string } | undefined {
+  const q = meta.clarification;
+  if (!q) return undefined;
+  switch (clarificationProgress(meta)) {
+    case "expired": return { tone: "warn", text: expiredText(t, q) };
+    case "awaiting": return { tone: "warn", text: t.needsHuman };
+    case "accepted":
+      if (q.acknowledged) return { tone: "ok", text: t.clarificationReceived };
+      if (meta.status === "failed") return { tone: "warn", text: t.clarificationFailed };
+      return { tone: "info", text: t.clarificationAccepted };
+  }
+}
+
 /** #294: why a clarification can no longer be answered, in plain words. */
 export function expiredText(t: Dict, clarification: NonNullable<ThreadMeta["clarification"]>): string {
-  return clarification.expiredReason === "parent_cancelled" ? t.clarificationWithdrawn : t.clarificationExpired;
+  if (clarification.expiredReason === "parent_cancelled") return t.clarificationWithdrawn;
+  if (clarification.expiredReason === "parent_deleted") return t.clarificationParentDeleted;
+  return t.clarificationExpired;
 }
 
 type UnavailableDecline = { agentId: string; unavailable?: boolean; started?: boolean };

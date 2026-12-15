@@ -16,6 +16,7 @@ describe("cafe threads row (#143)", () => {
     [{ state: "awaiting" }, "needs your answer"],
     [{ state: "accepted" }, "answer accepted"],
     [{ state: "expired", expiredReason: "parent_cancelled" }, "withdrawn"],
+    [{ state: "expired", expiredReason: "parent_deleted" }, "parent record was deleted"],
   ])("shows the projected clarification outcome (%j)", (clarification, label) => {
     const item = row({ kind: "order", turns: 1, clarification: { question: "Which build?", ...clarification } });
     expect(formatThreadRow(item as never, new Map())).toContain(label);

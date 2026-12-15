@@ -1,5 +1,4 @@
-import { isOpenStatus, orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { clarificationIsPending } from "./thread-row.ts";
+import { clarificationProgress, isOpenStatus, orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
@@ -106,7 +105,7 @@ function waitCommand(threadId: string, opts: FollowOptions): string {
 /** #294: a clarification of the followed Order that the person can still answer. */
 function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta, currentOrderId?: string): boolean {
   const orderId = opts.orderId ?? currentOrderId;
-  return child.parentThreadId === threadId && clarificationIsPending(child) && (!orderId || child.parentOrderId === orderId);
+  return child.parentThreadId === threadId && clarificationProgress(child) === "awaiting" && (!orderId || child.parentOrderId === orderId);
 }
 
 /** #294: the clarifications of the followed Order still waiting for the person, read now. */
@@ -426,7 +425,7 @@ async function followStream(
       : [];
     const linked = children.filter((c) => c.parentThreadId === threadId && (!selectedOrder || c.parentOrderId === selectedOrder));
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
-    const pending = linked.filter((c) => (c.clarification ? clarificationIsPending(c) : isOpenStatus(c.status)));
+    const pending = linked.filter((c) => (c.clarification ? clarificationProgress(c) === "awaiting" : isOpenStatus(c.status)));
     const result = closed && selectedOrder
       ? await read<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence & OrderFailurePreview>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
@@ -447,7 +446,7 @@ async function followStream(
   // linked task needs the person's own answer — that needs them, not a longer wait.
   const awaitingReport = (s: typeof snap) => opts.waitReport !== false && sharedAwaitingReport({
     status, reports: s.result?.reports.length ?? 0, taskStatus: s.taskStatus, pendingChildren: s.pending.length,
-    openClarification: s.pending.some((c) => c.clarification && c.turns === 1),
+    openClarification: s.pending.some((c) => clarificationProgress(c) === "awaiting"),
   });
   if (awaitingReport(snap)) {
     state.awaitingReport = true;
@@ -525,7 +524,7 @@ async function followStream(
     if (statusLine && closeNote && (pending.length > 0 || taskStatus === "awaiting_report")) deps.log(statusLine);
     for (const child of pending) {
       // r55: repeat a question printed earlier too; the closing lines are what the person reads last.
-      if (child.clarification && child.turns === 1) { if (!state.answeredHere?.has(child.threadId)) deps.log(clarificationLines(threadId, child)); }
+      if (clarificationProgress(child) === "awaiting") { if (!state.answeredHere?.has(child.threadId)) deps.log(clarificationLines(threadId, child)); }
       else deps.log(`… linked task still running: ${child.summary} (${child.threadId})`);
     }
     if (pending.length) deps.log(`See results with cafe thread ${threadId} --children.`);

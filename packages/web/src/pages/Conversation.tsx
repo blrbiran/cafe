@@ -1,12 +1,12 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useState } from "react";
-import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, cancelledWaitingText, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
-import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
+import { isActive, loadOlderEvents, mergeProjectedMeta, openThread, refreshStore, useStore } from "../store.ts";
 import { isOpenStatus, linkedChildOutcome } from "@cafe/protocol/status";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
@@ -101,7 +101,9 @@ function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: 
 function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number): { tone: Tone; text: string } {
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
   const finals = turn.replies.filter((r) => r.final && !r.late);
-  if (turn.decision?.needsHuman) return { tone: "warn", text: t.needsHuman };
+  if (turn.decision?.needsHuman) {
+    return (meta.clarification?.orderId === turn.orderId ? clarificationOutcome(t, meta) : undefined) ?? { tone: "warn", text: t.needsHuman };
+  }
   if (active) {
     const targets = turn.decision?.targets ?? [];
     if (!turn.decision || targets.length === 0) return { tone: "info", text: t.routing };
@@ -163,11 +165,14 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       api.children(threadId).then((view) => {
         if (!alive) return;
         setChildView((previous) => {
-          if (!view.partial || previous?.threadId !== threadId) return { ...view, threadId };
+          if (previous?.threadId !== threadId) return { ...view, threadId };
           const known = new Map(previous.children.map((child) => [child.threadId, child]));
+          if (!view.partial) return { ...view, threadId, children: view.children.map((child) => mergeProjectedMeta(known.get(child.threadId), child, "projected")) };
           for (const child of view.children) {
             const seen = known.get(child.threadId);
-            if (!seen || (child.lastActivityAt ?? 0) >= (seen.lastActivityAt ?? 0)) known.set(child.threadId, child);
+            if (!seen || (child.lastActivityAt ?? 0) >= (seen.lastActivityAt ?? 0)) {
+              known.set(child.threadId, mergeProjectedMeta(seen, child, "projected"));
+            }
           }
           // A newer page replaces the older cursor; keep paging available while either says `hasMore`.
           return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}) };
@@ -193,7 +198,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       setChildView((previous) => {
         if (previous?.threadId !== threadId) return previous;
         const known = new Map(previous.children.map((child) => [child.threadId, child]));
-        for (const child of view.children) known.set(child.threadId, child);
+        for (const child of view.children) known.set(child.threadId, mergeProjectedMeta(known.get(child.threadId), child, "projected"));
         return { ...previous, children: [...known.values()], partial: view.partial, hasMore: view.hasMore ?? view.partial, nextCursor: view.nextCursor, loadingMore: false };
       });
     }).catch(() => setChildView((previous) => (previous ? { ...previous, loadingMore: false } : previous)));
@@ -583,9 +588,9 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
   const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState<string>();
   const question = child.clarification!;
-  const submitted = accepted || child.turns > 1;
-  // #244: an expired clarification cannot be delivered; do not offer a form that will be refused.
-  const expired = !submitted && question.state === "expired";
+  const progress = clarificationProgress(child);
+  const submitted = accepted || progress === "accepted";
+  const expired = !submitted && progress === "expired";
   const status = question.acknowledged ? t.clarificationReceived
     : expired ? expiredText(t, question)
     : submitted && child.status === "failed" ? t.clarificationFailed

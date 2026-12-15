@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, type AgentRecord, type DaemonRecord, type RegistryDelta, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
 import { authState } from "./auth.ts";
@@ -304,11 +304,18 @@ export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: Thread
   const projectedPartial = source === "projected" && raw.childrenPartial === true;
   const preserve = sameOrder && (source === "raw" || projectedPartial);
   const taskStatus = raw.taskStatus ?? (preserve ? previous?.taskStatus : undefined) ?? (projectedPartial ? "unknown" : undefined);
+  const question = raw.clarification;
+  const seenQuestion = previous?.clarification;
+  const sameQuestion = question && question.orderId === seenQuestion?.orderId;
+  const clarification = sameQuestion && previous && clarificationProgress(previous) === "accepted" && clarificationProgress(raw) !== "accepted"
+    // A committed answer for this exact question cannot become unsubmitted on a stale replica.
+    ? { ...question, state: "accepted" as const, expiredReason: undefined }
+    : preserve && sameQuestion && !question.state && seenQuestion?.state
+      ? { ...question, state: seenQuestion.state, expiredReason: seenQuestion.expiredReason }
+      : question;
   return norm({
     ...raw,
-    // #244: a raw Thread push carries no derived clarification state; keep the projected one so a
-    // live event does not flip an expired clarification back into In progress until the next snapshot.
-    ...(preserve && raw.clarification && !raw.clarification.state && previous?.clarification?.state ? { clarification: { ...raw.clarification, state: previous.clarification.state } } : {}),
+    ...(clarification ? { clarification } : {}),
     ...(taskStatus !== undefined ? { taskStatus } : {}),
     ...(preserve && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
     // #176: a raw push carries no derived delegation view; keep the projected counts across it.

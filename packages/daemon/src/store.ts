@@ -2272,6 +2272,12 @@ export class Store {
     return floor ?? 0;
   }
 
+  /** This Home explicitly deleted this exact Order, even if a later turn rebuilt the Thread. */
+  manuallyDeletedOrder(threadId: string, orderId: string): boolean {
+    const tomb = this.tombstones.get(threadId);
+    return tomb?.reason === "manual" && tomb.orders.has(orderId);
+  }
+
   /**
    * #319 v16 §3.5 (rev.3 I1, time-gated): whether a Thread's tombstone refuses this event — only an
    * event written by the deletion (`at ≤ deleted_at`) that its snapshot covers (no position, an origin

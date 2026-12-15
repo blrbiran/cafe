@@ -1,22 +1,22 @@
-import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, type AgentRecord, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
-
-export function clarificationIsPending(t: ClarificationRow): boolean {
-  const q = t.clarification;
-  return !!q && (t.turns ?? 1) === 1 && (q.state === undefined || q.state === "awaiting");
-}
 
 export function clarificationLabel(t: ClarificationRow): string | undefined {
   const q = t.clarification;
   if (!q) return undefined;
-  if (q.state === "expired") return q.expiredReason === "parent_cancelled" ? "withdrawn: the task was cancelled" : "expired: the asker is offline";
-  if (clarificationIsPending(t)) return "needs your answer";
+  const progress = clarificationProgress(t);
+  if (progress === "expired") {
+    if (q.expiredReason === "parent_cancelled") return "withdrawn: the task was cancelled";
+    if (q.expiredReason === "parent_deleted") return "expired: the parent record was deleted here";
+    return "expired: the asker is offline";
+  }
+  if (progress === "awaiting") return "needs your answer";
   return q.acknowledged ? "answer received" : t.status === "failed" ? "answer delivery failed" : "answer accepted";
 }
 
 export function clarificationAnswerHint(t: ThreadMeta): string | undefined {
-  if (!t.parentThreadId || !clarificationIsPending(t)) return undefined;
+  if (!t.parentThreadId || clarificationProgress(t) !== "awaiting") return undefined;
   return `cafe answer ${t.parentThreadId} ${t.threadId} '<answer>'`;
 }
 

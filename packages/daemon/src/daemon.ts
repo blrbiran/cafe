@@ -69,6 +69,7 @@ import {
   PROTOCOL_VERSION,
   RegistryDelta,
   channelsOf,
+  clarificationProgress,
   compactHistoryText,
   formatAddress,
   isOrchestratorDuty,
@@ -1047,9 +1048,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!verifyHostRenewal(input.publicKey, input.hostId, input.nonce, input.signature)) {
       throw new RpcError("bad_signature", "the renewal proof was not signed by the enrolled Host key");
     }
-    this.hostChallenges.delete(input.hostId);
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
+    this.hostChallenges.delete(input.hostId);
     const leaf = await this.tlsContext.issueHost(sans, input.hostId, input.publicKey);
     const binding = this.store.hosts.getHostIdentity(input.hostId);
     if (binding?.state !== "enrolled" || binding.keyFingerprint !== identity.keyFingerprint || binding.revision !== identity.revision) {
@@ -3739,11 +3740,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.knownOrders.set(order.orderId, order);
     };
     if (!replacing) stageOwner();
-    // Capture the preceding turn before creating the new turn resets this metadata.
-    const answeredBefore = prior ? turnResponders(prior) : [];
-    const priorTargets = prior ? (prior.targetStates?.length ? prior.targetStates.map((s) => s.agentId) : prior.targets) : [];
-    const followUpRoute = { isFollowUp: !!prior, responders: answeredBefore, priorTargets };
-    const routeNew = () => this.route(order, followUpRoute, p.broadcast ?? false);
+    const routeNew = () => this.route(order, prior, p.broadcast ?? false);
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
     let replacementPolicy: CollectionPolicy | undefined;
@@ -3818,7 +3815,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // v14 L9: a route that needs no router is known now; the creation carries it and the initial
       // assignments (one event instead of created + routed + one assigned per target). Otherwise the
       // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
-      known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, followUpRoute, p.broadcast ?? false);
+      known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, prior, p.broadcast ?? false);
       carried = known ? this.carryRoute(order, known, { negotiateCollection }) : undefined;
       created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
       for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
@@ -4193,8 +4190,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return found?.event.type === "order.created" || found?.event.type === "order.replaced" ? found.event.order : undefined;
   }
 
-  private async route(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): Promise<RoutingDecision> {
-    return this.routeKnown(order, followUp, broadcast) ?? await this.routeByRouter(order, broadcast);
+  private async route(order: Order, previousTurn?: ThreadMeta, broadcast = false): Promise<RoutingDecision> {
+    return this.routeKnown(order, previousTurn, broadcast) ?? await this.routeByRouter(order, broadcast);
   }
 
   /**
@@ -4202,31 +4199,35 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * broadcast, a team's front door — decided synchronously, so the creation event can carry it.
    * `undefined` means the router must decide (`routeByRouter`).
    */
-  private routeKnown(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): RoutingDecision | undefined {
+  private routeKnown(order: Order, previousTurn?: ThreadMeta, broadcast = false): RoutingDecision | undefined {
     if (order.escalate) return this.routeEscalation(order, broadcast);
-    const candidates = this.eligible(order);
-    // #121: a follow-up may go back to the agent that answered it. `eligible()` excludes
-    // `order.from.id` so a new Order never routes to its own sender; for a follow-up that rule is
-    // exactly backwards — the sender is the responder the Thread belongs to.
-    const eligibleIds = new Set([...candidates.map((c) => c.agentId), ...(followUp.isFollowUp ? [order.from.id] : [])]);
-    const isEligibleNow = (id: string): boolean => {
-      if (eligibleIds.has(id)) return true;
-      if (!followUp.isFollowUp) return false;
-      // The responder keeps its place even if it has drifted out of the routing filter (offline
-      // status or another channel), as long as it is still a live Agent on this routable Host.
-      // Roster authority and observer exclusion still hold: a member removed from an authoritative
-      // `.cafe` is not eligible even while its process runs (v4-13), and an observer never takes an
-      // Order (review finding).
-      const r = this.registry.get(id);
-      return !!r && r.role === "barista" && !r.observer && this.inTeamRoster(r) &&
-        (this.hasOrderRoute(r.host));
-    };
-    if (followUp.isFollowUp && !order.to && !broadcast) {
-      // v4-13: a follow-up goes to the previous turn's final responders, then to that turn's
-      // targets, then fails honestly. It never falls through to rules/LLM: a clarification
-      // broadcast to an unrelated agent is worse than an error (#72).
-      const responders = (followUp.responders ?? []).filter(isEligibleNow);
-      const prior = (followUp.priorTargets ?? []).filter(isEligibleNow);
+    if (previousTurn && !order.to && !broadcast) {
+      let actualResponders: Set<string> | undefined;
+      const isEligibleNow = (id: string, fromReply: boolean): boolean => {
+        const r = this.registry.get(id);
+        if (!r || r.role !== "barista" || !this.inTeamRoster(r)) return false;
+        // A connected local Barista can still take a follow-up when its reported status is stale.
+        // On Root, remote delivery requires the target Host's own live child connection.
+        const canDeliver = r.host === this.host
+          ? this.agents.has(id)
+          : r.status !== "offline" && (this.isRoot ? this.children.get(r.host)?.isClosed === false : this.hasOrderRoute(r.host));
+        if (!canDeliver) return false;
+        // #121: the previous turn's regular Baristas can include the sender of the follow-up.
+        if (!r.observer) return true;
+        // #398: the projection also attributes operator overrides to their target. Only an
+        // online observer's own final answer qualifies it for an implicit follow-up.
+        if (!fromReply || r.status === "offline") return false;
+        actualResponders ??= new Set(turnResponders({
+          closedAt: previousTurn.closedAt,
+          replies: previousTurn.replies.filter((reply) => reply.source !== "operator"),
+        }));
+        return actualResponders.has(id);
+      };
+      // v4-13: use final responders before trying the previous targets. If neither is eligible,
+      // return a follow-up failure (#72).
+      const responders = turnResponders(previousTurn).filter((id) => isEligibleNow(id, true));
+      const priorTargets = previousTurn.targetStates?.length ? previousTurn.targetStates.map((s) => s.agentId) : previousTurn.targets;
+      const prior = responders.length ? [] : priorTargets.filter((id) => isEligibleNow(id, false));
       const next = responders.length ? responders : prior;
       const scope = teamScope(this.teamView(), order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
@@ -4261,7 +4262,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       };
     }
     if (order.to) return this.explicitDecision(order);
-    if (broadcast) return this.broadcastDecision(order, candidates);
+    if (broadcast) return this.broadcastDecision(order, this.eligible(order));
     // A fresh message with a team channel goes to the team's front door.
     const channel = order.channel ?? DEFAULT_CHANNEL;
     if (channel !== DEFAULT_CHANNEL) {
@@ -7891,7 +7892,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const remote = await this.requestRootView<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
       if (!remote) return partialPage();
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
-      for (const child of remote) if (child.from.host !== this.host || !byId.has(child.threadId)) byId.set(child.threadId, child);
+      for (const child of remote) {
+        const known = byId.get(child.threadId);
+        if (child.from.host === this.host && known) continue;
+        // The Root may not have this Home's manual deletion. Merge the local exact
+        // tombstone without discarding a committed answer reported by either side.
+        const question = child.clarification;
+        if (question && clarificationProgress(child) !== "accepted" && this.clarificationParentDeleted(child)) {
+          const acceptedHere = known?.clarification?.orderId === question.orderId && clarificationProgress(known) === "accepted";
+          const state = acceptedHere ? { state: "accepted", expiredReason: undefined } as const
+            : { state: "expired", expiredReason: "parent_deleted" } as const;
+          byId.set(child.threadId, { ...child, clarification: { ...question, ...state } });
+        } else byId.set(child.threadId, child);
+      }
       const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
       return pageOf(all, localPartial || all.length > pageLimit);
     } catch {
@@ -8007,10 +8020,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Only the Host that holds the Thread can judge this (it owns the registry for local members and
    * the roster evidence for remote ones), and a read on another Host does not fabricate a verdict.
    */
-  private clarificationState(meta: ThreadMeta): { state: "awaiting" | "accepted" | "expired"; expiredReason?: "asker_offline" | "parent_cancelled" } {
+  private clarificationState(meta: ThreadMeta): { state: "awaiting" | "accepted" | "expired"; expiredReason?: NonNullable<ThreadMeta["clarification"]>["expiredReason"] } {
     if (!meta.clarification) return { state: "awaiting" };
     if (meta.turns > 1) return { state: "accepted" };
     if (this.answeredClarification(meta)) return { state: "accepted" };
+    if (this.clarificationParentDeleted(meta)) return { state: "expired", expiredReason: "parent_deleted" };
     // The verdict is only ours to make where the asker's registry/roster evidence lives. A Host
     // that does not hold the parent Thread merely has a replica of the child and cannot judge it;
     // the Host that holds the parent can (that is also the only Host where a person may answer).
@@ -8020,6 +8034,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // question permanently unanswerable, so no view may still offer `cafe answer` for it.
     if (parent && this.parentCancelled(parent)) return { state: "expired", expiredReason: "parent_cancelled" };
     return this.liveRequester(meta.from) ? { state: "awaiting" } : { state: "expired", expiredReason: "asker_offline" };
+  }
+
+  private clarificationParentDeleted(meta: ThreadMeta): boolean {
+    return !!meta.parentThreadId && !!meta.parentOrderId && this.store.manuallyDeletedOrder(meta.parentThreadId, meta.parentOrderId);
   }
 
   /** #294: the parent Order of a clarification was cancelled (its answer can no longer be used). */

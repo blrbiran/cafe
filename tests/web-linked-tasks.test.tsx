@@ -32,6 +32,36 @@ async function renderConversation(lang: "zh" | "en") {
   return { t, card: heading.closest("section")! };
 }
 
+it("offers one reply form for an awaiting clarification and none for an accepted one (#397)", async () => {
+  setLang("en");
+  const t = dictFor("en");
+  const pending = { ...child("q1", "Pending"), clarification: { orderId: "q1-order", question: "Which branch?", state: "awaiting" } };
+  const accepted = { ...child("q2", "Accepted"), clarification: { orderId: "q2-order", question: "Which release?", state: "accepted" } };
+  stubApi({
+    "/api/threads/parent": { meta: parent, events: [] },
+    "/api/threads": { children: [pending, accepted], partial: false },
+  });
+  await act(async () => openThread("parent"));
+  render(<ConversationPage threadId="parent" />);
+  await screen.findByText("Which release?");
+  expect(screen.getAllByRole("textbox", { name: t.clarificationReply })).toHaveLength(1);
+  expect(screen.getByText((text) => text.startsWith(t.clarificationAccepted))).toBeTruthy();
+});
+
+it.each(["accepted", "expired"] as const)("reads an %s clarification accurately in its own conversation (#397)", async (state) => {
+  setLang("en");
+  const t = dictFor("en");
+  const id = `q-${state}`;
+  const q = thread({ threadId: id, orderId: `${id}-order`, clarification: { orderId: `${id}-order`, question: "Which release?", state } });
+  const event = { eventId: `routed-${id}`, threadId: q.threadId, orderId: q.orderId, host: "solo", at: 3,
+    event: { type: "order.routed", decision: { needsHuman: true, targets: [], candidates: [], mode: "unicast", reason: "clarification", router: "rules" } } };
+  stubApi({ [`/api/threads/${id}`]: { meta: q, events: [event] }, "/api/threads": [] });
+  await act(async () => openThread(q.threadId));
+  render(<ConversationPage threadId={q.threadId} />);
+  expect(screen.queryByText(t.needsHuman)).toBeNull();
+  expect(screen.getByText(state === "accepted" ? t.clarificationAccepted : t.clarificationExpired)).toBeTruthy();
+});
+
 describe("linked-task wording (#201)", () => {
   it("has its own heading, not the clarification key", async () => {
     expect(dictFor("zh").linkedTasks(2)).toBe("子任务（2）");

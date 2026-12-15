@@ -348,12 +348,11 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(d.lines.join("\n")).toMatch(/needs your answer: UTC or local\?/);
   });
 
-  // r55: a question already printed while the Order ran is repeated in the closing summary, so the
-  // person does not have to scroll back for the answer command.
-  it("repeats a still-open question at the end even when it was printed earlier (r55)", async () => {
+  // Repeat the question in the closing lines, including older rows without a projected state.
+  it("repeats a still-open legacy question at the end without waiting for a report (r55)", async () => {
     const asking = async <T>(path: string): Promise<T> => {
       if (path === "/api/agents") return [] as T;
-      if (path.includes("?parent=")) return [{ ...child("done"), threadId: "Q7", parentThreadId: "T6", parentOrderId: "O6", turns: 1, from: { address: "dev#1@host" }, clarification: { question: "UTC or local?", state: "awaiting" } }] as unknown as T;
+      if (path.includes("?parent=")) return [{ ...child("done"), threadId: "Q7", parentThreadId: "T6", parentOrderId: "O6", turns: undefined, from: { address: "dev#1@host" }, clarification: { question: "UTC or local?" } }] as unknown as T;
       if (path.includes("/result")) return { taskStatus: "working", reports: [] } as T;
       return { meta: { orderId: "O6" } } as T;
     };
