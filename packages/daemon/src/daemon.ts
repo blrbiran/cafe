@@ -12,7 +12,7 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
-import type { SnapshotView, ThreadDetailView } from "@cafe/protocol/views";
+import type { SnapshotView } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -23,7 +23,7 @@ import {
   type OrderEffect,
   type OrderInput,
 } from "./domain/order-core.ts";
-import { ThreadViews, type TaskParent, type TaskStatusRow, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
+import { ThreadViews, type TaskParent, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
@@ -7107,7 +7107,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const events = p.orderId ? this.store.readOrderEvents(meta.file, p.orderId) : this.store.readEventsTail(meta.file, 200);
       return events.filter((env) => env.event.type === "order.reported");
     });
-    peer.on("thread/linked-detail", (p: { threadId: string; parentThreadId?: string; limit?: number; before?: string; clarificationOnly?: boolean }) => {
+    peer.on("thread/linked-detail", (p: { threadId: string; parentThreadId?: string; limit?: number; before?: string; clarificationOnly?: boolean; verifyCursor?: boolean }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
       const meta = this.metaOf(p.threadId);
       if (!meta || this.linkedParent(meta)?.from.host !== host) return undefined;
@@ -7115,7 +7115,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (!meta.clarification || meta.parentThreadId !== p.parentThreadId) return undefined;
         return { events: this.store.readOrderEvents(meta.file, meta.clarification.orderId).slice(0, 8) };
       }
-      return this.thread(p.threadId, { limit: Math.min(200, Math.max(1, Number(p.limit) || 100)), before: p.before });
+      const detail = this.thread(p.threadId, { limit: Math.min(200, Math.max(1, Number(p.limit) || 100)), before: p.before });
+      if (!detail || p.verifyCursor === true) return detail;
+      const { cursorStatus: _cursorStatus, ...legacy } = detail;
+      return legacy;
     });
     peer.on(Methods.routeDecide, async (x: { order: Order; candidates: string[]; broadcast?: boolean }) => {
       const cands = x.candidates.map((id) => this.registry.get(id)).filter((r): r is AgentRecord => !!r);
@@ -8124,7 +8127,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const local = this.thread(threadId, opts);
     if (this.isRoot || !this.rootOnline) return local;
     if (!local || (local.meta.parentThreadId && local.meta.from.host !== this.host)) {
-      return await this.requestRootView<ThreadDetailView>("thread/linked-detail", { threadId, ...opts }, 2000) ?? local;
+      const remote = await this.requestRootView<ThreadDetailRead>("thread/linked-detail", {
+        threadId, ...opts, ...(opts.before ? { verifyCursor: true } : {}),
+      }, 2000);
+      if (!remote || !opts.before) return remote ?? local;
+      // A newer Root may be behind this Host. An older Root's empty page proves neither a miss
+      // nor a valid first-event cursor. Never discard a cursor that resolved locally for either.
+      if (remote.cursorStatus === "found" || (remote.cursorStatus === undefined && remote.events.length > 0)) return remote;
+      if (local?.cursorStatus === "found") return local;
+      return remote.cursorStatus === "missing" ? remote : { ...remote, cursorStatus: "unverified" as const };
     }
     if (local.meta.from.host === this.host && local.meta.from.id?.startsWith("cli:")) {
       await this.catchUpReports(local.meta);
@@ -8133,7 +8144,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return local;
   }
 
-  thread(threadId: string, opts: ThreadPageOptions = {}): ThreadDetailView | undefined {
+  thread(threadId: string, opts: ThreadPageOptions = {}): ThreadDetailRead | undefined {
     return this.views.thread(threadId, opts);
   }
 

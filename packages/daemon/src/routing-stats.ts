@@ -10,7 +10,7 @@ export interface RoutingStats {
   unknownMode: number;
   /** Recorded routing decisions with no selected recipient (not necessarily failed Orders). */
   noTargets?: number;
-  /** Average targets per sampled latest turn that selected at least one recipient. */
+  /** Average distinct targets observed in a latest turn with recipients, including fallbacks. */
   avgFanout: number;
   avgFirstReplyMs?: number;
   avgCloseMs?: number;

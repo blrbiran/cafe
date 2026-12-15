@@ -1,10 +1,12 @@
-import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, type ThreadMeta } from "@cafe/protocol";
 import type { ThreadDetailView } from "@cafe/protocol/views";
 import { clipThreadSummary, currentFinalReport } from "../domain/thread-view.ts";
 import type { ThreadRows } from "../store/threads.ts";
 
 export type ThreadViewClip = "live" | "list" | "detail" | "full";
 export type ThreadPageOptions = { limit?: number; before?: string; heartbeats?: boolean };
+/** Keep a local miss distinct from an empty page until linked-host lookup completes. */
+export type ThreadDetailRead = ThreadDetailView & { cursorStatus?: "found" | "missing" | "unverified" };
 export type TaskParent = Pick<ThreadMeta, "threadId" | "orderId">;
 export type TaskStatusRow = TaskParent & Pick<ThreadMeta, "taskStatus" | "pendingChildren" | "reportedOrderId"> & { childrenPartial: boolean };
 
@@ -21,7 +23,7 @@ interface ViewDeps {
   fullLatestReply(meta: ThreadMeta): { reply: ThreadMeta["replies"][number]; eventId?: string } | undefined;
   isFrontDoorOrder(meta: ThreadMeta): boolean;
   rootTaskStatuses(parents: TaskParent[]): Promise<TaskStatusRow[] | undefined>;
-  readEventsPage(file: string, limit: number, before: string | undefined, opts: { heartbeats: boolean }): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number };
+  readEventsPage(file: string, limit: number, before: string | undefined, opts: { heartbeats: boolean }): Pick<ThreadDetailView, "events" | "hasMore" | "hiddenHeartbeats"> & { missingCursor?: true };
   openingOrderBody(file: string): string | undefined;
 }
 
@@ -165,19 +167,19 @@ export class ThreadViews {
       isOpenStatus(child.status)).length;
   }
 
-  thread(threadId: string, opts: ThreadPageOptions = {}): ThreadDetailView | undefined {
+  thread(threadId: string, opts: ThreadPageOptions = {}): ThreadDetailRead | undefined {
     const meta = this.deps.metaOf(threadId);
     if (!meta) return undefined;
     // A default page rather than the whole JSONL: the Web UI, SSE replay and `cafe thread` all hit this
     // path, and parsing a long Thread whole blocked the event loop (#31). Callers that truly need
     // everything page backwards from the end.
     const limit = opts.limit === undefined ? DEFAULT_THREAD_PAGE : Math.max(1, opts.limit);
-    const page = this.deps.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
+    const { missingCursor, ...page } = this.deps.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
     // #153: tell a viewer how many legacy heartbeat rows the default page skipped, so a long
     // Thread's hidden history is not silently invisible.
     // #291: the first Order's whole body. The creation is the Thread's first event, so this is one
     // indexed row — it used to decode the whole Thread for every detail view past the first page.
     const openingBody = this.deps.openingOrderBody(meta.file);
-    return { meta, ...page, ...(openingBody !== undefined ? { openingBody } : {}) };
+    return { meta, ...page, ...(opts.before ? { cursorStatus: missingCursor ? "missing" : "found" } : {}), ...(openingBody !== undefined ? { openingBody } : {}) };
   }
 }

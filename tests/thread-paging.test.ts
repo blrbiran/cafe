@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
@@ -42,6 +42,44 @@ describe("thread detail pagination", () => {
     const older = await get(`?limit=2&before=${first.events[0]!.eventId}`);
     expect(older.events).toHaveLength(Math.min(2, all.events.length - 2));
     expect(older.events.at(-1)!.eventId).not.toBe(first.events[0]!.eventId);
+
+    const atStart = await get(`?before=${all.events[0]!.eventId}`);
+    expect(atStart).toMatchObject({ events: [], hasMore: false });
+  });
+
+  it("distinguishes a missing or other Thread's cursor from the end of history", async () => {
+    const { d, threadId } = await setup("ok");
+    const other = await d.daemon.createOrder({ kind: "order", body: "another conversation" });
+    const anotherCursor = d.daemon.thread(other.threadId)!.events[0]!.eventId;
+    for (const before of ["missing", anotherCursor, ""]) {
+      const res = await fetch(`http://${d.addr}/api/threads/${threadId}?before=${before}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "bad_request", message: expect.stringContaining("cursor") });
+    }
+  });
+});
+
+describe("linked Thread cursors", () => {
+  it("keeps a proven local cursor across a Root miss or a legacy empty Root page", async () => {
+    const d = await startDaemon("cursor-follower", { mode: "daemon" });
+    cleanup.push(d.stop);
+    const order = await d.daemon.createOrder({ kind: "order", body: "local test event" });
+    const detail = d.daemon.thread(order.threadId)!;
+    const cursor = detail.events.at(-1)!.eventId;
+    const page = d.daemon.thread(order.threadId, { before: cursor })!;
+    const linked = { ...page, meta: { ...page.meta, parentThreadId: "parent", from: { ...page.meta.from, host: "other" } } };
+    vi.spyOn(d.daemon, "rootOnline", "get").mockReturnValue(true);
+    vi.spyOn(d.daemon, "thread").mockReturnValue(linked);
+    const transport = d.daemon as unknown as { requestRootView(): Promise<unknown> };
+    const root = vi.spyOn(transport, "requestRootView");
+    for (const response of [{ meta: linked.meta, events: [], hasMore: false, cursorStatus: "missing" }, { meta: linked.meta, events: [], hasMore: false }]) {
+      root.mockResolvedValue(response);
+      expect(await d.daemon.linkedThreadDetail(order.threadId, { before: cursor })).toBe(linked);
+    }
+    vi.mocked(d.daemon.thread).mockReturnValue({ ...linked, events: [], cursorStatus: "missing" });
+    expect(await d.daemon.linkedThreadDetail(order.threadId, { before: cursor })).toMatchObject({ cursorStatus: "unverified" });
+    root.mockResolvedValue({ meta: linked.meta, events: [], hasMore: false, cursorStatus: "found" });
+    expect(await d.daemon.linkedThreadDetail(order.threadId, { before: cursor })).toMatchObject({ cursorStatus: "found", events: [] });
   });
 });
 
@@ -82,6 +120,7 @@ describe("limit validation", () => {
     expect(await code("/api/threads?limit=1001")).toBe(400);
     expect(await code("/api/threads?status=bogus")).toBe(400);
     expect(await code("/api/threads?before=nope")).toBe(400);
+    expect(await code("/api/channels/default/threads?after=9007199254740990.5")).toBe(400);
     expect(await code("/api/threads?beforeId=tie-a")).toBe(400);
     expect(await code("/api/threads?before=1&beforeId=%2Fbad")).toBe(400);
     expect(await code(`/api/threads/${threadId}?limit=-1`)).toBe(400);

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
+import { DRAIN_RESPONSE_ALLOWANCE_MS, MAX_DRAIN_MS, MAX_HTTP_JSON_BYTES, MAX_TIMER_MS } from "@cafe/protocol";
 import { homeId } from "../../daemon/src/config.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
@@ -307,6 +307,12 @@ export interface ApplyOptions {
 }
 
 export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
+  if (opts.drainTimeoutMs !== undefined && (!Number.isInteger(opts.drainTimeoutMs) || opts.drainTimeoutMs < 0 || opts.drainTimeoutMs > MAX_DRAIN_MS)) {
+    throw new Error(`drainTimeoutMs must be an integer from 0 to ${MAX_DRAIN_MS}`);
+  }
+  if (opts.healthTimeoutMs !== undefined && (!Number.isInteger(opts.healthTimeoutMs) || opts.healthTimeoutMs < 1 || opts.healthTimeoutMs > MAX_TIMER_MS)) {
+    throw new Error(`healthTimeoutMs must be an integer from 1 to ${MAX_TIMER_MS}`);
+  }
   const release = acquireMaintenanceLock(opts.home);
   const job = serviceJob(opts.home, opts.serviceJobOptions);
   let jobLock: ReturnType<typeof lockServiceJob> | undefined;
@@ -388,7 +394,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ timeoutMs: drainTimeoutMs }),
-        signal: AbortSignal.timeout(drainTimeoutMs + 5000),
+        signal: AbortSignal.timeout(drainTimeoutMs + DRAIN_RESPONSE_ALLOWANCE_MS),
       });
       drained = (await res.json()) as ApplyResult["drained"];
     } catch {

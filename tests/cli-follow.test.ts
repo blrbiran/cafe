@@ -310,10 +310,36 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(d.cancelled).toEqual([]);
   });
 
+  it("does not report a successful resumed wait while its first exact result read stalls", async () => {
+    const d = deps({
+      stream: closedStream(), jsonOut: true,
+      api: async <T>(path: string) => {
+        if (path.includes("/result")) return await new Promise<T>(() => {});
+        return (path === "/api/agents" || path.includes("?parent=") ? [] : { meta: { orderId: "O6" } }) as T;
+      },
+    });
+    await expect(follow("T6", { orderId: "O6", resumedWait: true, waitTimeoutMs: 150 }, d)).resolves.toBe("unknown");
+    expect(JSON.parse(d.lines[0]!)).toMatchObject({ status: "unknown", orderStatus: "done", orderId: "O6" });
+    expect(d.cancelled).toEqual([]);
+  });
+
+  it("keeps a known closed Order distinct from its pending clarification on resumed timeout", async () => {
+    const d = deps({
+      stream: stuckStream(), jsonOut: true,
+      api: async <T>(path: string) => {
+        if (path.includes("?parent=")) return [{ ...child("done"), from: { address: "dev#1@host" }, clarification: { question: "Still needed?", state: "awaiting" } }] as unknown as T;
+        return (path === "/api/agents" ? [] : { meta: { orderId: "O6", status: "done" } }) as T;
+      },
+    });
+    await expect(follow("T6", { orderId: "O6", resumedWait: true, waitTimeoutMs: 150 }, d)).resolves.toBe("working");
+    expect(JSON.parse(d.lines[0]!)).toMatchObject({ status: "working", orderStatus: "done", pending: expect.any(Array) });
+    expect(d.cancelled).toEqual([]);
+  });
+
   it("does not wait while a linked task needs the person's own answer", async () => {
     const asking = async <T>(path: string): Promise<T> => {
       if (path === "/api/agents") return [] as T;
-      if (path.includes("?parent=")) return [{ ...child("done"), from: { address: "dev#1@host" }, clarification: { question: "UTC or local?", state: "open" } }] as unknown as T;
+      if (path.includes("?parent=")) return [{ ...child("done"), from: { address: "dev#1@host" }, clarification: { question: "UTC or local?", state: "awaiting" } }] as unknown as T;
       if (path.includes("/result")) return { taskStatus: "working", reports: [] } as T;
       return { meta: { orderId: "O6" } } as T;
     };

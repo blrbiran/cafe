@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
+import { MAX_TIMER_MS, type CollectionPolicy, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
@@ -29,11 +30,11 @@ program
   .option("--replace", "with --thread: cancel the thread's still-open question and ask this one instead")
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")
-  .option("--deadline <ms>", "broadcast collection deadline", Number)
-  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit); if a member is waiting for your answer, stop without cancelling", Number, 0)
-  .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", Number)
+  .option("--deadline <ms>", "broadcast collection deadline", integerOption(1, MAX_TIMER_MS))
+  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit); if a member is waiting for your answer, stop without cancelling", secondsOption(true), 0)
+  .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", secondsOption(false))
   .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
-  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
+  .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
   .option("--as <name>", "customer name shown to others", "cli")
   .option("--origin <kind>", "human (default) or agent: who actually asked", "human")
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
@@ -47,9 +48,6 @@ program
       command.error("error: missing required argument 'body' (or use --body-file)", { code: "commander.missingArgument" });
     }
     if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
-    if (o.waitTimeout !== undefined && (!Number.isFinite(o.waitTimeout) || o.waitTimeout <= 0 || o.waitTimeout * 1000 > 2_147_483_647)) {
-      throw new Error("--wait-timeout must be a positive number of seconds no greater than 2147483");
-    }
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
     const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
     const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
@@ -153,11 +151,11 @@ program
         receipt,
         stdinConsumed: bodyFile === "-",
         ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
-        ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
-        ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
+        ...(o.timeout > 0 ? { timeoutMs: o.timeout } : {}),
+        ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout } : {}),
         ...(warnings.length ? { warnings } : {}),
         waitReport: o.waitReport !== false,
-        reportGraceMs: o.reportWait * 1000,
+        reportGraceMs: o.reportWait,
       });
       process.exitCode = status === "done" || status === "working" ? 0 : 1;
     } catch (error) {
@@ -188,10 +186,14 @@ program
   .description("follow an Order and wait for its report when applicable (exit 0 for an Order closed as done, even if a report is pending)")
   .argument("<threadId>")
   .option("--order <orderId>", "a specific Order in the Thread (default: the latest one)")
+  .option("--wait-timeout <s>", "stop waiting without cancelling the Order or its delegated work", secondsOption(false))
   .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
-  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
+  .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
   .action(async (id: string, o) => {
-    const status = await follow(id, { orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait * 1000 });
+    const status = await follow(id, {
+      orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait,
+      ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout, resumedWait: true } : {}),
+    });
     process.exitCode = status === "done" ? 0 : 1;
   });
 

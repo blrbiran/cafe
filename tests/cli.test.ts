@@ -734,6 +734,11 @@ describe("thread child results", () => {
     const { threadId, pending } = JSON.parse(ask.stdout);
     expect(pending[0]?.clarification?.question).toBe("Cover old syntax too?");
     const child = pending[0].threadId as string;
+    const waiting = await cafeAsync(cliHome, d.addr, "thread", child);
+    expect(waiting.stdout).toContain("needs your answer");
+    expect(waiting.stdout).toContain(`cafe answer ${threadId} ${child}`);
+    const rows = await cafeAsync(cliHome, d.addr, "threads");
+    expect(rows.stdout.split("\n").find((line) => line.includes(child))).toContain("needs your answer");
     const answer = await cafeAsync(cliHome, d.addr, "answer", threadId, child, "yes");
     expect(answer.status, answer.stderr).toBe(0);
     expect(answer.stdout).toContain("Answer accepted");

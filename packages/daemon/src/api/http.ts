@@ -135,7 +135,19 @@ export async function readJson(req: IncomingMessage): Promise<any> {
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks, bytes).toString("utf8");
-  return text ? JSON.parse(text) : {};
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new RpcError("bad_request", "invalid JSON body");
+    throw error;
+  }
+}
+
+export async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const body: unknown = await readJson(req);
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new RpcError("bad_request", "expected a JSON object");
+  return body as Record<string, unknown>;
 }
 
 /**

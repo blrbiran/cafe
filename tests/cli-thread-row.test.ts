@@ -12,6 +12,15 @@ describe("cafe threads row (#143)", () => {
     expect(formatThreadRow(row() as never, new Map())).toContain("notice");
   });
 
+  it.each([
+    [{ state: "awaiting" }, "needs your answer"],
+    [{ state: "accepted" }, "answer accepted"],
+    [{ state: "expired", expiredReason: "parent_cancelled" }, "withdrawn"],
+  ])("shows the projected clarification outcome (%j)", (clarification, label) => {
+    const item = row({ kind: "order", turns: 1, clarification: { question: "Which build?", ...clarification } });
+    expect(formatThreadRow(item as never, new Map())).toContain(label);
+  });
+
   it("leaves an ordinary conversation unchanged", () => {
     const line = formatThreadRow(row({ kind: "order" }) as never, new Map());
     expect(line).not.toContain("notice");

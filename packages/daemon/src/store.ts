@@ -2702,7 +2702,7 @@ export class Store {
    * (an eventId). `hasMore` says whether a further page exists, and `hiddenHeartbeats` counts the
    * heartbeat rows skipped **between the page and the stop point** — not the Thread's whole history.
    */
-  readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number } {
+  readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number; missingCursor?: true } {
     if (limit <= 0) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
     const threadId = this.requireThreadId(file);
     // The default page keeps heartbeats (legacy Threads need them for lease evidence); a caller that
@@ -2711,7 +2711,7 @@ export class Store {
     let upper = this.lastSeq(threadId) + 1;
     if (before) {
       const row = this.db.prepare("SELECT seq FROM events WHERE event_id = ? AND thread_id = ?").get(before, threadId) as { seq: number } | undefined;
-      if (!row) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
+      if (!row) return { events: [], hasMore: false, hiddenHeartbeats: 0, missingCursor: true };
       upper = row.seq;
     }
     // Fetch one more than the page so `hasMore` is exact, and (when heartbeats are hidden) enough

@@ -39,6 +39,16 @@ function post(base: string, body: string, chunked: boolean) {
 }
 
 describe("HTTP JSON body limit", () => {
+  it.each(["{", " \n "])("classifies invalid JSON without parser-specific output (%j)", async (body) => {
+    const d = await startDaemon("json-invalid", { mode: "root" });
+    cleanup.push(d.stop);
+    const res = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "a".repeat(64) }, body,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "bad_request", message: "invalid JSON body" });
+    expect(d.daemon.store.threads.list(1)).toEqual([]);
+  });
   it.each([false, true])("rejects bodies above 1 MiB before creating an Order (chunked=%s)", async (chunked) => {
     const d = await startDaemon("json-limit", { mode: "root" });
     cleanup.push(d.stop);

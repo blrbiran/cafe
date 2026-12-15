@@ -1,4 +1,5 @@
-import { orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus, orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { clarificationIsPending } from "./thread-row.ts";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
@@ -40,6 +41,8 @@ export interface FollowOptions {
   orderId?: string;
   timeoutMs?: number;
   waitTimeoutMs?: number;
+  /** A standalone wait cannot infer Order state from having submitted it itself. */
+  resumedWait?: boolean;
   warnings?: string[];
   decision?: Pick<RoutingDecision, "downgraded" | "downgradeReason">;
   /**
@@ -77,6 +80,7 @@ interface FollowState {
   shownClarifications?: Set<string>;
   /** The Thread's latest Order when the follow started (scopes questions without --order). */
   currentOrderId?: string;
+  observedOrderStatus?: "open" | ThreadMeta["status"];
 }
 
 function consumedEvidence(state: FollowState) {
@@ -102,8 +106,7 @@ function waitCommand(threadId: string, opts: FollowOptions): string {
 /** #294: a clarification of the followed Order that the person can still answer. */
 function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta, currentOrderId?: string): boolean {
   const orderId = opts.orderId ?? currentOrderId;
-  return child.parentThreadId === threadId && !!child.clarification && child.turns === 1 &&
-    child.clarification.state !== "expired" && (!orderId || child.parentOrderId === orderId);
+  return child.parentThreadId === threadId && clarificationIsPending(child) && (!orderId || child.parentOrderId === orderId);
 }
 
 /** #294: the clarifications of the followed Order still waiting for the person, read now. */
@@ -231,6 +234,12 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
       if (reason === "timeout") {
         throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, selected)}`);
       }
+      if (reason === "wait_timeout" && opts.resumedWait) {
+        const status = state.awaitingReport ? "working" : "unknown";
+        if (deps.jsonOut) writeResult(deps, opts, { threadId, orderId: selected.orderId, status, orderStatus: state.closedStatus ?? "done", ...consumedEvidence(state) });
+        else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled. Get it later with \`${waitCommand(threadId, selected)}\``);
+        return status;
+      }
       if (deps.jsonOut) writeResult(deps, opts, { threadId, status: state.awaitingReport ? "working" : state.closedStatus, orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}), ...consumedEvidence(state) });
       else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`${waitCommand(threadId, selected)}\``);
       return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
@@ -258,7 +267,10 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
   if (reason === "timeout") {
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }
-  if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "working", orderStatus: "open", pending: open, ...consumedEvidence(state) });
+  if (deps.jsonOut) {
+    const orderStatus = opts.resumedWait ? state.observedOrderStatus : "open";
+    writeResult(deps, opts, { threadId, status: "working", ...(orderStatus ? { orderStatus } : {}), pending: open, ...consumedEvidence(state) });
+  }
   else deps.logError(`\nstopped waiting; thread ${threadId} is waiting for your answer:\n${lines}\n${tail}`);
   return "working";
 }
@@ -266,6 +278,14 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
 async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", evidence: FollowState): Promise<string> {
   if (reason === "wait_timeout") {
     const waitedSeconds = ((opts.waitTimeoutMs ?? 0) / 1000).toFixed(1).replace(/\.0$/, "");
+    if (opts.resumedWait && evidence.observedOrderStatus !== "open") {
+      if (deps.jsonOut) writeResult(deps, opts, {
+        threadId, ...(opts.orderId ? { orderId: opts.orderId } : {}), status: "unknown",
+        ...(evidence.observedOrderStatus ? { orderStatus: evidence.observedOrderStatus } : {}), ...consumedEvidence(evidence),
+      });
+      else deps.log(`stopped waiting after ${waitedSeconds}s; no current Order status was verified and nothing was cancelled. Follow it again with \`${waitCommand(threadId, opts)}\``);
+      return "unknown";
+    }
     if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "working", orderStatus: "open", ...consumedEvidence(evidence) });
     else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}${opts.orderId ? ` --order ${opts.orderId}` : ""}\``);
     return "working";
@@ -316,6 +336,8 @@ async function followStream(
   const targetOrderId = opts.orderId ?? detail?.meta.orderId;
   if (!targetOrderId) throw new Error(`no exact Order could be identified for thread ${threadId}`);
   state.currentOrderId = targetOrderId;
+  const observed = detail?.meta.orderId === targetOrderId ? detail.meta.status : undefined;
+  state.observedOrderStatus = observed && isOpenStatus(observed) ? "open" : observed;
   if (!deps.jsonOut && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
     deps.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
   }
@@ -404,7 +426,7 @@ async function followStream(
       : [];
     const linked = children.filter((c) => c.parentThreadId === threadId && (!selectedOrder || c.parentOrderId === selectedOrder));
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
-    const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
+    const pending = linked.filter((c) => (c.clarification ? clarificationIsPending(c) : isOpenStatus(c.status)));
     const result = closed && selectedOrder
       ? await read<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence & OrderFailurePreview>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,

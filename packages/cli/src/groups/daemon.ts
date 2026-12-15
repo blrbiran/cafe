@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Command } from "commander";
-import { type DaemonRecord } from "@cafe/protocol";
+import { Command, Option } from "commander";
+import { MAX_DRAIN_MS, type DaemonRecord } from "@cafe/protocol";
+import { secondsOption } from "../numeric-options.ts";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
@@ -132,12 +133,12 @@ daemon
 daemon
   .command("drain")
   .description("stop accepting new Orders and wait for open ones (for a controlled update); stays drained until restart")
-  .option("--timeout <s>", "how long to wait for open Orders", Number, 30)
+  .addOption(new Option("--timeout <s>", "how long to wait for open Orders").argParser(secondsOption(true, MAX_DRAIN_MS)).default(30_000, "30"))
   .action(async (o) => {
     await ensureDaemon();
     const r = await api<{ waitedMs: number; openThreads: number; retryable: string[] }>("/api/drain", {
       method: "POST",
-      body: JSON.stringify({ timeoutMs: Math.max(0, o.timeout) * 1000 }),
+      body: JSON.stringify({ timeoutMs: o.timeout }),
     });
     out(
       `drained in ${r.waitedMs}ms; ${r.openThreads} open thread(s)${r.retryable.length ? `; retryable: ${r.retryable.join(", ")}` : ""}\nnext: cafe daemon restart (or cafe update apply) to accept Orders again`,

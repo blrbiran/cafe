@@ -2,8 +2,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { MAX_DRAIN_MS } from "@cafe/protocol";
+import { secondsOption } from "../numeric-options.ts";
 import { cafeHome } from "../../../daemon/src/config.ts";
 
 import { base, out } from "../context.ts";
@@ -39,7 +41,7 @@ update
   .option("--file <tgz>", "local release tarball (offline)")
   .option("--version <version>", "download this version from npm, then apply it")
   .option("--sha256 <hex>", "expected sha256 of the tarball (optional; warns when absent)")
-  .option("--timeout <s>", "drain timeout in seconds", Number, 30)
+  .addOption(new Option("--timeout <s>", "drain timeout in seconds").argParser(secondsOption(true, MAX_DRAIN_MS)).default(30_000, "30"))
   .action(async (o) => {
     let file: string | undefined = o.file;
     let tmp: string | undefined;
@@ -52,7 +54,7 @@ update
     }
     if (!file) throw new Error("give --file <tgz> or --version <x>");
     try {
-      const r = await (await import("../update.ts")).applyUpdate({ home: cafeHome(), base: base(), file, sha256: o.sha256, drainTimeoutMs: Math.max(0, o.timeout) * 1000 });
+      const r = await (await import("../update.ts")).applyUpdate({ home: cafeHome(), base: base(), file, sha256: o.sha256, drainTimeoutMs: o.timeout });
       const svc = (await import("../service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
       const serviceNote =
         r.ok && existsSync(svc.file) && !readFileSync(svc.file, "utf8").includes(join(cafeHome(), "current", "bin", "cafe.js"))

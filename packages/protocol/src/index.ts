@@ -7,6 +7,18 @@ export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersio
 /** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
 export const MAX_HTTP_JSON_BYTES = 1024 * 1024;
 
+export const MAX_TIMER_MS = 2_147_483_647;
+/** Keep the update drain's response allowance within the timer budget too. */
+export const DRAIN_RESPONSE_ALLOWANCE_MS = 5_000;
+export const MAX_DRAIN_MS = MAX_TIMER_MS - DRAIN_RESPONSE_ALLOWANCE_MS;
+
+/** Reject lossy numeric coercion before testing integer bounds at text ingress. */
+export function parseUnsignedInteger(raw: string, min: number, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  if (!/^\+?[0-9]+$/.test(raw.trim())) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
 /** Duty matching is case/whitespace insensitive everywhere (v4-13 §7); `.cafe` normalizes on read,

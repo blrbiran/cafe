@@ -37,6 +37,26 @@ function run(home: string, addr: string, args: string[], input?: Buffer, keepPip
   });
 }
 
+it.each([
+  [["ask", "--timeout", "2147484", "--body-file", "missing.txt"], "--timeout"],
+  [["ask", "--timeout", "-1", "--body-file", "missing.txt"], "--timeout"],
+  [["ask", "--timeout", " ", "--body-file", "missing.txt"], "--timeout"],
+  [["ask", "--timeout", "0.0001", "--body-file", "missing.txt"], "--timeout"],
+  [["ask", "--deadline", "1.5", "--body-file", "missing.txt"], "--deadline"],
+  [["wait", "T1", "--report-wait", "nan"], "--report-wait"],
+  [["update", "apply", "--timeout", "nan"], "--timeout"],
+  [["update", "apply", "--timeout", "1e-400"], "--timeout"],
+  [["channel", "threads", "fixture", "--after", "9007199254740990.5"], "--after"],
+  [["channel", "threads", "fixture", "--after", "nan"], "--after"],
+  [["daemon", "drain", "--timeout", "-1"], "--timeout"],
+] as Array<[string[], string]>)("rejects invalid numeric options before doing IO (%j)", async (args, flag) => {
+  const d = await waitFixture({});
+  const result = await run(d.home, d.addr, args);
+  expect(result.status).not.toBe(0);
+  expect(result.json).toMatchObject({ error: "invalidArgument", message: expect.stringContaining(flag) });
+  expect(d.requests).toEqual([]);
+});
+
 function digest(bytes: Buffer) {
   return { bodyBytes: bytes.length, bodySha256: createHash("sha256").update(bytes).digest("hex") };
 }
@@ -126,6 +146,15 @@ it("exits after a passive wait timeout even when Thread detail never returns", a
   const d = await waitFixture({ holdDetail: true });
   const result = await run(d.home, d.addr, ["ask", "--wait-timeout", "0.5", "pending"]);
   expect(result).toMatchObject({ status: 0, json: { threadId: "T1", orderId: "O1", status: "working", ...digest(Buffer.from("pending")) } });
+  expect(d.requests).toContain("/api/threads/T1");
+  expect(d.requests.some((url) => url.endsWith("/cancel"))).toBe(false);
+});
+
+it("bounds a resumed wait without guessing state or cancelling an unobserved Order", async () => {
+  const d = await waitFixture({ holdDetail: true });
+  const result = await run(d.home, d.addr, ["wait", "T1", "--order", "O1", "--wait-timeout", "0.5"]);
+  expect(result).toMatchObject({ status: 1, json: { threadId: "T1", orderId: "O1", status: "unknown" } });
+  expect(result.json).not.toHaveProperty("orderStatus");
   expect(d.requests).toContain("/api/threads/T1");
   expect(d.requests.some((url) => url.endsWith("/cancel"))).toBe(false);
 });

@@ -363,12 +363,14 @@ follow an Order and wait for its report when applicable (exit 0 for an Order
 closed as done, even if a report is pending)
 
 Options:
-  --order <orderId>  a specific Order in the Thread (default: the latest one)
-  --no-wait-report   return when the Order closes, without waiting for delegated
-                     work and its result report
-  --report-wait <s>  after delegated work has finished, how long to wait for the
-                     result report (default: 120)
-  -h, --help         display help for command
+  --order <orderId>   a specific Order in the Thread (default: the latest one)
+  --wait-timeout <s>  stop waiting without cancelling the Order or its delegated
+                      work
+  --no-wait-report    return when the Order closes, without waiting for
+                      delegated work and its result report
+  --report-wait <s>   after delegated work has finished, how long to wait for
+                      the result report (default: 120)
+  -h, --help          display help for command
 
 === cafe reply
 Usage: cafe reply [options] <threadId> <text...>

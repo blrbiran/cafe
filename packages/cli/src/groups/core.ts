@@ -15,9 +15,10 @@ import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/sr
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
-import { formatThreadRow, mirrorText } from "../thread-row.ts";
+import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText } from "../thread-row.ts";
 import { formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
+import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
@@ -206,8 +207,8 @@ program
   .addCommand(
     new Command("threads")
       .argument("<name>")
-      .option("--after <ms>", "only Threads with activity after this timestamp", Number)
-      .option("--before <ms>", "only Threads with activity before this timestamp", Number)
+      .option("--after <ms>", "only Threads with activity after this timestamp", integerOption(0))
+      .option("--before <ms>", "only Threads with activity before this timestamp", integerOption(0))
       .option("--cursor <cursor>", "continue from the previous page's nextCursor")
       .option("--limit <n>", "Threads per page", Number, 30)
       .option("--full", "include each Thread's latest full reply (an observer's digest only previews it)")
@@ -450,8 +451,12 @@ program
       const line = describe(event, agents, lateIds.has(event.eventId), recorded);
       return line && pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line;
     }).filter(Boolean);
+    const clarification = clarificationLabel(t.meta);
+    const answerHint = clarificationAnswerHint(t.meta);
     const lines = [
       `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
+      ...(clarification ? [`clarification: ${clarification}`] : []),
+      ...(answerHint ? [`  ${answerHint}`] : []),
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
@@ -462,15 +467,18 @@ program
       ...history,
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
-      ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
-        child.clarification
-          ? `  ${child.threadId} [${child.turns === 1 ? (child.clarification.state === "expired" ? (child.clarification.expiredReason === "parent_cancelled" ? "withdrawn: the task was cancelled" : "expired: the asker is offline") : "needs your answer") : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
-          : `  ${child.threadId} [${child.status}] ${child.summary}`,
-        ...(child.clarification && child.turns === 1 && child.clarification.state !== "expired" ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
-        ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
-        // #274: replies in a Thread summary are previews; say where the whole text is.
-        ...(child.replies.some((reply) => reply.text.length >= SUBTHREAD_REPLY_CHARS) ? [`    … preview only — full result: cafe thread ${child.threadId}`] : []),
-      ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
+      ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => {
+        const hint = clarificationAnswerHint(child);
+        return [
+          child.clarification
+            ? `  ${child.threadId} [${clarificationLabel(child)}] ${child.from.address}: ${child.clarification.question}`
+            : `  ${child.threadId} [${child.status}] ${child.summary}`,
+          ...(hint ? [`    ${hint}`] : []),
+          ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
+          // #274: replies in a Thread summary are previews; say where the whole text is.
+          ...(child.replies.some((reply) => reply.text.length >= SUBTHREAD_REPLY_CHARS) ? [`    … preview only — full result: cafe thread ${child.threadId}`] : []),
+        ];
+      }) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
       ...(pending ? [pendingResultNote(id, orderId)] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);

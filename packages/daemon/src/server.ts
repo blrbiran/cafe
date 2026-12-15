@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, DEFAULT_THREAD_PAGE, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -25,7 +25,7 @@ import { envelopeJson } from "./wire.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
-import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, send, tokenOf } from "./api/http.ts";
+import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -666,7 +666,8 @@ const ROUTES: Route[] = [
     // so hand back a command that works; another device gets the same template, never the token.
     if (!isLoopback(req)) throw new RpcError("forbidden", "join commands are generated on the Root itself");
     if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
-    const body = await readJson(req).catch(() => ({}));
+    const body = await readJsonObject(req);
+    if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
     const join = daemon.joinHint();
     // #249/#247: a loopback request may already read the token from /api/settings, and the token is
     // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
@@ -945,13 +946,20 @@ const ROUTES: Route[] = [
   // #119: hide a channel from the lists (never renames or deletes); new activity or a team brings it back.
   { method: "POST", path: /^\/api\/channels\/([^/]+)\/hidden$/, handler: async ({ daemon, req, res }, match) => {
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "hiding a channel requires loopback access or HTTPS");
-    const body = await readJson(req).catch(() => ({})) as { hidden?: unknown };
+    const body = await readJson(req) as { hidden?: unknown };
     if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
     return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
   } },
   { method: "GET", path: /^\/api\/channels\/([^/]+)\/threads$/, handler: async ({ daemon, res, url }, match) => {
-    const afterRaw = Number(url.searchParams.get("after"));
-    const beforeRaw = Number(url.searchParams.get("before"));
+    const timestamp = (name: "after" | "before"): number | undefined => {
+      const raw = url.searchParams.get(name);
+      if (raw === null) return undefined;
+      const value = parseUnsignedInteger(raw, 0);
+      if (value === undefined) throw new RpcError("bad_request", `invalid ${name}: expected a nonnegative integer timestamp`);
+      return value || undefined; // Legacy after=0 or before=0 means no bound.
+    };
+    const after = timestamp("after");
+    const before = timestamp("before");
     const cursorRaw = url.searchParams.get("cursor");
     const cursorParts = cursorRaw?.match(/^(\d+):([^:]+)$/);
     if (cursorRaw !== null && (!cursorParts || !Number.isSafeInteger(Number(cursorParts[1])))) {
@@ -959,8 +967,8 @@ const ROUTES: Route[] = [
     }
     const page = daemon.channelThreads(decodeURIComponent(match[1]!), {
       ...(cursorParts ? { cursor: { at: Number(cursorParts[1]), threadId: cursorParts[2]! } } : {}),
-      ...(Number.isFinite(afterRaw) && afterRaw > 0 ? { after: afterRaw } : {}),
-      ...(Number.isFinite(beforeRaw) && beforeRaw > 0 ? { before: beforeRaw } : {}),
+      ...(after !== undefined ? { after } : {}),
+      ...(before !== undefined ? { before } : {}),
       limit: parseLimit(url.searchParams.get("limit"), 50),
     });
     // #123/#292: `full=1` carries the latest reply's whole body and the unclipped report (`threadView`).
@@ -971,11 +979,15 @@ const ROUTES: Route[] = [
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : parseLimit(rawLimit, 200);
     const before = url.searchParams.get("before") ?? undefined;
+    if (before === "") throw new RpcError("bad_request", "empty history cursor; omit before to start at the latest page");
     const heartbeats = url.searchParams.get("heartbeat") === "1";
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
     if (!t) return send(res, 404, { error: "not_found" });
+    const { cursorStatus, ...detail } = t;
+    if (cursorStatus === "missing") throw new RpcError("bad_request", "history cursor not found in this Thread here; omit before to start at the latest page");
+    if (cursorStatus === "unverified") throw new RpcError("unavailable", "history cursor could not be verified here; check on the Thread's Host or omit before");
     // #292: the detail view keeps the whole stored result report; lists get the clipped preview.
-    return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta, true, "detail") });
+    return send(res, 200, { ...detail, meta: await daemon.projectTaskMeta(t.meta, true, "detail") });
   } },
   // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
   // shared network token is held by every joined Host and is not a person on this machine.
@@ -985,7 +997,7 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/mirrors/abandon", handler: async ({ daemon, req, res }) => {
     if (!isLoopback(req)) throw new RpcError("unauthorized", "setting copies aside is local only");
-    const body = await readJson(req).catch(() => ({})) as { host?: unknown; yes?: unknown };
+    const body = await readJson(req) as { host?: unknown; yes?: unknown };
     if (typeof body.host !== "string" || !body.host) throw new RpcError("bad_request", "host required");
     return send(res, 200, daemon.abandonCopies(body.host, body.yes === true));
   } },
@@ -1195,9 +1207,9 @@ const ROUTES: Route[] = [
     // #264: a deliberate person action clears tombstones nothing still refers to. Dry run by default
     // would be safer, but the route is only reachable with the token and the CLI defaults to dry run.
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "team prune requires loopback access or HTTPS");
-    const body = await readJson(req).catch(() => ({}));
-    if (body?.dryRun !== undefined && typeof body.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
-    return send(res, 200, daemon.pruneTeams({ dryRun: body?.dryRun === true }));
+    const body = await readJsonObject(req);
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
+    return send(res, 200, daemon.pruneTeams({ dryRun: body.dryRun === true }));
   } },
   { method: "*", path: "/api/baristas", handler: async ({ daemon, req, res, url, m }) => {
     const sup = daemon.supervisor;
@@ -1355,8 +1367,13 @@ const ROUTES: Route[] = [
     return;
   } },
   { method: "POST", path: "/api/drain", handler: async ({ daemon, req, res }) => {
-    const { timeoutMs } = await readJson(req).catch(() => ({}) as { timeoutMs?: number });
-    return send(res, 200, await daemon.drain(typeof timeoutMs === "number" ? timeoutMs : 30_000));
+    const body = await readJsonObject(req);
+    const timeoutMs = "timeoutMs" in body ? body.timeoutMs : 30_000;
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_DRAIN_MS) {
+      throw new RpcError("bad_request", `timeoutMs must be a finite duration from 0 to ${MAX_DRAIN_MS} milliseconds`);
+    }
+    // Older clients multiplied decimal seconds directly. Ceil preserves their integer-clock wait.
+    return send(res, 200, await daemon.drain(Math.ceil(timeoutMs)));
   } },
 ];
 
