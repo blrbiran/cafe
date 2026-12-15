@@ -11,7 +11,6 @@ export function TeamsPage() {
   const t = useT();
   const registryVersion = useStore((s) => s.registryVersion);
   const connected = useStore((s) => s.connected);
-  const threads = useStore((s) => s.threads);
   const channels = useStore((s) => s.channels);
   const host = useStore((s) => s.host);
   const [teams, setTeams] = useState<TeamView[]>();
@@ -107,7 +106,6 @@ export function TeamsPage() {
                 <span className="mono">#{x.channel}</span>
                 {channels.find((c) => c.name === x.channel)?.conflict && <span title={t.channelConflict}>⚠</span>}
                 <span>{x.openThreads} {t.openThreads}</span>
-                {!!x.failedThreads && <span className="text-danger">{t.failedThreads(x.failedThreads, x.channel)}</span>}
                 {x.partial && <span>{t.partialTeam}</span>}
                 {x.rosterFile && x.rosterFile.state !== "matches" && <span className="text-warn">⚠ {x.rosterFile.state === "differs" ? t.rosterFileDiffers : x.rosterFile.state === "missing" ? t.rosterFileMissing : t.rosterFileUnreadable}</span>}
               </div>
@@ -140,7 +138,6 @@ export function TeamsPage() {
                 <h2 className="m-0 text-xl text-fg-strong">{team.team}</h2>
                 <div className="text-sm text-muted">
                   <span className="mono">#{team.channel}</span> · {team.online}/{team.total} {t.onlineOf} · {team.openThreads} {t.openThreads}
-                  {!!team.failedThreads && <span className="text-danger"> · {t.failedThreads(team.failedThreads, team.channel)}</span>}
                   {team.partial ? ` · ${t.partialTeam}` : ""}
                   {team.revision ? ` · ${t.teamRevision} ${team.revision}` : ""}
                 </div>

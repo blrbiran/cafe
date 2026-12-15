@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamView } from "../packages/web/src/api.ts";
 import { dictFor, setLang } from "../packages/web/src/i18n.ts";
 import { TeamsPage } from "../packages/web/src/pages/Teams.tsx";
+import { parseRoute } from "../packages/web/src/route.ts";
 import { refreshStore } from "../packages/web/src/store.ts";
 import { snapshot, stubApi } from "./web-dom.tsx";
 
@@ -28,9 +29,9 @@ afterEach(() => {
   location.hash = "";
 });
 
-async function renderTeams(lang: "zh" | "en") {
+async function renderTeams(lang: "zh" | "en", view: TeamView = team) {
   setLang(lang);
-  stubApi({ "/api/snapshot": snapshot(), "/api/channels": [], "/api/teams": [team] });
+  stubApi({ "/api/snapshot": snapshot(), "/api/channels": [], "/api/teams": [view] });
   await act(async () => refreshStore());
   render(<TeamsPage />);
   const card = await screen.findByRole("button", { name: /^lab/ });
@@ -49,6 +50,36 @@ function expectBadge(scope: HTMLElement, label: string) {
   expect(icon?.getAttribute("aria-hidden")).toBe("true");
   return badge;
 }
+
+describe("team roster health", () => {
+  it.each([
+    ["en", "2 open", "11 failed in #teamlab"],
+    ["zh", "2 进行中", "#teamlab 里失败 11"],
+  ] as const)("does not present historical outcomes as warnings in %s", async (lang, open, failed) => {
+    const t = dictFor(lang);
+    const card = await renderTeams(lang, {
+      ...team, openThreads: 2, failedThreads: 11, doneThreads: 20, partial: true,
+      roster: team.roster.map((m) => m.name === "lead" ? { ...m, waitingFor: { kind: "select", since: 1, title: "Choose target" } } : m),
+      rosterFile: { state: "missing", onlyInFile: [], onlyRunning: [], changed: [] },
+    });
+    expect(card.textContent).toContain(open);
+    expect(card.textContent).toContain(t.waiting);
+    expect(card.textContent).toContain(t.partialTeam);
+    expect(card.textContent).toContain(t.rosterFileMissing);
+
+    fireEvent.click(card);
+    const drawer = await screen.findByRole("dialog", { name: "lab" });
+    expect(drawer.textContent).toContain(open);
+    expect(drawer.textContent).toContain(t.waiting);
+    expect(drawer.textContent).toContain(t.partialTeam);
+    expect(drawer.textContent).toContain(t.rosterFileMissing);
+    const outcomes = [card.textContent, drawer.textContent].filter((text) => text?.includes(failed));
+    expect(outcomes).toEqual([]);
+
+    fireEvent.click(within(drawer).getByRole("button", { name: t.openChannel }));
+    expect(parseRoute(location.hash)).toMatchObject({ page: "feed", channel: team.channel });
+  });
+});
 
 describe("observer badge (#122)", () => {
   it("no longer puts an emoji eye in the roster", async () => {
