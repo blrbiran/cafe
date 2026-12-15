@@ -264,6 +264,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 138 — 团队状态、排水准入与精确查询取证
+
+**本轮完成。** Teams 卡片和抽屉不再把留存历史失败标成当前异常；保留在线、进行中、等待、部分视图、名册警告和打开频道。现有 API 历史计数不变，未增加轮询、索引或写入，移除未使用的 Thread 订阅。近期失败须按确切 Order 的关单时间统计；现有事件索引不能按频道和时间有界查这个窗口，未用活动时间或截断页近似。[团队规格](../superpowers/specs/2026-12-15-cafe-team-current-health-design.md)。#403 澄清答复入口复用对象解码；非对象稳定 `bad_request`，保留空请求的字段错误和已有答复鉴权。
+
+**#400 排水围栏。** 已排水时，拒绝为未接纳的新单登记请求人，拒绝初次澄清答复创建及失败答复重派；已接纳的幂等结果仍可回读。三个反例先红后绿，未修改手动排水、停机或升级器路线。旧在线升级器仍可能在丢失、错误排水回执后继续停机。按[同次回执计划](../superpowers/plans/2026-12-15-cafe-same-attempt-update-receipts.md)先做可预协商的 daemon 同实例/同尝试握手，再做 CLI 和旧前驱离线判据；自动过期、真正原生管理器和 #332 各自验收。
+
+**#397 / #399 / #401 只交付取证。** [待答键范围探针](../../scripts/check-clarification-inbox-index.ts)使用真实隔离 Store 与 32,768 条无关键：两页各只访问 32 条，schema 仍由原集合事实从 12 跨到 13；未维护投影的写者删除会留下过时候选。现有归属索引不能直接支撑 owner-first，整体仍缺生产投影的事件内维护、旧写者/重建覆盖、实际写页，以及完全未收到的远端提问的发现或回执；不能把无本机候选显示成已验证无待答。[计划](../superpowers/plans/2026-12-15-cafe-requester-clarification-inbox.md)。[关系夹具](../../tests/delegated-lineage-evidence.test.ts)证明旧子轮次可以用严格 successor seek 找回，保留期可切断中间链。旧索引在同时间大量兄弟下扫描一整组；隔离复合候选把页访问限制在页大小附近，未更改生产索引。下一步先测替换索引写页和精确提交围栏的两种竞态，再证明跨 Host owner 回执可重入；未实现 durable stop 或删前保护。
+
+**Connector 与实仓飞轮。** [Connector 规格](../superpowers/specs/2026-12-15-cafe-connector-lifecycle-design.md)独立评审：旧标记不能证明身份从未登记，需明确来源、可续办登记、耐久撤权和混版写入口互斥；未做重装、启停或平台往返。隔离团队委派、原单报告、独立 observer 与旧取消路径 87/87。尚未选择代表性低风险实仓，未用真实模型做端到端或把夹具算作实装验收。试跑保持同一 Host、单单、确切 revision 和结果双 ID；可靠停止前有看护，不扩大并行。
+
+**验证与集成。** 最终合并门禁全量 390 文件、2,655 通过、2 跳过，墙钟 197.43 s；复审修复后定向 82/82，项目、Web 和探针脚本类型检查通过。Web 构建通过，原体积提示仍在。#403 在字段校验后才拉取远端事实，#400 在拒绝新请求前不淘汰幂等回读，两处复审反馈均先红后绿。生产服务和外部台账未改；Root 只读回查协议 7、schema 12、恢复完成、集合关闭。接手分别核查 Git 引用和实际运行能力，不要从代码合并推断部署。#376 仍唯一 P0：等授权双闭库与同期身份/日志证据，先只读对账一个原双 ID，不读在线业务库、不回拨游标。#335/#386/#332/#344 保持各自原生门槛。
+
+**给台账维护者的建议。**
+
+```text
+#403｜源码已修，建议复测后关闭。含澄清答复 null/数组/标量的稳定错误，空请求及正常答复不变。
+#398｜台账已关闭，不重复开启。
+#397｜部分解决。原请求人 inbox 仍开放；有界候选索引已取证，尚无覆盖和写页验收。
+#399 / #401｜保持未决 / 部分解决。历史关系、保留期断边和同时间分页已取证，提交围栏和跨 Host 回执尚未交付。
+#400｜部分解决。排水时不建新身份、不接受首答或重派失败答复，已接纳回读不变。同次停机回执、自动恢复接单及原生验收仍开放。
+#376｜P0 未决。等授权材料，先对账一单。
+#293 / #341 / #333｜继续观察；#392 不加同会话队列；#335 / #386 / #332 / #344 保留原生门槛。
+Teams｜建议复测新版 Web 卡片及抽屉；历史仍可查，不需要补一个近似失败数。
+Connector｜先锁定历史身份来源与写者互斥，再验无重装修复及启停恢复；不以 Gateway ready 代替真实往返。
+```
+
 ### Round 137 — 澄清证据、追问和升级工件交接
 
 **本轮完成。** #397 的 CLI/Web 使用同一澄清判定。持久接纳优先于滞后的轮次和快照；已接纳或作废的表单不再提示同一问题。`cafe answer` 按确切子会话点查并沿用原答复鉴权，子项超出首屏仍能答。#401 仅增加精确本机手动删除诊断：旧父轮次确有墓碑才撤下未答澄清，Root 合并也不能把它重新变成待答；已经接纳的答复优先，保留期清理和缺副本不是手动删除证据。
