@@ -264,6 +264,34 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 136 — 输入边界、等待与任务读侧
+
+**已交付的源码范围。** `ask`、`wait`、`daemon drain`、`update apply` 和频道列表在 I/O 前验证相关数值，时间单位和零值按语义分别处理。HTTP 解析不再把失败当成空请求；过大请求继续返回 413，语法错误返回稳定的 `bad_request`，管理请求对象先验证后执行。保留真正空 body 的旧契约、频道零值无界和旧 drain 小数兼容。`wait --wait-timeout` 只结束本地等待；首次精确结果回读未完成时，即使前门 Order 已 done 也不冒报成功；保留已有 ask 取消语义。
+
+**查询和展示。** 路由统计分开本轮零目标与真实广播，不混入旧轮目标或未记录决策；fan-out 以有接收者的轮次为分母，计本轮可见目标（包括回退），不把它说成初次路由选中数。历史分页区分合法到头、找不到游标和旧 Root 无法验证；滞后的 Root 不覆盖本机已解析的游标。CLI 列表、普通详情、子项和 follow 消费已有澄清投影；不改底层 Order 状态。默认 requester inbox 的待答选入仍未改。
+
+**独立评审后的两条后续。** [有界维护规格](../superpowers/specs/2026-12-15-cafe-bounded-update-drain-design.md) · [输入计划](../superpowers/plans/2026-12-15-cafe-update-input-boundaries.md)。本轮未改 live updater 停机、回退、stage 发布或排水自动过期。接手先证明两次动作绑定同一进程、旧版本明确兼容、工件不覆盖可选代际、写者租约贯穿发布，再做可自动过期的排水会话；保持原生三臂各自归因。
+
+[按轮次停止规格](../superpowers/specs/2026-12-15-cafe-delegated-stop-design.md) · [澄清读侧计划](../superpowers/plans/2026-12-15-cafe-clarification-read-side.md)。现有级联只沿子 Thread 的当前轮次，可能漏旧轮次孙任务；不能直接变成 durable stop。删除守卫须与子单、替换、答复准入围栏一起验证，暖缓存和离线授权不能当成无依赖。暂不改 #399/#401 写侧、认证协议或业务 schema；已有孤儿还需用精确手工 tombstone 判定，不靠副本缺失。Requester inbox 需按原请求归属做有界筛选，不能逐行补查。
+
+**验证与集成。** 两份规格分别独立评审，源码也走独立复核；数值下溢、首次结果回读超时、已关闭前门仍待答澄清、无目标统计和滞后 Root 游标均有回归。最终定向 78/78，真实 CLI 澄清通过，typecheck 通过，离线路由 74/74。标准 `npm test` 全量 389 文件、2,586 通过、2 跳过，墙钟 218.18 s（最慢 CLI 73.340 s、update 67.893 s、doctor 31.781 s）。首次把 `TMPDIR` 指到仓库内部时有 19 项失败，继承了包的 ESM 与上级 `.cafe`，不能作合并证据；用标准系统临时目录消失。接手用 Git 引用和 Root Health 现查发布和进程状态，不从交接提交推断。
+
+**未执行的原生/数据步骤。** #376 仍先等授权双闭库素材及同期证据；未读业务库。#332 待孤立 launchd 实包第三臂，下一阶段按已有计划复核 fixture；#344 待实装 Pi 入口明确授权，认证和 OMP 单验；#335 仍缺隔离 APFS 跨物理重启正负对照；#386 托管和接手待隔离 launchd、systemd 来宾。未重启生产 Root，不开集合能力、不改外部台账、不发布 npm 包。
+
+**给台账维护者的建议。**
+
+```text
+#396｜源码已修，复测无目标、历史累计目标、未决追问和真正广播。
+#397｜部分解决。列表、详情、子项和 follow 可读澄清事实；原请求人的 inbox 补选仍待验。
+#400｜部分解决。输入拒绝在副作用前；排水回执、工件发布和自动过期仍开放。
+#402｜源码已修，复测合法到头、跨 Thread ID、Root 滞后和旧 Root 空页。
+#403｜源码已修。复测 JSON 语法错误与 413、空请求和有效管理操作的区别。
+#404｜源码已修。续等支持只停止等待的 --wait-timeout；首次结果读取受阻时不误报完成。
+#399 / #401｜继续开放。保留精确轮次授权、旧轮次孙任务及删除后的准入反例；不要把只改提示记为关闭。
+#376｜P0 开放。授权取证到齐后先复核一单，再分开验证空库重放和已有缺口补齐。
+#335 / #386 / #332 / #344｜保留各自原生门槛。#293 / #341 / #333 继续观察；#392 不加队列；#398 尚未改。
+```
+
 ### Round 135 — 中断恢复诊断、有效启动角色、原生包预检
 
 **#335 已做。** [独立评审规格](../superpowers/specs/2026-12-15-cafe-interrupted-roster-recovery-status-design.md) · [计划](../superpowers/plans/2026-12-15-cafe-interrupted-roster-recovery-status.md)。主管恢复以已有 durable intent 为准，补齐本机端等待旧组退出与验证、提交失败的投影。`team status` 和 `doctor` 共用诊断；旧等待不会归给新 intent，本机诊断不会归给远端名册。人工停用、安全 hold、终端占用及运行中的成员保持原意。恢复成功后清除观察，提示按实际围栏走 `team sync`。目录身份、授权与 hash 迁移继续等隔离 APFS 跨物理重启的同一对象和同路径替换正负对照。
