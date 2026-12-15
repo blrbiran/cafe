@@ -3941,7 +3941,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return successor ? { id: successor.agentId, address: successor.address, host: successor.host } : undefined;
   }
 
-  answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: string; text: string }, ownerKey?: string): CreatedOrder {
+  answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: unknown; text: unknown }, ownerKey?: string): CreatedOrder {
     const key = OwnershipKey.safeParse(ownerKey);
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text || text.length > 12_000) throw new RpcError("bad_request", "answer text must be 1–12000 characters");

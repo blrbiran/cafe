@@ -1044,10 +1044,10 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/clarifications\/([^/]+)\/answer$/, handler: async ({ daemon, req, res }, match) => {
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote clarification answers require HTTPS");
-    const input = await readJson(req);
+    const { clarificationOrderId, text } = await readJsonObject(req);
     const ownerKey = req.headers["x-cafe-order-owner"];
     await daemon.catchUpClarification(match[1]!, match[2]!);
-    return send(res, 200, daemon.answerClarification(match[1]!, match[2]!, input, typeof ownerKey === "string" ? ownerKey : undefined));
+    return send(res, 200, daemon.answerClarification(match[1]!, match[2]!, { clarificationOrderId, text }, typeof ownerKey === "string" ? ownerKey : undefined));
   } },
   { method: "POST", path: "/api/operator/rotate", handler: async ({ daemon, req, res }) => {
     if (!isLoopback(req)) throw new RpcError("unauthorized", "operator key rotation is local only");

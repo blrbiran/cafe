@@ -98,6 +98,23 @@ describe("HTTP management JSON objects", () => {
     }
   });
 
+  it("rejects non-object clarification answers before resolving linked work", async () => {
+    const d = await startDaemon("json-clarification-answer", { mode: "root", bind: "127.0.0.1" });
+    cleanup.push(d.stop);
+    const path = `http://${d.addr}/api/threads/parent/clarifications/child/answer`;
+    for (const body of ["null", "[]", '"text"', "42", "true"]) {
+      const res = await fetch(path, {
+        method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "a".repeat(64) }, body,
+      });
+      expect({ status: res.status, body: await res.json() }, `request body ${body}`).toEqual({
+        status: 400, body: { error: "bad_request", message: "expected a JSON object" },
+      });
+    }
+    const empty = await fetch(path, { method: "POST" });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toEqual({ error: "bad_request", message: "answer text must be 1–12000 characters" });
+  });
+
   it("checks the operator credential before validating the invite body", async () => {
     const d = await startDaemon("json-invite-denied", { mode: "root", bind: "127.0.0.1" });
     cleanup.push(d.stop);
