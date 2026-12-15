@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 139 — 有界团队目标与本机父单移除围栏
+
+**本轮完成。** [团队目标指南](../guides/team-goals_zh.md)和[规格](../superpowers/specs/2026-12-16-cafe-team-goals-and-review-design.md)明确：团队常驻，单个目标有终点。前台用普通 Order、确切结果和独立复核决定下一步；达标、停下或遇到真实阻塞后保持静默，只有新依据和授权才开新轮。不新增调度器、目标表、台账写者或 Orca 依赖。Tester 提供证据，独立复核人只在授权范围内确认等效；承诺变更由有权者决断，台账写权独立。复核本人终答与代答/补报分开，失去回执先回读。规格独立评审后编计划，指南另做盲读。三种处置用源码和隔离回归做只读对照，再在临时台账演练等效关闭、判据仍未满足、残项待授权。临时台账校验通过，陈旧预览被拒绝，未改其他台账。
+
+**#401 局部实现。** [删除后准入规格](../superpowers/specs/2026-12-16-cafe-deleted-parent-admission-design.md)：本 Home 明确移除的确切父轮次不再接受新链接委派、澄清、继承追问或在途替换；替换通过最后一个异步点后、原子提交段之前复核。手动删除先结清前一组，墓碑随 COMMIT 对准入可见，镜像大小统计失败不能掩盖已提交事实。答复入口仅向持有原单凭据且问题发布证据匹配的调用方解释本机移除；无新答复、不重派、不新增删除后提交回放权限。普通答复恢复使用同一确切父轮次的所有权与交付，Pi/OMP 不再把未知父单改写为建议发无链接新单。不是删前依赖保护、跨 Host 撤权或持久停止。
+
+**验证。** 两份规格先独立评审，源码另经代码、TypeScript、鉴权复核。首次五个反例先红后绿；复审新增父单缓存错配、公开错误口径、镜像统计失败和扩展拒绝传播也先红后绿。最终定向 77/77，项目类型检查通过。全量 390 文件、2663 通过、2 跳过，204.22 秒。标准三 Host 写页对照 1400 个事件、21917 个 WAL 页均持平（182.642 页/单）；多 Host 基线交替对照两轮，每臂每轮 191/191，通过。未改生产 schema、协议、集合能力或数据。
+
+**索引取证。** 在隔离真实 Store 中比较现有部分索引与仅追加 `thread_id DESC` 的替换候选。4 KiB WAL 页，预填 8192 行；每形态 1024 次 Thread 行插入、每 16 行一次提交，形态之间截断 WAL。在这组固定形态下，普通不链接写入两臂都是 1089 页；分散链接 2068 → 2209 页，同时间链接 1497 → 1576 页，替换 DDL 另 78 页。这是合成索引成本，不是整个 Order 路径或 p99，不能拿来批准生产迁移。结合上一轮同时间分页访问数，下一步对照相关读者和真实链接写入分布；本轮不装候选索引。
+
+**待审与未做。** #399 下一步仍是原请求人停止、耐久恢复和 owner 侧回执；#401 仍缺删前保护和跨 Host 未知判据。#397 需原请求人的可重建有界投影和远端覆盖，不扩大客户端过滤。#400 仍按同实例同尝试的维护交换做，不拿本轮准入改动证明在线升级。#376 等授权的双闭库和同期身份/日志对账材料，先只读一单；不动业务库和游标。#335、#386、#332、#344 各自保留原生验收。真实模型试跑还需选择获准的低风险仓库、运行时及费用范围；验收不把隔离台账或假运行时当实仓通过。未运行 Connector 身份修复或往返、未启集合、未重启生产。现场部署必须用本机健康入口核对协议、schema、恢复和实际公布的能力，不从 Git 状态推断。
+
+**集成与发布。** 本轮代码由独立本地分支交付；本地集成以已验证的代码树为准，发布以 Git 引用回读为准。不要把完成本地集成当成安装或重启。
+
+**给台账维护者的建议。**
+
+```text
+#401｜部分解决。已实现本机确切删除后拒绝与原请求人诊断；删前保护、跨 Host 证明未完成。
+#399｜保持未决。删除围栏、分页和写页证据不能代替停单意图、重启续办或 owner 回执。
+#397｜保持部分解决。默认待答 inbox 和可证明的本机/远端覆盖未交付。
+#400｜保持部分解决。同实例、同尝试停机回执尚未交付。
+#392｜不加同会话队列；仍可评估在权限和目标明确时提示独立链接通知。
+#376｜唯一 P0；待授权闭库与同期材料后先只读对账一单。
+```
+
 ### Round 138 — 团队状态、排水准入与精确查询取证
 
 **本轮完成。** Teams 卡片和抽屉不再把留存历史失败标成当前异常；保留在线、进行中、等待、部分视图、名册警告和打开频道。现有 API 历史计数不变，未增加轮询、索引或写入，移除未使用的 Thread 订阅。近期失败须按确切 Order 的关单时间统计；现有事件索引不能按频道和时间有界查这个窗口，未用活动时间或截断页近似。[团队规格](../superpowers/specs/2026-12-15-cafe-team-current-health-design.md)。#403 澄清答复入口复用对象解码；非对象稳定 `bad_request`，保留空请求的字段错误和已有答复鉴权。
