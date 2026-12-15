@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
@@ -10,6 +10,7 @@ import { homeId } from "../../daemon/src/config.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
+import { assertReleaseIdentity, prepareReleaseTree, releaseTreeIdentity, type PreparedRelease } from "./update-artifact.ts";
 import { restoreOnline, witnessRecovery, type RecoveryWitness, type UpdateHealth } from "./update-managed-recovery.ts";
 
 /**
@@ -327,34 +328,53 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
   }
 }
 
-async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
-  const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
-  const state = readUpdateState(home);
-  if (!existsSync(file)) throw new Error(`no such release file: ${file}`);
-  const pkg = JSON.parse(execFileSync("tar", ["-xzOf", file, "package/package.json"], { encoding: "utf8" })) as { name?: string; version?: string };
-  if (pkg.name !== "@blrbiran/cafe") throw new Error(`bad_package: expected @blrbiran/cafe, got ${pkg.name ?? "(none)"}`);
-  const to = pkg.version ?? "";
-  if (!/^\d+\.\d+\.\d+/.test(to)) throw new Error(`bad_version: ${to || "(none)"}`);
-  let warning: string | undefined;
-  if (sha256) {
-    const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
-    if (actual !== sha256.toLowerCase()) throw new Error("checksum_mismatch: the release file does not match --sha256");
-  } else {
-    warning = "no --sha256 given; the release was not checksum-verified";
-  }
+type StagedUpdate = { to: string; warning: string | undefined; artifact: PreparedRelease };
 
+function stageUpdate({ home, file, sha256 }: ApplyOptions): StagedUpdate {
+  let warning: string | undefined;
   const scratch = createMaintenanceScratch(home, "cafe-release-");
   try {
+    const archive = join(scratch, "release.tgz");
+    try {
+      copyFileSync(file, archive);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`no such release file: ${file}`);
+      throw error;
+    }
+    chmodSync(archive, 0o400);
+    if (sha256) {
+      const actual = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      if (actual !== sha256.toLowerCase()) throw new Error("checksum_mismatch: the release file does not match --sha256");
+    } else {
+      warning = "no --sha256 given; the release was not checksum-verified";
+    }
+
+    const metadata = execFileSync("tar", ["-xzOf", archive, "package/package.json"], { encoding: "utf8" });
+    const pkg = JSON.parse(metadata) as { name?: unknown; version?: unknown } | null;
+    if (pkg?.name !== "@blrbiran/cafe") throw new Error(`bad_package: expected @blrbiran/cafe, got ${pkg?.name ?? "(none)"}`);
+    if (typeof pkg.version !== "string" || !/^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pkg.version)) {
+      throw new Error(`bad_version: ${pkg.version ?? "(none)"}`);
+    }
+    const to = pkg.version;
+
     const unpacked = join(scratch, "package");
     const probeHome = join(scratch, "probe");
     mkdirSync(unpacked);
     mkdirSync(probeHome);
-    execFileSync("tar", ["-xzf", file, "-C", unpacked, "--strip-components=1"]);
-    for (const f of ["bin/cafe.js", "dist/cli.js", "web/index.html"]) {
-      if (!existsSync(join(unpacked, f))) throw new Error(`bad_package: missing ${f}`);
+    execFileSync("tar", ["-xzf", archive, "-C", unpacked, "--strip-components=1"]);
+    // The installed root has always used the private staging directory's mode.
+    chmodSync(unpacked, 0o700);
+    const identity = releaseTreeIdentity(unpacked);
+    for (const f of ["package.json", "bin/cafe.js", "dist/cli.js", "web/index.html"]) {
+      if (!statSync(join(unpacked, f), { throwIfNoEntry: false })?.isFile()) throw new Error(`bad_package: missing file ${f}`);
+    }
+    if (readFileSync(join(unpacked, "package.json"), "utf8") !== metadata) {
+      throw new Error("bad_package: extracted package.json differs from archive metadata");
     }
     const stagedVersion = runCli(unpacked, ["--version"], probeHome);
+    assertReleaseIdentity(unpacked, identity, "during the version probe");
     const stagedProtocol = Number(runCli(unpacked, ["protocol-version"], probeHome));
+    assertReleaseIdentity(unpacked, identity, "during the protocol probe");
     if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
     // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
     // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
@@ -364,20 +384,24 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
           `Follow the coordinated upgrade guide before restarting any Host. See ${PROTOCOL_UPGRADE_GUIDE} in the chosen release.`,
       );
     }
-    mkdirSync(releasesDir(home), { recursive: true });
-    const staging = mkdtempSync(join(releasesDir(home), ".staging-"));
-    try {
-      cpSync(unpacked, staging, { recursive: true, verbatimSymlinks: true });
-      const releaseDir = join(releasesDir(home), to);
-      rmSync(releaseDir, { recursive: true, force: true });
-      renameSync(staging, releaseDir);
-    } finally {
-      rmSync(staging, { recursive: true, force: true });
-    }
+    return { to, warning, artifact: prepareReleaseTree(unpacked, join(releasesDir(home), to), identity) };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
 
+async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
+  const staged = stageUpdate(opts);
+  try {
+    return await applyStaged(opts, staged, jobLock, ensureRunning);
+  } finally {
+    staged.artifact.dispose();
+  }
+}
+
+async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: StagedUpdate, jobLock: LockedServiceJob | undefined, ensureRunning: boolean): Promise<ApplyResult> {
+  const { home, base, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
+  const state = readUpdateState(home);
   const before = await health(base, homeId(home));
   const from = before?.version ?? state.current;
   let recovery: FallbackRecovery | undefined;
@@ -402,16 +426,20 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
     }
     await stopDaemon(base);
   }
-  // HTTP silence is not stop proof: the old writer must also have released the Home lease
-  // before the database is copied or `current` changes.
+  // HTTP silence is not stop proof. Hold the Home lease through backup and publication; a
+  // probe that saw the lease free doesn't prevent another writer from starting in between.
   await waitDaemonLeaseFree(home);
-
-  writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
-  // #319 v17 §3.E: the daemon is stopped (the drain above) and the old schema is still on disk: this
-  // is the only moment a complete copy can be taken. Only the daemon migrates, so the copy is the
-  // exact pre-upgrade database.
-  const backup = backUpDatabase(home, to);
-  switchCurrent(home, to);
+  const releaseWriter = acquireDaemonLease(home);
+  let backup: string | undefined;
+  try {
+    // Reject a changed artifact before claiming the first usable pre-migration backup.
+    artifact.publish();
+    backup = backUpDatabase(home, to);
+    writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
+    switchCurrent(home, to);
+  } finally {
+    releaseWriter();
+  }
   const started = startRelease(home, to, jobLock, ensureRunning);
   const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   if (hr.ok) {

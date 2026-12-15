@@ -1,17 +1,19 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import childProcess, { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { serviceFile } from "../packages/cli/src/service.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { applyUpdate as applyUpdateRaw, readUpdateState, rollbackUpdate as rollbackUpdateRaw, updateStatus } from "../packages/cli/src/update.ts";
-import { acquireMaintenanceLock } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireMaintenanceLock, daemonLeaseFree, maintenancePathInside } from "../packages/cli/src/maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type ServiceJobRunner } from "../packages/cli/src/service-job.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
@@ -53,7 +55,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; webPayload?: string; webLink?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -61,7 +63,8 @@ function makeRelease(work: string, version: string, opts: { failStart?: boolean;
   mkdirSync(join(pkg, "web"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: opts.name ?? "@blrbiran/cafe", version }));
   writeFileSync(join(pkg, "dist", "cli.js"), "// fake\n");
-  writeFileSync(join(pkg, "web", "index.html"), "<title>cafe</title>\n");
+  if (opts.webLink) symlinkSync("index.html", join(pkg, "web", "link.html"));
+  writeFileSync(join(pkg, "web", "index.html"), opts.webPayload ?? "<title>cafe</title>\n");
   writeFileSync(
     join(pkg, "bin", "cafe.js"),
     `import { createServer } from "node:http";
@@ -248,6 +251,37 @@ describe("controlled update (#27)", () => {
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
   }, 30_000);
 
+  it("excludes a competing writer during backup and current publication, then hands off to startup", async () => {
+    const { home, work, base } = await setup();
+    setDiskSchema(home, 4);
+    const version = "1.0.0";
+    const file = makeRelease(work, version, { schema: 4, managed: true });
+    const observations: Array<[string, boolean]> = [];
+    const copy = fs.copyFileSync;
+    const rename = fs.renameSync;
+    const copyHook = vi.spyOn(fs, "copyFileSync").mockImplementation((from, to, mode) => {
+      if (from === join(home, "cafe.db")) observations.push(["backup", daemonLeaseFree(home)]);
+      return copy(from, to, mode);
+    });
+    const renameHook = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (to === join(home, "releases", version)) observations.push(["artifact", daemonLeaseFree(home)]);
+      if (to === join(home, "current")) observations.push(["publish", daemonLeaseFree(home)]);
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await applyUpdate({ home, base, file, healthTimeoutMs: 8000 });
+      // The fixture must take the real writer lease before it can become healthy.
+      expect(result).toMatchObject({ ok: true, backup: join(home, "backups", `${version}-pre-update`) });
+      expect(observations).toEqual([["artifact", false], ["backup", false], ["publish", false]]);
+      expect(daemonLeaseFree(home)).toBe(false);
+    } finally {
+      copyHook.mockRestore();
+      renameHook.mockRestore();
+      syncBuiltinESMExports();
+    }
+  }, 30_000);
+
   it("refuses to switch an offline migrated home to an older schema", async () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 8 }), healthTimeoutMs: 8000 });
@@ -270,14 +304,198 @@ describe("controlled update (#27)", () => {
     expect(readUpdateState(home)).toMatchObject({ current: "0.0.2", lastGood: "0.0.2", previousGood: "0.0.1" });
   }, 30_000);
 
+  it("rejects different payload bytes for an installed version before drain or shutdown", async () => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const original = makeRelease(work, version, { webPayload: "original\n" });
+    const nextWork = join(work, "repack");
+    const replacement = makeRelease(nextWork, version, { webPayload: "replacement\n" });
+    expect(readFileSync(join(nextWork, `rel-${version}`, "package", "bin", "cafe.js"))).toEqual(
+      readFileSync(join(work, `rel-${version}`, "package", "bin", "cafe.js")),
+    );
+    setDiskSchema(home, 4);
+    const first = await applyUpdate({ home, base, file: original, healthTimeoutMs: 8000 });
+    expect(first.ok).toBe(true);
+    const payload = join(home, "releases", version, "web", "index.html");
+    const current = join(home, "current");
+    const target = readlinkSync(current);
+    const pointerInode = lstatSync(current).ino;
+    const state = readFileSync(join(home, "update.json"));
+    const backup = readFileSync(join(first.backup!, "cafe.db"));
+    const requests = vi.spyOn(globalThis, "fetch");
+    try {
+      await expect(applyUpdate({ home, base, file: replacement, healthTimeoutMs: 8000 })).rejects.toThrow(/release_conflict/);
+      expect(requests.mock.calls.filter(([url]) => /\/api\/(drain|shutdown)$/.test(String(url)))).toEqual([]);
+    } finally {
+      requests.mockRestore();
+    }
+    expect(readFileSync(payload, "utf8")).toBe("original\n");
+    expect(readlinkSync(current)).toBe(target);
+    expect(lstatSync(current).ino).toBe(pointerInode);
+    expect(readFileSync(join(home, "update.json"))).toEqual(state);
+    expect(readFileSync(join(first.backup!, "cafe.db"))).toEqual(backup);
+    expect(readdirSync(join(home, "backups"))).toEqual([`${version}-pre-update`]);
+  }, 30_000);
+
+  it("extracts the checksum-verified snapshot after the input archive is replaced", async () => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const file = makeRelease(work, version, { webPayload: "verified\n" });
+    const replacement = makeRelease(join(work, "repack"), version, { webPayload: "refreshed\n" });
+    const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+    const originalExec = execFileSync;
+    let archiveUsed: string | undefined;
+    const tar = vi.spyOn(childProcess, "execFileSync").mockImplementation((command, args, options) => {
+      if (command === "tar" && args?.[0] === "-xzf") {
+        archiveUsed = args[1];
+        expect(maintenancePathInside(home, args[3])).toBe(false);
+        expect(existsSync(join(home, "releases", version))).toBe(false);
+        renameSync(replacement, file);
+      }
+      return originalExec(command, args ?? [], options ?? {});
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await applyUpdate({ home, base, file, sha256, healthTimeoutMs: 8000 })).toMatchObject({ ok: true });
+    } finally {
+      tar.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(readFileSync(join(home, "releases", version, "web", "index.html"), "utf8")).toBe("verified\n");
+    expect(archiveUsed).toBeDefined();
+    expect(archiveUsed).not.toBe(file);
+    expect(existsSync(archiveUsed!)).toBe(false);
+    expect(readdirSync(join(home, "releases"))).toEqual([version]);
+  }, 30_000);
+
+  it.each(["--version", "protocol-version"])("refuses a packaged asset changed by the %s probe", async (probe) => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const file = makeRelease(work, version);
+    const originalExec = execFileSync;
+    const probeHook = vi.spyOn(childProcess, "execFileSync").mockImplementation((command, args, options) => {
+      const result = originalExec(command, args ?? [], options ?? {});
+      if (command === process.execPath && args?.[1] === probe) {
+        writeFileSync(join(args[0]!, "../../web/index.html"), "probe changed an asset\n");
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(applyUpdate({ home, base, file, healthTimeoutMs: 8000 })).rejects.toThrow(/bad_package/);
+    } finally {
+      probeHook.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(existsSync(join(home, "releases", version))).toBe(false);
+    expect(existsSync(join(home, "current"))).toBe(false);
+  }, 30_000);
+
+  it("refuses a staging copy that changed before it can become selectable", async () => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const file = makeRelease(work, version);
+    const copy = fs.cpSync;
+    const copyHook = vi.spyOn(fs, "cpSync").mockImplementation((from, to, options) => {
+      copy(from, to, options);
+      if (typeof to === "string" && to.startsWith(join(home, "releases", ".staging-"))) {
+        writeFileSync(join(to, "web", "index.html"), "copy changed an asset\n");
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(applyUpdate({ home, base, file, healthTimeoutMs: 8000 })).rejects.toThrow(/bad_package/);
+    } finally {
+      copyHook.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(readdirSync(join(home, "releases"))).toEqual([]);
+    expect(existsSync(join(home, "current"))).toBe(false);
+  }, 30_000);
+
+  it("refuses a private release that changed after preflight, even before pointer publication", async () => {
+    const { home, work, base } = await setup();
+    setDiskSchema(home, 4);
+    const file = makeRelease(work, "1.0.0");
+    const request = globalThis.fetch;
+    let changed = false;
+    const fetchHook = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      if (!changed && String(input) === `${base}/api/health`) {
+        const releases = join(home, "releases");
+        const staged = readdirSync(releases).find((name) => name.startsWith(".staging-"))!;
+        writeFileSync(join(releases, staged, "web", "index.html"), "updated after preflight\n");
+        changed = true;
+      }
+      return request(input, init);
+    });
+    try {
+      await expect(applyUpdate({ home, base, file, healthTimeoutMs: 8000 })).rejects.toThrow(/bad_package/);
+    } finally {
+      fetchHook.mockRestore();
+    }
+    expect(changed).toBe(true);
+    expect(existsSync(join(home, "current"))).toBe(false);
+    expect(existsSync(join(home, "backups", "1.0.0-pre-update"))).toBe(false);
+    expect(readUpdateState(home).pending).toBeUndefined();
+    expect(readdirSync(join(home, "releases"))).toEqual([]);
+    expect(daemonLeaseFree(home)).toBe(true);
+  }, 30_000);
+
+  it.each(["mode", "kind", "extra entry", "hard link"])("rejects a release tree with a changed %s", async (difference) => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const file = makeRelease(work, version, { webLink: true });
+    const path = join(home, "releases", version);
+    mkdirSync(path, { recursive: true });
+    execFileSync("tar", ["-xzf", file, "-C", path, "--strip-components=1"]);
+    chmodSync(path, 0o700);
+    const link = join(path, "web", "link.html");
+    if (difference === "mode") chmodSync(join(path, "dist", "cli.js"), 0o755);
+    if (difference === "kind") {
+      rmSync(link);
+      writeFileSync(link, "<title>cafe</title>\n");
+    }
+    if (difference === "extra entry") mkdirSync(join(path, "extra"));
+    if (difference === "hard link") {
+      const asset = join(path, "web", "index.html");
+      const outside = join(work, "outside.html");
+      renameSync(asset, outside);
+      fs.linkSync(outside, asset);
+    }
+    const inode = lstatSync(path).ino;
+    await expect(applyUpdate({ home, base, file, healthTimeoutMs: 8000 })).rejects.toThrow(/release_conflict/);
+    expect(lstatSync(path).ino).toBe(inode);
+    expect(readUpdateState(home).current).toBeUndefined();
+  }, 30_000);
+
+  it.each(["file", "dangling link"])("preserves an occupied release path containing a %s", async (kind) => {
+    const { home, work, base } = await setup();
+    const version = "1.0.0";
+    const path = join(home, "releases", version);
+    mkdirSync(join(home, "releases"));
+    if (kind === "file") writeFileSync(path, "fixture\n");
+    else symlinkSync("missing", path);
+    const inode = lstatSync(path).ino;
+    await expect(applyUpdate({ home, base, file: makeRelease(work, version), healthTimeoutMs: 8000 })).rejects.toThrow(/release_conflict/);
+    expect(lstatSync(path).ino).toBe(inode);
+    expect(readUpdateState(home).current).toBeUndefined();
+  }, 30_000);
+
   it("keeps the pre-migration backup when the target package is reapplied", async () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 8 }), healthTimeoutMs: 8000 });
     setDiskSchema(home, 8);
-    const next = makeRelease(work, "0.0.2", { schema: 12 });
+    const next = makeRelease(work, "0.0.2", { schema: 12, webLink: true });
     const migration = await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
+    const installed = join(home, "releases", "0.0.2");
+    const inode = lstatSync(installed).ino;
+    const originalBackup = readFileSync(join(migration.backup!, "cafe.db"));
     setDiskSchema(home, 12);
     const repeat = await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
+    expect(repeat.ok).toBe(true);
+    expect(lstatSync(installed).ino).toBe(inode);
+    expect(readlinkSync(join(installed, "web", "link.html"))).toBe("index.html");
+    expect(readFileSync(join(migration.backup!, "cafe.db"))).toEqual(originalBackup);
     expect(repeat.backup).not.toBe(migration.backup);
     expect(diskSchema(join(migration.backup!, "cafe.db"))).toBe(8);
     expect(diskSchema(join(repeat.backup!, "cafe.db"))).toBe(12);
@@ -426,6 +644,7 @@ describe("controlled update (#27)", () => {
     await expect(applyUpdate({ home, base, file: makeRelease(work, "1.0.0", { name: "evil" }) })).rejects.toThrow(/bad_package/);
     await expect(applyUpdate({ home, base, file: makeRelease(work, "1.0.1"), sha256: "0".repeat(64) })).rejects.toThrow(/checksum_mismatch/);
     await expect(applyUpdate({ home, base, file: makeRelease(work, "1.0.2", { protocol: 99 }) })).rejects.toThrow(/protocol_mismatch/);
+    expect(existsSync(join(home, "releases"))).toBe(false);
     expect(readUpdateState(home).current).toBeUndefined();
   }, 30_000);
 });
