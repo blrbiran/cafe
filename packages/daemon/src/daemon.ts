@@ -118,7 +118,7 @@ import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
+import { type CafeConfig, diffConfig, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -206,6 +206,8 @@ export interface DaemonOptions {
   /** Fail-stop when a group commit fails (see RunOptions.onFatal). */
   onFatal?: (error: Error) => void;
   config: CafeConfig;
+  /** Effective role resolved by startup. The config remains the persisted fallback. */
+  mode?: CafeConfig["mode"];
   home: string;
   /** cafe release, exchanged in `initialize` (default "dev"). */
   version?: string;
@@ -614,7 +616,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.recoveringOrders = opts.recoveringOrders ?? false;
     this.config = opts.config;
     this.version = opts.version ?? "dev";
-    this.isRoot = opts.config.mode === "root";
+    this.isRoot = (opts.mode ?? opts.config.mode) === "root";
     // Round 102: a Root's remote records come only from live child links, never from a cache.
     this.remoteRoutesFresh = this.isRoot;
     this.host = opts.config.host;
@@ -1145,12 +1147,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const previous = this.config.router.model;
     if (next === previous) return this.initRouter();
     this.config.router.model = next;
-    saveConfig(this.config, this.store.home);
+    saveRuntimeConfig(this.config, this.store.home);
     const applied = await this.initRouter();
     if (applied.ok) return applied;
     // Roll the config back and keep the previous router running; report the failure.
     this.config.router.model = previous;
-    saveConfig(this.config, this.store.home);
+    saveRuntimeConfig(this.config, this.store.home);
     const restored = await this.initRouter();
     return { ok: false, router: restored.router, ...(restored.model ? { model: restored.model } : {}), error: applied.error };
   }
@@ -3035,7 +3037,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...new Set([...this.hostAliases, ...addAliases.map((a) => a.trim()).filter(Boolean)])];
     this.config.aliases = this.hostAliases;
     this.config.legacyAliases = this.hostLegacyAliases;
-    saveConfig(this.config, this.store.home);
+    saveRuntimeConfig(this.config, this.store.home);
     const rec = this.daemonRecords.get(this.host)!;
     rec.displayName = this.displayName;
     rec.aliases = this.hostAliases;
@@ -3066,7 +3068,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     rec.aliases = aliases;
     rec.legacyAliases = legacy;
     this.config.hostNames[host] = { displayName: name, aliases, legacyAliases: legacy };
-    saveConfig(this.config, this.store.home);
+    saveRuntimeConfig(this.config, this.store.home);
     this.children.get(host)?.notify(Methods.hostIdentity, { displayName: name, aliases, removeAliases: [...remove], legacyAliases: legacy });
     this.emitDaemons();
     return rec;
@@ -3159,7 +3161,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!record && !host) throw new RpcError("bad_request", "host is required");
     if (url === null) {
       delete this.config.pinnedDaemons[host];
-      saveConfig(this.config, this.store.home);
+      saveRuntimeConfig(this.config, this.store.home);
       const rec = this.daemonRecords.get(host);
       // A cleared pin must fall back to the address the Root verified, not keep the stale pin (#75).
       // A cleared pin goes back to what the child itself reports, then to the address the Root verified —
@@ -3178,7 +3180,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const online = this.children.has(host);
     if (probe.verified) {
       this.config.pinnedDaemons[host] = pin;
-      saveConfig(this.config, this.store.home);
+      saveRuntimeConfig(this.config, this.store.home);
       const rec = this.daemonRecords.get(host);
       if (rec) rec.url = this.pinnedAddress(host)!;
       this.emitDaemons();
@@ -3187,7 +3189,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // The Host is away: remember where to look for it when it comes back. It stays unverified, so
       // it is never broadcast and never hides a reachable address (see `daemons()`).
       this.config.pinnedDaemons[host] = pin;
-      saveConfig(this.config, this.store.home);
+      saveRuntimeConfig(this.config, this.store.home);
       this.log(`saved unverified address for ${host} -> ${pin} (not reachable from the Root)`);
     } else {
       this.log(`not saving ${host} address ${pin}: not reachable from the Root; keeping ${record?.url ?? "its current address"}`);
@@ -3245,7 +3247,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         config.push(`${key}.${host}`);
       }
     }
-    if (config.length) saveConfig(this.config, this.store.home);
+    if (config.length) saveRuntimeConfig(this.config, this.store.home);
     // A forgotten Host's rosters must not linger: a stale member name could make a bare team
     // address ambiguous or resolve to a machine that is no longer part of the network.
     this.rosterBook.deleteMany(this.rosterBook.entries().map(([key]) => key).filter((key) => key.startsWith(`${host}/`)));
@@ -7181,7 +7183,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Forgotten while this probe was in flight (v4-8): writing it back would resurrect the Host.
     if ((this.forgotten.get(host) ?? -1) >= probeStarted) return { verified: false, error: "forgotten while the address was being checked" };
     this.config.knownDaemons[host] = url;
-    saveConfig(this.config, this.store.home);
+    saveRuntimeConfig(this.config, this.store.home);
     this.log(`known daemon ${host} -> ${url}`);
     // Children only learn verified addresses (#75); now that this one is verified, share it.
     this.emitDaemons();
@@ -7470,7 +7472,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.hostLegacyAliases = [...new Set([...this.hostLegacyAliases, ...x.legacyAliases])];
         this.config.legacyAliases = this.hostLegacyAliases;
       }
-      saveConfig(this.config, this.store.home);
+      saveRuntimeConfig(this.config, this.store.home);
       const self = this.daemonRecords.get(this.host);
       if (self) {
         self.displayName = this.displayName;
@@ -7548,8 +7550,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
     const clean = assertDaemonAddress(addr);
     const alreadyExpected = this.expectsRoot();
+    saveRuntimeConfig({ ...this.config, root: clean }, this.store.home);
     this.config.root = clean;
-    saveConfig(this.config, this.store.home);
     if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();

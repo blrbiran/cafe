@@ -4,7 +4,7 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
-import { cafeHome, loadConfig, saveConfig } from "./config.ts";
+import { cafeHome, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
@@ -146,16 +146,16 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
 
 async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"]): Promise<Running> {
   const config = loadConfig(home, { persist: true });
-  if (opts.mode) config.mode = opts.mode;
+  const mode = opts.mode ?? config.mode;
   if (opts.port !== undefined) config.port = opts.port;
   if (opts.root) config.root = opts.root;
   // The daemon owns daemon.log (timestamped, capped, #66) unless a caller supplies its own sink
   // (tests pass a no-op). Foreground `cafe daemon run` used to inherit stdout from launchd/systemd,
   // which cannot add timestamps or stop the file growing.
-  const logFile = opened.log = opts.log ? undefined : daemonLog(config.host, home, { version: opts.version ?? "dev", pid: process.pid, mode: config.mode });
+  const logFile = opened.log = opts.log ? undefined : daemonLog(config.host, home, { version: opts.version ?? "dev", pid: process.pid, mode });
   const log = opts.log ?? ((m: string) => logFile!(m));
   const daemon = opened.daemon = new Daemon({
-    config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
+    config, mode, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     recoveringOrders: true,
     onFatal: opts.onFatal,
   });
@@ -169,7 +169,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const tlsOpts =
     security.mode === "tls"
       ? await (async () => {
-          const isRoot = config.mode === "root";
+          const isRoot = daemon.isRoot;
           const boot = await bootstrapCa({ home, isRoot, root: config.root, token: config.token, security, log });
           let ca = boot.ca;
           let pendingRoot = boot.pendingRoot;
@@ -178,7 +178,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           trustCaForClient(ca.cert);
           if (boot.enroll && !security.caFingerprint) {
             config.security.tls.caFingerprint = boot.enroll;
-            saveConfig(config, home);
+            saveRuntimeConfig(config, home);
           }
           const leafSans = () => daemon.desiredSans();
           const storedHostIdentity = daemon.store.hosts.getHostIdentityByHost(config.host);
@@ -329,7 +329,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // Our TLS endpoint, for `url()` and `/api/tls` (v4-6 §10.3).
   if (tls) daemon.tlsPort = tls.tlsPort;
   config.port = server.port;
-  daemon.log(`listening on :${server.port} as ${config.mode} (${daemon.url()})`);
+  daemon.log(`listening on :${server.port} as ${mode} (${daemon.url()})`);
   if (tls) daemon.log(`tls on :${tls.tlsPort} (ca ${daemon.tlsContext?.caFingerprint})`);
   else daemon.log("tls disabled (security.mode: plaintext)");
   // A leaf nearing expiry is renewed while the Daemon keeps running, not only at the next start
@@ -395,20 +395,26 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";
-  if (discovery && config.mode === "root") {
+  if (discovery && daemon.isRoot) {
     // Same formatter as every other address: `advertise` may already carry a port (#76).
     stopAdvert = advertiseRoot({ host: config.host, addr: () => advertisedAddress(config) });
   } else if (discovery && !config.root) {
     // No Root configured: look for exactly one on the LAN, retrying until found.
+    const shouldSearch = () => !stopped && !config.root && !daemon.isRoot;
     const search = async () => {
-      const roots = (await discoverRoots(2000)).filter((r) => r.host !== config.host);
-      if (stopped || config.root || daemon.isRoot) return;
-      if (roots.length === 1) {
-        daemon.log(`discovered root ${roots[0]!.host} at ${roots[0]!.addr}`);
-        daemon.setRoot(roots[0]!.addr);
-        return;
+      try {
+        const roots = (await discoverRoots(2000)).filter((r) => r.host !== config.host);
+        if (!shouldSearch()) return;
+        if (roots.length === 1) {
+          daemon.setRoot(roots[0]!.addr);
+          daemon.log(`discovered root ${roots[0]!.host} at ${roots[0]!.addr}`);
+          return;
+        }
+        if (roots.length > 1) daemon.log(`several roots on the LAN (${roots.map((r) => `${r.host} ${r.addr}`).join(", ")}); pick one with \`cafe root set\``);
+      } catch (error) {
+        if (shouldSearch()) daemon.log(`Root discovery could not apply: ${String((error as Error).message)}`);
       }
-      if (roots.length > 1) daemon.log(`several roots on the LAN (${roots.map((r) => `${r.host} ${r.addr}`).join(", ")}); pick one with \`cafe root set\``);
+      if (!shouldSearch()) return;
       searching = setTimeout(() => void search(), 15_000);
       searching.unref?.();
     };

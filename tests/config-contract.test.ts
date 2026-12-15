@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createPrivateKey, X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { configApplyMode, diffConfig } from "../packages/daemon/src/config.ts";
+import { configApplyMode, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { runDaemon } from "../packages/daemon/src/index.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -72,6 +74,64 @@ describe("runtime config endpoint", () => {
     writeFileSync(join(d.home, "config.yml"), stringify({ host: "pc1", token: "t0k", port: 0, advertise: "127.0.0.1", mode: "root", security: { mode: "plaintext" } }));
     const body = (await (await fetch(`http://${d.addr}/api/config`)).json()) as { pending: unknown[] };
     expect(body.pending).toEqual([{ key: "mode", file: "root", running: "daemon", mode: "restart-required" }]);
+  });
+});
+
+describe("effective startup role", () => {
+  it("uses the temporary Root for TLS and Health without persisting it on a rename", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-effective-role-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const configPath = join(home, "config.yml");
+    const child = { host: "effective-role", mode: "daemon", port: 0, discovery: false,
+      security: { mode: "tls", tls: { port: 0 } } };
+    writeFileSync(configPath, stringify(child));
+    const options = { home, bind: "127.0.0.1", noSupervisor: true, log: () => {} };
+    const root = await runDaemon({ ...options, mode: "root" });
+    cleanup.push(root.stop);
+    const base = `http://127.0.0.1:${root.server.port}`;
+    expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ isRoot: true, tls: { mode: "tls", network: true } });
+    expect(await (await fetch(`${base}/api/config`)).json()).toMatchObject({ mode: "root", pending: expect.arrayContaining([
+      { key: "mode", file: "daemon", running: "root", mode: "restart-required" },
+    ]) });
+    const ca = new X509Certificate(readFileSync(join(home, "tls", "ca.crt")));
+    const key = createPrivateKey(readFileSync(join(home, "tls", "ca.key")));
+    expect(ca.checkPrivateKey(key)).toBe(true);
+    expect(loadConfig(home).mode).toBe("daemon");
+    root.daemon.setHostIdentity("desk");
+    expect(loadConfig(home)).toMatchObject({ mode: "daemon", displayName: "desk" });
+    await root.stop();
+
+    const normal = await runDaemon(options);
+    cleanup.push(normal.stop);
+    expect(await (await fetch(`http://127.0.0.1:${normal.server.port}/api/health`)).json()).toMatchObject({ isRoot: false });
+  });
+
+  it("reads the persisted role without validating unrelated pending settings", async () => {
+    const d = await startDaemon("pending-settings", { config: { mode: "daemon", discovery: false } });
+    cleanup.push(d.stop);
+    writeFileSync(join(d.home, "config.yml"), "mode: root\nretention:\n  days: invalid\n");
+    d.daemon.setHostIdentity("new name");
+    expect(loadConfig(d.home)).toMatchObject({ mode: "root", displayName: "new name" });
+  });
+
+  it("preserves the live Root address when a role read prevents a config save", async () => {
+    const d = await startDaemon("unreadable-role", { config: { discovery: false, root: "127.0.0.1:1" } });
+    cleanup.push(d.stop);
+    writeFileSync(join(d.home, "config.yml"), "mode: invalid\n");
+    expect(() => d.daemon.setRoot("127.0.0.1:2")).toThrow();
+    expect(d.daemon.config.root).toBe("127.0.0.1:1");
+    expect(readFileSync(join(d.home, "config.yml"), "utf8")).toBe("mode: invalid\n");
+  });
+
+  it("keeps a completed persistent role edit when a running child saves other settings", async () => {
+    const d = await startDaemon("persistent-role", { config: { mode: "daemon", discovery: false } });
+    cleanup.push(d.stop);
+    setConfigValue("mode", "root", d.home);
+    d.daemon.setHostIdentity("new name");
+    expect(loadConfig(d.home)).toMatchObject({ mode: "root", displayName: "new name" });
+    expect(d.daemon.runtimeConfig()).toMatchObject({ mode: "daemon", pending: expect.arrayContaining([
+      { key: "mode", file: "root", running: "daemon", mode: "restart-required" },
+    ]) });
   });
 });
 

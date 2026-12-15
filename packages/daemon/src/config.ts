@@ -248,15 +248,19 @@ export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}):
 }
 
 const DisplayConfig = CafeConfig.partial({ token: true });
+const PersistedRole = CafeConfig.pick({ mode: true });
 
-/** A config inspection may show operational defaults, but never invent an enrollment credential. */
-export function readConfigForDisplay(home: string): z.infer<typeof DisplayConfig> | undefined {
-  let text: string;
-  try { text = readFileSync(configPath(home), "utf8"); } catch (error) {
+function readConfigText(home: string): string | undefined {
+  try { return readFileSync(configPath(home), "utf8"); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return DisplayConfig.parse(parse(text) ?? {});
+}
+
+/** A config inspection may show operational defaults, but never invent an enrollment credential. */
+export function readConfigForDisplay(home: string): z.infer<typeof DisplayConfig> | undefined {
+  const text = readConfigText(home);
+  return text === undefined ? undefined : DisplayConfig.parse(parse(text) ?? {});
 }
 
 export function replaceConfigBytes(home: string, bytes: Buffer, mode: number, beforeReplace?: () => void) {
@@ -265,6 +269,13 @@ export function replaceConfigBytes(home: string, bytes: Buffer, mode: number, be
 
 export function saveConfig(cfg: CafeConfig, home = cafeHome(), beforeReplace?: () => void) {
   return replaceConfigBytes(home, Buffer.from(stringify(cfg)), 0o600, beforeReplace);
+}
+
+/** A long-lived daemon can save a runtime-owned change, not undo an explicit disk role edit. */
+export function saveRuntimeConfig(cfg: CafeConfig, home: string): void {
+  const text = readConfigText(home);
+  const mode = text === undefined ? cfg.mode : PersistedRole.parse(parse(text) ?? {}).mode;
+  saveConfig(mode === cfg.mode ? cfg : { ...cfg, mode }, home);
 }
 
 /** Set a dotted key (e.g. `router.model`) and persist. Returns the new config. */
