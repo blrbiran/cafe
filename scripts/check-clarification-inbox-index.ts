@@ -82,20 +82,38 @@ try {
       throw new Error("abort before candidate removal commits");
     }), /abort before/);
     const result = boundedRead(db);
-    store.putThread({ ...child, file: store.threadFile(child.threadId, child.createdAt) });
+    const file = store.threadFile(child.threadId, child.createdAt);
+    const publication: Order = { threadId: child.threadId, orderId: child.orderId, kind: "order",
+      from: child.from, parentThreadId: child.parentThreadId, parentOrderId: child.parentOrderId,
+      body: "which syntax?", createdAt: child.createdAt, turn: 1, depth: 1, chain: [], history: [], needsHuman: true };
+    store.armLog();
+    store.ensureLogOpen();
+    store.appendEvent(file, { eventId: "fixture-clarification-publication", threadId: child.threadId,
+      orderId: child.orderId, host: child.from.host, at: child.createdAt, event: { type: "order.created", order: publication } });
+    store.putThread({ ...child, file });
     assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
     return result;
   });
 
   // This process models an index-unaware writer with the actual production Store. It is not a
   // predecessor-package check. Retention removes the source but has no rule for prospective keys.
-  withStore(home, (store) => {
+  withStore(home, (store, db) => {
     assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
+    // An index-unaware writer can delete a middle Thread without changing the log identity or
+    // maximum rowid. A matching append watermark cannot certify candidate rebuild coverage.
+    commitCollectionFence(store);
+    const watermark = () => ({ logId: store.getKv<string>("logId"),
+      rowid: db.prepare("SELECT MAX(rowid) AS id FROM events").get()?.id });
+    const before = watermark();
+    assert.ok(before.logId);
+    assert.equal(typeof before.rowid, "number");
     const original = store.threads.get(child.threadId)!;
+    assert.equal(store.readOrderEvents(original.file, child.orderId).length, 1);
     store.deleteThreads([original], "retention");
     assert.equal(store.threads.get(child.threadId), undefined);
+    assert.deepEqual(store.readOrderEvents(original.file, child.orderId), []);
     assert.ok(store.getKv(key("0000")));
-    commitCollectionFence(store);
+    assert.deepEqual(watermark(), before);
     assert.equal(store.schemaStatus().version, SCHEMA_VERSION);
   });
   withStore(home, (store, db) => {
@@ -104,7 +122,7 @@ try {
     assert.deepEqual(boundedRead(db), probe);
   });
   console.log(JSON.stringify({ ...probe, unrelatedKeys: 32768, schemaOpen: OPEN_SCHEMA_VERSION, schemaFenced: SCHEMA_VERSION,
-    rollbackRestoresCandidate: true, projectionUnawareDeleteLeavesStaleCandidate: true }, null, 2));
+    rollbackRestoresCandidate: true, projectionUnawareDeleteLeavesStaleCandidate: true, appendWatermarkUnchangedByDelete: true }, null, 2));
 } finally {
   rmSync(home, { recursive: true, force: true });
 }
