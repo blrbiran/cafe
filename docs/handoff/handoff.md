@@ -264,6 +264,58 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 142 — 团队寻址、删前保护与试跑约定
+
+**#405 团队内派单。** [规格](../superpowers/specs/2026-12-16-cafe-roster-addressing-design.md)经独立审阅后实施。正式名册成员的裸成员名和职责在自己的团队解析。成员离线不派给别队。跨团队和 shell/MCP 直达用完整地址。全局同名不给同 Host 特权，歧义给可执行地址。实例号不会再落入职责解析，同名 alias 也不能抢本机待同步的 canonical 地址。Edge 先保留本机已分配的实例号，再等待 Root 同步。保留人名冲突的报告指引和隐式追问。新单的确定性拒绝在落单前返回，已经落库的失败回执带双 ID。
+
+**#401 本机删前保护。** [共用依赖规格](../superpowers/specs/2026-12-16-cafe-task-control-facts-design.md)和[计划](../superpowers/plans/2026-12-16-cafe-manual-delete-dependencies.md)经独立读审。手动删除在墓碑的同一事务检查现存依赖，拦住运行中的子单及挂在旧轮次下的孙单、待答、已接纳且仍在运行的答复。普通无依赖删除、显式搁置的副本和 retention 保持原行为。使用原索引的同时间 seek，游标只在本次观察内有效；为早期 Thread 行漏掉的入边，通过有上限的活动单和待答候选逆查确切创建。待答候选复用启动时的澄清修复扫描，并随事务提交更新，检查时仍以确切提问和答复事件为准。已知关系超预算或来源不明时保留 Thread。没有新增事件写入、索引、schema 或协议。这个保护覆盖本机持有的证据，无法证明远端漏收或已清理关系不存在。
+
+**#399 / #397 / #400。** [本机停单计划](../superpowers/plans/2026-12-16-cafe-local-exact-stop.md)具体到启动前、迟到路由、持久领取和恢复。独立评审发现已失败后重开的答复仍有旧 `failed` 终局，会吞取消事件。隔离 TLS 探针另证实接受该答复的 Host 目前会被 `cancel` 错认成非 owner。先解决确切答复 owner 和活动尝试的持久证据，再同批接入意图、准入、恢复和更高写者下限。跨 Host 仍需 owner 回执。#397 隔离 Store 已证明删中间发布事件能同时保留陈旧候选、log ID 和 `MAX(rowid)`；32/32 有界读取保持。已独立评审[按请求人从本机证据重建的候选方案](../superpowers/specs/2026-12-16-cafe-requester-inbox-rebuild-design.md)，并写[隔离对照计划](../superpowers/plans/2026-12-16-cafe-requester-inbox-rebuild.md)。比较复用启动扫描的内存投影和持久索引，分别验元数据漏投影、父证据迟到和远端从未收到发布的覆盖，不以上述水位判为完整。#400 尚未接 CLI，按独立审过的认证计划一起接双向证明、同次回执、旧写者处理和原生验收。
+
+**#406–#409 团队用法。** [中英指南](../guides/team-goals_zh.md)补齐可复制 brief、独立复核触发点、仓库自有选测和门禁、测试改动证据、Observer 告警和可选 lesson。小修改独立复验。改契约、范围或验收断言时保留授权和原证据，扩大授权范围用新双 ID。`google/uuid` 记录支持先复核能拦住真实冲突，完整新流程与主动停止、重启分开验收。未发真实目标单。继续等本机停单与获准的仓库、模型和费用，再跑有人看护的实仓单。Orca 负责多目标编排，Cafe 负责确切交接和控制，项目策略授权等效裁定与台账写入。
+
+**验证。** 最终产品树全量 391 文件、2,689 通过、2 跳过，281.40 秒；最终复核相关 11 文件 108/108，项目 typecheck 与 `git diff --check` 通过。标准三 Host 写页对照 1,400 个事件，21,923 → 21,917 页（−0.03%）；多 Host 33 文件两轮分支/基线交替，两边均无失败。#397 探针另证元数据种子可漏掉保留的确切发布事件。合入状态以 `git log main` 和现场远端引用为准，部署与源码分开核对。
+
+**待输入。** #376 仍是 P0，等待获准闭库副本、原双 ID、接收端及时间、对齐的源日志和同期所有者证据。#332/#335/#386/#344 仍各自等原生或实装验证。外部台账配套归档缺失，外移历史未核验；外部台账保持只读。未部署或修改生产能力。
+
+**给台账维护者的建议。**
+
+```text
+#405｜源码已修，建议复测。同 Host 双队同名、本队离线、带实例号、跨 Host 歧义、失败双 ID。跨队明确地址，全局同名不以 Host 猜测。
+#401｜部分解决。本机保留证据的删前、删后保护均已交付。远端缺口、已被清理的关系仍未验收。
+#399｜保持未决。独立核对了精确读、写者围栏和重开答复所有权的反例。持久意图、准入、恢复和远端回执待交付。
+#397｜部分解决。实证旧写者可在 append 水位未变时让候选过时。请求人 inbox、重建与远端覆盖仍开。
+#400｜部分解决。保持现有 daemon 回执，CLI 认证接入和原生升级尚未交付。
+#406/#407/#408｜指南已按风险触发复核、仓库验证规则、行为级测试审查交付。建议用这组判据复核，删除每单审批和逐行审批要求。
+#409｜保持部分解决。指南可选经验提议，新的实仓流程仍待验收。
+#376｜P0 未决，等授权材料先对账一个确切轮次。
+#293/#333/#341/#392｜保留原问题复测口径。只有新的阻塞证据才扩机制；同名派单单列 #405。
+```
+
+### Round 141 — 停单写者围栏与升级身份取证
+
+**#399 写者围栏。** [规格](../superpowers/specs/2026-12-16-cafe-stop-writer-gate-design.md)先经独立评审，再按[计划](../superpowers/plans/2026-12-16-cafe-stop-writer-gate-evidence.md)验证。普通 schema 12 和确实写过集合策略的 schema 13 两臂，在同一个真实 daemon 写租约下证明：只写意图标记不能挡旧写者；两项写完后异常回滚，两项都不可见；意图和更高测试下限一起提交，在 daemon 停止前就能由另一连接读回。旧 daemon 和新开的 `migrate:false` Store 都拒绝，旧启动不添加业务事件、PID 清理、租约可再获得。校验和匹配的两个历史实包（可读上限 12 / 13）也在各自隔离前台 Home 拒绝合成下限 14，保持原意图和业务记录。这不是为生产分配 14，不是已发布停单。新版本若提前可读新下限，必须已经执行并恢复该意图；不能只提高可读上限。既有连接、断电、跨 Host 权威另验。
+
+**#400 不接半条在线路径。** 源码联调发现本机端口、Health 与同一 TCP 都不足以认证最初接听方；部分 Node 环境还会把 loopback fetch 交给环境代理。没有采纳会向未认证对端发长期 operator key 的路径。[双向认证规格](../superpowers/specs/2026-12-16-cafe-authenticated-maintenance-design.md)经独立评审，已写[下一阶段计划](../superpowers/plans/2026-12-16-cafe-authenticated-maintenance.md)。使用按用途区分的双向证明，不把磁盘 verifier 变成凭据，签名绑定操作、实例、尝试和回执；轮换、超时、未知或丢回执均不得推定已停。用户选定认证和回执一并上线，不先发布离线限定版本。当前 `update apply` 默认与回退入口未改，不能拿本轮取证认作修复。
+
+**#400 的两份隔离草稿。** 离线原型 4/4，证明同持 SQLite 租约、原子旧 PID 标记、端口明确拒绝与 manager 非活动可以挡新来的竞争者，但挡不住已进入旧版标记清理分支的在途进程。暂不接产品。候选 fault proxy 迭代经独立复核和 2/2 回环测试，只在选择候选版本时拦 snapshot/rollback，前驱的维护交换直连配置端口，回切后旧版也直连；未跑 native。两份局部草稿按 `git stash list` 中 `cafe round 141: offline upgrade fence proof` 和 `cafe round 141: candidate-only native drill routing` 查找；先读其范围，不直接用来发布。下一次原生三臂需要重建可协作的上限 12 前驱与上限 13 候选，历史旧包仍可作明确拒绝对照，集合继续关闭。
+
+**先做什么。** #399 先收敛确切意图、停单后准入与崩溃后续办，再接授权 owner 回执；历史谱系缺失和远端无回执保持未知。#401 复用关系证据做删前保护，不借用停止权限。#400 按完整认证路线推进，不用人工停机当新版本长期默认。#397 在原请求权和覆盖边界明确后接可重建、有界的 inbox，不扫全库、不扩大最近窗口。#333/#341 的原用户故障可按 Round 140 复测口径收口；#293/#392 不增加通用机制。
+
+**用户决定与待输入。** #376 选择先提供一单做只读对账，本轮尚未收到授权的源/接收闭库副本、原双 ID 和同期证据；不去读取业务库或回拨游标。实仓选择等本机停单闭环后再定仓库、模型和费用，不发真实单。#335/#386/#332/#344 各自留待隔离 APFS、原生服务管理器或实装运行时的独立授权和证据。
+
+**验证与集成。** 写者围栏与租约 23/23；含候选代理草稿定向 25/25；隔离离线原型 4/4。项目 typecheck 和 diff 检查通过。没有生产写路径变更，不重跑全量。`main` 与本地 `origin/main` 跟踪引用仍一致；新增证据与文档保留在议题分支，没提交、合并或推送本轮。未部署、重启或修改外部台账。
+
+**给台账维护者的建议。**
+
+```text
+#399｜未决。意图和测试 schema 下限原子提交可以阻止两个真实旧包再开库；仍没有停单入口、谱系准入或重启续办/远端回执。
+#401｜部分解决。先前本机删后准入围栏保留；本轮未接删前操作。
+#400｜部分解决。daemon 回执保留；CLI 默认未改。待双向认证、真实旧写者竞态和实包/native 验收；不要把两份草稿当修复。
+#397｜部分解决。尚未交付原请求人 inbox 和远端覆盖。
+#376｜P0 未决。已选择先只读对账一单；等待获准闭库副本和同期证据。
+```
+
 ### Round 140 — 依赖取证、维护回执与待办边界
 
 **#399/#401 依赖证据。** [规格](../superpowers/specs/2026-12-16-cafe-exact-dependency-read-design.md)经独立评审，补齐提交快照与碰撞预算后写[计划](../superpowers/plans/2026-12-16-cafe-exact-dependency-read.md)。真实隔离 Store 不改索引即可分开 seek 同时间 `rowid` 和更早时间；2048 条同时间兄弟、8192 条无关行里，尾页取两条同时间和一条更早记录共访问三行、不排序。覆盖超安全整数 rowid、首/续/尾页、缺游标行、同类型错 Thread 创建碰撞，以及写组未提交时同连接可读但独立快照不可读。独立代码复核指出续页和同类型碰撞对照，应对后 5/5。该游标只在一个观察快照内有效；负对照证明删除最大 rowid 后可被新子单复用，复用旧游标会漏掉新子单。没有生产读者、迁移或写入变更。历史中间节点消失和远端证据缺失仍不能推出无依赖。

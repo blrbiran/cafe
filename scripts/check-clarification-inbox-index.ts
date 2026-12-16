@@ -17,6 +17,7 @@ const child: ThreadMeta = {
   threadId: "question", orderId: "publication", kind: "order", channel: "default", status: "done",
   from: { id: "agent", address: "tester@local", host: "local" }, parentThreadId: "parent", parentOrderId: "request",
   createdAt: 100, file: "", turns: 1, targets: [], summary: "question", summaryTurn: 1, replies: [], declines: [],
+  clarification: { orderId: "publication", question: "which syntax?" },
 };
 
 function withStore<T>(home: string, fn: (store: Store, db: DatabaseSync) => T): T {
@@ -91,6 +92,12 @@ try {
     store.appendEvent(file, { eventId: "fixture-clarification-publication", threadId: child.threadId,
       orderId: child.orderId, host: child.from.host, at: child.createdAt, event: { type: "order.created", order: publication } });
     store.putThread({ ...child, file });
+    const missed = { ...publication, threadId: "missing-projection", orderId: "missing-publication" };
+    store.appendEvent(store.threadFile(missed.threadId, missed.createdAt), { eventId: "fixture-missing-publication",
+      threadId: missed.threadId, orderId: missed.orderId, host: child.from.host, at: missed.createdAt,
+      event: { type: "order.created", order: missed } });
+    assert.deepEqual(store.loadPendingQuestions().map((meta) => meta.threadId), [child.threadId]);
+    assert.equal(store.dependencyCreation(missed.threadId, missed.orderId)?.needsHuman, true);
     assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
     return result;
   });
@@ -122,7 +129,8 @@ try {
     assert.deepEqual(boundedRead(db), probe);
   });
   console.log(JSON.stringify({ ...probe, unrelatedKeys: 32768, schemaOpen: OPEN_SCHEMA_VERSION, schemaFenced: SCHEMA_VERSION,
-    rollbackRestoresCandidate: true, projectionUnawareDeleteLeavesStaleCandidate: true, appendWatermarkUnchangedByDelete: true }, null, 2));
+    rollbackRestoresCandidate: true, projectionUnawareDeleteLeavesStaleCandidate: true,
+    appendWatermarkUnchangedByDelete: true, metadataSeedMissesRetainedPublication: true }, null, 2));
 } finally {
   rmSync(home, { recursive: true, force: true });
 }
