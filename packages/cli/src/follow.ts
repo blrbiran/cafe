@@ -231,7 +231,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     if (state.awaitingReport || state.closedStatus) {
       const what = state.awaitingReport ? "the result report" : "the final result";
       if (reason === "timeout") {
-        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, selected)}`);
+        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${timeoutSeconds(opts.timeoutMs)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, selected)}`);
       }
       if (reason === "wait_timeout" && opts.resumedWait) {
         const status = state.awaitingReport ? "working" : "unknown";
@@ -264,7 +264,7 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
   const cancel = `cafe cancel ${threadId}${order ? ` --order ${order}` : ""}`;
   const tail = `Nothing was cancelled. Follow it again with \`${waitCommand(threadId, opts)}\`, or cancel it with \`${cancel}\`.`;
   if (reason === "timeout") {
-    throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
+    throw new Error(`gave up waiting on thread ${threadId} after ${timeoutSeconds(opts.timeoutMs)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }
   if (deps.jsonOut) {
     const orderStatus = opts.resumedWait ? state.observedOrderStatus : "open";
@@ -274,9 +274,14 @@ function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: Follow
   return "working";
 }
 
+// CLI budgets are exact integer milliseconds. Do not round them again for display.
+function timeoutSeconds(ms: number | undefined): number {
+  return (ms ?? 0) / 1000;
+}
+
 async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", evidence: FollowState): Promise<string> {
   if (reason === "wait_timeout") {
-    const waitedSeconds = ((opts.waitTimeoutMs ?? 0) / 1000).toFixed(1).replace(/\.0$/, "");
+    const waitedSeconds = timeoutSeconds(opts.waitTimeoutMs);
     if (opts.resumedWait && evidence.observedOrderStatus !== "open") {
       if (deps.jsonOut) writeResult(deps, opts, {
         threadId, ...(opts.orderId ? { orderId: opts.orderId } : {}), status: "unknown",
@@ -309,7 +314,7 @@ async function reportStopped(threadId: string, opts: FollowOptions, deps: Follow
       : `could not cancel it (${(cancelled as Error).message}) — it may still be running`;
   const exactRead = `cafe thread ${threadId} --order ${opts.orderId}`;
   if (reason === "timeout") {
-    throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; ${state} — check \`${exactRead}\``);
+    throw new Error(`gave up waiting on thread ${threadId} after ${timeoutSeconds(opts.timeoutMs)}s; ${state} — check \`${exactRead}\``);
   }
   const status = cancelled === true ? "cancelled" : "unknown";
   if (deps.jsonOut) writeResult(deps, opts, { threadId, status, ...consumedEvidence(evidence) });

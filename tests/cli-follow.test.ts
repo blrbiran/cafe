@@ -68,7 +68,7 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     const d = deps({ stream: stuckStream() });
     // The whole point: the promise settles on the timer, not when the reader gives up — the stream
     // never ends, so settling at all is the proof (#265: no wall-clock bound).
-    await expect(follow("T1", { orderId: "O1", timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting on thread T1 after 0s/);
+    await expect(follow("T1", { orderId: "O1", timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting on thread T1 after 0\.2s/);
     expect(d.cancelled).toEqual([{ threadId: "T1", orderId: "O1" }]);
   });
 
@@ -87,7 +87,7 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     const status = await follow("T3", { orderId: "O3", waitTimeoutMs: 150 }, d);
     expect(status).toBe("working");
     expect(d.cancelled).toEqual([]);
-    expect(d.lines.join("\n")).toMatch(/stopped waiting after 0\.1s; thread T3 is still running/);
+    expect(d.lines.join("\n")).toMatch(/stopped waiting after 0\.15s; thread T3 is still running/);
   });
 
   it.each(["interrupt", "timeout"] as const)("keeps an ask receipt if %s stops a stalled registry read", async (stop) => {
@@ -274,7 +274,7 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
 
   it("a timeout during the report wait fails the command but cancels nothing", async () => {
     const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
-    await expect(follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting for the result report of thread T6 after 0s; nothing was cancelled — the delegated work continues: cafe wait T6/);
+    await expect(follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting for the result report of thread T6 after 0\.2s; nothing was cancelled — the delegated work continues: cafe wait T6/);
     expect(d.cancelled).toEqual([]);
   });
 
@@ -411,7 +411,7 @@ describe("follow() shows a member's question while the Order is still running (#
   it("--timeout with a pending question stops without cancelling and says how to answer", async () => {
     const d = deps({ stream: stuckStream(), api: asking([question]) });
     const run = follow("T9", { orderId: "O9", reportPollMs: 10, timeoutMs: 400 }, d);
-    await expect(run).rejects.toThrow(/after 0s, but it is waiting for your answer:[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled/);
+    await expect(run).rejects.toThrow(/after 0\.4s, but it is waiting for your answer:[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled/);
     expect(d.cancelled).toEqual([]);
   });
 
