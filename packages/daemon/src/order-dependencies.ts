@@ -1,4 +1,4 @@
-import type { Order, ThreadMeta } from "@cafe/protocol";
+import { MAX_ORDER_DEPTH, type Order, type ThreadMeta } from "@cafe/protocol";
 import { isOpenStatus } from "@cafe/protocol/status";
 import type { Store } from "./store.ts";
 
@@ -32,6 +32,52 @@ function pendingQuestion(store: Store, meta: ThreadMeta): Observation | undefine
   const close = parent && store.orderFacts.close(parent.file, parentOrderId)?.event;
   if (close?.type === "order.closed" && close.status === "cancelled") return;
   return { kind: "dependent", witness: { threadId: meta.threadId, orderId, kind: "clarification" } };
+}
+
+function dependencyParents(store: Store) {
+  const cache = new Map<string, Map<string, Pair | null | undefined>>();
+  return ({ threadId, orderId }: Pair): Pair | null | undefined => {
+    let turns = cache.get(threadId);
+    if (!turns) cache.set(threadId, turns = new Map());
+    if (!turns.has(orderId)) {
+      const order = store.dependencyCreation(threadId, orderId);
+      turns.set(orderId, !order ? undefined : order.parentThreadId && order.parentOrderId
+        ? { threadId: order.parentThreadId, orderId: order.parentOrderId } : null);
+    }
+    return turns.get(orderId);
+  };
+}
+
+/** One positive-evidence pass per retention batch, never a reverse scan per stale Thread. */
+export function retainDependencyThreads(store: Store, candidates: ThreadMeta[], active: Iterable<Pair>): ThreadMeta[] {
+  const retained = new Set<string>();
+  const wanted = new Set(candidates.map(({ threadId }) => threadId));
+  if (!wanted.size) return candidates;
+  const parentOf = dependencyParents(store);
+  const retain = (seed: Pair) => {
+    let link: Pair | undefined = seed;
+    // Bound the work even if a legacy record is damaged or points into a cycle.
+    for (let depth = 0; link && depth <= MAX_ORDER_DEPTH; depth++) {
+      const parent = parentOf(link);
+      if (parent === undefined) break;
+      if (wanted.has(link.threadId)) retained.add(link.threadId);
+      link = parent ?? undefined;
+    }
+  };
+  for (const order of active) retain(order);
+  for (const threadId of store.pendingQuestionIds()) {
+    const meta = store.threads.get(threadId);
+    const observation = meta && pendingQuestion(store, meta);
+    if (observation?.kind === "dependent") retain(observation.witness);
+  }
+  let cursor: { createdAt: number; threadId: string } | undefined;
+  for (;;) {
+    const page = store.threads.openPage(PAGE_SIZE, cursor);
+    for (const row of page) retain(row);
+    if (page.length < PAGE_SIZE) break;
+    cursor = page.at(-1);
+  }
+  return candidates.filter(({ threadId }) => !retained.has(threadId));
 }
 
 /** Only retained, exact local evidence, observed inside the caller's delete transaction. */
@@ -80,7 +126,7 @@ export function observeDeleteDependencies(store: Store, root: ThreadMeta): Obser
     }
   }
   // Old releases could add a parent on a later turn without updating the Thread's index key.
-  const parents = new Map<string, Pair | null | undefined>();
+  const parentOf = dependencyParents(store);
   const linksToRoot = (seed: Pair): boolean => {
     let link: Pair | undefined = seed;
     const walked = new Set<string>();
@@ -95,12 +141,7 @@ export function observeDeleteDependencies(store: Store, root: ThreadMeta): Obser
         return false;
       }
       walked.add(key);
-      if (!parents.has(key)) {
-        const order = store.dependencyCreation(link.threadId, link.orderId);
-        parents.set(key, order && (order.parentThreadId && order.parentOrderId
-          ? { threadId: order.parentThreadId, orderId: order.parentOrderId } : null));
-      }
-      const parent = parents.get(key);
+      const parent = parentOf(link);
       if (parent === undefined) {
         incomplete ||= seen.has(link.threadId);
         return false;

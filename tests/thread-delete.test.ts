@@ -78,6 +78,71 @@ it("finds a live grandchild linked to a previous child turn", async () => {
   expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
 });
 
+it("prunes unrelated history but keeps the exact old-turn path to live work", async () => {
+  const { d, parent, ask, remove, handles } = await linkedFixture();
+  const middle = await ask("middle on its first turn");
+  await waitFor(() => handles.has(middle.orderId));
+  await handles.get(middle.orderId)!.reply("middle finished");
+  await waitFor(() => !!d.daemon.closingEvent(middle.threadId, middle.orderId));
+  const leaf = await d.daemon.createOrder({ kind: "order", body: "still working", to: "worker", parentThreadId: middle.threadId, parentOrderId: middle.orderId }, undefined, ownerKey);
+  await waitFor(() => handles.has(leaf.orderId));
+  const complete = async (body: string, threadId?: string) => {
+    const order = await d.daemon.createOrder({ kind: "order", body, to: "lead", threadId }, undefined, ownerKey);
+    await waitFor(() => !!d.daemon.closingEvent(order.threadId, order.orderId));
+    return order;
+  };
+  const later = await complete("middle on a later turn", middle.threadId);
+  const unrelated = await complete("unrelated finished work");
+  const past = (ids: string[]) => waitFor(() => ids.every((id) => Date.now() > (d.daemon.store.threads.get(id)?.lastActivityAt ?? Infinity)));
+  await past([parent.threadId, middle.threadId, unrelated.threadId]);
+
+  expect(d.daemon.prune(0, true).threads).toBe(1);
+  expect(d.daemon.prune(0, false).threads).toBe(1);
+  expect(d.daemon.store.threads.get(unrelated.threadId)).toBeUndefined();
+  expect(d.daemon.store.threads.get(middle.threadId)?.orderId).toBe(later.orderId);
+  expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(leaf.orderId) }));
+  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
+  await handles.get(leaf.orderId)!.reply("leaf finished");
+  await waitFor(() => !!d.daemon.closingEvent(leaf.threadId, leaf.orderId));
+  await past([leaf.threadId]);
+  expect(d.daemon.prune(0, false).threads).toBe(3);
+});
+
+it("retains an unanswered clarification and its exact parent, then releases both", async () => {
+  const { d, lead, parent } = await linkedFixture();
+  const question = await lead.client.ask({ body: "what syntax?", escalate: true, parentThreadId: parent.threadId, parentOrderId: parent.orderId });
+  await waitFor(() => !!d.daemon.closingEvent(question.threadId, question.orderId));
+  expect(d.daemon.prune(0, false).threads).toBe(0);
+  const accepted = await d.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "the default" }, ownerKey);
+  await waitFor(() => !!d.daemon.closingEvent(accepted.threadId, accepted.orderId));
+  await waitFor(() => Date.now() > (d.daemon.store.threads.get(question.threadId)?.lastActivityAt ?? Infinity));
+  expect(d.daemon.prune(0, false).threads).toBe(2);
+});
+
+it("previews the same clarification protection as a sweep across an open write group", async () => {
+  const { d, lead, parent } = await linkedFixture();
+  const { store } = d.daemon;
+  store.pendingQuestionIds(); // initialize the committed in-memory candidate set
+  const at = Date.now() - 500;
+  const threadId = "pending-fixture";
+  const orderId = "publication-fixture";
+  const order = { threadId, orderId, body: "question", kind: "order" as const, needsHuman: true as const,
+    from: { id: lead.rec.agentId, address: lead.rec.address, host: d.daemon.host },
+    parentThreadId: parent.threadId, parentOrderId: parent.orderId, turn: 1, createdAt: at, depth: 1, chain: [], history: [] };
+  const file = store.threadFile(threadId, at);
+  store.group(() => {
+    store.appendEvent(file, { threadId, orderId, at, host: d.daemon.host, eventId: "publish-fixture", event: { type: "order.created", order } });
+    store.appendEvent(file, { threadId, orderId, at, host: d.daemon.host, eventId: "close-fixture", event: { type: "order.closed", status: "done" } });
+    store.putThread({ threadId, orderId, kind: "order", status: "done", from: order.from, parentThreadId: parent.threadId,
+      parentOrderId: parent.orderId, createdAt: at, lastActivityAt: at, file, turns: 1, targets: [], summary: "question",
+      summaryTurn: 1, replies: [], declines: [], clarification: { orderId, question: "question" } });
+  });
+  expect(store.inGroup).toBe(true);
+  expect(d.daemon.prune(0, true).threads).toBe(0);
+  expect(d.daemon.prune(0, false).threads).toBe(0);
+  expect(store.threads.get(threadId)?.clarification?.orderId).toBe(orderId);
+});
+
 it("acknowledges a manual deletion only after its exact tombstone is visible", async () => {
   const { d, parent, remove } = await linkedFixture();
   let parentSeenByEarlierCommit = false;

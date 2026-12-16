@@ -3178,7 +3178,7 @@ export class Store {
    * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
    * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
    * refused instead of repairing the content back. */
-  deleteThreads(metas: ThreadMeta[], reason: TombstoneReason = "retention", beforeDelete?: () => void): number {
+  deleteThreads(selection: ThreadMeta[] | (() => ThreadMeta[]), reason: TombstoneReason = "retention", beforeDelete?: () => void): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
@@ -3224,6 +3224,8 @@ export class Store {
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       beforeDelete?.();
+      const metas = typeof selection === "function" ? selection() : selection;
+      if (metas.length === 0) return;
       for (const m of metas) {
         const channel = m.channel ?? "default";
         touchedChannels.add(channel);

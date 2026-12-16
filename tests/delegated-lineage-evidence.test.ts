@@ -1,10 +1,10 @@
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Order, ThreadEnvelope } from "@cafe/protocol";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { applyThreadState, newThreadMeta } from "../packages/daemon/src/domain/thread-state.ts";
 import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
-import { observeDeleteDependencies } from "../packages/daemon/src/order-dependencies.ts";
+import { observeDeleteDependencies, retainDependencyThreads } from "../packages/daemon/src/order-dependencies.ts";
 import type { Store } from "../packages/daemon/src/store.ts";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
@@ -314,6 +314,39 @@ it("bounds creation evidence before filtering colliding Order IDs", () => {
   }
   expect(observe("child")).toEqual({ found: [], overBudget: true });
   expect(facts.creation(file, "collides")?.event.type).toBe("order.replaced");
+});
+
+it("does not pin old history from a clarification with contradictory parent evidence", () => {
+  const { store } = scratch();
+  turn(store, "root", "run", 1, { done: true });
+  turn(store, "question", "publish", 2, { parent: ["root", "run"], needsHuman: true, done: true });
+  const question = store.threads.get("question")!;
+  store.putThread({ ...question, parentThreadId: "wrong", parentOrderId: "other-run" });
+  expect(store.pendingQuestionIds()).toContain("question");
+  const candidates = store.threads.stale(3);
+  expect(retainDependencyThreads(store, candidates, []).map((row) => row.threadId).sort()).toEqual(["question", "root"]);
+});
+
+it("checks each exact ancestor once across a retention batch with many unrelated open Orders", () => {
+  const { store } = scratch();
+  store.transaction(() => {
+    turn(store, "root", "run", 1, { done: true });
+    for (let i = 0; i < 1_025; i++) turn(store, `active-${i}`, `unlinked-order-${i}`, 4);
+    for (let i = 0; i < 64; i++) {
+      turn(store, `stale-${i}`, `stale-order-${i}`, 2, { done: true });
+      turn(store, `leaf-${i}`, `leaf-order-${i}`, 5, { parent: ["root", "run"] });
+    }
+  });
+  const readCreation = vi.spyOn(store, "dependencyCreation");
+  try {
+    const candidates = store.threads.stale(3);
+    expect(retainDependencyThreads(store, candidates, []).map((row) => row.threadId).sort())
+      .toEqual(Array.from({ length: 64 }, (_, i) => `stale-${i}`).sort());
+    expect(readCreation.mock.calls.filter(([threadId, orderId]) => threadId === "root" && orderId === "run")).toHaveLength(1);
+    expect(readCreation.mock.calls.length).toBeLessThanOrEqual(1_025 + 64 + 1);
+  } finally {
+    readCreation.mockRestore();
+  }
 });
 
 it("keeps dependency observation on a committed Store snapshot", () => {

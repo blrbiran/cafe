@@ -50,7 +50,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
-import { observeDeleteDependencies } from "./order-dependencies.ts";
+import { observeDeleteDependencies, retainDependencyThreads } from "./order-dependencies.ts";
 import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, rosterRecipient, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
@@ -7808,8 +7808,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks; the
    * hints recompute. One sequence for the by-id delete and the prune (they had drifted copies).
    */
-  private removeThreads(metas: ThreadMeta[], reason: "manual" | "retention" = "retention", beforeDelete?: () => void): number {
-    const bytes = this.store.deleteThreads(metas, reason, beforeDelete);
+  private removeThreads(selection: ThreadMeta[] | (() => ThreadMeta[]), reason: "manual" | "retention" = "retention", beforeDelete?: () => void): number {
+    let metas: ThreadMeta[] = [];
+    const bytes = this.store.deleteThreads(() => (metas = typeof selection === "function" ? selection() : selection), reason, beforeDelete);
+    if (!metas.length) return bytes;
     const ids = metas.map((m) => m.threadId);
     this.store.agents.deleteSessions(ids);
     for (const id of ids) {
@@ -7829,10 +7831,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
-    const open = new Set([...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order.threadId));
-    const stale = this.store.threads.stale(cutoff).filter((m) => !open.has(m.threadId));
-    const oldest = stale.reduce<number | undefined>((o, m) => (o === undefined || m.createdAt < o ? m.createdAt : o), undefined);
+    const select = () => {
+      const active = [...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order);
+      const open = new Set(active.map((order) => order.threadId));
+      return retainDependencyThreads(this.store, this.store.threads.stale(cutoff).filter((m) => !open.has(m.threadId)), active);
+    };
+    const oldestOf = (rows: ThreadMeta[]) => rows.reduce<number | undefined>((o, m) => (o === undefined || m.createdAt < o ? m.createdAt : o), undefined);
+    // The pending-question inventory changes at COMMIT. Preview and sweep must observe the same
+    // source of truth; this commits already queued events, but preview writes no pruning state.
+    this.store.flushBeforeDurableWrite();
     if (dryRun) {
+      const stale = select();
       let bytes = 0;
       for (const m of stale) {
         try {
@@ -7841,12 +7850,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // file already gone
         }
       }
-      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.agents.countEventsBefore(cutoff), oldest };
+      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.agents.countEventsBefore(cutoff), oldest: oldestOf(stale) };
     }
-    const bytes = this.removeThreads(stale);
+    let stale: ThreadMeta[] = [];
+    const bytes = this.removeThreads(() => (stale = select()));
     const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
-    return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest };
+    return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest: oldestOf(stale) };
   }
 
   // -------------------------------------------------------------------------
