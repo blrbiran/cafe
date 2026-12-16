@@ -3578,7 +3578,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parentCreator = !!(linkedFollowup && peer && agentId === prior!.from.id && prior!.from.host === this.host && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
     const priorChildOrder = linkedFollowup ? this.findParentOrder(prior!.orderId, prior!.threadId) : undefined;
     const priorChildDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && priorChildOrder && this.wasDelivered(priorChildOrder, agentId, this.host));
-    const ownerLinkedParent = !!(!peer && principal?.kind === "human" && linkedParent && this.ownsHumanOrder(linkedParent, ownerKey));
+    const ownerLinkedParent = !!linkedParent && this.canLinkAsHuman(linkedParent, peer, principal, ownerKey);
     if (linkedTask && !parentAgentDelivery && !parentCreator && !priorChildDelivery && !ownerLinkedParent) {
       throw new RpcError(principal?.kind === "agent" || peer ? "not_a_target" : "not_owner", "linked work requires the parent recipient or its human owner");
     }
@@ -3591,7 +3591,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const openElsewhere = !open && isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId);
       if (p.kind === "notice" && !p.replaceOrderId && (open || openElsewhere)) {
         const state = open ? "is still open" : "may still be open on its originating Host";
-        throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; check \`cafe thread ${prior.threadId} --order ${prior.orderId}\` and retry after it closes`);
+        const retry = open && !p.to && !p.broadcast && !p.parentOrderId && !p.attachments?.length && this.canLinkAsHuman(open.order, peer, principal, ownerKey)
+          ? this.linkedNoticeRetry(open, from)
+          : undefined;
+        const next = retry ? `send a separate linked Notice from the same Home with the original requester credential: \`${retry}\`; if the CLI uses a different credential, submit the linked Notice from the original client`
+          : `check \`cafe thread ${prior.threadId} --order ${prior.orderId}\` and retry after it closes`;
+        throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; ${next}`);
       }
       if (open && !p.replaceOrderId) {
         throw new RpcError("thread_busy", `the previous question in this thread is still open; wait or run \`cafe cancel ${prior.threadId}\``);
@@ -4592,7 +4597,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       registered.team === local.team && registered.teamChannel === local.teamChannel && registered.member === local.member;
   }
 
-  private explicitTargets(order: Order): string[] {
+  private linkedNoticeRetry({ order, state }: Tracking, from: Party): string | undefined {
+    if (order.from.host !== this.host || order.depth >= MAX_ORDER_DEPTH || state.decision?.mode !== "unicast" || state.targets.size !== 1) return;
+    const [id, phase] = state.targets.entries().next().value!;
+    if (phase !== "acked") return;
+    const record = this.registry.get(id);
+    if (!record || record.host !== this.host) return;
+    const parsed = parseAddress(record.address);
+    if (parsed?.host !== this.host || parsed.n === undefined || formatAddress(parsed.name, parsed.n, parsed.host) !== record.address) return;
+    const targets = this.explicitTargets({ to: record.address, from });
+    if (targets.length !== 1 || targets[0] !== id || !this.wasDelivered(order, id, record.host)) return;
+    const channel = order.channel ?? DEFAULT_CHANNEL;
+    // Local IDs and canonical addresses fit these shell-safe literals. Never echo the rejected body.
+    if (![order.orderId, order.threadId, channel, record.address].every((value) => /^[A-Za-z0-9_.#@-]+$/.test(value))) return;
+    return `cafe ask --notice --parent='${order.orderId}' --parent-thread='${order.threadId}' --channel='${channel}' --to='${record.address}' -- '<notice text>'`;
+  }
+
+  private explicitTargets(order: Pick<Order, "from" | "to">): string[] {
     if (!order.to) return [];
     return this.registry
       .resolve(this.normalizeAddress(order.to), this.local)
@@ -6778,6 +6799,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!parsed.success) return false;
     const digest = this.store.getKv<string>(`cancel-owner:${order.orderId}`) ?? this.store.getKv<string>(`human-owner:${order.orderId}`);
     return digest === ownershipDigest(parsed.data);
+  }
+
+  private canLinkAsHuman(order: Order, peer: Peer | undefined, principal: CallerPrincipal | undefined, ownerKey?: string): boolean {
+    return !peer && principal?.kind === "human" && this.ownsHumanOrder(order, ownerKey);
   }
 
   private ownsHumanOrder(order: Order, ownerKey?: string): boolean {
