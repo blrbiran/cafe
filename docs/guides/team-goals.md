@@ -10,14 +10,23 @@ For example, to fix an export that drops the last record, send an Order based on
 
 ```text
 Goal: an export includes the final record, including a one-record input.
-Baseline and scope: <base Git SHA>; change the exporter and add regression cases.
-Evidence: run <repository check or exact reproduction> on the candidate SHA in a clean checkout.
-Limits: do not weaken the checks or merge/push. Stop after two attempts with the same failure, or at <deadline>.
-Authority: <project policy reference>; ask before changing scope or acceptance.
-Report: candidate SHA, tester's Thread/Order pair, command and result, and any remaining blocker.
+Non-goals: no format, public API or buffering changes.
+Baseline and scope: <base Git SHA>. Edit <export implementation> and <its tests>.
+Verification: targeted. Follow <repository policy and check entry points>.
+Stop: two attempts with the same failure and no new evidence, or <deadline>.
+Authority: <project policy reference>. Ask before changing scope or acceptance.
+Report: candidate SHA, tester's Thread/Order pair, checks run and omitted, results and blockers.
 ```
 
 Use `cafe --json ask --async --channel "$CHANNEL" --to "$TEAM" --body-file "$BRIEF"`. Set `CHANNEL` and `TEAM` from `cafe team status --dir <roster-directory>`; `BRIEF` is the UTF-8 file you prepared. Use a unique team name or disambiguate it with `team@host`. Save both returned IDs: the Thread identifies the conversation, and the Order identifies this turn. With the Pi/OMP delegation tool the front door can continue when a child ends and return the final result to the original pair. A `done` front-door reply may only acknowledge the assignment; read that exact Order with `cafe thread "$THREAD" --order "$ORDER"` and look for the actual result and tester evidence.
+
+## Pick the checks before implementation
+
+Start with the repository's targeted checks. For the export, map “keep the last record” to the original reproduction and tests with one and several records. Note what you will defer, such as an unrelated connector suite. Run the repository's merge or release gate when you reach that milestone. The tester runs the agreed checks on a clean checkout of the candidate SHA and names the commands, results and omitted checks. If a required check is unavailable or selects zero tests, report that criterion as unverified.
+
+For a material contract change, work across modules, a change to an acceptance assertion, or a change that is hard to undo, wait for an independent reviewer to approve the baseline, approach and checks before dispatching the affected work. Follow stricter repository rules where they apply. A small repair can go directly to independent testing. Only the owner or an authorized delegate can change the approved scope or commitment. If the export fix needs a change outside the agreed paths, record why and get authorization for a new Order that references the original pair.
+
+Explain each material test change by the behavior it protects. An authorized behavior change, mistaken test, mechanical update or flake repair can justify an edit. For example, if a flaky check assumes a fixed wait, wait for observable completion and still verify the exact last record. Keep meaningful negative cases and precise conclusions. The observer can flag drift with a revision or exact Order reference and leaves approval and ledger writes to their owners.
 
 ## Settle a genuine disagreement
 
@@ -32,5 +41,7 @@ If you use an issue ledger, keep the original report and dissent. The authorized
 ## Park the goal
 
 When verified, blocked, stopped or out of budget, the front door stops assigning work and returns that conclusion on the original Order. Record the IDs and state of any unfinished children and separate required reviews. If asked to interrupt a separate review that is still open, its own requester can use `cafe cancel "$REVIEW_THREAD" --order "$REVIEW_ORDER"` on the issuing Host. Record a missing confirmation as unresolved. A late result is evidence, not permission to resume. Start a new authorized Order referencing the previous one if new evidence or a new goal warrants more work.
+
+If the round surfaced a reusable lesson, add one line to the original conclusion with the finding and the proposed repository issue, ledger entry or check. The owner decides whether to apply it to project rules.
 
 These are team rules, not enforcement of a goal deadline across processes. [`--wait-timeout`, cancellation and team process stop](teams.md) are different actions; do not infer interruption from ending a wait or closing the front door. Do not promise supervisor restart will recover the agent’s decision or safely resume a closed goal. A standing schedule or cross-goal plan belongs outside Cafe.
