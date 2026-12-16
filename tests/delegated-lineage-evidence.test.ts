@@ -221,6 +221,14 @@ it("seeks deep within exact sibling ties on the existing index", () => {
   expect(visits).toBe(3);
   db.prepare("DELETE FROM threads WHERE thread_id = ?").run("tied-2046");
   expect(page(33, anchor)).toEqual(tail);
+
+  // Negative control: independent writes may reuse the highest rowid. A continuation from
+  // an earlier observation would miss a newly present child at exactly that position.
+  db.exec(`DELETE FROM threads WHERE thread_id = 'tied-2048';
+    INSERT INTO threads(thread_id, created_at, status, parent_thread_id, parent_order_id, meta)
+    VALUES ('new-sibling', 100, 'working', 'parent', 'run-1', '{}')`);
+  expect(page(1, tail[0])[0]).toMatchObject({ rowKey: tail[1]?.rowKey, id: "new-sibling" });
+  expect(page(1, tail[1])[0]?.id).toBe("older");
 });
 
 it("bounds creation evidence before filtering colliding Order IDs", () => {
