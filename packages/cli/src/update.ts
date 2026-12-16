@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { DRAIN_RESPONSE_ALLOWANCE_MS, MAX_DRAIN_MS, MAX_HTTP_JSON_BYTES, MAX_TIMER_MS } from "@cafe/protocol";
 import { homeId } from "../../daemon/src/config.ts";
+import { decodeMaintenanceJson } from "../../daemon/src/api/update-maintenance-auth.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
@@ -115,7 +116,7 @@ function logEntry(state: UpdateState, e: UpdateLogEntry): UpdateLogEntry[] {
   return [...state.log, e].slice(-50);
 }
 
-async function readSmallJson(res: Response): Promise<Record<string, unknown> | undefined> {
+async function readSmallJson(res: Response, decode = (bytes: Buffer): unknown => JSON.parse(bytes.toString("utf8"))): Promise<Record<string, unknown> | undefined> {
   if (!res.ok || !res.body) { await res.body?.cancel(); return undefined; }
   const stream = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -128,9 +129,34 @@ async function readSmallJson(res: Response): Promise<Record<string, unknown> | u
       if (size > MAX_HTTP_JSON_BYTES) { await stream.cancel(); return undefined; }
       chunks.push(value);
     }
-    const parsed: unknown = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+    const parsed = decode(Buffer.concat(chunks, size));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
   } finally { stream.releaseLock(); }
+}
+
+/** Validate compatibility with the old drain route; this does not authenticate the predecessor. */
+async function drainPredecessor(base: string, timeoutMs: number): Promise<NonNullable<ApplyResult["drained"]>> {
+  try {
+    const res = await fetch(`${base}/api/drain`, {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ timeoutMs }),
+      signal: AbortSignal.timeout(timeoutMs + DRAIN_RESPONSE_ALLOWANCE_MS),
+    });
+    const body = await readSmallJson(res, (bytes) => decodeMaintenanceJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)));
+    if (body) {
+      const { waitedMs, openThreads, retryable } = body;
+      if (typeof waitedMs === "number" && Number.isFinite(waitedMs) && waitedMs >= 0 &&
+          typeof openThreads === "number" && Number.isSafeInteger(openThreads) && openThreads >= 0 &&
+          Array.isArray(retryable) && retryable.every((id): id is string => typeof id === "string" && !!id.trim()) &&
+          (retryable.length === 0) === (openThreads === 0) && retryable.length <= openThreads &&
+          new Set(retryable).size === retryable.length) {
+        return { waitedMs, openThreads, retryable };
+      }
+    }
+  } catch { /* A lost or ambiguous response cannot authorize publication. */ }
+  throw new Error("update_drain_unconfirmed: the previous daemon may still be draining; no stop was requested and no release was switched");
 }
 
 async function health(base: string, expectedHomeId?: string, timeoutMs = 2000): Promise<UpdateHealth | undefined> {
@@ -413,17 +439,7 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   }
   let drained: ApplyResult["drained"];
   if (before) {
-    try {
-      const res = await fetch(`${base}/api/drain`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ timeoutMs: drainTimeoutMs }),
-        signal: AbortSignal.timeout(drainTimeoutMs + DRAIN_RESPONSE_ALLOWANCE_MS),
-      });
-      drained = (await res.json()) as ApplyResult["drained"];
-    } catch {
-      drained = { waitedMs: 0, openThreads: 0, retryable: [] };
-    }
+    drained = await drainPredecessor(base, drainTimeoutMs);
     await stopDaemon(base);
   }
   // HTTP silence is not stop proof. Hold the Home lease through backup and publication; a

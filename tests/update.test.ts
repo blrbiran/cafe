@@ -12,6 +12,8 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
+import { MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
+import { homeId } from "../packages/daemon/src/config.ts";
 import { applyUpdate as applyUpdateRaw, readUpdateState, rollbackUpdate as rollbackUpdateRaw, updateStatus } from "../packages/cli/src/update.ts";
 import { acquireMaintenanceLock, daemonLeaseFree, maintenancePathInside } from "../packages/cli/src/maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type ServiceJobRunner } from "../packages/cli/src/service-job.ts";
@@ -55,7 +57,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; webPayload?: string; webLink?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; webPayload?: string; webLink?: boolean; retryableDrain?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -122,7 +124,8 @@ if (args[0] === "daemon" && args[1] === "run") {
       });
       setTimeout(() => { lease?.close(); process.exit(0); }, 20); return;
     }
-    if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, { waitedMs: 0, openThreads: 0, retryable: [] });
+    if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, ${opts.retryableDrain
+      ? '{ waitedMs: 2, openThreads: 2, retryable: ["fixture-thread"] }' : '{ waitedMs: 0, openThreads: 0, retryable: [] }'});
     send(res, 404, { error: "not_found" });
   });
   server.listen(port, "127.0.0.1");
@@ -185,7 +188,7 @@ describe("controlled update (#27)", () => {
   });
   it("applies a release, health-checks it, and records lastGood", async () => {
     const { home, work, base } = await setup();
-    const old = makeRelease(work, "0.0.1", { probeMarker: true });
+    const old = makeRelease(work, "0.0.1", { probeMarker: true, retryableDrain: true });
     const first = await applyUpdate({ home, base, file: old, healthTimeoutMs: 8000 });
     expect(first.ok).toBe(true);
     expect(existsSync(join(home, "probe-wrote"))).toBe(false);
@@ -197,12 +200,87 @@ describe("controlled update (#27)", () => {
     const r = await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
     expect(r.ok).toBe(true);
     expect(r.from).toBe("0.0.1");
+    expect(r.drained).toEqual({ waitedMs: 2, openThreads: 2, retryable: ["fixture-thread"] });
     expect(r.health.version).toBe("9.9.9");
     const s = await updateStatus(home, base);
     expect(s.running?.version).toBe("9.9.9");
     expect(s.current).toBe("9.9.9");
     expect(s.lastGood).toBe("9.9.9");
   }, 30_000);
+
+  it.each([
+    { label: "non-2xx", status: 409, body: '{"waitedMs":0,"openThreads":0,"retryable":[]}' },
+    { label: "redirect", status: 307, body: "" },
+    { label: "broken JSON", status: 200, body: "{" },
+    { label: "array", status: 200, body: "[]" },
+    { label: "missing fields", status: 200, body: '{"waitedMs":0}' },
+    { label: "invalid number", status: 200, body: '{"waitedMs":1e999,"openThreads":0,"retryable":[]}' },
+    { label: "invalid ID", status: 200, body: '{"waitedMs":0,"openThreads":1,"retryable":[7]}' },
+    { label: "malformed UTF-8", status: 200, body: Buffer.concat([
+      Buffer.from('{"waitedMs":0,"openThreads":1,"retryable":["'), Buffer.from([0xff]), Buffer.from('"]}'),
+    ]) },
+    { label: "duplicate field", status: 200, body: '{"waitedMs":0,"openThreads":2,"openThreads":0,"retryable":[]}' },
+    { label: "duplicate IDs", status: 200, body: '{"waitedMs":0,"openThreads":2,"retryable":["T1","T1"]}' },
+    { label: "missing retryable IDs", status: 200, body: '{"waitedMs":0,"openThreads":1,"retryable":[]}' },
+    { label: "oversize stream", status: 200, body: `{"waitedMs":0,"openThreads":0,"retryable":[],"padding":"${"x".repeat(MAX_HTTP_JSON_BYTES)}"}`, keepOpen: true },
+    { label: "lost connection", status: 0, body: "" },
+  ])("does not publish after a failed drain ($label)", async ({ status, body, keepOpen }) => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-update-drain-"));
+    homes.push(home);
+    const work = join(home, "fixture");
+    const old = join(home, "releases", "0.0.1");
+    mkdirSync(old, { recursive: true });
+    const current = join(home, "current");
+    const state = join(home, "update.json");
+    symlinkSync(old, current);
+    writeFileSync(state, '{"current":"0.0.1","lastGood":"0.0.1","updatedAt":1,"log":[]}');
+    const before = readFileSync(state);
+    setDiskSchema(home, 4);
+    const requests: string[] = [];
+    let responseClosed = false;
+    const listener = createHttpServer((req, res) => {
+      const route = req.url ?? "";
+      requests.push(route);
+      if (route === "/api/health" && !requests.includes("/api/shutdown")) {
+        res.end(JSON.stringify({ homeId: homeId(home), pid: process.pid, version: "0.0.1" }));
+      } else if (route === "/api/drain") {
+        if (!status) return req.socket.destroy();
+        res.writeHead(status, status === 307 ? { location: "/unexpected" } : { "content-type": "application/json" });
+        res.write(body.slice(0, 20));
+        if (keepOpen) {
+          res.once("close", () => { responseClosed = true; });
+          res.write(body.slice(20));
+        } else res.end(body.slice(20));
+      } else {
+        res.writeHead(503).end();
+      }
+    }).listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = listener.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    writeFileSync(join(home, "config.yml"), `port: ${port}\n`);
+    let pending: Promise<unknown> | undefined;
+    try {
+      const file = makeRelease(work, "9.9.9");
+      pending = applyUpdate({ home, base, file, drainTimeoutMs: 0, healthTimeoutMs: 100 }).catch((error: unknown) => error);
+      if (keepOpen) {
+        await waitFor(() => requests.includes("/api/drain"));
+        await waitFor(() => responseClosed, 3000); // stop reading before the 5 s exchange timeout
+      }
+      const outcome = await pending;
+      expect(requests).not.toContain("/api/shutdown");
+      expect(requests).not.toContain("/unexpected");
+      expect(outcome).toMatchObject({ message: expect.stringMatching(/update_drain_unconfirmed.*may still be draining/) });
+      expect(readlinkSync(current)).toBe(old);
+      expect(readFileSync(state)).toEqual(before);
+      expect(existsSync(join(home, "releases", "9.9.9"))).toBe(false);
+      expect(existsSync(join(home, "backups"))).toBe(false);
+    } finally {
+      listener.closeAllConnections();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      await pending;
+    }
+  });
 
   it("rolls back automatically when the new release never becomes healthy", async () => {
     const { home, work, base } = await setup();
