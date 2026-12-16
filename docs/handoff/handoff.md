@@ -264,6 +264,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 140 — 依赖取证、维护回执与待办边界
+
+**#399/#401 依赖证据。** [规格](../superpowers/specs/2026-12-16-cafe-exact-dependency-read-design.md)经独立评审，补齐提交快照与碰撞预算后写[计划](../superpowers/plans/2026-12-16-cafe-exact-dependency-read.md)。真实隔离 Store 不改索引即可分开 seek 同时间 `rowid` 和更早时间；2048 条同时间兄弟、8192 条无关行里，尾页取两条同时间和一条更早记录共访问三行、不排序。覆盖超安全整数 rowid、首/续/尾页、缺游标行、同类型错 Thread 创建碰撞，以及写组未提交时同连接可读但独立快照不可读。独立代码复核指出续页和同类型碰撞对照，应对后 5/5。该游标只在一个观察快照内有效；负对照证明删除最大 rowid 后可被新子单复用，复用旧游标会漏掉新子单。没有生产读者、迁移或写入变更。历史中间节点消失和远端证据缺失仍不能推出无依赖。
+
+**写侧接手顺序。** #399 仍要先完成原请求人耐久停止、准入及重启围栏、写者旧版拒绝和 owner 回执；#401 删前保护复用确切依赖，不借用停单权限。先验证无完整谱系时的明确未知以及正常 standalone 删除不受影响。避免把 `rowid` 变成持久游标、把现有集合 schema 当成停单写者围栏、或把可见本机视图当作全局完成。#397 复跑既有隔离探针仍为 32/32 有界访问，投影不感知写者留下陈旧候选；尚未交付 requester inbox，也未验证漏掉整个远端提问的覆盖。
+
+**#400 超时显示。** `ask`/`wait` 提示共用整数毫秒转秒，不再把有效的短等待写为 `0s` 或错误小数。普通取消、等待澄清、委派报告及被动等待 4 个反例先红后绿，定向含真实 CLI 51/51，独立复核确认只有文案变化，不改变何时取消。
+
+**#400 daemon 端。** [同次回执计划](../superpowers/plans/2026-12-15-cafe-same-attempt-update-receipts.md)第一段落地：未公开能力的本机 operator 交换绑定 PID、Home、实例与尝试；`prepare` 不排水，`stop` 只能消费已完成的 drain 回执。单调截止不因重试延长，到期自动接单，已提交停机和原手动排水分别保留。隔离真实进程复测发出排水的客户端退出后，同 PID 仍能交付已接纳回复并恢复接单；错误 PID 拒绝，正确回执导致该 PID 退出。独立复核指出晚到 drain 需留停机预算，反例先红后绿后固定 2 秒开始窗、3 秒回执/停机余量；定向 73/73（其中维护 12/12），typecheck 通过。CLI 未接，旧 `update apply` 的不安全排水仍在。接手以认证 `/instance` 为第一权威见证，补客户端丢回执不发布、明确旧前驱离线、实包和原生验证；不要从 Health PID 或已发请求推定成功，不公布新能力。
+
+**验证与集成。** 一次全量通过：391 文件、2677 通过、2 跳过，墙钟 215.46 秒。全量起跑时已含维护原始 11 例，之后回执余量的第 12 例先红后绿，最终树对应七个文件定向 73/73、项目 typecheck 与 `git diff --check` 通过。集合 schema 围栏定向 8/8。没有改生产 Store 或复制写路径，未跑写页与多 Host 压测。源码合并和部署分别核对；本轮只读 Root protocol 7、schema 12、恢复完成、集合未公布。
+
+**外部门槛。** #376 仍唯一 P0：等授权双闭库及同期证据，先对账一单，业务库与游标不动。首个实仓目标、允许模型与费用尚未选；有人看护单可准备，无人值守未验收。#335/#386/#332/#344 继续各自原生验证。不因写入本地或发布源码推断现场部署，不重启生产、不启新集合、不改外部台账。
+
+**给台账维护者的建议。**
+
+```text
+#399｜未决。已有有界关系与快照取证，观察不等于持久停单；待原请求权、重启续办、owner 回执。
+#401｜部分解决。已由上一轮交付本机确切删后围栏；本轮取证未接删前路径，旧轮次及远端未知要保留。
+#397｜部分解决。已知澄清展示与精确回答可用；默认 inbox 的 owner-first、重建与远端覆盖仍待验。
+#400｜部分解决。小数超时文案已修，复测普通取消、被动等待、等待澄清和报告；在线更新仍另验同次回执。
+#376｜P0 未决。待授权闭库和同期样本，先只读对账一个原双 ID。
+#333 / #341｜可按原用户故障评估收口：#333 等具体误派才重开；#341 先实装复测没有幽灵注册且能显式恢复原 slot。线上比率和自动续接不绑关单。
+#293 / #392｜不加通用弹窗机制或同会话队列；分别等下一单受阻或常见流程重复受阻的新证据。
+```
+
 ### Round 139 — 有界团队目标与本机父单移除围栏
 
 **本轮完成。** [团队目标指南](../guides/team-goals_zh.md)和[规格](../superpowers/specs/2026-12-16-cafe-team-goals-and-review-design.md)明确：团队常驻，单个目标有终点。前台用普通 Order、确切结果和独立复核决定下一步；达标、停下或遇到真实阻塞后保持静默，只有新依据和授权才开新轮。不新增调度器、目标表、台账写者或 Orca 依赖。Tester 提供证据，独立复核人只在授权范围内确认等效；承诺变更由有权者决断，台账写权独立。复核本人终答与代答/补报分开，失去回执先回读。规格独立评审后编计划，指南另做盲读。三种处置用源码和隔离回归做只读对照，再在临时台账演练等效关闭、判据仍未满足、残项待授权。临时台账校验通过，陈旧预览被拒绝，未改其他台账。
