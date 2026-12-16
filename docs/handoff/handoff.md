@@ -264,6 +264,36 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 143 — 确切取消、澄清到达证据与认证维护
+
+**#399 本轮交付。** [运行身份规格](../superpowers/specs/2026-12-16-cafe-run-identity-design.md)独立评审后，[确切取消计划](../superpowers/plans/2026-12-16-cafe-exact-cancel-ownership.md)实现两个可独立验收的修复。活动 Order 的接受 Host 由确切双 ID 的跟踪决定，不再用 Thread 的首发者。镜像提示只查确切当前轮次，旧元数据在确切创建矛盾时不猜；澄清答复提示用接纳 Host 的本机 operator 命令。三 Host TLS 夹具验证首次答复的 `order.cancelled` 和取消终局均落库，原父单人类凭据并未取得额外权限。旧跟踪的延时清理不会移除同 ID 的新跟踪；有历史关闭的旧重派拒绝并标 `cancellation_unverified`，没有伪造持久取消，也不把这条路径当作新尝试已交付。
+
+**#399 接手顺序。** 将一次答复接纳和每次可执行尝试分开。只有旧尝试已被围栏且有正证据未开始，或执行端可可靠对账，才创建新 Order/assignment；超时或丢回执不授权自动重跑。新关联工作在承诺前保留经过验证的精确发起 run（Host 身份与原双 ID）及直接父证据，避免中间正文清理割断活跃后代。合成 SQLite 三臂每 16 条同批：普通写 WAL 帧 baseline、保留关联部分索引、活跃关联表均 1,024；512 条关联写为 128/181/174，随后关单为 128/128/181。这仅是合成对照，不是 Store 预算；活跃索引的关闭成本换来有限历史占用和按活动直属 run 的查询，真实负载下再选。新写者下限与真正执行意图、准入和恢复同批生效；跨 Host 仍要在接纳方对账并留持久回执。前门已关闭的委派停单未完成，不发真实目标单。
+
+**#397 本轮取证。** [送达设计](../superpowers/specs/2026-12-16-cafe-clarification-delivery-design.md)和[隔离计划](../superpowers/plans/2026-12-16-cafe-clarification-delivery-evidence.md)独立审阅。三 Host 中只在 Root 暂缺父相关性时，第一条新澄清在发布 Host 和 Root 保有同一创建及关闭，原 Home 没有事件和 Thread；下一条正常发布到达也不修第一条。按 ID 浏览会返回 Root 的视图但不落盘，显式已知 ID 补取才写入，以此区分浏览、持久到达和发现。不是自然漏收发生率。Store 探针仍 32/32，元数据种子、水位负对照仍成立。先以目的 Home 已提交的接受为送达证据，再选请求人稀疏索引；旧写者、晚到父证据、重启、真正全漏收覆盖和生产 inbox 均未完成。
+
+**#400 两端已互通，升级入口未切换。** [认证维护计划](../superpowers/plans/2026-12-16-cafe-authenticated-maintenance.md)任务 1–2 和任务 3 的直连传输已推进。用用途隔离的双向证明绑定 Home、进程实例、尝试和完整回执，不传可复用 operator key 或磁盘 verifier；v1/v2 共用一次排水归属。真实隔离子进程验证收到匹配回执后确切 PID 退出，丢 stop 回执不推定成功；轮换取消未完成 drain 等待，严格解码拒绝重复字段。Store begin-hook 的独立测试证明外层被 SQLite 回滚时不会继续自动提交业务写。当前 `update apply` 未使用新传输，仍是旧排水路径；未宣布能力、未改变回退或发布。下一步把新传输接入升级发布事务，对已获回执路径和确实离线路径分别给出实包证明。在同一租约下确认进程、服务作业和旧 PID 标记，未知旧写者不推定静默；继续查 Round 141 两份取证草稿。原生 launchd/systemd 与 #386 可共用环境，各自验收。
+
+**#392 可复测收口。** [规格](../superpowers/specs/2026-12-16-cafe-linked-notice-hint-design.md)经独立审查。原请求人对确切本机忙单发纯文本 Notice，只有单播目标已接纳且仍可按完整地址到达时，返回同一 Home、原凭据和原双 ID 的独立 Notice 命令。真实隔离 CLI 已执行，原单保持运行；附件、不同显式目标、广播、错误凭据或失效目标保留原提示。没有同 Thread 队列、自动发单或即时可见保证。
+
+**验证。** 全量隔离门禁 393 文件，2,725 通过、2 跳过；最后补了到期后不采集排水快照的反例，该反例先红后绿，最终维护相关 3 文件 45/45，项目 typecheck 与 `git diff --check` 通过。在独立临时目录以锁定依赖离线构建、`npm pack`、安装并执行 20 项实包冒烟；另用构建出的 CLI 启动独立前台进程，直连验证同实例签名停机回执和真实退出。没有把实包冒烟当成 `update apply` 端到端或原生服务管理器验收。集成与远端状态以现场 `git status --short --branch`、`git log main` 和远端引用复核；发布不等于部署。
+
+**外部门槛。** #376 等授权闭库、原双 ID、采样时间和同期归属证据；先只读对账一个确切轮次。#335 等获准隔离 APFS 物理重启正反对照；#386 和 #400 可共用实包与专用 launchd/systemd 环境，各自出判定；#332 集合能力仍关，单独验第三臂；#344 实装 Pi 资源与恢复、OMP MCP 单独取证。#409 不要求每单先审或必填 lesson；等本机能停单且确定仓库/模型/上限后再执行有人看护的实仓一轮。付费运行本轮获准，但未启动模型。未访问在线业务库或操作在用服务。外部台账保持只读，只提供修改建议。
+
+**给台账维护者的建议。**
+
+```text
+#399｜未决。首次澄清答复可按双 ID 在接纳 Host 由本机 operator 持久取消；旧同 ID 重派明确未验证且不误清跟踪。前门关闭后的原请求人停单、新执行身份、准入与重启及远端回执仍缺。
+#397｜部分解决。隔离验证有正常复制进展但旧问题整条未到原 Home；已知 ID 补写不等于默认发现。请求人 inbox、晚到父证据和提交后断连回执仍开。
+#400｜部分解决。维护 v2 daemon 与直连客户端已对真实隔离进程互通；升级命令默认未切换，旧写者及原生上线/回退仍未验。
+#392｜建议按收窄判据复测后关闭。同 Home、同原凭据、单一已接纳本地目标时能执行独立命令且不影响原单；无队列、不承诺即时看到；附件等非该范围只提示查原单。
+#401｜本机已知依赖可验收；第 5、7 条移除旧实现引用，远端或丢谱系仍未验证；第 3 条仅对确切手动删除证据要求明确过期。
+#405｜保留已修；将不落单判据写为已验证的确定性拒绝，不要承诺所有未知目标都不落单。已落库失败回执须含双 ID。
+#376｜P0 未决，等授权闭库样本；不回拨在线游标。
+#409｜部分解决；改为按风险触发独立复核、确有经验才选择性提议，实仓未验。
+#293/#333/#341｜不扩通用弹窗、路由统计和自动续接。#341 仅实装复测明确拒绝无成员身份且显式重开进原席位。
+```
+
 ### Round 142 — 团队寻址、删前保护与试跑约定
 
 **#405 团队内派单。** [规格](../superpowers/specs/2026-12-16-cafe-roster-addressing-design.md)经独立审阅后实施。正式名册成员的裸成员名和职责在自己的团队解析。成员离线不派给别队。跨团队和 shell/MCP 直达用完整地址。全局同名不给同 Host 特权，歧义给可执行地址。实例号不会再落入职责解析，同名 alias 也不能抢本机待同步的 canonical 地址。Edge 先保留本机已分配的实例号，再等待 Root 同步。保留人名冲突的报告指引和隐式追问。新单的确定性拒绝在落单前返回，已经落库的失败回执带双 ID。
