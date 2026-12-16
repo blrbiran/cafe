@@ -1,4 +1,5 @@
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Order, ThreadEnvelope } from "@cafe/protocol";
 import { expect, it } from "vitest";
 import { applyThreadState, newThreadMeta } from "../packages/daemon/src/domain/thread-state.ts";
@@ -33,7 +34,7 @@ function turn(store: Store, threadId: string, orderId: string, at: number, opts:
     ...(opts.parent ? { parentThreadId: opts.parent[0], parentOrderId: opts.parent[1] } : {}),
   };
   const created: ThreadEnvelope = {
-    eventId: `created-${orderId}`, threadId, orderId, at, host,
+    eventId: `created-${threadId}-${orderId}`, threadId, orderId, at, host,
     event: opts.replaces ? {
       type: "order.replaced", previousOrderId: opts.replaces, order, assignments: [],
       decision: { targets: ["agent"], mode: "unicast", reason: "fixture", router: "explicit", candidates: [] },
@@ -104,14 +105,18 @@ it("finds historical outgoing turns through retained edges and loses the upstrea
     .toEqual({ reason: "retention", orders: null });
 });
 
-it("preserves an exact sibling cursor across ties and bounds work with a candidate index", () => {
-  const { db } = scratch();
+function seedWideSiblings(db: DatabaseSync): void {
   db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 4096)
     INSERT INTO threads(thread_id, created_at, status, parent_thread_id, parent_order_id, meta)
     SELECT printf('tied-%04d', i), 100, 'working', 'parent', 'run-1', '{}' FROM n WHERE i <= 2048
     UNION ALL SELECT 'older', 99, 'working', 'parent', 'run-1', '{}'
     UNION ALL SELECT printf('other-turn-%04d', i), 100, 'working', 'parent', 'run-2', '{}' FROM n
     UNION ALL SELECT printf('other-thread-%04d', i), 100, 'working', 'other-parent', 'run-1', '{}' FROM n`);
+}
+
+it("preserves an exact sibling cursor across ties and bounds work with a candidate index", () => {
+  const { db } = scratch();
+  seedWideSiblings(db);
   const select = `SELECT thread_id, created_at FROM threads WHERE parent_thread_id = ? AND parent_order_id = ?`;
   const args = ["parent", "run-1"] as const;
   const order = "ORDER BY created_at DESC, thread_id DESC LIMIT ?";
@@ -164,4 +169,117 @@ it("preserves an exact sibling cursor across ties and bounds work with a candida
   const tail = measured(rest, "AND (created_at", [...args, 100, "tied-0002", 33]);
   expect(tail.rows).toBe(2);
   expect(tail.visits).toBeLessThanOrEqual(3); // SQLite may evaluate the exclusive cursor itself.
+});
+
+it("seeks deep within exact sibling ties on the existing index", () => {
+  const { db } = scratch();
+  seedWideSiblings(db);
+  const select = `SELECT CAST(rowid AS TEXT) AS rowKey, created_at AS at, thread_id AS id
+    FROM threads WHERE parent_thread_id = ? AND parent_order_id = ?`;
+  const order = "ORDER BY created_at DESC, rowid LIMIT ?";
+  const sameTime = `${select} AND created_at = ? AND rowid > ? ORDER BY rowid LIMIT ?`;
+  const older = `${select} AND created_at < ? ${order}`;
+  type Row = { rowKey: string; at: number; id: string };
+  const args = ["parent", "run-1"] as const;
+  const read = (sql: string, ...params: SQLInputValue[]) => db.prepare(sql).all(...args, ...params) as Row[];
+  const page = (limit: number, after?: Row): Row[] => {
+    if (!after) return read(`${select} ${order}`, limit);
+    const tied = read(sameTime, after.at, BigInt(after.rowKey), limit);
+    return tied.length === limit ? tied : [...tied, ...read(older, after.at, limit - tied.length)];
+  };
+  db.prepare("UPDATE threads SET rowid = ? WHERE thread_id = ?").run(9_007_199_254_740_993n, "tied-2047");
+  db.prepare("UPDATE threads SET rowid = ? WHERE thread_id = ?").run(9_007_199_254_740_994n, "tied-2048");
+  const first = page(32);
+  expect(first).toHaveLength(32);
+  expect(first[0]?.id).toBe("tied-0001");
+  const second = page(32, first[31]);
+  expect(second).toHaveLength(32);
+  expect(second[0]?.id).toBe("tied-0033");
+  expect(second[31]?.id).toBe("tied-0064");
+  const anchor = db.prepare(`SELECT CAST(rowid AS TEXT) AS rowKey, created_at AS at, thread_id AS id
+    FROM threads WHERE thread_id = ?`).get("tied-2046") as Row;
+  const seek = [...args, anchor.at, BigInt(anchor.rowKey), 33];
+  const tail = page(33, anchor);
+  expect(tail.map(({ rowKey, id }) => [rowKey, id]).slice(0, 2)).toEqual([
+    ["9007199254740993", "tied-2047"], ["9007199254740994", "tied-2048"],
+  ]);
+  expect(tail.map(({ id }) => id)).toEqual(["tied-2047", "tied-2048", "older"]);
+  expect(page(33, tail[0]).map(({ id }) => id)).toEqual(["tied-2048", "older"]);
+  expect(page(33, tail[2])).toEqual([]);
+  const olderArgs = [...args, 100, 31];
+  expect(explain(db, sameTime, ...seek)).toContain("created_at=? AND rowid>?");
+  expect(explain(db, older, ...olderArgs)).toContain("created_at<?");
+  let visits = 0;
+  db.function("count_visit", () => { visits++; return 1; });
+  for (const [sql, params] of [[sameTime, seek], [older, olderArgs]] as const) {
+    const measured = sql.replace("ORDER BY", "AND count_visit() ORDER BY");
+    const plan = explain(db, sql, ...params);
+    expect(plan).not.toContain("TEMP B-TREE");
+    expect(explain(db, measured, ...params)).toBe(plan);
+    db.prepare(measured).all(...params);
+  }
+  expect(visits).toBe(3);
+  db.prepare("DELETE FROM threads WHERE thread_id = ?").run("tied-2046");
+  expect(page(33, anchor)).toEqual(tail);
+});
+
+it("bounds creation evidence before filtering colliding Order IDs", () => {
+  const { store, db, facts } = scratch();
+  const parent: [string, string] = ["origin", "run"];
+  turn(store, "child", "first", 5, { parent });
+  const file = turn(store, "child", "collides", 6, { parent, replaces: "first" });
+  // Fetch both creation kinds. A replacement may be the only creation of this turn.
+  const range = `SELECT json FROM events WHERE order_id = ? AND type = ? ORDER BY seq DESC LIMIT ?`;
+  const observe = (threadId: string) => {
+    let overBudget = false;
+    const found: ThreadEnvelope[] = [];
+    for (const type of ["order.created", "order.replaced"] as const) {
+      const params = ["collides", type, 5] as const;
+      const plan = explain(db, range, ...params);
+      expect(plan).toContain("events_order_type_seq (order_id=? AND type=?)");
+      expect(plan).not.toContain("TEMP B-TREE");
+      const rows = db.prepare(range).all(...params);
+      overBudget ||= rows.length > 4;
+      for (const row of rows.slice(0, 4)) {
+        const env = JSON.parse(String(row.json)) as ThreadEnvelope;
+        const event = env.event;
+        if (env.threadId === threadId && env.orderId === "collides" && env.host === "root" &&
+            (event.type === "order.created" || event.type === "order.replaced") &&
+            event.order.threadId === threadId && event.order.orderId === env.orderId && event.order.from.host === env.host &&
+            event.order.parentThreadId === parent[0] && event.order.parentOrderId === parent[1]) found.push(env);
+      }
+    }
+    return { found: found.map((env) => env.event.type), overBudget };
+  };
+  turn(store, "other", "previous-other", 7, { parent, done: true });
+  turn(store, "other", "collides", 8, { parent, replaces: "previous-other" });
+  const firstReplacement = JSON.parse(String(db.prepare(range).get("collides", "order.replaced", 1)?.json)) as ThreadEnvelope;
+  expect(firstReplacement.threadId).toBe("other");
+  expect(observe("child")).toEqual({ found: ["order.replaced"], overBudget: false });
+  for (let i = 0; i < 6; i++) {
+    const threadId = `collision-${i}`;
+    turn(store, threadId, `first-${i}`, 10 + i * 3, { done: true });
+    turn(store, threadId, `previous-${i}`, 11 + i * 3);
+    turn(store, threadId, "collides", 12 + i * 3, { replaces: `previous-${i}` });
+  }
+  expect(observe("child")).toEqual({ found: [], overBudget: true });
+  expect(facts.creation(file, "collides")?.event.type).toBe("order.replaced");
+});
+
+it("keeps dependency observation on a committed Store snapshot", () => {
+  const { store } = scratch();
+  turn(store, "root", "r1", 10, { done: true });
+  const other = new DatabaseSync(join(store.home, "cafe.db"), { readOnly: true });
+  cleanup.push(() => other.close());
+  const count = () => other.prepare(`SELECT count(*) AS n FROM threads WHERE parent_thread_id = 'root' AND parent_order_id = 'r1'`).get()?.n;
+  other.exec("BEGIN");
+  expect(count()).toBe(0);
+  store.group(() => turn(store, "child", "c1", 20, { parent: ["root", "r1"] }));
+  expect(store.inGroup).toBe(true);
+  expect(store.threads.listByParentOrder("root", "r1").map(({ threadId }) => threadId)).toEqual(["child"]);
+  expect(count()).toBe(0);
+  expect(store.commitGroup()).toBe(true);
+  expect(count()).toBe(0); // COMMIT on the writer does not move a pinned reader's view.
+  other.exec("COMMIT");
+  expect(count()).toBe(1);
 });
