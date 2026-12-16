@@ -264,6 +264,36 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 144 — 保留活跃谱系、排水失败收敛、澄清确切事件
+
+**#399 / #401。** [确切工作准入规格](../superpowers/specs/2026-12-17-cafe-work-admission-design.md)经独立审阅，[保留期计划](../superpowers/plans/2026-12-17-cafe-retention-dependencies.md)先交付防止本机主动割断已知谱系的一片。真实隔离 Daemon 在旧实现中会清掉仍有开放孙单的中间 Thread；之后父单手动删除成功，孙单仍开放。现在自动与手工 prune 共用一次批量保护，复用确切创建读取，从开放单、本机跟踪与待答候选按旧轮次向上查。预览和执行先观察同一提交状态；真正筛选与墓碑同事务。普通旧历史照常删，最后一支完成后释放保护。1,025 个无关开放单、64 个共享祖先的活叶及 64 个无关候选，只核对共享祖先一次。没有普通单额外写入或 schema 改动。保留期间留下的是完整旧 Thread；这不是在接纳时保存稀疏谱系，也不修补旧写者或远端已造成的断链。
+
+**#399 下一步。** 先定「一个已保存答案、各次安全执行各有确切身份」；本机停单无需等待自动重试上线。接纳事务存确切原始轮次与直接父证据，用真实负载选择活跃稀疏专表；普通单写入不得增量。用同一准入判定覆盖 create/replace/answer/retry、路由返回、投递、领取、恢复，意图和旧写者下限同批启用。旧终局或丢回执时不授权自动重跑。先以提交意图后强退、旧版拒绝、新版重启不漏派为本机验收；远端已有许可和运行器中断分别验明。当前前门 `done` 后尚不能停止整个本机 run。
+
+**#400 / #386。** [托管写者交接规格](../superpowers/specs/2026-12-17-cafe-writer-handoff-design.md)经独立审阅。[排水失败保护](../superpowers/plans/2026-12-17-cafe-drain-error-containment.md)已阻止当前 `update apply` 在非 2xx、重定向、断连、过大、坏编码、重复字段或错误回执时继续停机和发布；不再合成空 drain。旧路由成功响应仍不构成认证停机，未切换为 v2。Round 141 两份草稿已只读复核，未应用。下一步仍须确证配置端点、原生作业无排队启动、实际工件代际与可接管租约；自动与显式回退不绕过同一写者判定。原生角色、配置副作用和中断接手分别验，#332 的 launchd 第三臂另验，集合保持关闭。
+
+**写者实包对照。** [取证计划](../superpowers/plans/2026-12-17-cafe-packaged-writer-controls.md)。从 Git 快照用各自锁文件离线构建、打包现版和引入租约前的历史前驱，公开接口均只在自有临时 Home 与回环。现版持租约时拒绝竞争；受认证的同次 stop 回执之后，核实确切子进程退出，持租约时端口明确拒绝且 PID 标记不存在，第二个协作实包仍拒绝，释放后同 Home 正常再启动。前租约历史包没有 `schema-version` 命令，独立只读回读其已开库的 `user_version=0`（并非可读上限）；真正在线时 v2 拒绝，新租约仍可取得且旧进程继续健康。证明租约不能替代旧写者判断，不是任意既有 Home、`update apply` 或原生管理器的离线证明。现版安装包冒烟 20 项通过。
+
+**#397。** [目的端接纳规格](../superpowers/specs/2026-12-17-cafe-clarification-acceptance-design.md)独立审阅，[取证计划](../superpowers/plans/2026-12-17-cafe-clarification-exact-evidence.md)用原 Home 的独立 SQLite 只读连接，比对确切创建、关闭事件的双 ID 和事件 ID，证明漏掉的两条均不落盘，按 ID 浏览也不写，已知 ID 补抓后精确落盘。后续正常发布是正对照。现有 KV 范围仍 32/32；同 append 水位不保投影一致。未交付目的端接纳、默认 inbox 或离线保存答案。先以 COMMIT 后回执、丢失重放、晚到父证据为门槛，再测真实 Store 索引成本；Root 视图不是目的 Home 回执。
+
+**验证。** 合入前隔离全量 393 文件，2,744 通过、2 跳过；typecheck 与 `git diff --check` 通过。多 Host 33 文件、每侧两轮、4 worker，均 191/191；三 Host 1,400 事件写页门禁 21,918 → 21,920 帧（+0.01%，低于 +1%）。写页负载主要覆盖正常订单，不能代替大批 retention 的延迟验证。源码合入、远端引用、实包装载和现场部署请分开核对。交接提交本身会推进引用；接手先看 `git status --short --branch`、`git log main`，必要时只读核验远端。
+
+**外部门槛。** #376 等获准双闭库、原双 ID、采样时间和同期归属；#335 等隔离 APFS 物理重启正负对；#344 等指定已安装 Pi 入口的隔离三臂和单独 OMP MCP；#386/#332 等隔离原生窗口；#409 等本机停单闭环、获准仓库、模型和费用上限。未动在用服务、未查在线业务库、未启动付费模型、未写外部台账。
+
+**给台账维护者的建议。**
+
+```text
+#399｜未决。首次答复确切取消按上一轮验收；本轮保留期保护不是停止意图。按前门已答复仍可停止原轮次、迟到准入和重启受同一围栏、远端回执分列复测。
+#401｜部分解决。本版本 prune 保留证明仍被本机活跃后代/待答依赖的旧轮次；无关与已完成依赖照常清理。已发生的历史断链、旧写者和远端未见仍未知。不把本机保护外推为全局安全。
+#400｜部分解决。非法数值及错误 drain 继续停机/发布可按独立判据关闭；v2 默认接线、确定离线、原生切版和回退仍开。
+#397｜部分解决。两条确切事件的缺席和按 ID 补写均由独立读连接证明；默认收件箱发现、目的端回执、离线可保存答案仍开。
+#392｜建议按同 Home、同原凭据、已接纳且仍可达的本机单目标复测关闭；可执行独立 Notice，同一 Thread 不排队，不承诺即时看到。
+#386 / #332 / #335｜分别保留门槛，不用模拟器结果代替原生角色/接手、集合第三臂或物理重启目录身份证据。
+#376｜保持 P0，等授权闭库对账一单，不回拨在线游标。
+#341 / #333 / #293｜仅复测缺身份拒绝与显式重开；不扩自动续接、路由统计和通用弹窗。#405 保留已修，确定性拒绝和已落库失败双 ID 分开。
+#344 / #409｜保持开放。先验实际运行时；实仓等本机停单和选定仓库、模型与费用上限，经验提议可选。
+```
+
 ### Round 143 — 确切取消、澄清到达证据与认证维护
 
 **#399 本轮交付。** [运行身份规格](../superpowers/specs/2026-12-16-cafe-run-identity-design.md)独立评审后，[确切取消计划](../superpowers/plans/2026-12-16-cafe-exact-cancel-ownership.md)实现两个可独立验收的修复。活动 Order 的接受 Host 由确切双 ID 的跟踪决定，不再用 Thread 的首发者。镜像提示只查确切当前轮次，旧元数据在确切创建矛盾时不猜；澄清答复提示用接纳 Host 的本机 operator 命令。三 Host TLS 夹具验证首次答复的 `order.cancelled` 和取消终局均落库，原父单人类凭据并未取得额外权限。旧跟踪的延时清理不会移除同 ID 的新跟踪；有历史关闭的旧重派拒绝并标 `cancellation_unverified`，没有伪造持久取消，也不把这条路径当作新尝试已交付。
