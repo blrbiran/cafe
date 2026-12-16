@@ -26,6 +26,7 @@ import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
+import { UPDATE_MAINTENANCE_PATH } from "./api/update-maintenance.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -1357,13 +1358,12 @@ const ROUTES: Route[] = [
   { method: "POST", path: "/api/shutdown", handler: async ({ daemon, req, res }) => {
     const expectedPid = req.headers["x-cafe-expected-pid"];
     const expectedHome = req.headers["x-cafe-expected-home"];
-    if (expectedPid !== undefined || expectedHome !== undefined) {
-      const id = homeId(daemon.store.home);
-      if (expectedPid !== String(process.pid) || expectedHome !== id) {
-        throw new RpcError("conflict", "the daemon changed before shutdown; no shutdown was scheduled");
-      }
-      send(res, 200, { ok: true, pid: process.pid, homeId: id });
-    } else send(res, 200, { ok: true });
+    const id = expectedPid !== undefined || expectedHome !== undefined ? homeId(daemon.store.home) : undefined;
+    if (id !== undefined && (expectedPid !== String(process.pid) || expectedHome !== id)) {
+      throw new RpcError("conflict", "the daemon changed before shutdown; no shutdown was scheduled");
+    }
+    daemon.updateMaintenance.commitManualStop();
+    send(res, 200, id === undefined ? { ok: true } : { ok: true, pid: process.pid, homeId: id });
     setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
     return;
   } },
@@ -1442,6 +1442,7 @@ export function apiRouteFor(method: string, path: string): string | undefined {
 
 async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string, buildBehind: () => boolean = () => false): Promise<void> {
   const path = url.pathname;
+  if (path.startsWith(UPDATE_MAINTENANCE_PATH)) return daemon.updateMaintenance.handle(req, res, path);
   const m = req.method ?? "GET";
   const c: ApiContext = { daemon, req, res, url, path, m, webStale, recent, webEntry, buildBehind };
   if (m !== "GET" && SUPERVISED_WRITES.has(path)) daemon.assertSupervisorReady();

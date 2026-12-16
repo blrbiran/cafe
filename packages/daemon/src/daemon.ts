@@ -28,6 +28,7 @@ import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
+import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
@@ -119,7 +120,7 @@ import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, diffConfig, loadConfig, saveRuntimeConfig } from "./config.ts";
+import { type CafeConfig, diffConfig, homeId, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -584,8 +585,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private reconnectDelay = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
-  /** Set by `drain` for a controlled update: new Orders are refused until restart. */
-  private draining = false;
+  /** Explicit operator drain stays in place until restart. */
+  private manualDraining = false;
+  readonly updateMaintenance: UpdateMaintenance;
   private recoveringOrders: boolean;
   private rootHost?: string;
   /** cafe release of the Root, from the last handshake. */
@@ -646,6 +648,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
+      this.updateMaintenance = new UpdateMaintenance(homeId(this.store.home),
+        (key) => this.verifyOperatorCredential(key),
+        (timeoutMs, deadline) => this.waitForDrain(timeoutMs, deadline));
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
       // write (a backfill again if the home ran as a child since); a child stops claiming that.
@@ -3506,7 +3511,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const digest = ownershipDigest(parsed.data);
     // Already-admitted keyed retries can still resolve their owner during a drain. A new
     // credential must not acquire a durable principal for an Order we are about to reject.
-    if (this.draining) {
+    if (this.isDraining) {
       const principalId = this.store.principals.get("human", digest);
       if (principalId) return { kind: "human", principalId };
       this.assertOrderAdmission();
@@ -3528,7 +3533,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private assertOrderAdmission(): void {
-    if (this.stopped || this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+    if (this.stopped || this.isDraining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
   }
 
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
@@ -5686,13 +5691,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * is returned as retryable, never silently dropped. The daemon stays drained
    * until it restarts.
    */
-  async drain(timeoutMs = 30_000): Promise<{ waitedMs: number; openThreads: number; retryable: string[] }> {
-    this.draining = true;
-    const start = Date.now();
+  async drain(timeoutMs = 30_000): Promise<DrainResult> {
+    this.updateMaintenance.assertManualAllowed();
+    this.manualDraining = true;
+    return this.waitForDrain(timeoutMs);
+  }
+
+  private async waitForDrain(timeoutMs: number, expiresAt = Infinity): Promise<DrainResult> {
+    const start = performance.now();
+    const deadline = Math.min(start + timeoutMs, expiresAt);
     const open = () => [...this.tracking.values()].filter((t) => t.state.status === "open");
-    while (Date.now() - start < timeoutMs && open().length) await new Promise((r) => setTimeout(r, 200));
+    for (let remaining = deadline - start; remaining > 0 && open().length; remaining = deadline - performance.now()) {
+      await delay(Math.min(200, Math.ceil(remaining)));
+    }
     const still = open();
-    return { waitedMs: Date.now() - start, openThreads: still.length, retryable: [...new Set(still.map((t) => t.order.threadId))] };
+    return { waitedMs: Math.floor(performance.now() - start), openThreads: still.length, retryable: [...new Set(still.map((t) => t.order.threadId))] };
   }
 
   /** Tracks only the local legacy pass, not re-delivery readiness or projection catch-up. */
@@ -5708,7 +5721,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   get isDraining(): boolean {
-    return this.draining;
+    return this.manualDraining || this.updateMaintenance.isDraining;
   }
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
