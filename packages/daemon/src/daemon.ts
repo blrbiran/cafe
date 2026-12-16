@@ -3,8 +3,8 @@ import { batchedFrames } from "./net/batched-socket.ts";
 import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision, withChannelAlternatives } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
-import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import { ulid } from "ulid";
@@ -29,6 +29,7 @@ import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./arti
 import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
 import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
+import { OperatorCredentials, type MaintenanceProofs } from "./api/update-maintenance-auth.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
@@ -152,58 +153,6 @@ const isPublicReference = (assignment: unknown): boolean =>
 /** A shared route (v14 L9): no private per-target variants, and only public assignment references. */
 const publicRoute = (event: ThreadEventBody): boolean =>
   !eventRoute(event)?.decision.variants && eventAssignments(event).every(isPublicReference);
-
-function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
-  const file = join(home, "operator.key");
-  const priorDigest = store.getKv<string>("operator-key-digest");
-  if (!existsSync(file)) {
-    if (priorDigest) throw new Error(`operator key is missing from ${file}; restore it from backup before starting Cafe, or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
-    try {
-      writeFileSync(file, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-  }
-  const key = readFileSync(file, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(`invalid Cafe operator key at ${file}; restore it from backup or run \`cafe operator reset --yes\``);
-  // A loose permission bit is a recoverable fault: tighten it and keep running rather than
-  // refusing to start (#216).
-  if ((statSync(file).mode & 0o077) !== 0) {
-    chmodSync(file, 0o600);
-    log?.(`tightened ${file} permissions to 0600`);
-  }
-  const digest = ownershipDigest(key);
-  if (priorDigest && priorDigest !== digest) throw new Error(`Cafe operator key does not match its stored digest; restore it from backup or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
-  if (!priorDigest) store.setKv("operator-key-digest", digest);
-  return digest;
-}
-
-/** Generate a fresh operator key, verifying the caller against the current one unless reset is explicit. */
-function writeOperatorKey(home: string, store: Store, log: (message: string) => void, opts: { currentKey?: string; reset?: boolean }): string {
-  let digest = "";
-  try { digest = loadOperatorDigest(home, store, log); }
-  catch (error) {
-    if (!opts.reset) throw error;
-    log(`resetting the operator key: ${(error as Error).message}`);
-  }
-  if (!opts.reset && ownershipDigest(opts.currentKey ?? "") !== digest) {
-    throw new RpcError("unauthorized", "operator key rotation requires the current local operator credential");
-  }
-  const file = join(home, "operator.key");
-  const key = randomBytes(32).toString("hex");
-  const staged = `${file}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(staged, key, { mode: 0o600, flag: "wx" });
-    renameSync(staged, file);
-  } catch (error) {
-    try { unlinkSync(staged); } catch { /* the staged copy may already be gone */ }
-    throw error;
-  }
-  const next = ownershipDigest(key);
-  store.setKv("operator-key-digest", next);
-  log(`rotated ${file}`);
-  return next;
-}
 
 export interface DaemonOptions {
   /** Fail-stop when a group commit fails (see RunOptions.onFatal). */
@@ -382,7 +331,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly artifacts: Artifacts;
   /** Round 88 (#319 v6 P1.3): copies of another Host's open Order (v4-20). */
   readonly mirrors: Mirrors;
-  private operatorKeyDigest: string;
   readonly registry = new Registry();
   readonly isRoot: boolean;
   /** Headless Barista process supervisor (set by runDaemon). */
@@ -648,7 +596,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
-      this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
+      this.#operatorCredentials = new OperatorCredentials(opts.home, {
+        read: () => this.store.getKv<string>("operator-key-digest"),
+        commit: (digest) => { this.store.durably(() => this.store.setKv("operator-key-digest", digest)); },
+      }, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.updateMaintenance = new UpdateMaintenance(homeId(this.store.home),
         (key) => this.verifyOperatorCredential(key),
         (timeoutMs, deadline) => this.waitForDrain(timeoutMs, deadline));
@@ -928,14 +879,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.emitDaemons();
   }
 
+  readonly #operatorCredentials: OperatorCredentials;
+
+  private get operatorKeyDigest(): string { return this.#operatorCredentials.digest; }
+
+  get maintenanceProofs(): MaintenanceProofs | undefined { return this.#operatorCredentials.maintenance; }
+
   verifyOperatorCredential(candidate: string | undefined): boolean {
-    if (!candidate || !/^[0-9a-f]{64}$/.test(candidate)) return false;
-    return timingSafeEqual(Buffer.from(ownershipDigest(candidate), "hex"), Buffer.from(this.operatorKeyDigest, "hex"));
+    return this.#operatorCredentials.verify(candidate);
   }
 
   /** Rotate the local operator key in place; `reset` is the explicit recovery when the old key is lost. */
   rotateOperatorKey(opts: { currentKey?: string; reset?: boolean }): { rotated: true } {
-    this.operatorKeyDigest = writeOperatorKey(this.store.home, this.store, (m) => this.log(m), opts);
+    this.store.flushBeforeDurableWrite();
+    this.#operatorCredentials.rotate(opts, (m) => this.log(m));
     return { rotated: true };
   }
 

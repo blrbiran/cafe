@@ -1344,8 +1344,8 @@ export class Store {
 
   /**
    * #319 v16 §4.7: right after an outermost BEGIN, the writes that ride the next transaction (the log
-   * receiver's positions). Each runs in its own savepoint and a failure is only reported: a write
-   * that rides along never fails the transaction it rides on.
+   * receiver's positions). A failure confined to the savepoint is only reported. If SQLite rolls
+   * back the outer transaction, propagate the failure before its caller can write in autocommit.
    */
   private runBeginHook(): void {
     const hook = this.onBegin;
@@ -1353,6 +1353,7 @@ export class Store {
     try {
       this.transaction(hook);
     } catch (error) {
+      if (!this.db.isTransaction) throw error;
       this.logMessage?.(`a write riding the transaction failed: ${(error as Error).message}`);
     }
   }
