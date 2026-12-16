@@ -372,7 +372,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       ...(observers.length
         ? [
           `- Observers (${observers.join(", ")}) follow channel digests. Report verified work when it is ready. An acknowledgement or silence does not establish coverage or findings.`,
-          "- For a requested supplemental review or a specific unresolved discrepancy, send a fresh question directly to the observer without waiting or delegating. Include the original Thread and Order IDs. Use cafe_ask with wait: false in Pi/OMP, or cafe ask --async --to <observer> with shell access. Give the returned review Thread and Order IDs as pending if no review has arrived.",
+          "- For a requested supplemental review or a specific unresolved discrepancy, send a fresh question directly to the observer without waiting or delegating. Include the original Thread and Order IDs. Use cafe_ask with wait: false in Pi/OMP, or cafe ask --async --to <full-observer-address> with shell access. Look up that address in cafe team status. Give the returned review Thread and Order IDs as pending if no review has arrived.",
           "- Attribute completed reviews to the observer and exact review IDs. Keep source Thread, Order and reply IDs where available, coverage gaps and operator-override attribution.",
           "- If review or approval is required to complete the request, keep it as a dependency. Read the exact review Order and verify the reviewer's conclusion. A timeout, decline or empty close supplies no approval. Use the existing protected result-pending path when supported, or say what is incomplete and give the exact review IDs.",
         ]
@@ -875,6 +875,19 @@ export const RoutingDecision = z.object({
   variants: z.record(z.string(), z.string()).optional(),
 });
 export type RoutingDecision = z.infer<typeof RoutingDecision>;
+
+/** A creation response with no delivery can still name a persisted, failed Order. */
+export function orderDeliveryFailure(result: {
+  threadId: string;
+  orderId: string;
+  decision?: { targets: string[]; reason: string; needsHuman?: boolean; failure?: string; noOwner?: boolean };
+}) {
+  const { threadId, orderId, decision } = result;
+  if (decision?.targets?.length !== 0 || decision.needsHuman) return undefined;
+  const code = decision.failure ?? (decision.noOwner ? "no_owner" : "failed");
+  const reference = `Thread ${threadId}, Order ${orderId}`;
+  return { code, threadId, orderId, reference, message: `Not delivered (${code}): ${decision.reason} (${reference})` };
+}
 
 /** Recent outcomes of one Barista identity (`name@host`), an auxiliary routing signal. */
 export const RoutingHint = z.object({

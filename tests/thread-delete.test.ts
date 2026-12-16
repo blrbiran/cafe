@@ -52,6 +52,32 @@ async function linkedFixture() {
   return { d, lead, parent, linked, handles, ask, remove };
 }
 
+it("refuses manual deletion while an exact descendant is still working", async () => {
+  const { d, parent, ask, remove, handles } = await linkedFixture();
+  const child = await ask("active child");
+  await waitFor(() => handles.has(child.orderId));
+  expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(child.orderId) }));
+  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
+  expect(d.daemon.store.threads.get(child.threadId)?.closedAt).toBeUndefined();
+  await handles.get(child.orderId)!.reply("complete");
+  await waitFor(() => d.daemon.closingEvent(child.threadId, child.orderId)?.event.type === "order.closed");
+  expect(remove().threadId).toBe(parent.threadId);
+});
+
+it("finds a live grandchild linked to a previous child turn", async () => {
+  const { d, parent, ask, remove, handles } = await linkedFixture();
+  const child = await ask("child first turn");
+  await waitFor(() => handles.has(child.orderId));
+  await handles.get(child.orderId)!.reply("complete");
+  await waitFor(() => d.daemon.closingEvent(child.threadId, child.orderId)?.event.type === "order.closed");
+  const grandchild = await d.daemon.createOrder({ kind: "order", body: "still working", to: "worker", parentThreadId: child.threadId, parentOrderId: child.orderId }, undefined, ownerKey);
+  await waitFor(() => handles.has(grandchild.orderId));
+  const later = await d.daemon.createOrder({ kind: "order", body: "child second turn", to: "lead", threadId: child.threadId }, undefined, ownerKey);
+  await waitFor(() => d.daemon.closingEvent(later.threadId, later.orderId)?.event.type === "order.closed");
+  expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(grandchild.orderId) }));
+  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
+});
+
 it("acknowledges a manual deletion only after its exact tombstone is visible", async () => {
   const { d, parent, remove } = await linkedFixture();
   let parentSeenByEarlierCommit = false;
@@ -128,7 +154,11 @@ it.each([true, false])("orders the deletion and replacement commits (delete firs
   const pending = d.daemon.createOrder({ kind: "order", body: "replacement", to: "worker", threadId: child.threadId, replaceOrderId: child.orderId }, undefined, ownerKey);
   try {
     await Promise.race([entered, pending.then(() => { throw new Error("replacement skipped its preflight"); })]);
-    if (deleteFirst) remove();
+    if (deleteFirst) {
+      expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents" }));
+      // An old release could commit this tombstone while the preflight was suspended.
+      d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], "manual");
+    }
     release();
     if (deleteFirst) {
       await expect(pending).rejects.toMatchObject({ code: "unknown_parent" });
@@ -141,8 +171,8 @@ it.each([true, false])("orders the deletion and replacement commits (delete firs
     } else {
       const replacement = await pending;
       expect(d.daemon.thread(child.threadId)?.events).toContainEqual(expect.objectContaining({ orderId: replacement.orderId, event: expect.objectContaining({ type: "order.replaced" }) }));
-      remove();
-      expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(true);
+      expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(replacement.orderId) }));
+      expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
       expect(d.daemon.store.threads.get(child.threadId)).toMatchObject({ orderId: replacement.orderId, turns: 2 });
       expect(d.daemon.thread(child.threadId)?.events).toContainEqual(expect.objectContaining({ orderId: replacement.orderId, event: expect.objectContaining({ type: "order.replaced" }) }));
     }

@@ -4,6 +4,7 @@ import type { Order, ThreadEnvelope } from "@cafe/protocol";
 import { expect, it } from "vitest";
 import { applyThreadState, newThreadMeta } from "../packages/daemon/src/domain/thread-state.ts";
 import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
+import { observeDeleteDependencies } from "../packages/daemon/src/order-dependencies.ts";
 import type { Store } from "../packages/daemon/src/store.ts";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
@@ -22,7 +23,7 @@ function explain(db: DatabaseSync, sql: string, ...args: SQLInputValue[]): strin
 }
 
 function turn(store: Store, threadId: string, orderId: string, at: number, opts: {
-  parent?: [string, string]; done?: boolean; replaces?: string; host?: string;
+  parent?: [string, string]; done?: boolean; replaces?: string; host?: string; needsHuman?: boolean;
 } = {}): string {
   const prior = store.threads.get(threadId);
   const file = prior?.file ?? store.threadFile(threadId, at);
@@ -31,6 +32,7 @@ function turn(store: Store, threadId: string, orderId: string, at: number, opts:
     threadId, orderId, createdAt: at, turn: (prior?.turns ?? 0) + 1,
     from: { id: `cli:${host}`, address: `cli@${host}`, host },
     body: orderId, kind: "order", chain: [], depth: opts.parent ? 1 : 0, history: [],
+    ...(opts.needsHuman ? { needsHuman: true as const } : {}),
     ...(opts.parent ? { parentThreadId: opts.parent[0], parentOrderId: opts.parent[1] } : {}),
   };
   const created: ThreadEnvelope = {
@@ -103,6 +105,46 @@ it("finds historical outgoing turns through retained edges and loses the upstrea
   expect(facts.creation(leaf, "a1")?.event).toMatchObject({ order: { parentThreadId: "middle", parentOrderId: "m1" } });
   expect(db.prepare("SELECT reason, orders FROM deleted_threads WHERE thread_id = ? AND origin_host = ''").get("middle"))
     .toEqual({ reason: "retention", orders: null });
+});
+
+it("protects a retained legacy linked turn hidden by the Thread's original parent index", () => {
+  const { store } = scratch();
+  turn(store, "root", "run", 10, { done: true });
+  turn(store, "child", "unlinked", 20, { done: true });
+  turn(store, "child", "linked", 30, { parent: ["root", "run"] });
+  expect(store.threads.listByParentOrder("root", "run")).toEqual([]);
+  expect(observeDeleteDependencies(store, store.threads.get("root")!)).toEqual({
+    kind: "dependent", witness: { kind: "work", threadId: "child", orderId: "linked" },
+  });
+});
+
+it("protects a published question on a legacy turn whose parent is missing from the index", () => {
+  const { store } = scratch();
+  turn(store, "root", "run", 10, { done: true });
+  turn(store, "child", "unlinked", 20, { done: true });
+  turn(store, "child", "linked", 30, { parent: ["root", "run"], done: true });
+  expect(store.loadPendingQuestions()).toEqual([]);
+  turn(store, "question-thread", "question", 40, { parent: ["child", "linked"], done: true, needsHuman: true });
+  expect(store.threads.listByParentOrder("root", "run")).toEqual([]);
+  expect(observeDeleteDependencies(store, store.threads.get("root")!)).toEqual({
+    kind: "dependent", witness: { kind: "clarification", threadId: "question-thread", orderId: "question" },
+  });
+});
+
+it("does not erase a committed answer missing from the current Thread projection", () => {
+  const { store } = scratch();
+  turn(store, "root", "run", 10, { done: true });
+  const file = turn(store, "child", "question", 20, { parent: ["root", "run"], done: true, needsHuman: true });
+  const published = store.threads.get("child")!;
+  const answer: ThreadEnvelope = {
+    eventId: "accepted-answer", threadId: "child", orderId: "answer", host: "root", at: 30,
+    event: { type: "order.created", order: { kind: "order", body: "answer", chain: [], depth: 1, history: [], turn: 2, createdAt: 30,
+      threadId: "child", orderId: "answer", from: published.from, parentThreadId: "root", parentOrderId: "run", clarificationRecipient: published.from } },
+  };
+  store.appendEvent(file, answer);
+  expect(observeDeleteDependencies(store, published)).toEqual({
+    kind: "dependent", witness: { kind: "work", threadId: "child", orderId: "answer" },
+  });
 });
 
 function seedWideSiblings(db: DatabaseSync): void {

@@ -2,7 +2,7 @@ import { uploadAttachment } from "@cafe/protocol/artifacts";
 import type { OrderResultReply } from "@cafe/protocol/client";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { cancelWaitingLines, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type OrderFailurePreview, type ThreadMeta } from "@cafe/protocol";
+import { cancelWaitingLines, orderDeliveryFailure, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type OrderFailurePreview, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
@@ -358,10 +358,8 @@ export function runMcp(opts: McpOptions): Promise<void> {
             ...(attachments.length ? { attachments } : {}),
           }),
         });
-        if (res.decision?.targets?.length === 0) {
-          // An immediate routing failure (offline parent, empty channel) is not "sent, replies will come".
-          return { text: `Not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}`, isError: true };
-        }
+        const failure = orderDeliveryFailure(res);
+        if (failure) return { text: failure.message, isError: true };
         return waitOrder(res.threadId, res.orderId, seconds(args.wait_seconds));
       }
       case "cafe_wait": {

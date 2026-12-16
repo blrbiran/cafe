@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import { MAX_TIMER_MS, type CollectionPolicy, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { MAX_TIMER_MS, orderDeliveryFailure, type CollectionPolicy, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
@@ -133,12 +133,11 @@ program
       bodyBytes: Buffer.byteLength(body), bodySha256: createHash("sha256").update(body).digest("hex"),
     } : undefined;
     try {
-      if (res.decision?.targets?.length === 0) {
-        // An immediate routing failure is still non-zero, even if the failed Order was recorded.
-        const { alternatives, failure, noOwner, reason } = res.decision;
+      const failure = orderDeliveryFailure(res);
+      if (failure) {
+        const alternatives = res.decision?.alternatives;
         const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\`` : "";
-        throw new CliError(failure ?? (noOwner ? "no_owner" : "failed"),
-          `not delivered: ${reason}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
+        throw new CliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
           alternatives === undefined ? undefined : { alternatives });
       }
       if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, { ...res, ...receipt, ...(warnings.length ? { warnings } : {}) });

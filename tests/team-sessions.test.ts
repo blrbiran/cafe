@@ -30,6 +30,70 @@ async function connect(addr: string, name: string, duty: string | undefined, cha
 }
 
 describe("team sessions (v4-13)", () => {
+  it("keeps bare names and duties in the sending roster even when a namesake is online elsewhere", async () => {
+    const d = await startDaemon("roster-address", { mode: "root" });
+    cleanup.push(d.stop);
+    for (const name of ["alpha", "beta"]) {
+      d.daemon.publishRoster(d.home, TeamSpec.parse({ name, channel: "shared", members: [{ name: `lead-${name}`, duty: "orchestrator" }, { name: "tester", duty: "qa" }] }));
+    }
+    const lead = await connect(d.addr, "lead-alpha", "orchestrator", "shared", "alpha");
+    const own = await connect(d.addr, "tester", "qa", "shared", "alpha");
+    const other = await connect(d.addr, "tester", "qa", "shared", "beta");
+    expect((await lead.client.ask({ body: "test it", to: "tester" })).decision.targets).toEqual([own.rec.agentId]);
+    expect((await lead.client.ask({ body: "verify it", to: "qa" })).decision.targets).toEqual([own.rec.agentId]);
+    expect((await lead.client.ask({ body: "explicit cross-team review", to: other.rec.address })).decision.targets).toEqual([other.rec.agentId]);
+    const outside = await customer(d.addr);
+    cleanup.push(() => outside.close());
+    await expect(outside.ask({ body: "ambiguous", to: `tester@${d.daemon.host}` })).rejects.toMatchObject({
+      code: "ambiguous_address", message: expect.stringContaining(other.rec.address),
+    });
+    await own.client.close();
+    await waitFor(() => d.daemon.registry.get(own.rec.agentId)?.status !== "idle" &&
+      !d.daemon.registry.all().some((r) => r.agentId === own.rec.agentId && r.status !== "offline"));
+    const parent = await outside.ask({ body: "have alpha delegate it", channel: "shared", to: lead.rec.address });
+    await untilClosed(outside, parent.threadId, parent.orderId);
+    const before = d.daemon.store.threads.list(100).length;
+    for (const link of [{}, { parentThreadId: parent.threadId, parentOrderId: parent.orderId }]) {
+      await expect(lead.client.ask({ body: "don't give our work to beta", to: "tester", ...link })).rejects.toMatchObject({ code: "no_online_barista" });
+    }
+    expect(d.daemon.store.threads.list(100)).toHaveLength(before);
+  });
+
+  it("reserves distinct local instance addresses before the Root echoes either registration", async () => {
+    const { child, close } = await rootChild();
+    cleanup.push(close);
+    await waitFor(() => child.daemon.rootOnline);
+    const worker = await connect(child.addr, "worker", undefined, "alpha", "alpha");
+    await waitFor(() => child.daemon.registry.get(worker.rec.agentId) !== undefined);
+    child.daemon.aliasAgent(worker.rec.agentId, "tester");
+    await waitFor(() => child.daemon.registry.get(worker.rec.agentId)?.aliases.includes("tester") === true);
+    const outside = await customer(child.addr);
+    cleanup.push(() => outside.close());
+    // Pause only replica delivery. Both registrations are processed by the real Edge daemon.
+    const echo = vi.spyOn(child.daemon.registry, "applyDelta").mockReturnValue(true);
+    try {
+      const alpha = await connect(child.addr, "tester", "qa", "alpha", "alpha");
+      const beta = await connect(child.addr, "tester", "qa", "beta", "beta");
+      expect(child.daemon.registry.get(alpha.rec.agentId)).toBeUndefined();
+      expect([alpha.rec.address, beta.rec.address]).toEqual(["tester#1@child", "tester#2@child"]);
+      const route = await outside.ask({ body: "only the exact tester", to: alpha.rec.address });
+      expect(route.decision).toMatchObject({ targets: [], failure: "no_online_barista" });
+    } finally {
+      echo.mockRestore();
+    }
+  });
+
+  it("never treats a missing numbered instance as a team duty", async () => {
+    const d = await startDaemon("numbered-address", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "qa", duty: "tester" }]));
+    await connect(d.addr, "qa", "tester", "shop");
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const numbered = await c.ask({ body: "only the specified instance", to: `tester#2@${d.daemon.host}` });
+    expect(numbered.decision).toMatchObject({ targets: [], failure: "no_online_barista" });
+  });
+
   it("routes to: <team> and a fresh team-channel message to the orchestrator only", async () => {
     const d = await startDaemon("ts1", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
@@ -296,8 +360,7 @@ describe("team sessions (v4-13)", () => {
     const front = await c.ask({ body: "hello?", channel: "shared" });
     expect(front.decision).toMatchObject({ targets: [], failure: "ambiguous_channel" });
     const a1 = await connect(d.addr, "a1", "developer", "shared", "a");
-    const inner = await bo.client.ask({ body: "implement it", to: "developer" });
-    expect(inner.decision.targets).toEqual([]);
+    await expect(bo.client.ask({ body: "implement it", to: "developer" })).rejects.toMatchObject({ code: "unknown_duty" });
     const scoped = await ao.client.ask({ body: "everyone in A", broadcast: true });
     expect(scoped.decision.targets).toEqual([a1.rec.agentId]);
     const all = await c.ask({ body: "everyone", channel: "shared", broadcast: true });

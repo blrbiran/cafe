@@ -49,7 +49,8 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
-import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
+import { observeDeleteDependencies } from "./order-dependencies.ts";
+import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, rosterRecipient, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
@@ -1650,7 +1651,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const record: AgentRecord = {
           ...identity,
           agentId: resumable?.agentId ?? (prev ? undefined : availableId) ?? ulid(),
-          address: resumable?.address ?? formatAddress(identity.name, this.registry.nextInstance(identity.name, this.host), this.host),
+          address: resumable?.address ?? formatAddress(identity.name, this.registry.nextInstance(identity.name, this.host, this.local.values()), this.host),
           host: this.host,
           status: "idle",
           registeredAt: now,
@@ -1671,6 +1672,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
         peer.meta.agentId = record.agentId;
         peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
+        peer.meta.rosterMember = !!teamRec?.authoritative && !teamRec.removed && isTeamMember(record, teamRec, true);
         this.agents.set(record.agentId, peer);
         this.local.set(record.agentId, record);
         if (takeover) {
@@ -2136,7 +2138,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Round 92 (#319 v9 S5b): one snapshot of rosters and agents for a team-name resolution. */
   private teamView(): TeamView {
     const agents = this.registry.all();
-    return { rosters: liveRosters(this.rosterBook.view, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
+    return {
+      rosters: liveRosters(this.rosterBook.view, agents), agents,
+      agent: (id) => id ? this.registry.get(id) : undefined,
+      hasOrderRoute: (host) => this.hasOrderRoute(host),
+      canAddress: (record) => record.host !== this.host || this.currentLocalRoute(record),
+    };
   }
 
   /** Roster key (`host/team/channel`) → the directory of the `.cafe` that owns it on this Host. */
@@ -3706,11 +3713,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!preRouted.targets.length) refuse(preRouted);
     }
     const requested = p.attachments?.length ? p.attachments : undefined;
-    // Unlike ordinary creation, a replacement can still be refused after routing/preflight.
-    // Inspect its upload metadata now; leave the blobs staged until those awaits finish.
-    const attachments = requested && (replacing
-      ? this.artifacts.inspect(requested, threadId).map(attachmentMetadata)
-      : this.artifacts.commit(requested, threadId));
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
@@ -3728,7 +3730,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       via: authenticatedAgent ? { id: peer!.meta.party!.id, address: peer!.meta.party!.address } : p.via,
       to: p.to,
       body: p.body,
-      ...(attachments?.length ? { attachments } : {}),
       parentOrderId: effectiveParentOrderId,
       ...(parentContext ? { parentContext } : {}),
       ...(rootContext ? { rootContext } : {}),
@@ -3741,12 +3742,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       turn: prior ? prior.turns + 1 : 1,
       history: prior ? this.history(prior) : [],
     };
-    // Keep the selected recipient and the stored channel aligned for fresh explicit orders.
-    const explicit = preRouted ?? (!p.escalate && !prior && !p.channel && order.to ? this.explicitDecision(order) : undefined);
+    // Check an explicit destination before consuming uploads or staging this Order. A refusal on
+    // a new Thread leaves nothing the caller would need to clean up.
+    const fresh = !p.escalate && !prior;
+    const explicit = preRouted ?? (!replacing && order.to ? this.explicitDecision(order, !prior) : undefined);
     const target = explicit?.targets[0];
-    // Only when no channel was named: a person who named a new channel keeps it (v4-23 review).
-    const targetChannel = target && !p.channel ? this.registry.get(target)?.teamChannel : undefined;
+    const targetChannel = fresh && target && !p.channel ? (this.local.get(target) ?? this.registry.get(target))?.teamChannel : undefined;
     if (targetChannel) order.channel = targetChannel;
+    // A replacement can still be refused after routing, so leave its uploads staged until commit.
+    const attachments = requested && (replacing
+      ? this.artifacts.inspect(requested, threadId).map(attachmentMetadata)
+      : this.artifacts.commit(requested, threadId));
+    if (attachments?.length) order.attachments = attachments;
     const stageOwner = () => {
       if (owner?.success) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(owner.data));
       const cancellationOwner = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;
@@ -4430,35 +4437,45 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Explicit addressing is the escape hatch (v4-11): any online barista, any channel, observers
    * included, and the chain is bypassed. Without it a sub-agent could never name its parent.
    */
-  private explicitDecision(order: Order): RoutingDecision {
-    const ids = this.explicitTargets(order);
-    if (ids.length) {
-      if (ids.length === 1) {
-        return { targets: ids, mode: "unicast", reason: `explicit address ${order.to}`, router: "explicit", candidates: [] };
-      }
-      // A bare name can match namesakes on several Hosts. The sender's own Host is the intended
-      // team; never multicast an internal message to another Host's agent on a guess.
-      const local = ids.filter((id) => this.registry.get(id)?.host === order.from.host);
-      if (local.length === 1) {
-        return { targets: local, mode: "unicast", reason: `explicit address ${order.to} on ${order.from.host}`, router: "explicit", candidates: [] };
-      }
-      return {
-        targets: [],
-        mode: "multicast",
-        reason: `explicit address ${order.to} matches ${ids.length} agents on different Hosts; use name@host`,
-        router: "explicit",
-        candidates: [],
-        failure: "ambiguous_address",
-      };
-    }
-    // Not an Agent: `to: <team>` (optionally `team@host`) is the team's front door.
+  private senderRoster(order: Order): TeamRecord | undefined {
+    const sender = this.local.get(order.from.id);
+    const peer = this.agents.get(order.from.id);
+    if (!sender?.team || !sender.teamChannel || sender.role !== "barista" || !peer || peer.isClosed) return;
+    const roster = this.rosterBook.get(rosterKey({ host: sender.host, team: sender.team, channel: sender.teamChannel }));
+    if (!roster?.authoritative) return;
+    if (!roster.removed && isTeamMember(sender, roster, true)) peer.meta.rosterMember = true;
+    return peer.meta.rosterMember ? roster : undefined;
+  }
+
+  private explicitDecision(order: Order, refuseUnresolved = false): RoutingDecision {
     const parsed = order.to ? parseAddress(this.normalizeAddress(order.to)) : undefined;
+    const roster = parsed && !parsed.host && parsed.n === undefined ? this.senderRoster(order) : undefined;
+    const failure = (code: NonNullable<RoutingDecision["failure"]>, reason: string, refuse = false): RoutingDecision => {
+      if (refuseUnresolved && refuse) throw new RpcError(code, reason);
+      return { targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure: code };
+    };
+    const routed = (ids: string[], reason: string): RoutingDecision => ({ targets: ids, mode: "unicast", reason, router: "explicit", candidates: [] });
+    if (!roster) {
+      const ids = this.explicitTargets(order);
+      if (ids.length === 1) return routed(ids, `explicit address ${order.to}`);
+      if (ids.length > 1) {
+        const addresses = ids.map((id) => this.registry.get(id)!).sort((a, b) => a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+        const choices = addresses.filter((r, i) => addresses[i - 1]?.address !== r.address && addresses[i + 1]?.address !== r.address)
+          .slice(0, 8).map((r) => r.team ? `${r.address} (${r.team})` : r.address);
+        const where = new Set(addresses.map((r) => r.host)).size === 1 ? "on the same Host" : "across Hosts";
+        const next = choices.length ? `choose a full address: ${choices.join(", ")}` : "no unique instance address is available";
+        return failure("ambiguous_address", `explicit address ${order.to} matches ${ids.length} agents ${where}; ${next}`, true);
+      }
+      if (parsed?.n !== undefined) return failure("no_online_barista", `no online barista at ${order.to}`);
+    }
     if (parsed) {
       // #319 v17 §3.F: one roster/registry snapshot for this decision. `teamView()` clones every
       // roster and reads the registry; this block used to rebuild it up to seven times per route.
-      const view = this.teamView();
-      const team = resolveTeamTarget(view, parsed.name, parsed.host, order.from);
-      if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
+      const view = roster ? undefined : this.teamView();
+      if (view) {
+        const team = resolveTeamTarget(view, parsed.name, parsed.host, order.from);
+        if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
+      }
       // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
       // wins over anything; a name that merely looks like a person (`cli`, a Customer record) is
       // checked after roster members and duties, and a name that is both is refused as ambiguous.
@@ -4467,6 +4484,49 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         : " Answer in the Thread the person asked in: cafe_reply with reportThreadId/reportOrderId (or `cafe report <threadId> '<result>' --order <orderId>`).";
       const personFailure = (why: string): RoutingDecision => ({ targets: [], mode: "unicast", reason: `${order.to} is a person (${why}), not an Agent; a person cannot receive an Order.${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" });
       if (this.parentAsker(order, parsed)) return personFailure("the asker of the parent task");
+      const routeDuty = (ids: string[], person: string | undefined, reason: string) => person
+        ? failure("recipient_is_person", `${order.to} is both a duty (${ids.map((id) => this.registry.get(id)?.address ?? id).join(", ")}) and a person's name (${person}); address the member by name, or to answer the person:${backToPerson}`)
+        : routed(ids, reason);
+      const askerHint = (): RoutingDecision | undefined => {
+        const asker = this.personAskerThread(order, parsed);
+        if (!asker) return undefined;
+        const where = !asker.mine
+          ? "Answer in the Thread where they asked you."
+          : asker.open
+            ? `Their Order in Thread ${asker.threadId} is still open with you: your final reply there reaches them.`
+            : `Report back in Thread ${asker.threadId}: cafe_reply with reportThreadId ${asker.threadId} and reportOrderId ${asker.orderId} (or \`cafe report ${asker.threadId} '<result>' --order ${asker.orderId}\`).`;
+        return failure("recipient_is_person", `${order.to} is a person, not an Agent; a person cannot receive an Order. ${where}`);
+      };
+      if (roster) {
+        const sender = this.local.get(order.from.id)!;
+        if (roster.removed || !isTeamMember(sender, roster, true)) {
+          return failure("not_in_roster", `you are no longer in team ${roster.team}; use a full address to contact another team`, true);
+        }
+        const { member, known, candidates } = rosterRecipient(roster, parsed.name, this.local.values());
+        const person = member ? undefined : this.personRecipient(order, parsed);
+        if (known) {
+          const deliverable = candidates.filter((record) => record.agentId !== order.from.id && this.currentLocalRoute(record));
+          if (deliverable.length === 1) {
+            const ids = [deliverable[0]!.agentId];
+            return member ? routed(ids, `member ${parsed.name} in team ${roster.team}`) : routeDuty(ids, person, `duty ${parsed.name} in team ${roster.team}`);
+          }
+          if (person) return personFailure(person);
+          if (deliverable.length > 1) {
+            const addresses = deliverable.map((record) => record.address).sort().slice(0, 8).join(", ");
+            return failure(member ? "ambiguous_address" : "ambiguous_duty", `choose a full address in team ${roster.team}: ${addresses}`, true);
+          }
+          if (candidates.some((candidate) => candidate.agentId === order.from.id)) {
+            return failure("self_delivery", `address another member of team ${roster.team}`, true);
+          }
+          return failure("no_online_barista", `${member ? "team member" : "duty"} ${parsed.name} in team ${roster.team} is not available`, true);
+        }
+        if (parsed.name === roster.team) {
+          return frontDoorDecision(order.to!, teamFrontDoor(this.teamView(), roster, order.from));
+        }
+        const names = roster.members.flatMap((entry) => [entry.name, ...(entry.duty ? [entry.duty] : [])]);
+        return (person ? personFailure(person) : askerHint()) ?? failure("unknown_duty", `no member or duty named ${parsed.name} in team ${roster.team}${didYouMean(parsed.name, names)}; use a full address to contact another team`, true);
+      }
+      if (!view) return failure("unknown_team", `unknown target ${order.to}`);
       const person = this.personRecipient(order, parsed);
       const scope = teamScope(view, order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
@@ -4480,26 +4540,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
       const duty = resolveDuty(view, order, parsed.name, parsed.host);
-      if (duty.ids.length) {
-        // #275: never deliver silently to a duty that shares a person's name.
-        if (person) {
-          return { targets: [], mode: "unicast", reason: `${order.to} is both a duty (${duty.ids.map((id) => this.registry.get(id)?.address ?? id).join(", ")}) and a person's name (${person}); address the member by name, or to answer the person:${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
-        }
-        return { targets: duty.ids, mode: "unicast", reason: `duty ${parsed.name}`, router: "explicit", candidates: [] };
-      }
+      if (duty.ids.length) return routeDuty(duty.ids, person, `duty ${parsed.name}`);
       if (person) return personFailure(person);
-      // v4-23 (r48 live: orch wrote `to: "r48"`): a free-text `as` label is weak evidence, so it only
-      // replaces an "unknown" answer (never a real member's or duty's state) and names where to answer.
-      const askerHint = (): RoutingDecision | undefined => {
-        const asker = this.personAskerThread(order, parsed);
-        if (!asker) return undefined;
-        const where = !asker.mine
-          ? "Answer in the Thread where they asked you."
-          : asker.open
-            ? `Their Order in Thread ${asker.threadId} is still open with you: your final reply there reaches them.`
-            : `Report back in Thread ${asker.threadId}: cafe_reply with reportThreadId ${asker.threadId} and reportOrderId ${asker.orderId} (or \`cafe report ${asker.threadId} '<result>' --order ${asker.orderId}\`).`;
-        return { targets: [], mode: "unicast", reason: `${order.to} is a person, not an Agent; a person cannot receive an Order. ${where}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
-      };
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
       // r48: a name that is no member, team or duty anywhere is not a "duty"; say "unknown target".
@@ -4571,27 +4613,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** #275: `to:` names the person who asked somewhere up this Order's parent chain. */
   private parentAsker(order: Order, parsed: { name: string; host?: string }): boolean {
     let threadId = order.parentThreadId;
-    for (let hops = 0; threadId && hops <= MAX_ORDER_DEPTH; hops++) {
-      const meta = this.metaOf(threadId);
-      if (!meta) break;
-      const asker = parseAddress(meta.from.address);
-      // The same test as the task projection: a Customer record, or (no record) a person's id.
-      const rec = this.registry.get(meta.from.id);
-      const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
+    let parentId = order.parentOrderId;
+    for (let hops = 0; threadId && parentId && hops <= MAX_ORDER_DEPTH; hops++) {
+      const parent = this.findParentOrder(parentId, threadId);
+      if (!parent || parent.threadId !== threadId) break;
+      const asker = parseAddress(parent.from.address);
+      const rec = this.registry.get(parent.from.id);
+      const isPerson = rec ? rec.role === "customer" : parent.from.id.startsWith("cli:");
       if (isPerson && asker && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host)) return true;
-      threadId = meta.parentThreadId;
+      threadId = parent.parentThreadId;
+      parentId = parent.parentOrderId;
     }
     return false;
+  }
+
+  private currentLocalRoute(record: AgentRecord): boolean {
+    const local = this.local.get(record.agentId);
+    const registered = this.registry.get(record.agentId);
+    return !!local && !!registered && this.agents.get(record.agentId)?.isClosed === false &&
+      local.role === "barista" && local.status !== "offline" &&
+      registered.team === local.team && registered.teamChannel === local.teamChannel && registered.member === local.member;
   }
 
   private explicitTargets(order: Order): string[] {
     if (!order.to) return [];
     return this.registry
-      .resolve(this.normalizeAddress(order.to))
+      .resolve(this.normalizeAddress(order.to), this.local)
       .filter((id) => id !== order.from.id)
       .filter((id) => {
         const r = this.registry.get(id);
-        return !!r && r.role === "barista" && r.status !== "offline" && this.inTeamRoster(r);
+        if (!r || r.role !== "barista" || r.status === "offline" || !this.inTeamRoster(r)) return false;
+        return r.host !== this.host || this.currentLocalRoute(r);
       });
   }
 
@@ -6931,7 +6983,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recover(): number {
     // A crash after appending answer acceptance can leave a closed publication in SQLite.
     // Repair the index from the journal so normal Order recovery can resume the original ID.
-    for (const meta of this.store.threads.unansweredClarifications()) {
+    for (const meta of this.store.loadPendingQuestions()) {
       const answer = this.facts.clarificationAnswer(meta.file, this.host);
       if (!answer) continue;
       const events = this.store.readOrderEvents(meta.file, answer.orderId);
@@ -7723,8 +7775,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
+    const beforeDelete = setAside ? undefined : () => {
+      const observation = observeDeleteDependencies(this.store, meta);
+      if (observation.kind === "incomplete") {
+        throw new RpcError("dependency_unverified", "some linked work could not be verified here; the Thread was kept");
+      }
+      if (observation.kind === "dependent") {
+        const { threadId: child, orderId, kind } = observation.witness;
+        const state = kind === "clarification" ? "is waiting for an answer" : "is still active";
+        throw new RpcError("thread_has_dependents", `Thread ${child}, Order ${orderId} ${state}; the Thread was kept`);
+      }
+    };
     // #319 v17 §3.A: a person's delete is final — its Orders' late rows are refused, never repaired back.
-    return { threadId, bytes: this.removeThreads([meta], "manual") };
+    return { threadId, bytes: this.removeThreads([meta], "manual", beforeDelete) };
   }
 
   /**
@@ -7732,8 +7795,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks; the
    * hints recompute. One sequence for the by-id delete and the prune (they had drifted copies).
    */
-  private removeThreads(metas: ThreadMeta[], reason: "manual" | "retention" = "retention"): number {
-    const bytes = this.store.deleteThreads(metas, reason);
+  private removeThreads(metas: ThreadMeta[], reason: "manual" | "retention" = "retention", beforeDelete?: () => void): number {
+    const bytes = this.store.deleteThreads(metas, reason, beforeDelete);
     const ids = metas.map((m) => m.threadId);
     this.store.agents.deleteSessions(ids);
     for (const id of ids) {

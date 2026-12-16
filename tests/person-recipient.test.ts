@@ -29,7 +29,7 @@ describe("a person is never resolved as a duty (#275)", () => {
     orch = await barista(d.addr, member("orch", "orchestrator"), async (h) => {
       await h.ack();
       for (const to of ["cli", `cli@${d.daemon.host}`, "web", "alice", "bob", "developer", "no-such-duty"]) {
-        const r = await orch.client.ask({ body: "here is the result", to, parentThreadId: h.order.threadId, parentOrderId: h.order.orderId }).catch((e) => ({ decision: { targets: [], reason: String(e), failure: "threw" } }));
+        const r = await orch.client.ask({ body: "here is the result", to, parentThreadId: h.order.threadId, parentOrderId: h.order.orderId }).catch((e) => ({ decision: { targets: [], reason: String(e), failure: e.code } }));
         replies.push({ to, failure: r.decision.failure, reason: r.decision.reason, targets: r.decision.targets });
       }
       await h.reply("done");
@@ -75,8 +75,8 @@ describe("a person is never resolved as a duty (#275)", () => {
     }));
     const orch = await barista(d.addr, identity("orch", { team: "t275b", teamChannel: "t275b", member: "orch", duty: "orchestrator", channels: ["t275b"] }));
     cleanup.push(() => orch.client.close());
-    const r = await orch.client.ask({ body: "build the page", to: "web" });
-    expect(r.decision.failure).toBe("no_online_barista");
+    await expect(orch.client.ask({ body: "build the page", to: "web" })).rejects.toMatchObject({ code: "no_online_barista" });
+    expect(d.daemon.store.threads.list(1)).toHaveLength(0);
   });
 
   // v4-23 (r48 live: orch wrote `to: "r48"` with no parent link and got "no member or duty named r48").

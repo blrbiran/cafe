@@ -246,8 +246,16 @@ it.each([
     await waitFor(() => d.daemon.thread(question.threadId)?.meta.status === "done", 6000);
   }
   if (reason === "manual") {
-    const removed = await fetch(`http://${d.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
-    expect(removed.status, await removed.clone().text()).toBe(200);
+    if (!answered) {
+      const ownQuestion = await fetch(`http://${d.addr}/api/threads/${question.threadId}`, { method: "DELETE" });
+      expect(ownQuestion.status).toBe(400);
+      expect(await ownQuestion.json()).toMatchObject({ error: "thread_has_dependents" });
+      const refused = await fetch(`http://${d.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: "thread_has_dependents" });
+      expect(d.daemon.store.threads.get(parent.threadId)?.orderId).toBe(parent.orderId);
+    }
+    d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], "manual");
   } else {
     d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], "retention");
   }

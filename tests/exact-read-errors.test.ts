@@ -54,8 +54,8 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
   const elsewhere = await c.ask({ body: "elsewhere", channel: "elsewhere", to: "other" });
   await untilClosed(c, elsewhere.threadId, elsewhere.orderId);
   await expect(mon.observerRead(elsewhere.threadId, elsewhere.orderId)).rejects.toMatchObject({ code: "not_found" });
-  const visibleChild = await orch.ask({ body: "review", to: "other", channel: "lab", parentThreadId: first.threadId, parentOrderId: second.orderId });
-  const hiddenChild = await orch.ask({ body: "another review", to: "other", channel: "elsewhere", parentThreadId: first.threadId, parentOrderId: second.orderId });
+  const visibleChild = await orch.ask({ body: "review", to: outside.rec.address, channel: "lab", parentThreadId: first.threadId, parentOrderId: second.orderId });
+  const hiddenChild = await orch.ask({ body: "another review", to: outside.rec.address, channel: "elsewhere", parentThreadId: first.threadId, parentOrderId: second.orderId });
   await untilClosed(orch, hiddenChild.threadId, hiddenChild.orderId);
   await untilClosed(orch, visibleChild.threadId, visibleChild.orderId);
   const evidence = await mon.observerRead(first.threadId, second.orderId);

@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -1663,6 +1663,8 @@ export default function cafe(pi: ExtensionAPI) {
               const c = requireClient();
               await refreshRegistry(c);
               const res = await c.ask({ body: rest });
+              const failure = orderDeliveryFailure(res);
+              if (failure) return notify(failure.message, "error");
               track(res.threadId, { orderId: res.orderId });
               notify(`Order ${res.orderId} sent to ${res.decision.targets.map(addrOf).join(", ") || "nobody"} (thread ${res.threadId}). Replies arrive as cafe-reply messages.`);
               break;
@@ -1827,14 +1829,16 @@ export default function cafe(pi: ExtensionAPI) {
             channel: params.channel,
             collect: params.collect,
           });
-          if (res.decision?.targets?.length === 0 && !res.decision.needsHuman) {
-            // Never report "sent" when routing failed immediately (offline parent, empty channel).
-            throw new Error(`The question was not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}.`);
-          }
+          const failure = orderDeliveryFailure(res);
+          if (failure) throw Object.assign(new Error(failure.message), failure);
           return res;
         } catch (err) {
-          if ((err as { code?: string }).code === "thread_busy") {
+          const code = (err as { code?: string })?.code;
+          if (code === "thread_busy") {
             throw new Error(`Thread ${params.threadId} still has an open Order; wait for its replies (cafe-reply messages) before following up.`);
+          }
+          if (code && err instanceof Error && !("orderId" in err)) {
+            throw Object.assign(new Error(`${code}: ${err.message}`, { cause: err }), { code });
           }
           throw err;
         }

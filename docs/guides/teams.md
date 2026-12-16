@@ -83,8 +83,11 @@ elsewhere. A member's fresh question defaults to its home channel (the first
 one it lists).
 
 **A team has one front door.** `to: <team>` and a fresh message in its channel
-reach the orchestrator. `to: <member>` addresses a member by name. Within a
-team, `to: <duty>` asks the unique online member with that duty. A member can
+reach the orchestrator. When using a registered team member's Cafe tool,
+use the roster name or duty to reach someone on your team. If they are
+unavailable, Cafe reports it. For a direct request to a member from another
+team, a shell or an MCP Customer, use the current full address from
+`cafe agents` or `cafe team status`. A member can
 list `dutyAliases: ["write unit tests"]` as a hint for the orchestrator when
 it chooses whom to assign. A team broadcast requires `broadcast: true` and
 stays within that team. If a shared channel has no clear team scope, Cafe asks

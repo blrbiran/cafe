@@ -64,8 +64,9 @@ observer 默认只读；目录与其他成员（终端、写权限成员或另�
 问题默认落在它的 home channel（它列出的第一个）。
 
 **团队只有一个前台。** `to: <team>` 只发给 orchestrator，不再组播；在 team
-channel 里不带 `to:` 的新消息也一样。`to: <成员>` 指派一个人，`to: <duty>`
-找该职责唯一的在线成员（多人时 `ambiguous_duty` 并列出名字）。要叫醒全队必须
+channel 里不带 `to:` 的新消息也一样。已注册的成员通过 Cafe 工具用名册名或职责派单，
+目标始终在自己的团队内。目标不可用时会提示。如果要跨团队，或从 shell、MCP 以请求人
+身份直接发给某个成员，从 `cafe agents` 或 `cafe team status` 查当前完整地址。要叫醒全队必须
 显式 `broadcast: true`，且团队广播只发给该团队。多个团队共用同一频道、
 无法确定归属时，需要明确指定目标。追问只发给上一轮最终回复的人（没有则发给上一轮的
 targets）；若上一轮有多个收件人可接续，请明确指定收件人。都不在线时报 `responders_offline`，不再退回 rules/LLM 路由。

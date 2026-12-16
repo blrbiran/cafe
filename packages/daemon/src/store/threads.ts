@@ -1,6 +1,8 @@
 import { threadParticipants, type ThreadMeta } from "@cafe/protocol";
 import { threadMeta, type SqliteDb } from "./core.ts";
 
+type DependencyRow = { rowKey: string; at: number; id: string };
+
 /**
  * Round 92 (#319 v9 C): Thread metadata rows and what is derived from them in the write path —
  * the per-channel counters (`channel_stats`), the participant index (`thread_participants`) and
@@ -287,6 +289,27 @@ export class ThreadRows {
   private threadCreatedAt(parentThreadId: string, threadId: string): number {
     const row = this.db.prepare("SELECT created_at FROM threads WHERE parent_thread_id = ? AND thread_id = ?").get(parentThreadId, threadId) as { created_at: number } | undefined;
     return row?.created_at ?? Number.MAX_SAFE_INTEGER;
+  }
+
+  /** Next exact parent referenced by a retained child. The children index can seek past all ties. */
+  nextDependencyParentOrder(threadId: string, after?: string): string | undefined {
+    const row = (after === undefined
+      ? this.db.prepare("SELECT parent_order_id AS id FROM threads WHERE parent_thread_id = ? AND parent_order_id IS NOT NULL ORDER BY parent_order_id LIMIT 1").get(threadId)
+      : this.db.prepare("SELECT parent_order_id AS id FROM threads WHERE parent_thread_id = ? AND parent_order_id > ? ORDER BY parent_order_id LIMIT 1").get(threadId, after)) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  /** For one synchronous observation only. SQLite may reuse rowids across observations. */
+  dependencyChildren(threadId: string, orderId: string, limit: number, after?: DependencyRow): DependencyRow[] {
+    const select = "SELECT CAST(rowid AS TEXT) AS rowKey, created_at AS at, thread_id AS id FROM threads WHERE parent_thread_id = ? AND parent_order_id = ?";
+    const ordered = "ORDER BY created_at DESC, rowid LIMIT ?";
+    if (!after) return this.db.prepare(`${select} ${ordered}`).all(threadId, orderId, limit) as unknown as DependencyRow[];
+    const tied = this.db.prepare(`${select} AND created_at = ? AND rowid > ? ORDER BY rowid LIMIT ?`)
+      .all(threadId, orderId, after.at, BigInt(after.rowKey), limit) as unknown as DependencyRow[];
+    if (tied.length === limit) return tied;
+    const older = this.db.prepare(`${select} AND created_at < ? ${ordered}`)
+      .all(threadId, orderId, after.at, limit - tied.length) as unknown as DependencyRow[];
+    return [...tied, ...older];
   }
 
   /** Children of one exact parent Order, newest first; limit+1 lets callers detect truncation. */

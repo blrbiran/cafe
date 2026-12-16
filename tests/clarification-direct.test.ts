@@ -83,8 +83,11 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     expect(question?.clarification?.state).toBe("awaiting");
     const before = owner.daemon.store.threads.get(parent.threadId)!;
     const removed = await fetch(`http://${owner.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
-    expect(removed.status, await removed.clone().text()).toBe(200);
+    expect(removed.status, await removed.clone().text()).toBe(400);
+    expect(await removed.json()).toMatchObject({ error: "thread_has_dependents", message: expect.stringContaining(clarification.threadId) });
+    expect(owner.daemon.store.threads.get(parent.threadId)?.orderId).toBe(parent.orderId);
     // A newer Order can rebuild the Thread while the exact older deletion remains local.
+    owner.daemon.store.deleteThreads([before], "manual");
     owner.daemon.store.putThread({ ...before, orderId: "newer-parent-order", turns: before.turns + 1 });
     const merged = (await owner.daemon.childView(parent.threadId, 10)).children.find((child) => child.threadId === clarification.threadId);
     expect(merged?.clarification).toMatchObject({ state: "expired", expiredReason: "parent_deleted" });
@@ -159,6 +162,9 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
       expect(repeated.status, await repeated.clone().text()).toBe(200);
       expect(await repeated.json()).toMatchObject({ orderId: answer.orderId });
       expect(owner.daemon.thread(answer.threadId)?.meta.status).toBe("delivering");
+      const deletion = await fetch(`http://${owner.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+      expect(deletion.status).toBe(400);
+      expect(await deletion.json()).toMatchObject({ error: "thread_has_dependents", message: expect.stringContaining(answer.orderId) });
     }
   } else {
     await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed", 8000);

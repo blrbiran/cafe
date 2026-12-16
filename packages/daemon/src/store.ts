@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type Order, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -2948,6 +2948,40 @@ export class Store {
     return events.reverse();
   }
 
+  /** Exact creation for dependency decisions. A crowded or conflicting range is unknown. */
+  dependencyCreation(threadId: string, orderId: string): Order | undefined {
+    const select = this.db.prepare("SELECT json FROM events WHERE order_id = ? AND type = ? ORDER BY seq DESC LIMIT 5");
+    let found: Order | undefined;
+    for (const type of ["order.created", "order.replaced"]) {
+      const rows = select.all(orderId, type) as { json: string }[];
+      if (rows.length === 5) return;
+      for (const row of rows) {
+        const env = parseEnvelope(row.json);
+        if (!env) return;
+        if (env.threadId !== threadId) continue;
+        const event = env.event;
+        if (found || env.orderId !== orderId || (event.type !== "order.created" && event.type !== "order.replaced") ||
+            event.order?.threadId !== threadId || event.order.orderId !== orderId || event.order.from?.host !== env.host) return;
+        found = event.order;
+      }
+    }
+    return found;
+  }
+
+  /** The first clarification answer is normally adjacent to publication. Cap physical visits. */
+  dependencyAnswer(threadId: string): { order?: Order; incomplete?: true } {
+    const rows = this.db.prepare(`SELECT CASE WHEN type = 'order.created' AND clarification_recipient = 1 THEN json END AS answer
+      FROM events WHERE thread_id = ? ORDER BY seq LIMIT 65`).all(threadId) as { answer: string | null }[];
+    for (const { answer } of rows) {
+      if (!answer) continue;
+      const env = parseEnvelope(answer);
+      if (env?.event.type !== "order.created" || env.threadId !== threadId || env.event.order?.threadId !== threadId ||
+          env.event.order.orderId !== env.orderId || env.event.order.from?.host !== env.host) return { incomplete: true };
+      return { order: env.event.order };
+    }
+    return rows.length === 65 ? { incomplete: true } : {};
+  }
+
   /** One row of a caller's query, as an envelope (for `SqlOrderFacts`). */
   readNewestEvent(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
@@ -3009,7 +3043,33 @@ export class Store {
   }
 
   /** One metadata write, one commit (see `ThreadRows.write`). */
-  putThread(meta: ThreadMeta): number {    return this.transaction(() => this.threads.write(meta));
+  private pendingQuestions?: Set<string>;
+
+  /** Reuse the startup clarification repair scan to seed the retained dependency candidates. */
+  loadPendingQuestions(): ThreadMeta[] {
+    const pending = this.threads.unansweredClarifications();
+    this.pendingQuestions = new Set(pending.map((meta) => meta.threadId));
+    return pending;
+  }
+
+  pendingQuestionIds(): ReadonlySet<string> {
+    if (!this.pendingQuestions) this.loadPendingQuestions();
+    return this.pendingQuestions!;
+  }
+
+  putThread(meta: ThreadMeta): number {
+    return this.transaction(() => {
+      const bytes = this.threads.write(meta);
+      if (this.pendingQuestions && meta.clarification) {
+        const pending = meta.turns === 1;
+        const id = meta.threadId;
+        this.afterCommit(() => {
+          if (pending) this.pendingQuestions!.add(id);
+          else this.pendingQuestions!.delete(id);
+        });
+      }
+      return bytes;
+    });
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
@@ -3107,7 +3167,7 @@ export class Store {
    * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
    * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
    * refused instead of repairing the content back. */
-  deleteThreads(metas: ThreadMeta[], reason: TombstoneReason = "retention"): number {
+  deleteThreads(metas: ThreadMeta[], reason: TombstoneReason = "retention", beforeDelete?: () => void): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
@@ -3152,6 +3212,7 @@ export class Store {
     const priorMarkerFor = this.db.prepare("SELECT reason, orders FROM deleted_threads WHERE thread_id = ? AND origin_host = ''");
     const touchedChannels = new Set<string>();
     this.transaction(() => {
+      beforeDelete?.();
       for (const m of metas) {
         const channel = m.channel ?? "default";
         touchedChannels.add(channel);
@@ -3203,6 +3264,7 @@ export class Store {
       // of mirror file accounting or cleanup, neither of which can undo the journal deletion.
       this.afterCommit(() => {
         for (const m of metas) {
+          this.pendingQuestions?.delete(m.threadId);
           this.mirrorFiles.delete(m.threadId);
           const kept = this.tombstones.get(m.threadId);
           const orders = manualOrders.get(m.threadId);

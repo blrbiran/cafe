@@ -49,26 +49,39 @@ export class Registry extends EventEmitter<{ delta: [RegistryDelta] }> {
   }
 
   /** Next free instance number for `name` on `host`. */
-  nextInstance(name: string, host: string): number {
-    const used = new Set(
-      this.all()
-        .filter((r) => r.name === name && r.host === host)
-        .map((r) => parseAddress(r.address)?.n ?? 0),
-    );
+  nextInstance(name: string, host: string, local: Iterable<AgentRecord> = []): number {
+    const used = new Set<number>();
+    // The Root may not have echoed a new local registration yet.
+    for (const records of [this.agents.values(), local]) {
+      for (const record of records) {
+        if (record.name === name && record.host === host) used.add(parseAddress(record.address)?.n ?? 0);
+      }
+    }
     let n = 1;
     while (used.has(n)) n++;
     return n;
   }
 
   /** Resolve an Address (`name#n@host`, `name@host`, or bare `name`) to Agent ids. */
-  resolve(address: string): string[] {
+  resolve(address: string, local?: ReadonlyMap<string, AgentRecord>): string[] {
     const a = parseAddress(address);
     if (!a) return this.agents.has(address) ? [address] : [];
-    const named = (r: AgentRecord) => r.name === a.name || r.displayName === a.name || r.aliases.includes(a.name) || r.legacyAliases.includes(a.name);
-    return this.all()
-      .filter((r) => named(r) && (a.host === undefined || r.host === a.host))
-      .filter((r) => a.n === undefined || parseAddress(r.address)?.n === a.n)
-      .map((r) => r.agentId);
+    const matching: string[] = [];
+    const canonical: string[] = [];
+    const numberMatches = (record: AgentRecord) => parseAddress(record.address)?.n === a.n;
+    for (const r of this.agents.values()) {
+      if (a.host !== undefined && r.host !== a.host) continue;
+      if (a.n !== undefined && !numberMatches(r)) continue;
+      if (r.name === a.name) canonical.push(r.agentId);
+      if (r.name === a.name || r.displayName === a.name || r.aliases.includes(a.name) || r.legacyAliases.includes(a.name)) matching.push(r.agentId);
+    }
+    if (a.n !== undefined && local) {
+      for (const r of local.values()) {
+        if (this.agents.has(r.agentId) || r.name !== a.name || (a.host !== undefined && r.host !== a.host) || !numberMatches(r)) continue;
+        canonical.push(r.agentId);
+      }
+    }
+    return a.n !== undefined && canonical.length ? canonical : matching;
   }
 
   private bump(delta: RegistryDelta): RegistryDelta {

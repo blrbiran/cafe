@@ -211,7 +211,7 @@ describe("escalation authorization is per Order, not per Thread", () => {
 });
 
 describe("explicit addressing", () => {
-  it("prefers the sender's own Host for a bare name shared by two Hosts", async () => {
+  it("asks for an exact address when an unscoped bare name matches several Hosts", async () => {
     const { root, child: leaf, close } = await rootChild({ rootHost: "hub9", childHost: "leaf9" });
     cleanup.push(close);
 
@@ -231,9 +231,12 @@ describe("explicit addressing", () => {
 
     const c = await customer(root.addr);
     cleanup.push(() => c.close());
-    await c.ask({ body: "hi", to: "dev1" });
+    await expect(c.ask({ body: "ambiguous", to: "dev1" })).rejects.toMatchObject({
+      code: "ambiguous_address", message: expect.stringContaining("dev1#1@hub9, dev1#1@leaf9"),
+    });
+    expect([localSeen, remoteSeen]).toEqual([0, 0]);
+    await c.ask({ body: "explicit", to: "dev1@hub9" });
     await waitFor(() => localSeen === 1, 4000);
-    await new Promise((r) => setTimeout(r, 150));
     expect(remoteSeen).toBe(0);
 
     await c.ask({ body: "explicit", to: "dev1@leaf9" });

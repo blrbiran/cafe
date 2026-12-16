@@ -11,6 +11,16 @@ import { asCustom, assistant, fakePi, orders, usePiExtensionFixture, user } from
 let dir: string;
 const { cleanup, setup, run, runTurn } = usePiExtensionFixture((cwd) => { dir = cwd; });
 
+it("returns the exact failed Order reference when cafe_ask recorded an unsuccessful route", async () => {
+  const { pi, root } = await setup();
+  const result = pi.tools.get("cafe_ask").execute("ask", { body: "miss", to: "unregistered-target" });
+  await expect(result).rejects.toMatchObject({
+    code: "unknown_team", threadId: expect.any(String), orderId: expect.any(String),
+  });
+  const [failed] = root.daemon.store.threads.list(1);
+  await expect(result).rejects.toMatchObject({ threadId: failed?.threadId, orderId: failed?.orderId });
+});
+
 it.each(["tui", "rpc"])("refuses to register under a roster's document name without a member in %s mode (#341)", async (mode) => {
   mkdirSync(join(dir, "dev$work"));
   writeFileSync(join(dir, ".cafe"), "name: teamlab\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: dev, duty: developer, dir: 'dev$work' }\n");

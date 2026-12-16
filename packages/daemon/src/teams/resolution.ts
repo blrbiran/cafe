@@ -13,6 +13,8 @@ export interface TeamView {
   agent(agentId: string | undefined): AgentRecord | undefined;
   /** Whether an Order can reach `host` now. */
   hasOrderRoute(host: string): boolean;
+  /** Local live registration must still agree with the replicated destination. */
+  canAddress?(agent: AgentRecord): boolean;
 }
 
 /** Published and loose rosters, without computing any Thread statistics. */
@@ -83,7 +85,7 @@ export function teamFrontDoor(view: TeamView, team: TeamRecord, sender: Party): 
   if (!team.authoritative) return { ids: [], failure: "loose_team" };
   if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
   const online = view.agents.filter((r) => isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
-    r.role === "barista" && !r.observer && r.status !== "offline" && (view.hasOrderRoute(r.host)));
+    r.role === "barista" && !r.observer && r.status !== "offline" && view.hasOrderRoute(r.host) && view.canAddress?.(r) !== false);
   if (online.length !== 1) return { ids: [], failure: "team_offline" };
   if (online[0]!.agentId === sender.id) return { ids: [], failure: "self_delivery" };
   return { ids: [online[0]!.agentId] };
@@ -99,6 +101,26 @@ export function recipientNames(view: TeamView, order: Order): string[] {
   const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
   if (!team) names.push(...view.agents.filter((r) => r.role === "barista").map((r) => r.name));
   return [...new Set(names)];
+}
+
+function dutyNames(team: TeamRecord, duty: string): Set<string> {
+  return new Set(team.members.filter((member) => member.duty?.trim().toLowerCase() === duty).map((member) => member.name));
+}
+
+function liveMembers(agents: Iterable<AgentRecord>, team: TeamRecord, names: ReadonlySet<string>): AgentRecord[] {
+  const matches: AgentRecord[] = [];
+  for (const agent of agents) {
+    if (agent.host === team.host && agent.team === team.team && agent.teamChannel === team.channel &&
+        names.has(agent.member ?? agent.name) && agent.role === "barista" && agent.status !== "offline") matches.push(agent);
+  }
+  return matches;
+}
+
+/** Canonical names take precedence over duties inside the sender's roster. */
+export function rosterRecipient(team: TeamRecord, name: string, agents: Iterable<AgentRecord>) {
+  const member = team.members.some((entry) => entry.name === name);
+  const names = member ? new Set([name]) : dutyNames(team, name.trim().toLowerCase());
+  return { member, known: names.size > 0, candidates: liveMembers(agents, team, names) };
 }
 
 /** A duty is a roster label in the current team scope. */
@@ -135,11 +157,9 @@ export function resolveDuty(view: TeamView, order: Order, duty: string, host?: s
     const known = view.rosters.some((t) => t.members.some((m) => m.duty?.trim().toLowerCase() === want));
     return { ids: [], failure: known ? "unknown_duty" : "unknown_team" };
   }
-  const names = new Set(target.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
-  // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
-  // unlike routing-eligible candidates.
-  const candidates = view.agents.filter((r) =>
-    isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
+  const names = dutyNames(target, want);
+  // Explicit `to: <duty>` can also reach an online observer (#117/#192).
+  const candidates = liveMembers(view.agents, target, names).filter((record) => view.canAddress?.(record) !== false);
   if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty", choices: candidates.map((agent) => agent.address) };
   if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
   if (!names.size) return { ids: [], failure: "unknown_duty" };
