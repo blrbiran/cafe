@@ -1,9 +1,12 @@
+import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Order, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
+import { runDaemon } from "../packages/daemon/src/index.ts";
 import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { acquireWriterLease } from "../packages/daemon/src/writer-lease.ts";
 import { openStore } from "./harness/store.ts";
 
 /**
@@ -139,5 +142,87 @@ describe("local collection schema fence (#332)", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+// Proof only: the running build is the predecessor. Do not assign a stop schema or add a stop
+// marker to product code until the writer that understands it can enforce and recover the intent.
+describe("exact-stop writer gate evidence (#399)", () => {
+  it.each([false, true])("rejects the predecessor only after atomic promotion (existing collection: %s)", async (collection) => {
+    const { home, file } = homeWithThread("cafe-stop-writer-");
+    writeFileSync(join(home, "config.yml"), "host: h\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+    const path = join(home, "cafe.db");
+    const hint = "fixture:unfenced-stop";
+    const intent = "fixture:fenced-stop";
+    const pair = { threadId: "t", orderId: "o" };
+    const floor = SCHEMA_VERSION + 1; // Synthetic candidate; current source is the predecessor.
+    const prior = collection ? 13 : 12;
+    const opts = { home, bind: "127.0.0.1", port: 0, noSupervisor: true, log: () => {} };
+    // Each call has a fresh committed read snapshot. No reads of the writer's uncommitted group.
+    function disk() {
+      const reader = new DatabaseSync(path, { readOnly: true });
+      try {
+        return {
+          version: reader.prepare("PRAGMA user_version").get()?.user_version,
+          hint: reader.prepare("SELECT value FROM kv WHERE key = ?").get(hint)?.value,
+          intent: reader.prepare("SELECT value FROM kv WHERE key = ?").get(intent)?.value,
+          events: reader.prepare("SELECT event_id, json FROM events ORDER BY event_id").all(),
+          collection: reader.prepare("SELECT event_id FROM events WHERE json_extract(json, '$.event.collectionPolicy.version') IS NOT NULL ORDER BY event_id").all().map((row) => row.event_id),
+        };
+      } finally {
+        reader.close();
+      }
+    }
+    async function withWriter(fn: (store: Store) => void) {
+      const active = await runDaemon(opts);
+      try {
+        expect(active.server.port).toBeGreaterThan(0);
+        fn(active.daemon.store);
+      } finally {
+        await active.stop();
+      }
+    }
+    function promote(store: Store, before: ReturnType<typeof disk>, abort = false) {
+      const writer = (store as unknown as { db: DatabaseSync }).db;
+      store.durably(() => {
+        store.setKv(intent, pair);
+        writer.exec(`PRAGMA user_version = ${floor}`);
+        expect(writer.prepare("PRAGMA user_version").get()?.user_version).toBe(floor);
+        expect(store.getKv(intent)).toEqual(pair);
+        expect(disk()).toEqual(before);
+        if (abort) throw new Error("abort candidate floor and intent together");
+      });
+    }
+
+    await withWriter((store) => {
+      if (collection) {
+        store.ensureLogOpen();
+        store.appendEvent(file, {
+          threadId: "t", orderId: "o", host: "h", at: 100, eventId: "fixture-collection",
+          event: { type: "order.created", order, decision, collectionPolicy: policy },
+        });
+      }
+      store.durably(() => store.setKv(hint, pair));
+    });
+    expect(disk()).toMatchObject({ version: prior, hint: JSON.stringify(pair), intent: undefined, collection: collection ? ["fixture-collection"] : [] });
+    // Merely writing a marker does not exclude a predecessor. It can still open and run.
+    await withWriter((store) => {
+      const before = disk();
+      expect(() => promote(store, before, true)).toThrow("abort candidate floor and intent together");
+      expect(disk()).toEqual(before);
+    });
+    // Rollback preserved the earlier floor. Only the committed pair changes the next startup.
+    await withWriter((store) => {
+      promote(store, disk());
+      expect(disk()).toMatchObject({ version: floor, intent: JSON.stringify(pair) });
+    });
+    const committed = disk();
+    expect(committed).toMatchObject({ version: floor, intent: JSON.stringify(pair), collection: collection ? ["fixture-collection"] : [] });
+    await expect(runDaemon(opts).then(async (unexpected) => unexpected.stop())).rejects.toThrow(/newer than this cafe/);
+    expect(() => new Store(home, { migrate: false }).close()).toThrow(/newer than this cafe/);
+    expect(disk()).toEqual(committed);
+    expect(existsSync(join(home, "daemon.lock"))).toBe(false);
+    const release = acquireWriterLease(home);
+    try { expect(release).toBeTypeOf("function"); } finally { release?.(); }
   });
 });
