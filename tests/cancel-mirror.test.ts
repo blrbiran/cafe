@@ -25,4 +25,20 @@ describe("cancel on a mirror (#154)", () => {
     expect(error?.message).toContain("far-away");
     expect(error?.message).not.toContain("no longer open");
   });
+
+  it("does not name the first sender when a legacy copy has a contradictory creation", async () => {
+    const d = await startDaemon("conflicting-mirror", { mode: "root" });
+    cleanup.push(d.stop);
+    const { store } = d.daemon;
+    const at = Date.now();
+    const file = store.threadFile("MIRROR2", at);
+    const from = { id: "cli:x", address: "cli@far-away", host: "far-away" };
+    store.putThread({ threadId: "MIRROR2", orderId: "MO2", kind: "order", from, targets: [], status: "working",
+      summary: "copied", summaryTurn: 1, createdAt: at, file, turns: 1, replies: [], declines: [] });
+    store.ensureLogOpen();
+    store.appendEvent(file, { eventId: "conflicting-creation", at, host: from.host, threadId: "MIRROR2", orderId: "MO2",
+      event: { type: "order.created", order: { threadId: "MIRROR2", orderId: "different", kind: "order", from,
+        createdAt: at, body: "conflicting", turn: 1, depth: 0, history: [], chain: [] } } });
+    await expect(d.daemon.cancel("MIRROR2", "MO2", { loopback: true })).rejects.toMatchObject({ code: "stale_order" });
+  });
 });

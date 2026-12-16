@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { FAST, identity, startDaemon, waitFor, tempDir } from "./helpers.ts";
@@ -18,7 +18,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
+it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
@@ -39,7 +39,10 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     client.onOrder((h) => {
       if (h.order.clarificationRecipient) received.push(h.order.orderId);
       const reply = (async () => {
+        // Reopened work must stay open while its predecessor's timer is fired.
+        if (mode === "revived" && h.order.clarificationRecipient) return;
         await h.ack();
+        if (mode === "cancel" && h.order.clarificationRecipient) return;
         await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
       })();
       // The owner can observe close before the replying client gets its RPC response.
@@ -137,6 +140,34 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
   expect(retry.status, await retry.clone().text()).toBe(200);
   const answer = await retry.json() as Created;
   if (mode === "retry") expect(failedAssignment).toBe(true);
+  if (mode === "cancel") {
+    const pathFor = (threadId: string, orderId: string) => `/api/threads/${threadId}/orders/${orderId}/cancel`;
+    const cancelPath = pathFor(answer.threadId, answer.orderId);
+    await waitFor(() => {
+      const mirror = remote.daemon.store.threads.get(answer.threadId);
+      return mirror?.orderId === answer.orderId && mirror.status === "working";
+    });
+    const redirect = await fetch(`http://${remote.addr}${cancelPath}`, { method: "POST" });
+    const hint = await redirect.json();
+    expect(hint).toMatchObject({ error: "owned_elsewhere", message: expect.stringContaining(`cafe cancel ${answer.threadId} --order ${answer.orderId} --operator`) });
+    expect(hint.message).toContain(`Host ${owner.daemon.host}`);
+    expect(await (await fetch(`http://${remote.addr}${pathFor(answer.threadId, clarification.orderId)}`, { method: "POST" })).json()).toMatchObject({ error: "stale_order" });
+    expect(await (await post(pathFor(parent.threadId, answer.orderId), {})).json()).toMatchObject({ error: "order_not_in_thread" });
+    expect(await (await post(cancelPath, {})).json()).toMatchObject({ error: "not_order_owner" });
+    const cancelled = await fetch(`http://${owner.addr}${cancelPath}`, {
+      method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(owner.home, "operator.key"), "utf8") },
+    });
+    expect(cancelled.status, await cancelled.clone().text()).toBe(200);
+    await waitFor(() => {
+      const file = owner.daemon.store.threads.get(answer.threadId)!.file;
+      return owner.daemon.store.readOrderClose(file, answer.orderId)?.event.type === "order.closed";
+    });
+    const file = owner.daemon.store.threads.get(answer.threadId)!.file;
+    const events = owner.daemon.store.readOrderEvents(file, answer.orderId).map(({ event }) => event);
+    expect(events).toContainEqual({ type: "order.cancelled", by: "operator" });
+    expect(events).toContainEqual({ type: "order.closed", status: "cancelled" });
+    return;
+  }
   if (staleWorker) {
     await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed", 5000);
     const events = owner.daemon.thread(answer.threadId)!.events.filter((e) => e.orderId === answer.orderId);
@@ -158,10 +189,32 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
         expect(received).toEqual([]);
         return;
       }
-      const repeated = await post(path, input);
-      expect(repeated.status, await repeated.clone().text()).toBe(200);
-      expect(await repeated.json()).toMatchObject({ orderId: answer.orderId });
+      // Fire only the expired tracker's cleanup, without making the transport clocks fake.
+      const schedule = globalThis.setTimeout;
+      const evictions: Array<() => void> = [];
+      const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
+        if (delay === 60_000) {
+          evictions.push(() => callback(...args));
+          const inert = schedule(() => {}, delay);
+          clearTimeout(inert);
+          return inert;
+        }
+        return schedule(callback, delay, ...args);
+      });
+      try {
+        const repeated = await post(path, input);
+        expect(repeated.status, await repeated.clone().text()).toBe(200);
+        expect(await repeated.json()).toMatchObject({ orderId: answer.orderId });
+      } finally {
+        timers.mockRestore();
+      }
       expect(owner.daemon.thread(answer.threadId)?.meta.status).toBe("delivering");
+      expect(evictions).toHaveLength(1);
+      evictions[0]!();
+      expect(owner.daemon.closingEvent(answer.threadId, answer.orderId)).toBeUndefined();
+      const operatorKey = readFileSync(join(owner.home, "operator.key"), "utf8");
+      await expect(owner.daemon.cancel(answer.threadId, answer.orderId, { loopback: true, operatorKey })).rejects.toMatchObject({ code: "cancellation_unverified" });
+      expect(owner.daemon.closingEvent(answer.threadId, answer.orderId)).toBeUndefined();
       const deletion = await fetch(`http://${owner.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
       expect(deletion.status).toBe(400);
       expect(await deletion.json()).toMatchObject({ error: "thread_has_dependents", message: expect.stringContaining(answer.orderId) });

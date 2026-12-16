@@ -5522,7 +5522,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     t.state.status = status;
     this.orders.clearAll(t);
     this.unpark(t);
-    setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
+    setTimeout(() => {
+      // A failed clarification answer can be retried under the same Order ID.
+      if (this.tracking.get(t.order.orderId) === t) this.tracking.delete(t.order.orderId);
+    }, 60_000).unref?.();
   }
 
   /**
@@ -5566,27 +5569,40 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
     }
-    const t = this.tracking.get(orderId);
     const current = this.metaOf(threadId);
-    // #154: a mirror of an Order another Host owns is still open — say where, not "no longer open".
-    const owner = current?.orderId === orderId && current.from.host !== this.host ? current.from.host : t && t.order.from.host !== this.host ? t.order.from.host : undefined;
-    if (owner && current && isOpenStatus(current.status)) {
-      throw new RpcError("owned_elsewhere", `that Order belongs to Host ${owner}; cancel it there (\`cafe cancel ${threadId}\` on ${owner}). If ${owner} is gone for good, this copy stays open until that Host reports back.`);
-    }
-    if (!t || current?.orderId !== orderId || t.state.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
-      throw new RpcError("stale_order", "that Order is no longer open on this Host");
+    const stale = () => new RpcError("stale_order", "that Order is no longer open on this Host");
+    if (current?.orderId !== orderId) throw stale();
+    const tracked = this.tracking.get(orderId);
+    const t = tracked?.order.threadId === threadId && tracked.order.orderId === orderId && tracked.state.status === "open" ? tracked : undefined;
+    if (!t || t.order.from.host !== this.host) {
+      // #154: locate a copy by the current Order owner, not the Thread's original sender.
+      // Clarification questions and their answers can have different owners on the same Thread.
+      if (isOpenStatus(current.status)) {
+        let owner = t?.order.from.host ?? current.orderHost;
+        if (!owner) {
+          const retained = this.store.legacyOrderOwner(threadId, orderId);
+          if (retained !== null) owner = retained ?? (current.turns === 1 ? current.from.host : undefined);
+        }
+        if (owner && owner !== this.host) {
+          const answer = current.clarification && current.clarification.orderId !== orderId;
+          const action = `cafe cancel ${threadId} --order ${orderId}${answer ? " --operator" : ""}`;
+          throw new RpcError("owned_elsewhere", `this copy shows an open Order owned by Host ${owner}; cancel it there (\`${action}\` on ${owner}). If ${owner} is gone for good, this copy stays open until that Host reports back.`);
+        }
+      }
+      throw stale();
     }
     const peer = auth.peer;
     const agentId = peer?.meta.agentId as string | undefined;
     const registeredCreator = agentId && this.agents.get(agentId) === peer && t.order.from.id === agentId;
     let actor: ThreadEnvelope["actor"];
+    let actorCredential: { kind: "human" | "operator"; credentialDigest: string } | undefined;
     if (registeredCreator) {
       actor = { kind: "agent", principalId: agentId };
     } else if (peer && t.customerPeer === peer) {
       // Anonymous protocol customers can cancel only from their original connection.
     } else if (auth.operatorKey !== undefined) {
       if (!auth.loopback || !this.verifyOperatorCredential(auth.operatorKey)) throw new RpcError("unauthorized", "cancellation requires the local operator credential on the Order's Host");
-      actor = { kind: "operator", principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+      actorCredential = { kind: "operator", credentialDigest: this.operatorKeyDigest };
     } else if (auth.connectorKey !== undefined) {
       const principal = this.resolveCallerPrincipal(undefined, undefined, { kind: "connector", credential: auth.connectorKey });
       if (!principal || this.store.getKv<string>(`connector-owner:${t.order.orderId}`) !== principal.principalId) {
@@ -5594,10 +5610,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       actor = { kind: "connector", principalId: principal.principalId };
     } else if (this.ownsCancellation(t.order, auth.ownerKey)) {
-      actor = { kind: "human", principalId: this.store.principals.put({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
+      actorCredential = { kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!) };
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
+    if (t.order.clarificationRecipient && this.facts.close(current.file, orderId)) {
+      // The legacy retry reuses its failed Order ID. The old close would block the new terminal
+      // event, so transitioning the live tracker here would give an unverified success receipt.
+      throw new RpcError("cancellation_unverified", "this retried clarification answer has an earlier closure; its cancellation could not be recorded, and the answer may still run");
+    }
+    if (actorCredential) actor = { kind: actorCredential.kind, principalId: this.store.principals.put({ ...actorCredential, principalId: ulid() }) };
     // Capture the same local connection so a reconnect's initial idle status cannot confirm recovery.
     const observed = new Map<string, Peer>();
     const waiting = [...t.state.targets.keys()].flatMap((id): CancelWaiting[] => {
