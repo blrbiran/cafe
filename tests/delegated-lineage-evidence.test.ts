@@ -23,7 +23,7 @@ function explain(db: DatabaseSync, sql: string, ...args: SQLInputValue[]): strin
 }
 
 function turn(store: Store, threadId: string, orderId: string, at: number, opts: {
-  parent?: [string, string]; done?: boolean; replaces?: string; host?: string; needsHuman?: boolean;
+  parent?: [string, string]; done?: boolean; cancelled?: boolean; replaces?: string; host?: string; needsHuman?: boolean;
 } = {}): string {
   const prior = store.threads.get(threadId);
   const file = prior?.file ?? store.threadFile(threadId, at);
@@ -45,9 +45,9 @@ function turn(store: Store, threadId: string, orderId: string, at: number, opts:
   const meta = prior ?? newThreadMeta(created, file, (body) => body);
   store.appendEvent(file, created);
   applyThreadState(meta, created, () => undefined, (body) => body);
-  if (opts.done) {
+  if (opts.done || opts.cancelled) {
     const closed: ThreadEnvelope = {
-      eventId: `closed-${orderId}`, threadId, orderId, at, host, event: { type: "order.closed", status: "done" },
+      eventId: `closed-${orderId}`, threadId, orderId, at, host, event: { type: "order.closed", status: opts.cancelled ? "cancelled" : "done" },
     };
     store.appendEvent(file, closed);
     applyThreadState(meta, closed, () => undefined, (body) => body);
@@ -314,6 +314,15 @@ it("bounds creation evidence before filtering colliding Order IDs", () => {
   }
   expect(observe("child")).toEqual({ found: [], overBudget: true });
   expect(facts.creation(file, "collides")?.event.type).toBe("order.replaced");
+});
+
+it("keeps the cancellation evidence until the published question is eligible for the same prune", () => {
+  const { store } = scratch();
+  turn(store, "cancelled", "run", 1, { cancelled: true });
+  turn(store, "question", "publish", 3, { parent: ["cancelled", "run"], needsHuman: true, done: true });
+  expect(retainDependencyThreads(store, store.threads.stale(2), [])).toEqual([]);
+  expect(observeDeleteDependencies(store, store.threads.get("question")!)).toEqual({ kind: "exhausted" });
+  expect(retainDependencyThreads(store, store.threads.stale(4), []).map((row) => row.threadId).sort()).toEqual(["cancelled", "question"]);
 });
 
 it("does not pin old history from a clarification with contradictory parent evidence", () => {

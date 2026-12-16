@@ -10,7 +10,7 @@ type Observation = { kind: "exhausted" | "incomplete" } | { kind: "dependent"; w
 const MAX_CHECKS = 1024;
 const PAGE_SIZE = 32;
 
-function pendingQuestion(store: Store, meta: ThreadMeta): Observation | undefined {
+function pendingQuestion(store: Store, meta: ThreadMeta): Observation | { kind: "parentCancelled"; parentThreadId: string } | undefined {
   if (!meta.clarification) return;
   const orderId = meta.clarification.orderId;
   const publication = store.dependencyCreation(meta.threadId, orderId);
@@ -30,7 +30,7 @@ function pendingQuestion(store: Store, meta: ThreadMeta): Observation | undefine
   if (store.manuallyDeletedOrder(parentThreadId, parentOrderId)) return;
   const parent = store.threads.get(parentThreadId);
   const close = parent && store.orderFacts.close(parent.file, parentOrderId)?.event;
-  if (close?.type === "order.closed" && close.status === "cancelled") return;
+  if (close?.type === "order.closed" && close.status === "cancelled") return { kind: "parentCancelled", parentThreadId };
   return { kind: "dependent", witness: { threadId: meta.threadId, orderId, kind: "clarification" } };
 }
 
@@ -65,10 +65,14 @@ export function retainDependencyThreads(store: Store, candidates: ThreadMeta[], 
     }
   };
   for (const order of active) retain(order);
+  const cancellationEvidence = new Map<string, string>();
   for (const threadId of store.pendingQuestionIds()) {
     const meta = store.threads.get(threadId);
     const observation = meta && pendingQuestion(store, meta);
     if (observation?.kind === "dependent") retain(observation.witness);
+    if (observation?.kind === "parentCancelled" && wanted.has(observation.parentThreadId)) {
+      cancellationEvidence.set(threadId, observation.parentThreadId);
+    }
   }
   let cursor: { createdAt: number; threadId: string } | undefined;
   for (;;) {
@@ -76,6 +80,16 @@ export function retainDependencyThreads(store: Store, candidates: ThreadMeta[], 
     for (const row of page) retain(row);
     if (page.length < PAGE_SIZE) break;
     cursor = page.at(-1);
+  }
+  // If a withdrawn question survives this sweep, keep its exact cancellation evidence. Dropping
+  // the close alone would make it look unanswered again. Propagate only from survivors, once per edge.
+  for (const question of cancellationEvidence.keys()) {
+    if (wanted.has(question) && !retained.has(question)) continue;
+    let current = question;
+    for (let parent; (parent = cancellationEvidence.get(current)) !== undefined; current = parent) {
+      cancellationEvidence.delete(current);
+      retained.add(parent);
+    }
   }
   return candidates.filter(({ threadId }) => !retained.has(threadId));
 }
