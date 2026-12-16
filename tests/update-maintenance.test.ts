@@ -1,10 +1,13 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
+import { MaintenanceProofs, newMaintenanceNonce, type MaintenanceInstanceRequest, type MaintenanceRequest, type MaintenanceResponse } from "../packages/daemon/src/api/update-maintenance-auth.ts";
+import { homeId } from "../packages/daemon/src/config.ts";
 import { barista, customer, FAST, identity, replyOf, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -243,19 +246,27 @@ it("keeps a pre-existing manual hold and does not advertise the exchange in Heal
   expect((await client.post("/api/drain", { timeoutMs: 0 }, "")).status).toBe(200);
 });
 
-async function subprocess() {
+async function subprocess(holdStop = false) {
   const home = tempDir(cleanup, "cafe-update-maintenance-");
   writeFileSync(join(home, "config.yml"), "host: guarded-child\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
   const entry = new URL("../packages/daemon/src/index.ts", import.meta.url).href;
   const code = `
     import { runDaemon } from ${JSON.stringify(entry)};
+    // Keep the fixture listening past another possible SIGTERM timer so the parent can detect a repeated stop.
+    const released = ${holdStop ? "new Promise(resolve => process.once('message', () => setTimeout(resolve, 120)))" : "Promise.resolve()"};
     const d = await runDaemon({ home: process.argv[1], port: 0, bind: '127.0.0.1', noSupervisor: true,
       timing: ${JSON.stringify(FAST)}, log: () => {} });
-    process.once('SIGTERM', async () => { await d.stop(); process.exit(0); });
+    process.on('SIGTERM', async () => {
+      if (process.send) process.send('signaled');
+      await released;
+      await d.stop();
+      process.exit(0);
+    });
     console.log(d.server.port);
   `;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code, home], {
     cwd: home, env: { ...process.env, HOME: home, CAFE_HOME: home, CAFE_DISCOVERY: "0" },
+    stdio: holdStop ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
   });
   const exit = once(child, "close");
   cleanup.push(async () => {
@@ -264,12 +275,13 @@ async function subprocess() {
   });
   let output = "";
   let stderr = "";
+  if (!child.stdout || !child.stderr) throw new Error("expected subprocess output pipes");
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   await waitFor(() => /^\d+\n/.test(output) || child.exitCode !== null);
   expect(output, stderr).toMatch(/^\d+\n/);
   const addr = `127.0.0.1:${Number(output.trim())}`;
-  return { addr, child, client: api(addr, home), exit };
+  return { addr, child, client: api(addr, home), exit, home };
 }
 
 async function loseDrainReply(client: Client, grant: Grant) {
@@ -312,6 +324,361 @@ it("stops the disposable daemon PID only after consuming its drain receipt", asy
   const stop = await client.post(`${path}/stop`, { ...grant, ...receipt });
   expect(stop.status).toBe(200);
   expect(await stop.json()).toMatchObject({ ok: true, pid: child.pid, incarnation: grant.incarnation, attemptId: grant.attemptId });
+  expect(await exit).toEqual([0, null]);
+  expect(() => process.kill(child.pid!, 0)).toThrow(/ESRCH/);
+});
+
+it("does not collect a drain snapshot after its authenticated grant has expired", async () => {
+  const d = await startDaemon("expired-maintenance-snapshot", { mode: "root" });
+  cleanup.push(d.stop);
+  // Call the actual drain waiter at the exact checkpoint a delayed event-loop wakeup can reach.
+  const target = d.daemon as unknown as {
+    tracking: Map<string, unknown>;
+    waitForDrain(timeoutMs: number, expiresAt: number, signal: AbortSignal): Promise<unknown>;
+  };
+  const scans = vi.spyOn(target.tracking, "values");
+  try {
+    await expect(target.waitForDrain(1, performance.now() - 1, new AbortController().signal)).rejects.toMatchObject({ code: "conflict" });
+    expect(scans).not.toHaveBeenCalled();
+  } finally { scans.mockRestore(); }
+});
+
+const v2 = "/api/maintenance/v2";
+type V2Result<Operation> = Extract<MaintenanceResponse, { operation: Operation }>;
+
+function v2Api(addr: string, home: string) {
+  const base = `http://${addr}${v2}`;
+  const key = readFileSync(join(home, "operator.key"), "utf8");
+  const proofs = new MaintenanceProofs(key);
+  const send = (input: MaintenanceRequest) => input.operation === "instance"
+    ? fetch(`${base}/instance?nonce=${input.nonce}`, { redirect: "error" })
+    : post(input.operation, proofs.signRequest(input));
+  const post = (operation: string, frame: unknown) => fetch(`${base}/${operation}`, {
+    method: "POST", redirect: "error", headers: { "content-type": "application/json" }, body: JSON.stringify(frame),
+  });
+  const verify = (input: MaintenanceRequest, frame: unknown) => proofs.verifyResponse(input, frame, homeId(home));
+  const success = async <Operation extends MaintenanceRequest["operation"]>(
+    input: Extract<MaintenanceRequest, { operation: Operation }>, res?: Response,
+  ) => {
+    const response = res ?? await send(input);
+    expect(response.status, response.url).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const wire = await response.text();
+    expect(wire).not.toContain(key);
+    expect(wire).not.toContain(createHash("sha256").update(key).digest("hex"));
+    const frame: unknown = JSON.parse(wire);
+    const result = verify(input, frame);
+    expect(result?.operation).toBe(input.operation);
+    return { result: result as V2Result<Operation>, frame };
+  };
+  const challenge = (): MaintenanceInstanceRequest => ({
+    version: 2, direction: "request", method: "GET", operation: "instance", nonce: newMaintenanceNonce(), witness: null, payload: {},
+  });
+  const prepareInput = async (timeoutMs = 0) => {
+    const { result } = await success<"instance">(challenge());
+    return {
+      version: 2, direction: "request", method: "POST", operation: "prepare", nonce: newMaintenanceNonce(), witness: result.witness,
+      payload: { ...result.payload, attemptId: randomUUID(), timeoutMs },
+    } as const;
+  };
+  return { base, proofs, challenge, prepareInput, send, post, verify, success };
+}
+
+function drainInput({ witness, payload }: V2Result<"prepare">) {
+  const { attemptId, offer, grant } = payload;
+  return {
+    version: 2, direction: "request", method: "POST", operation: "drain", nonce: newMaintenanceNonce(), witness,
+    payload: { attemptId, offer, grant },
+  } as const;
+}
+
+function stopInput(input: ReturnType<typeof drainInput>, result: V2Result<"drain">) {
+  return { ...input, operation: "stop", nonce: newMaintenanceNonce(), payload: { ...input.payload, receipt: result.payload.receipt } } as const;
+}
+
+it("authenticates the first v2 witness without sending the operator key or verifier to a false listener", async () => {
+  const { d, client } = await fixture();
+  const trusted = v2Api(d.addr, d.home);
+  const challenge = trusted.challenge();
+  const { result, frame } = await trusted.success<"instance">(challenge);
+  const health = await client.health();
+  expect(result.witness).toMatchObject({ pid: process.pid, homeId: health.homeId, version: d.daemon.version });
+  expect(health.draining).toBe(false);
+  expect(health.features.some((feature) => /maintenance/i.test(feature))).toBe(false);
+  expect((await client.post("/api/drain", { timeoutMs: 0 }, "")).status).toBe(200);
+
+  // Replaying an authentic proof from an earlier nonce still fails at the first witness.
+  let observed = "";
+  const listener = createServer((req, res) => {
+    observed = JSON.stringify({ url: req.url, headers: req.headers });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(frame));
+  });
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  cleanup.push(() => { listener.close(); });
+  const addr = listener.address();
+  if (!addr || typeof addr === "string") throw new Error("expected a TCP fixture");
+  const falseEndpoint = v2Api(`127.0.0.1:${addr.port}`, d.home);
+  const fresh = falseEndpoint.challenge();
+  expect(falseEndpoint.verify(fresh, await (await falseEndpoint.send(fresh)).json())).toBeUndefined();
+  expect(observed).toContain(fresh.nonce);
+  expect(observed).not.toContain("x-cafe-operator-key");
+  expect(observed).not.toContain(client.key());
+  expect(observed).not.toContain(createHash("sha256").update(client.key()).digest("hex"));
+});
+
+it("authenticates v2 mutations before granting shared v1 ownership and returns the same attempt result on retry", async () => {
+  const { d, client } = await fixture();
+  const v1 = await client.prepareInput();
+  const online = v2Api(d.addr, d.home);
+  const prepare = await online.prepareInput();
+  const proof = online.proofs.signRequest(prepare);
+  expect((await online.post("prepare", { ...proof, envelope: { ...prepare, payload: { ...prepare.payload, timeoutMs: 5 } } })).status).toBe(403);
+  expect((await online.post("drain", proof)).status).toBe(403);
+  expect((await client.post(`${path}/prepare`, v1)).status).toBe(200);
+  expect((await online.send(prepare)).status).toBe(409);
+  const advance = clock();
+  advance(2_100);
+  const { result: first, frame } = await online.success<"prepare">(prepare);
+  advance(900);
+  const duplicate = { ...prepare, nonce: newMaintenanceNonce() };
+  const { result: retry } = await online.success<"prepare">(duplicate);
+  expect(online.verify(duplicate, frame)).toBeUndefined();
+  expect(retry.payload.grant).toBe(first.payload.grant);
+  expect(retry.payload.beginWithinMs).toBeLessThan(first.payload.beginWithinMs - 800);
+  expect(retry.payload.expiresInMs).toBeLessThan(first.payload.expiresInMs - 800);
+  expect((await online.send({ ...prepare, payload: { ...prepare.payload, attemptId: randomUUID() } })).status).toBe(409);
+  expect((await client.post(`${path}/prepare`, await client.prepareInput())).status).toBe(409);
+  expect((await client.health()).draining).toBe(false);
+  const drain = drainInput(first);
+  const [drained, retried] = await Promise.all([
+    online.success<"drain">(drain), online.success<"drain">({ ...drain, nonce: newMaintenanceNonce() }),
+  ]);
+  expect(retried.result.payload).toEqual(drained.result.payload);
+  expect((await client.health()).draining).toBe(true);
+  advance(first.payload.expiresInMs);
+  expect((await online.send(prepare)).status).toBe(409);
+  expect((await client.health()).draining).toBe(false);
+});
+
+it("does not refresh an unused v2 offer when challenged again", async () => {
+  const { d, client } = await fixture();
+  const online = v2Api(d.addr, d.home);
+  const advance = clock();
+  const stale = await online.prepareInput();
+  advance(3_000);
+  const repeat = await online.prepareInput();
+  expect(repeat.payload.offer).toBe(stale.payload.offer);
+  advance(2_100);
+  const current = await online.prepareInput();
+  expect(current.payload.offer).not.toBe(stale.payload.offer);
+  expect((await online.send(stale)).status).toBe(409);
+  expect((await online.send(repeat)).status).toBe(409);
+  expect((await client.health()).draining).toBe(false);
+  await online.success<"prepare">(current);
+});
+
+it("checks v2 offer expiration after the POST body finishes", async () => {
+  const { d, client } = await fixture();
+  const online = v2Api(d.addr, d.home);
+  const advance = clock();
+  const prepare = await online.prepareInput();
+  advance(4_300);
+  const handler = vi.spyOn(d.daemon.updateMaintenance, "handleAuthenticated");
+  cleanup.push(() => handler.mockRestore());
+  const req = request(`${online.base}/prepare`, { method: "POST", headers: { "content-type": "application/json" } });
+  const reply = once(req, "response");
+  req.write("{");
+  try {
+    await waitFor(() => handler.mock.calls.length > 0);
+    advance(800);
+    req.end(JSON.stringify(online.proofs.signRequest(prepare)).slice(1));
+    const [res] = await reply;
+    res.resume();
+    expect(res.statusCode).toBe(409);
+    expect((await client.health()).draining).toBe(false);
+    expect((await client.post(`/api/drain`, { timeoutMs: 0 }, "")).status).toBe(200);
+  } finally {
+    req.destroy();
+  }
+});
+
+it("bounds the v2 request body and rejects ambiguous challenge parameters", async () => {
+  const { d } = await fixture();
+  const online = v2Api(d.addr, d.home);
+  const challenge = online.challenge();
+  expect((await fetch(`${online.base}/instance?nonce=${challenge.nonce}&nonce=${challenge.nonce}`)).status).toBe(400);
+  expect((await fetch(`${online.base}/instance?nonce=${challenge.nonce}&extra=true`)).status).toBe(400);
+  expect((await online.post("prepare", { padding: " ".repeat(8_192) })).status).toBe(413);
+
+  const req = request(`${online.base}/prepare`, { method: "POST", headers: { "content-type": "application/json" } });
+  const reply = once(req, "response");
+  req.write("{");
+  try {
+    const [res] = await reply;
+    res.resume();
+    expect(res.statusCode).toBe(400);
+  } finally {
+    req.destroy();
+  }
+});
+
+it.each(["outer", "escaped payload"])("rejects duplicate JSON fields in a validly signed v2 request (%s)", async (duplicate) => {
+  const { d } = await fixture();
+  const online = v2Api(d.addr, d.home);
+  const prepare = await online.prepareInput();
+  const signed = online.proofs.signRequest(prepare);
+  const wire = JSON.stringify(signed);
+  const ambiguous = duplicate === "outer"
+    ? `{"proof":"extra",${wire.slice(1)}`
+    : wire.replace('"timeoutMs":0', '"\\u0074imeoutMs":1,"timeoutMs":0');
+  const post = (body: string) => fetch(`${online.base}/prepare`, {
+    method: "POST", headers: { "content-type": "application/json" }, body,
+  });
+  expect((await post(ambiguous)).status).toBe(400);
+  const fresh = { ...prepare, payload: { ...prepare.payload, attemptId: randomUUID() } };
+  const { proof, envelope } = online.proofs.signRequest(fresh);
+  await online.success<"prepare">(fresh, await post(JSON.stringify({ proof, envelope }, null, 2)));
+});
+
+it("rejects a v2 prepare from another daemon incarnation at the same Home and PID", async () => {
+  const home = tempDir(cleanup, "cafe-v2-restart-");
+  const opts = { home, mode: "root", bind: "127.0.0.1" } as const;
+  const initial = await startDaemon("guarded-v2-restart", opts);
+  cleanup.push(initial.stop);
+  const stale = await v2Api(initial.addr, home).prepareInput();
+  await initial.stop();
+  const restarted = await startDaemon("guarded-v2-restart", opts);
+  cleanup.push(restarted.stop);
+  const online = v2Api(restarted.addr, home);
+  const fresh = await online.prepareInput();
+  expect(fresh.witness.pid).toBe(stale.witness.pid);
+  expect(fresh.witness.homeId).toBe(stale.witness.homeId);
+  expect(fresh.witness.incarnation).not.toBe(stale.witness.incarnation);
+  expect((await online.send(stale)).status).toBe(403);
+  await online.success<"prepare">(fresh);
+});
+
+it("cancels an awaiting v2 drain promptly on rotation without finishing the open Order", async () => {
+  const { d, client } = await fixture();
+  const { reply } = await openOrder(d.addr);
+  const old = v2Api(d.addr, d.home);
+  const prepare = await old.prepareInput(60_000);
+  const { result } = await old.success<"prepare">(prepare);
+  const drain = drainInput(result);
+  let revoked: Response | undefined;
+  const pending = old.send(drain).then((response) => { revoked = response; });
+  try {
+    await waitFor(async () => (await client.health()).draining);
+    d.daemon.rotateOperatorKey({ currentKey: client.key() });
+    expect((await client.health()).draining).toBe(false);
+    await waitFor(() => revoked !== undefined, 1_000);
+    expect(revoked?.status).toBe(403);
+  } finally {
+    await reply();
+    await pending;
+  }
+  const fresh = v2Api(d.addr, d.home);
+  expect((await fresh.send(drain)).status).toBe(409);
+  expect((await fresh.send(prepare)).status).toBe(409);
+  await fresh.success<"prepare">(await fresh.prepareInput());
+});
+
+it("withdraws v2 proof authority after a partial rotation until operator repair", async () => {
+  const { d, client } = await fixture();
+  const old = v2Api(d.addr, d.home);
+  const prepare = await old.prepareInput();
+  const { result } = await old.success<"prepare">(prepare);
+  const drain = drainInput(result);
+  await old.success<"drain">(drain);
+  const db = new DatabaseSync(join(d.home, "cafe.db"));
+  try {
+    db.exec(`CREATE TRIGGER fixture_rotation_fault BEFORE INSERT ON kv WHEN NEW.key = 'operator-key-digest'
+      BEGIN SELECT RAISE(ABORT, 'fixture verifier unavailable'); END`);
+    const key = client.key();
+    expect(() => d.daemon.rotateOperatorKey({ currentKey: key })).toThrow("fixture verifier unavailable");
+    expect(client.key()).not.toBe(key);
+    expect((await client.health()).draining).toBe(false);
+    expect((await old.send(old.challenge())).status).toBe(403);
+    expect((await old.send(drain)).status).toBe(403);
+    db.exec("DROP TRIGGER fixture_rotation_fault");
+    d.daemon.rotateOperatorKey({ reset: true });
+    const repaired = v2Api(d.addr, d.home);
+    expect((await repaired.send(drain)).status).toBe(409);
+    await repaired.success<"prepare">(await repaired.prepareInput());
+  } finally {
+    db.close();
+  }
+});
+
+it("returns a v2 stop receipt bound to the exact request and exits the disposable daemon", async () => {
+  const { addr, child, client, exit, home } = await subprocess();
+  const online = v2Api(addr, home);
+  const prepared = await online.success<"prepare">(await online.prepareInput());
+  expect(prepared.result.witness.pid).toBe(child.pid);
+  const drain = drainInput(prepared.result);
+  const { result } = await online.success<"drain">(drain);
+  const stop = stopInput(drain, result);
+  expect((await online.send({ ...stop, payload: { ...stop.payload, receipt: newMaintenanceNonce() } })).status).toBe(409);
+  expect((await client.health()).pid).toBe(child.pid);
+  const { result: stopped, frame } = await online.success<"stop">(stop);
+  expect(stopped.payload).toEqual({ ...stop.payload, ok: true });
+  expect(online.verify({ ...stop, nonce: newMaintenanceNonce() }, frame)).toBeUndefined();
+  expect(await exit).toEqual([0, null]);
+  expect(() => process.kill(child.pid!, 0)).toThrow(/ESRCH/);
+});
+
+it("does not rotate or repeat shutdown after a v2 stop has committed", async () => {
+  const { addr, child, client, exit, home } = await subprocess(true);
+  const online = v2Api(addr, home);
+  const { result: prepared } = await online.success<"prepare">(await online.prepareInput());
+  const drain = drainInput(prepared);
+  const { result } = await online.success<"drain">(drain);
+  const stop = stopInput(drain, result);
+  const signals: unknown[] = [];
+  child.on("message", (message) => signals.push(message));
+  const signaled = once(child, "message");
+  await online.success<"stop">(stop);
+  expect((await signaled)[0]).toBe("signaled");
+  const prior = client.key();
+  const rotate = await fetch(`${client.base}/api/operator/rotate`, {
+    method: "POST", headers: { "content-type": "application/json", "x-cafe-operator-key": prior }, body: "{}",
+  });
+  expect(rotate.status).toBe(409);
+  expect(client.key()).toBe(prior);
+  const duplicate = { ...stop, nonce: newMaintenanceNonce() };
+  const { result: repeated } = await online.success<"stop">(duplicate);
+  expect(repeated.payload).toEqual({ ...stop.payload, ok: true });
+  expect((await online.send({ ...duplicate, payload: { ...stop.payload, receipt: newMaintenanceNonce() } })).status).toBe(409);
+  child.send("release");
+  expect(await exit).toEqual([0, null]);
+  expect(signals).toEqual(["signaled"]);
+});
+
+it("exits the disposable daemon even when the v2 stop response is discarded", async () => {
+  const { addr, child, exit, home } = await subprocess();
+  const online = v2Api(addr, home);
+  const { result: prepared } = await online.success<"prepare">(await online.prepareInput());
+  const drain = drainInput(prepared);
+  const { result } = await online.success<"drain">(drain);
+  const stop = stopInput(drain, result);
+  const req = request(`${online.base}/stop`, { method: "POST", headers: { "content-type": "application/json" } });
+  const discarded = new Promise<number | undefined>((resolve, reject) => {
+    req.once("response", (res) => { res.destroy(); resolve(res.statusCode); });
+    req.once("error", reject);
+  });
+  req.end(JSON.stringify(online.proofs.signRequest(stop)));
+  expect(await discarded).toBe(200);
+  expect(await exit).toEqual([0, null]);
+  expect(() => process.kill(child.pid!, 0)).toThrow(/ESRCH/);
+});
+
+it("interoperates with the direct maintenance client against a disposable daemon", async () => {
+  const { openMaintenance } = await import("../packages/cli/src/update-maintenance-client.ts");
+  const { addr, child, exit, home } = await subprocess();
+  const online = await openMaintenance(`http://${addr}`, home, homeId(home));
+  expect(online?.witness).toMatchObject({ pid: child.pid, homeId: homeId(home) });
+  expect(await online!.stop(0)).toMatchObject({ openThreads: 0, retryable: [] });
   expect(await exit).toEqual([0, null]);
   expect(() => process.kill(child.pid!, 0)).toThrow(/ESRCH/);
 });

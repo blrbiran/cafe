@@ -26,7 +26,7 @@ import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
-import { UPDATE_MAINTENANCE_PATH } from "./api/update-maintenance.ts";
+import { AUTHENTICATED_MAINTENANCE_PATH, UPDATE_MAINTENANCE_PATH } from "./api/update-maintenance.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -1443,6 +1443,7 @@ export function apiRouteFor(method: string, path: string): string | undefined {
 async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string, buildBehind: () => boolean = () => false): Promise<void> {
   const path = url.pathname;
   if (path.startsWith(UPDATE_MAINTENANCE_PATH)) return daemon.updateMaintenance.handle(req, res, path);
+  if (path.startsWith(AUTHENTICATED_MAINTENANCE_PATH)) return daemon.updateMaintenance.handleAuthenticated(req, res, url);
   const m = req.method ?? "GET";
   const c: ApiContext = { daemon, req, res, url, path, m, webStale, recent, webEntry, buildBehind };
   if (m !== "GET" && SUPERVISED_WRITES.has(path)) daemon.assertSupervisorReady();

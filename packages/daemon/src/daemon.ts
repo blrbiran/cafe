@@ -600,9 +600,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         read: () => this.store.getKv<string>("operator-key-digest"),
         commit: (digest) => { this.store.durably(() => this.store.setKv("operator-key-digest", digest)); },
       }, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
-      this.updateMaintenance = new UpdateMaintenance(homeId(this.store.home),
+      this.updateMaintenance = new UpdateMaintenance(homeId(this.store.home), this.version,
         (key) => this.verifyOperatorCredential(key),
-        (timeoutMs, deadline) => this.waitForDrain(timeoutMs, deadline));
+        (timeoutMs, deadline, signal) => this.waitForDrain(timeoutMs, deadline, signal),
+        () => this.maintenanceProofs);
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
       // write (a backfill again if the home ran as a child since); a child stops claiming that.
@@ -891,8 +892,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Rotate the local operator key in place; `reset` is the explicit recovery when the old key is lost. */
   rotateOperatorKey(opts: { currentKey?: string; reset?: boolean }): { rotated: true } {
+    this.updateMaintenance.assertRotationAllowed();
     this.store.flushBeforeDurableWrite();
-    this.#operatorCredentials.rotate(opts, (m) => this.log(m));
+    const prior = this.maintenanceProofs;
+    try {
+      this.#operatorCredentials.rotate(opts, (m) => this.log(m));
+    } finally {
+      if (this.maintenanceProofs !== prior) this.updateMaintenance.operatorGenerationChanged();
+    }
     return { rotated: true };
   }
 
@@ -5749,13 +5756,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.waitForDrain(timeoutMs);
   }
 
-  private async waitForDrain(timeoutMs: number, expiresAt = Infinity): Promise<DrainResult> {
+  private async waitForDrain(timeoutMs: number, expiresAt = Infinity, signal?: AbortSignal): Promise<DrainResult> {
     const start = performance.now();
     const deadline = Math.min(start + timeoutMs, expiresAt);
     const open = () => [...this.tracking.values()].filter((t) => t.state.status === "open");
     for (let remaining = deadline - start; remaining > 0 && open().length; remaining = deadline - performance.now()) {
-      await delay(Math.min(200, Math.ceil(remaining)));
+      await delay(Math.min(200, Math.ceil(remaining)), undefined, { signal });
+      signal?.throwIfAborted();
     }
+    if (performance.now() >= expiresAt) throw new RpcError("conflict", "the update grant expired before the final drain snapshot");
     const still = open();
     return { waitedMs: Math.floor(performance.now() - start), openThreads: still.length, retryable: [...new Set(still.map((t) => t.order.threadId))] };
   }

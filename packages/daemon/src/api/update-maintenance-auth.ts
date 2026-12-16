@@ -62,6 +62,36 @@ export function parseMaintenanceInstanceRequest(value: unknown): MaintenanceInst
   return parsed.success ? parsed.data : undefined;
 }
 
+/** Decode a bounded wire frame without JSON.parse's ambiguous last-key-wins semantics. */
+export function decodeMaintenanceJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  // JSON.parse checked the grammar. Scan valid tokens only to track keys within their object.
+  const scopes: Set<string>[] = [];
+  for (let i = 0; i < text.length; i++) {
+    switch (text[i]) {
+      case "{": scopes.push(new Set()); break;
+      case "}": scopes.pop(); break;
+      case '"': {
+        const start = i++;
+        while (text[i] !== '"') {
+          if (text[i] === "\\") i++; // Skip the escaped character, including an escaped quote.
+          i++;
+        }
+        let next = i + 1;
+        while (/[ \t\r\n]/.test(text[next] ?? "")) next++;
+        if (text[next] === ":") {
+          const key = JSON.parse(text.slice(start, i + 1)) as string;
+          const keys = scopes.at(-1)!;
+          if (keys.has(key)) throw new SyntaxError("duplicate maintenance JSON field");
+          keys.add(key);
+        }
+        break;
+      }
+    }
+  }
+  return value;
+}
+
 // Encode validated JSON with lexicographically ordered ASCII field names and ordered arrays.
 function canonical(value: MaintenanceRequest | MaintenanceResponse): string {
   return JSON.stringify(value, (_key, field: unknown) => {
