@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { FAST, identity, startDaemon, waitFor, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
@@ -76,6 +77,17 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     const { threadHosts } = root.daemon.store;
     const original = threadHosts.parentHostOf;
     let missed: Awaited<ReturnType<typeof publish>>;
+    let publicationId: string;
+    let closeId: string;
+    const committed = (home: string, question: Created, eventId: string) => {
+      const db = new DatabaseSync(join(home, "cafe.db"), { readOnly: true });
+      try {
+        return db.prepare("SELECT type FROM events WHERE event_id = ? AND thread_id = ? AND order_id = ?")
+          .get(eventId, question.threadId, question.orderId)?.type;
+      } finally {
+        db.close();
+      }
+    };
     const close = (daemon: typeof root.daemon, q: Pick<Created, "threadId" | "orderId">) => {
       const row = daemon.store.threads.get(q.threadId);
       return row && daemon.store.readOrderClose(row.file, q.orderId);
@@ -85,12 +97,13 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
       missed = await publish("include an example?");
       expect(missed.decision.needsHuman).toBe(true);
       await waitFor(() => close(root.daemon, missed)?.event.type === "order.closed");
-      expect(close(root.daemon, missed)?.eventId).toBe(close(remote.daemon, missed)?.eventId);
-      const rootQuestion = root.daemon.store.threads.get(missed.threadId)!;
       const sourceQuestion = remote.daemon.store.threads.get(missed.threadId)!;
-      const sourceEvent = remote.daemon.store.orderFacts.clarificationQuestion(sourceQuestion.file, missed.orderId);
-      expect(sourceEvent?.event.type).toBe("order.created");
-      expect(root.daemon.store.orderFacts.clarificationQuestion(rootQuestion.file, missed.orderId)?.eventId).toBe(sourceEvent?.eventId);
+      publicationId = remote.daemon.store.orderFacts.clarificationQuestion(sourceQuestion.file, missed.orderId)!.eventId!;
+      closeId = close(remote.daemon, missed)!.eventId!;
+      for (const home of [remote.home, root.home]) {
+        expect(committed(home, missed, publicationId)).toBe("order.created");
+        expect(committed(home, missed, closeId)).toBe("order.closed");
+      }
       const relevant = threadHosts.hostsOf(missed.threadId);
       expect(relevant.has(owner.daemon.hostId)).toBe(false);
       expect(relevant.has(owner.daemon.host)).toBe(false);
@@ -99,14 +112,20 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     }
     const delivered = await publish("include a fixture?");
     await waitFor(() => close(owner.daemon, delivered)?.event.type === "order.closed");
-    expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
-    expect(owner.daemon.store.dependencyCreation(missed.threadId, missed.orderId)).toBeUndefined();
+    expect(committed(owner.home, delivered, close(owner.daemon, delivered)!.eventId!)).toBe("order.closed");
+    const expectAbsent = () => {
+      expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
+      expect(committed(owner.home, missed, publicationId)).toBeUndefined();
+      expect(committed(owner.home, missed, closeId)).toBeUndefined();
+    };
+    expectAbsent();
     const browse = await fetch(`http://${owner.addr}/api/threads/${missed.threadId}`);
     expect(browse.status).toBe(200);
     expect((await browse.json()).meta).toMatchObject({ threadId: missed.threadId, orderId: missed.orderId });
-    expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
+    expectAbsent();
     await owner.daemon.catchUpClarification(parent.threadId, missed.threadId);
-    expect(close(owner.daemon, missed)?.eventId).toBe(close(root.daemon, missed)?.eventId);
+    expect(committed(owner.home, missed, publicationId)).toBe("order.created");
+    expect(committed(owner.home, missed, closeId)).toBe("order.closed");
     expect(owner.daemon.store.threads.get(missed.threadId)).toMatchObject({ orderId: missed.orderId, turns: 1 });
     return;
   }
