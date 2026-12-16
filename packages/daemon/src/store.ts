@@ -2949,34 +2949,30 @@ export class Store {
     return events.reverse();
   }
 
-  /** Owner hint for a legacy exact copy: undefined means absent, null means conflicting. */
+  /** Owner hint for a legacy exact copy: undefined means absent, null means unverified. */
   legacyOrderOwner(threadId: string, orderId: string): string | null | undefined {
-    const rows = this.db.prepare(`SELECT json FROM events WHERE order_id = ? AND type IN ('order.created', 'order.replaced')
-      AND thread_id = ? LIMIT 2`).all(orderId, threadId) as { json: string }[];
-    if (!rows.length) return undefined;
-    if (rows.length > 1) return null;
-    const env = parseEnvelope(rows[0]!.json);
-    const event = env?.event;
-    if ((event?.type !== "order.created" && event?.type !== "order.replaced") ||
-        env?.threadId !== threadId || env.orderId !== orderId || event.order?.threadId !== threadId ||
-        event.order.orderId !== orderId || !event.order.from?.host || event.order.from.host !== env.host) return null;
-    return env.host;
+    const order = this.readDependencyCreation(threadId, orderId);
+    return order === null ? null : order?.from.host;
   }
 
   /** Exact creation for dependency decisions. A crowded or conflicting range is unknown. */
   dependencyCreation(threadId: string, orderId: string): Order | undefined {
+    return this.readDependencyCreation(threadId, orderId) ?? undefined;
+  }
+
+  private readDependencyCreation(threadId: string, orderId: string): Order | null | undefined {
     const select = this.db.prepare("SELECT json FROM events WHERE order_id = ? AND type = ? ORDER BY seq DESC LIMIT 5");
     let found: Order | undefined;
     for (const type of ["order.created", "order.replaced"]) {
       const rows = select.all(orderId, type) as { json: string }[];
-      if (rows.length === 5) return;
+      if (rows.length === 5) return null;
       for (const row of rows) {
         const env = parseEnvelope(row.json);
-        if (!env) return;
+        if (!env) return null;
         if (env.threadId !== threadId) continue;
         const event = env.event;
         if (found || env.orderId !== orderId || (event.type !== "order.created" && event.type !== "order.replaced") ||
-            event.order?.threadId !== threadId || event.order.orderId !== orderId || event.order.from?.host !== env.host) return;
+            event.order?.threadId !== threadId || event.order.orderId !== orderId || event.order.from?.host !== env.host) return null;
         found = event.order;
       }
     }
