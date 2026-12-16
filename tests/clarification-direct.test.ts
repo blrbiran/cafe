@@ -18,7 +18,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
+it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel", "missed-publication"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
@@ -71,7 +71,46 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
   expect(request.status, await request.clone().text()).toBe(200);
   const parent = await request.json() as Created;
   await waitFor(() => owner.daemon.closingEvent(parent.threadId, parent.orderId)?.event.type === "order.closed");
-  const clarification = await worker.client.ask({ body: "include old syntax?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
+  const publish = (body: string) => worker.client.ask({ body, escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
+  if (mode === "missed-publication") {
+    const { threadHosts } = root.daemon.store;
+    const original = threadHosts.parentHostOf;
+    let missed: Awaited<ReturnType<typeof publish>>;
+    const close = (daemon: typeof root.daemon, q: Pick<Created, "threadId" | "orderId">) => {
+      const row = daemon.store.threads.get(q.threadId);
+      return row && daemon.store.readOrderClose(row.file, q.orderId);
+    };
+    threadHosts.parentHostOf = undefined;
+    try {
+      missed = await publish("include an example?");
+      expect(missed.decision.needsHuman).toBe(true);
+      await waitFor(() => close(root.daemon, missed)?.event.type === "order.closed");
+      expect(close(root.daemon, missed)?.eventId).toBe(close(remote.daemon, missed)?.eventId);
+      const rootQuestion = root.daemon.store.threads.get(missed.threadId)!;
+      const sourceQuestion = remote.daemon.store.threads.get(missed.threadId)!;
+      const sourceEvent = remote.daemon.store.orderFacts.clarificationQuestion(sourceQuestion.file, missed.orderId);
+      expect(sourceEvent?.event.type).toBe("order.created");
+      expect(root.daemon.store.orderFacts.clarificationQuestion(rootQuestion.file, missed.orderId)?.eventId).toBe(sourceEvent?.eventId);
+      const relevant = threadHosts.hostsOf(missed.threadId);
+      expect(relevant.has(owner.daemon.hostId)).toBe(false);
+      expect(relevant.has(owner.daemon.host)).toBe(false);
+    } finally {
+      threadHosts.parentHostOf = original;
+    }
+    const delivered = await publish("include a fixture?");
+    await waitFor(() => close(owner.daemon, delivered)?.event.type === "order.closed");
+    expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
+    expect(owner.daemon.store.dependencyCreation(missed.threadId, missed.orderId)).toBeUndefined();
+    const browse = await fetch(`http://${owner.addr}/api/threads/${missed.threadId}`);
+    expect(browse.status).toBe(200);
+    expect((await browse.json()).meta).toMatchObject({ threadId: missed.threadId, orderId: missed.orderId });
+    expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
+    await owner.daemon.catchUpClarification(parent.threadId, missed.threadId);
+    expect(close(owner.daemon, missed)?.eventId).toBe(close(root.daemon, missed)?.eventId);
+    expect(owner.daemon.store.threads.get(missed.threadId)).toMatchObject({ orderId: missed.orderId, turns: 1 });
+    return;
+  }
+  const clarification = await publish("include old syntax?");
   expect(clarification.decision.needsHuman).toBe(true);
   // The owner might not inherit its Host's agent-initiated child events until its next read. Use
   // the same existing Root catch-up that the answer endpoint uses while Root is reachable.
