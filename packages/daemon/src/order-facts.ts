@@ -2,6 +2,27 @@ import { type ThreadEnvelope } from "@cafe/protocol";
 import type { Store, OrderResultMarkers } from "./store.ts";
 import { textHash } from "./event-columns.ts";
 
+type Question = ThreadEnvelope & { event: Extract<ThreadEnvelope["event"], { type: "order.created" }> };
+
+/** Match a complete publication, ignoring other events in a legacy history response. */
+export function clarificationPublication(events: readonly ThreadEnvelope[], ref: { threadId: string; parentThreadId: string; orderId?: string }): [Question, ThreadEnvelope] | undefined {
+  const questions = events.filter((env): env is Question => {
+    if (env.threadId !== ref.threadId || env.event.type !== "order.created") return false;
+    const order = env.event.order;
+    return !!env.eventId && !!order.needsHuman && !!order.parentOrderId && order.parentThreadId === ref.parentThreadId &&
+      order.threadId === env.threadId && order.orderId === env.orderId && env.host === order.from.host &&
+      (ref.orderId === undefined || env.orderId === ref.orderId);
+  });
+  const question = questions[0];
+  if (!question || questions.length !== 1 || events.some((env) => env !== question && env.threadId === question.threadId &&
+      env.orderId === question.orderId && (env.event.type === "order.created" || env.event.type === "order.replaced"))) return;
+  const closes = events.filter((env) => env.threadId === question.threadId && env.orderId === question.orderId && env.event.type === "order.closed");
+  const close = closes[0];
+  if (closes.length !== 1 || !close || close.event.type !== "order.closed" || close.event.status !== "done" ||
+      !close.eventId || close.eventId === question.eventId || close.host !== question.host || close.eventHostId !== question.eventHostId) return;
+  return [question, close];
+}
+
 /**
  * Round 83: the named facts the daemon actually asks of a Thread journal (#319 route B).
  *

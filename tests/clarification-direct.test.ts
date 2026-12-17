@@ -6,6 +6,7 @@ import { FAST, identity, startDaemon, waitFor, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 import { eventAssignments } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
+import type { Peer } from "@cafe/protocol/peer";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -19,7 +20,8 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel", "missed-publication"] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
+const missedModes = ["missed-publication", "missed-publication-close", "missed-publication-close-first", "missed-publication-thread-conflict"] as const;
+it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel", ...missedModes] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
@@ -73,7 +75,8 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
   const parent = await request.json() as Created;
   await waitFor(() => owner.daemon.closingEvent(parent.threadId, parent.orderId)?.event.type === "order.closed");
   const publish = (body: string) => worker.client.ask({ body, escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
-  if (mode === "missed-publication") {
+  if (mode === "missed-publication" || mode === "missed-publication-close" ||
+      mode === "missed-publication-close-first" || mode === "missed-publication-thread-conflict") {
     const { threadHosts } = root.daemon.store;
     const original = threadHosts.parentHostOf;
     let missed: Awaited<ReturnType<typeof publish>>;
@@ -130,10 +133,81 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     expect(browse.status).toBe(200);
     expect((await browse.json()).meta).toMatchObject({ threadId: missed.threadId, orderId: missed.orderId });
     expectAbsent();
-    await owner.daemon.catchUpClarification(parent.threadId, missed.threadId);
+
+    // Model older Root responses at the RPC boundary without changing the destination Store.
+    // A partial response must not create a Thread that can appear as a question nobody can answer.
+    const file = root.daemon.store.threads.get(missed.threadId)!.file;
+    const publication = root.daemon.store.findEventById(file, publicationId)!;
+    const terminal = root.daemon.store.findEventById(file, closeId)!;
+    const uplink = (owner.daemon as unknown as { uplink: Peer }).uplink;
+    const request = vi.spyOn(uplink, "request");
+    try {
+      for (const events of [
+        [publication],
+        [publication, { ...terminal, orderId: parent.orderId }],
+        [publication, { ...terminal, eventId: owner.daemon.closingEvent(parent.threadId, parent.orderId)!.eventId }],
+        [{ ...publication, eventHostId: undefined }, { ...terminal, eventHostId: undefined }],
+      ]) {
+        request.mockResolvedValueOnce({ events });
+        await owner.daemon.catchUpClarification(parent.threadId, missed.threadId);
+        expectAbsent();
+      }
+      request.mockResolvedValueOnce({ events: [publication, terminal] });
+      await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, parent.orderId);
+      expectAbsent();
+    } finally { request.mockRestore(); }
+
+    if (mode === "missed-publication-close-first") {
+      const localFile = owner.daemon.store.threadFile(missed.threadId, publication.at);
+      owner.daemon.store.appendEvent(localFile, terminal);
+      await waitFor(() => committed(owner.home, missed, closeId) === "order.closed");
+      await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId);
+      expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
+      expect(committed(owner.home, missed, publicationId)).toBeUndefined();
+      expect(committed(owner.home, missed, closeId)).toBe("order.closed");
+      return;
+    }
+    if (mode === "missed-publication-thread-conflict") {
+      if (publication.event.type !== "order.created") throw new Error("expected a question creation");
+      const otherOrder = "unrelated-order";
+      const { parentThreadId: _parentThread, parentOrderId: _parentOrder, needsHuman: _human, ...unlinked } = publication.event.order;
+      const other = { ...publication, orderId: otherOrder, originSeq: undefined, eventId: "other-creation", event: {
+        ...publication.event, order: { ...unlinked, orderId: otherOrder },
+      } };
+      expect(owner.daemon.recordEvent(other, { from: uplink, skipTrack: true }).kind).toBe("stored");
+      await waitFor(() => committed(owner.home, { ...missed, orderId: otherOrder }, other.eventId) === "order.created");
+      await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId);
+      expect(committed(owner.home, missed, publicationId)).toBeUndefined();
+      expect(owner.daemon.store.threads.get(missed.threadId)).toMatchObject({ orderId: otherOrder, turns: 1 });
+      return;
+    }
+    if (mode === "missed-publication-close") {
+      // A second event from a restored publisher may reuse a replication position. The Store
+      // deliberately keeps its payload while clearing the colliding originSeq on this Home.
+      const localFile = owner.daemon.store.threadFile(missed.threadId, publication.at);
+      owner.daemon.store.appendEvent(localFile, { ...terminal, eventId: "held-reused-origin", orderId: "previous-order", originSeq: publication.originSeq });
+      const extra = { ...publication, fixtureExtension: { version: 2 } };
+      expect(owner.daemon.recordEvent(structuredClone(extra), { from: uplink, skipTrack: true }).kind).toBe("stored");
+      await waitFor(() => committed(owner.home, missed, publicationId) === "order.created");
+      expect(publication.originSeq).toBeDefined();
+      expect(owner.daemon.store.findEventById(localFile, publicationId)?.originSeq).toBeUndefined();
+      expect(committed(owner.home, missed, closeId)).toBeUndefined();
+      const oldRoot = vi.spyOn(uplink, "request").mockResolvedValueOnce({ events: [extra, terminal] });
+      try {
+        await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId);
+        expect(committed(owner.home, missed, closeId)).toBe("order.closed");
+      } finally { oldRoot.mockRestore(); }
+    }
+    await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId);
     expect(committed(owner.home, missed, publicationId)).toBe("order.created");
     expect(committed(owner.home, missed, closeId)).toBe("order.closed");
     expect(owner.daemon.store.threads.get(missed.threadId)).toMatchObject({ orderId: missed.orderId, turns: 1 });
+    if (mode === "missed-publication") {
+      const ref = { threadId: missed.threadId, orderId: missed.orderId, parentThreadId: parent.threadId, clarificationOnly: true };
+      await expect(uplink.request("thread/linked-detail", ref)).resolves.toMatchObject({ events: [publication, terminal] });
+      root.daemon.store.appendEvent(file, { ...terminal, eventId: "fixture-second-publication-close", originSeq: undefined });
+      await expect(uplink.request("thread/linked-detail", ref)).resolves.toBeNull();
+    }
     return;
   }
   const clarification = await publish("include old syntax?");

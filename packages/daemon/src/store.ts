@@ -3001,6 +3001,16 @@ export class Store {
     return env ? this.hydrate(env) : undefined;
   }
 
+  /** Exact publication candidates. A third row is enough to rule out an unambiguous pair. */
+  readClarificationPublicationEvents(file: string, orderId: string): ThreadEnvelope[] {
+    const rows = this.db.prepare(`SELECT json FROM events INDEXED BY events_order_type_seq
+      WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced','order.closed')
+      ORDER BY type, seq LIMIT 3`).all(this.requireThreadId(file), orderId) as { json: string }[];
+    if (rows.length !== 2) return [];
+    const parsed = rows.map(({ json }) => parseEnvelope(json));
+    return parsed.every((env) => env !== undefined) ? parsed : [];
+  }
+
   /** Exact event ID; a primary-key lookup inside this Thread. */
   findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);

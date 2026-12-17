@@ -11,7 +11,7 @@ import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
-import type { OrderFacts } from "./order-facts.ts";
+import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
 import type { SnapshotView } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
@@ -3886,22 +3886,56 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */
-  async catchUpClarification(parentThreadId: string, threadId: string): Promise<void> {
-    if (this.isRoot || !this.rootOnline) return;
-    const parent = this.metaOf(parentThreadId);
-    if (parent?.from.host !== this.host) return;
+  async catchUpClarification(parentThreadId: string, threadId: string, orderId?: string): Promise<void> {
+    if (this.isRoot || !this.rootOnline || this.metaOf(parentThreadId)?.from.host !== this.host) return;
     const link = this.uplink!;
+    const ref = { threadId, parentThreadId, orderId };
     const meta = this.metaOf(threadId);
-    if (meta?.clarification && this.closingEvent(threadId, meta.clarification.orderId)) return;
-    const page = await link.request<{ events: ThreadEnvelope[] } | undefined>("thread/linked-detail", { threadId, parentThreadId, clarificationOnly: true }, 2000);
-    const current = this.metaOf(threadId);
-    // Round 88 (#319 v6 P0): membership is a primary-key lookup for the handful of ids being
-    // considered, not a decode of the whole Thread.
-    const incoming = page?.events ?? [];
-    const known = current ? this.store.existingEventIds(current.file, incoming.map((env) => env.eventId)) : new Set<string>();
-    for (const env of incoming) {
-      if (!known.has(env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
+    if (meta?.clarification && this.readClarificationPublication(meta, ref)) return;
+    const page = await link.request<{ events?: unknown } | undefined>("thread/linked-detail", { ...ref, clarificationOnly: true }, 2000);
+    if (this.uplink !== link || link.isClosed || !Array.isArray(page?.events) || page.events.length > 8) return;
+    const incoming: ThreadEnvelope[] = [];
+    for (const raw of page.events) {
+      // Validate like log ingestion without normalizing away optional or future wire fields.
+      if (ThreadEnvelope.safeParse(raw).success) incoming.push(raw as ThreadEnvelope);
     }
+    const publication = clarificationPublication(incoming, ref);
+    if (!publication) return;
+    const [question, close] = publication;
+    if (link.hostIdentity && !question.eventHostId) return;
+    const { parentOrderId, from } = question.event.order;
+    if (!parentOrderId || this.store.manuallyDeletedOrder(parentThreadId, parentOrderId)) return;
+    const parent = this.store.dependencyCreation(parentThreadId, parentOrderId);
+    if (!parent || parent.from.host !== this.host || !this.wasDelivered(parent, from.id, from.host)) return;
+    const exact = this.metaOf(threadId);
+    const file = exact?.file ?? this.store.threadFile(threadId, question.event.order.createdAt);
+    // Keep retained halves and abort on a conflict before importing either member. These are
+    // point reads; checking a known publication does not decode the rest of its conversation.
+    const localQuestion = this.facts.creation(file, question.orderId);
+    const localClose = this.facts.close(file, question.orderId);
+    // A question starts its own Thread. This repair may fill a missing close, but must not
+    // open a new turn in another Thread or project a held close without its original creation.
+    if (!localQuestion && (exact || localClose)) return;
+    if (exact && (exact.clarification?.orderId !== question.orderId || exact.parentThreadId !== parentThreadId ||
+        exact.parentOrderId !== parentOrderId)) return;
+    const conflicts = (local: ThreadEnvelope | undefined, remote: ThreadEnvelope) => {
+      if (!local) return this.seen.has(remote.eventId) || this.store.logScan.holds(remote.eventId) || this.store.tombstoned(remote);
+      // A replica can drop a reused origin sequence without dropping the authenticated event.
+      const { originSeq: localSeq, ...localEvent } = local;
+      const { originSeq: remoteSeq, ...remoteEvent } = remote;
+      return (localSeq !== undefined && remoteSeq !== undefined && localSeq !== remoteSeq) ||
+        canonicalJson(localEvent) !== canonicalJson(remoteEvent);
+    };
+    if (conflicts(localQuestion, question) || conflicts(localClose, close)) return;
+    const opts = { from: link, skipTrack: true };
+    if (!localQuestion && this.recordEvent(question, opts).kind !== "stored") return;
+    if (!localClose) this.recordEvent(close, opts);
+  }
+
+  private readClarificationPublication(meta: ThreadMeta, ref: { threadId: string; parentThreadId: string; orderId?: string }) {
+    const orderId = meta.clarification?.orderId;
+    if (!orderId || (ref.orderId !== undefined && orderId !== ref.orderId)) return;
+    return clarificationPublication(this.store.readClarificationPublicationEvents(meta.file, orderId), ref);
   }
 
   /**
@@ -3943,7 +3977,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("not_found", "no matching clarification in this conversation");
     }
     // Do not fetch or materialize remote evidence for an input that could never be answered.
-    await this.catchUpClarification(parentThreadId, threadId);
+    await this.catchUpClarification(parentThreadId, threadId, clarificationOrderId);
     const meta = this.metaOf(threadId);
     if (!meta?.clarification || meta.clarification.orderId !== clarificationOrderId || meta.parentThreadId !== parentThreadId) {
       throw new RpcError("not_found", "no matching clarification in this conversation");
@@ -7256,13 +7290,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const events = p.orderId ? this.store.readOrderEvents(meta.file, p.orderId) : this.store.readEventsTail(meta.file, 200);
       return events.filter((env) => env.event.type === "order.reported");
     });
-    peer.on("thread/linked-detail", (p: { threadId: string; parentThreadId?: string; limit?: number; before?: string; clarificationOnly?: boolean; verifyCursor?: boolean }) => {
+    peer.on("thread/linked-detail", (p: { threadId: string; parentThreadId?: string; orderId?: string; limit?: number; before?: string; clarificationOnly?: boolean; verifyCursor?: boolean }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
       const meta = this.metaOf(p.threadId);
       if (!meta || this.linkedParent(meta)?.from.host !== host) return undefined;
       if (p.clarificationOnly) {
-        if (!meta.clarification || meta.parentThreadId !== p.parentThreadId) return undefined;
-        return { events: this.store.readOrderEvents(meta.file, meta.clarification.orderId).slice(0, 8) };
+        if (!p.parentThreadId || meta.parentThreadId !== p.parentThreadId) return undefined;
+        const events = this.readClarificationPublication(meta, { threadId: p.threadId, parentThreadId: p.parentThreadId, orderId: p.orderId });
+        return events && { events };
       }
       const detail = this.thread(p.threadId, { limit: Math.min(200, Math.max(1, Number(p.limit) || 100)), before: p.before });
       if (!detail || p.verifyCursor === true) return detail;
