@@ -264,6 +264,27 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 148 — 补抓原子提交与本机停单的运行器前置
+
+**#397。** [独立复审规格](../superpowers/specs/2026-12-18-cafe-clarification-commit-unit-design.md) · [实现与先红后绿记录](../superpowers/plans/2026-12-18-cafe-clarification-commit-unit.md)。已知 ID 补抓走专用持久单元：原始问句、`done` 关闭与最终 Thread 投影一次提交，已有确切问句时只补关闭。TLS 发布者按本机原父单的交付核对，另查来源、原始事件冲突和保留记录。实际 SQLite 对照复现了旧路径在关闭插入失败后遗留创建、延迟外键 COMMIT 失败前已返回。修复后双故障都没有留下新历史、热 Thread 或通知；撤掉故障可用原双 ID 重试，第一个通知回调从独立连接已经读到完整结果。独立代码与 TS 复审所指合法 Notice 问句及非 Error 的通知异常均先红后绿。不改变普通复制协议、schema 或能力公布。
+
+**#397 下一步。** 本轮只实现显式补抓的事务原语，未交付来源提交未送达义务、目的 Home 提交后正回执、默认 requester inbox 或离线保存答案。按接纳规格先完成前两者，再直接用同一目的端接纳事实支撑 owner-first keyset。不要用历史窗口、Root 可见性或复制水位代替回执。如果 #397 与 #410 分开发首个受保护版本，后者必须用其实际前驱重验写者门槛；两项不能靠各自预先声称同一 schema 下限来互相围住。
+
+**#410。** 独立只读复核新增[实装前置 Task 0b](../superpowers/plans/2026-12-17-cafe-local-task-stop-activation.md#task-0b-qualify-the-actual-managed-execution-boundary)。旧 Pi 的 `order/receive` 和 `markDispatched` 不证明启动许可；取消能在 `agent_settled` 前丢掉归属，子单完成等 `triggerTurn` 还能重新唤醒任务。首个实装候选仍是一个持久身份、非联邦 Home、一款受管 Pi：实际入口和回环脚本模型即可，逐段停在 ACK、在途许可、已注入和终局回执，证明确切运行代次不可继承、未消费不可重启及已运行确切终态。Round 147 拦截已安装发行入口的边界保持，仍需针对该入口的明确授权。本轮没有运行已安装 Pi、外部模型或激活真停单。#399 继续只算旧诊断关闭。
+
+**外部条件。** #376 授权双闭库副本、原双 ID 与同期归属仍待；取证工具基础测试已跑，未访问业务库或回拨游标。#335 等隔离 APFS 物理重启正反例；#344 Pi 真实入口与 OMP MCP 分验；#386/#332 等隔离原生作业；#401 随跨 Home 接单验正常委派及 stale mirror；#409 等 #410 和指定可看护仓库；#293 等确切坏样本，不扩通用弹窗。未改外部反馈台账，未部署、未操作现场进程。推送授权附完整交付条件，未使用。
+
+**验证与集成。** 最终完整回归 393 文件、2,774 通过、2 跳过；项目与 Web 类型通过。澄清/提交/Store/删除定向 59/59，P0 只读取证工具、schema 围栏和团队 CLI 定向 35/35；多 Host 对照基线与候选各 33 文件、191/191。3 Host、120 普通单、10,000 历史对照为 21,917→21,917 WAL 帧（182.642 页/单，未测未来的新回执路径）。只将验证通过的原子补抓和交接纳入本地集成；后续以实际 git 引用和部署读回判断现场状态。
+
+**给台账维护者的建议。**
+
+```text
+#397｜部分解决。加已知 ID 原子补抓判据：关闭 INSERT 或目的端 COMMIT 失败不能留下新半条、热元数据或通知；原双 ID 重试完整，首个通知已可回读两事件和终态。Notice 与持有合法创建可补。来源义务、目的回执、默认 inbox、离线答案仍开。
+#410｜保持未决。先以一款受管实装运行器验确切启动前许可、旧代次拒绝、进程中断续办、任务触发的后续唤醒和确切终局；现有队列恢复和前驱合成围栏不能代签。
+#376｜P0 未决，授权样本一到先只读对账一单，不回拨游标。#399 维持关闭，#401 保留跨 Host 授权反例。
+#335/#344/#386/#409｜维持状态，等各自隔离现场。#293 继续观察，#332 保持延后；不扩大既有关闭项。
+```
+
 ### Round 147 — 写者实包取证、确切澄清补抓、定点恢复
 
 **本轮范围。** 接着 Round 146 推进并独立复审，未激活团队真停单或新投递协议。工作在单独开发分支进行；只有已验收的切片可进入本地 `main`。用户的临时推送授权以全部工作完成为条件；只完成切片时不使用该授权。不更改外部反馈台账，不操作现场 daemon、数据库、系统服务作业或个人配置；未跑付费模型。
