@@ -269,6 +269,17 @@ it("does not let warm exact parent evidence admit a new linked Order", async () 
   expect(d.daemon.store.threads.listByParent(parent.threadId, 10)).toEqual([]);
 });
 
+it("does not admit linked work from local parent authority removed by retention", async () => {
+  const { d, parent, ask, lead } = await linkedFixture();
+  // Keep this Home and its caches alive. Only the actual retention sweep removes the evidence.
+  expect(d.daemon.prune(0, false).threads).toBe(1);
+  expect(d.daemon.store.tombstoneReason(parent.threadId)).toBe("retention");
+  await expect(ask("late linked work")).rejects.toMatchObject({ code: "unknown_parent" });
+  expect(d.daemon.store.threads.listByParent(parent.threadId)).toEqual([]);
+  const reference = await d.daemon.createOrder({ kind: "order", body: "mention only", to: lead.rec.address, parentOrderId: parent.orderId }, undefined, ownerKey);
+  expect(d.daemon.thread(reference.threadId)?.meta.parentThreadId).toBeUndefined();
+});
+
 it("does not inherit a deleted parent into a linked follow-up", async () => {
   const { d, ask, remove, handles } = await linkedFixture();
   const child = await ask("first child");
@@ -281,7 +292,7 @@ it("does not inherit a deleted parent into a linked follow-up", async () => {
   expect(d.daemon.store.threads.get(child.threadId)).toMatchObject({ orderId: child.orderId, turns: 1 });
 });
 
-it.each([true, false])("orders the deletion and replacement commits (delete first: %s)", async (deleteFirst) => {
+it.each(["manual", "retention", undefined] as const)("orders deletion and replacement commits (first deletion: %s)", async (deleteFirst) => {
   const { d, parent, ask, remove, handles } = await linkedFixture();
   const child = await ask("before replacement");
   await waitFor(() => handles.has(child.orderId));
@@ -303,8 +314,8 @@ it.each([true, false])("orders the deletion and replacement commits (delete firs
     await Promise.race([entered, pending.then(() => { throw new Error("replacement skipped its preflight"); })]);
     if (deleteFirst) {
       expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents" }));
-      // An old release could commit this tombstone while the preflight was suspended.
-      d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], "manual");
+      // An old release could remove the retained parent while preflight was suspended.
+      d.daemon.store.deleteThreads([d.daemon.store.threads.get(parent.threadId)!], deleteFirst);
     }
     release();
     if (deleteFirst) {

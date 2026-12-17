@@ -4212,8 +4212,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : `cannot find parent order ${orderId}${threadId ? ` in thread ${threadId}` : ""}`);
   }
 
-  private assertLinkedParentAvailable(parent: Pick<Order, "threadId" | "orderId">, threadHint?: string): void {
-    if (this.store.manuallyDeletedOrder(parent.threadId, parent.orderId)) throw this.missingLinkedParent(parent.orderId, threadHint);
+  private assertLinkedParentAvailable(parent: Order, threadHint?: string): void {
+    const { threadId, orderId } = parent;
+    // Cached payloads can outlive retention. Only this Home can vouch for the lifetime of its own
+    // Orders; a retained copy on another Home is neither a local deletion nor a fresh grant.
+    if (this.store.manuallyDeletedOrder(threadId, orderId) ||
+        (parent.from.host === this.host && this.store.dependencyCreation(threadId, orderId)?.from.host !== this.host)) {
+      throw this.missingLinkedParent(orderId, threadHint);
+    }
   }
 
   private async route(order: Order, previousTurn?: ThreadMeta, broadcast = false): Promise<RoutingDecision> {
