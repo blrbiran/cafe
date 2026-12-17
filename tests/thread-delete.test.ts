@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { OrderHandle } from "@cafe/protocol/client";
 import { describe, expect, it, vi } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.js";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.js";
 import { restartableRoot } from "./harness/pair.ts";
 
 vi.mock("node:fs", { spy: true });
@@ -82,7 +82,8 @@ it("finds a live grandchild linked to a previous child turn", async () => {
 });
 
 it("keeps the exact old-turn path to live work across a restart and releases it on settlement", async () => {
-  const root = await restartableRoot({ host: "retained-lineage" });
+  // The scripted worker stops heartbeats after ack; the lease must outlast the test.
+  const root = await restartableRoot({ host: "retained-lineage", timing: { ...FAST, heartbeatIntervalMs: FAST.heartbeatIntervalMs * 10 } });
   cleanup.push(root.close);
   const { d, parent, ask, handles } = await linkedFixture(root.current());
   const middle = await ask("middle on its first turn");
@@ -190,7 +191,7 @@ it("keeps selected Threads and their files when the prune transaction cannot com
     CREATE TRIGGER reject_prune_commit AFTER INSERT ON deleted_threads WHEN new.origin_host = ''
       BEGIN INSERT INTO prune_commit_check VALUES (1); END;`);
   store.debugPragma("foreign_keys = ON");
-  const markers = raw.prepare("SELECT reason FROM deleted_threads WHERE thread_id = ?");
+  const markers = raw.prepare("SELECT origin_host, reason FROM deleted_threads WHERE thread_id = ?");
   const stale = store.threads.stale.bind(store.threads);
   const select = vi.spyOn(store.threads, "stale").mockImplementation((cutoff) => {
     expect(store.inTransaction).toBe(true);
@@ -213,7 +214,7 @@ it("keeps selected Threads and their files when the prune transaction cannot com
     expect(daemon.prune(0, false).threads).toBe(1);
     expect(select).toHaveBeenCalledTimes(2);
     expect(store.tombstoneReason(threadId)).toBe("retention");
-    expect(markers.all(threadId)).toContainEqual({ reason: "retention" });
+    expect(markers.all(threadId)).toContainEqual({ origin_host: "", reason: "retention" });
     expect(daemon.metaOf(threadId)).toBeUndefined();
     expect(daemon.thread(threadId)).toBeUndefined();
     await store.drainJournal();
