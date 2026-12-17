@@ -204,20 +204,26 @@ export function teamRestoreNotes(roster: Pick<SyncedRoster, "rosterDir" | "team"
   const dir = quoteShellArg(roster.rosterDir);
   const name = roster.team ?? roster.rosterDir;
   const syncCommand = `cafe team sync --dir ${dir}`;
-  const explain = ({ code, blocker }: Omit<TeamRestoreFailure, "members">, syncing = false): [string, string] => {
+  const explain = ({ code, blocker }: Omit<TeamRestoreFailure, "members">, recovery: "sync" | readonly string[]): [string, string] => {
     const target = blocker ? ` for ${blocker}` : "";
+    const syncing = recovery === "sync";
     switch (code) {
       case "directory_unavailable": return [`a directory${target} is unavailable`, syncing
         ? `restore the directory, then run ${syncCommand}`
         : "restore the original directory, or use cafe team relocate if the roster moved"];
       case "directory_changed": return [`a committed write directory${target} changed`, `verify the current directory and roster, then run ${syncCommand}`];
       case "path_grant": return [`an external directory grant${target} is missing or stale`, `run cafe team paths ${dir}, then verify the declared directory before running cafe team trust-path${syncing ? `. After re-trusting, run ${syncCommand}` : ""}`];
-      case "terminal_reservation": return [`an old terminal reservation${target} blocked a directory`, `check cafe team paths --stale. If the reservation is still listed, confirm its terminal is closed before running cafe team release-tui <id> --closed. Then retry with ${syncing ? syncCommand : `cafe team start --dir ${dir}`}`];
+      case "terminal_reservation": {
+        // An unqualified start clears intentional stops for the entire roster.
+        const retry = syncing ? syncCommand : recovery.length
+          ? `cafe team start --dir ${dir} -- ${recovery.map(quoteShellArg).join(" ")}` : undefined;
+        return [`an old terminal reservation${target} blocked a directory`, `check cafe team paths --stale. If the reservation is still listed, confirm its terminal is closed before running cafe team release-tui <id> --closed.${retry ? ` Then retry with ${retry}` : ""}`];
+      }
       default: return ["startup checks failed", `check the local Cafe daemon log for the cause${syncing ? `. After correcting it, run ${syncCommand}` : ""}`];
     }
   };
   const notes = (roster.restoreFailures ?? []).map((failure) => {
-    const [reason, next] = explain(failure);
+    const [reason, next] = explain(failure, failure.members);
     return { detail: `${name}: could not restore ${failure.members.join(", ")} because ${reason}`, next };
   });
   const sync = roster.syncRecovery;
@@ -225,7 +231,7 @@ export function teamRestoreNotes(roster: Pick<SyncedRoster, "rosterDir" | "team"
     const affected = sync.members.length ? ` (${sync.members.join(", ")})` : "";
     const [reason, next] = sync.state === "waiting"
       ? ["Cafe cannot verify the old processes have exited", `after they exit, run ${syncCommand}`]
-      : explain(sync.reason, true);
+      : explain(sync.reason, "sync");
     notes.push({ detail: `${name}: could not finish an interrupted team sync${affected} because ${reason}`, next });
   }
   return notes;
