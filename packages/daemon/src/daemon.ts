@@ -7805,8 +7805,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /**
    * Remove these Threads everywhere this Host keeps them: rows and journals, external session
-   * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks; the
-   * hints recompute. One sequence for the by-id delete and the prune (they had drifted copies).
+   * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks.
+   * One sequence for the by-id delete and the prune.
    */
   private removeThreads(selection: ThreadMeta[] | (() => ThreadMeta[]), reason: "manual" | "retention" = "retention", beforeDelete?: () => void): number {
     let metas: ThreadMeta[] = [];
@@ -7821,7 +7821,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       rmSync(join(this.store.home, "artifacts", id), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(ids);
-    this.hints.invalidate();
     return bytes;
   }
 
@@ -7855,6 +7854,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let stale: ThreadMeta[] = [];
     const bytes = this.removeThreads(() => (stale = select()));
     const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
+    if (agentEvents > 0) this.hints.invalidate();
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
     return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest: oldestOf(stale) };
   }

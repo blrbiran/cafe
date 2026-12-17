@@ -59,7 +59,7 @@ export class RoutingHints {
     clearInterval(this.timer);
   }
 
-  /** An outcome was recorded or a Thread deleted: the next read recomputes. */
+  /** Outcome statistics changed: the next read recomputes. */
   invalidate(): void {
     this.dirty = true;
   }

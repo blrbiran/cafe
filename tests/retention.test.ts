@@ -141,6 +141,20 @@ describe("prune", () => {
     expect(again).toMatchObject({ threads: 0, agentEvents: 0 });
   });
 
+  it("refreshes routing hints when retention removes only outcome statistics", async () => {
+    const { root } = await setup();
+    // Outcome statistics can expire while their Thread still has recent activity.
+    root.daemon.store.agents.recordOutcome("echo", "answered", Date.now() - 2 * 24 * 3600_000, "old-turn", { identity: "echo@root" });
+    const hints = async () => (await fetch(`http://${root.addr}/api/routing/hints`).then((r) => r.json())).hints;
+    expect(await hints()).toMatchObject({ "echo@root": { answered: 1 } });
+
+    const result = await fetch(`http://${root.addr}/api/prune`, {
+      method: "POST", body: JSON.stringify({ olderThanDays: 1, dryRun: false }),
+    }).then((r) => r.json());
+    expect(result).toMatchObject({ threads: 0, agentEvents: 1 });
+    expect(await hints()).toEqual({});
+  });
+
   it("rejects a missing or zero age", async () => {
     const { root } = await setup();
     const r = await fetch(`http://${root.addr}/api/prune`, { method: "POST", body: JSON.stringify({ olderThanDays: 0, dryRun: false }) });
