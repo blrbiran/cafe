@@ -92,14 +92,19 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
       const row = daemon.store.threads.get(q.threadId);
       return row && daemon.store.readOrderClose(row.file, q.orderId);
     };
+    const sourceIds = (daemon: typeof root.daemon, q: Created) => {
+      const row = daemon.store.threads.get(q.threadId)!;
+      return {
+        publicationId: daemon.store.orderFacts.clarificationQuestion(row.file, q.orderId)!.eventId!,
+        closeId: close(daemon, q)!.eventId!,
+      };
+    };
     threadHosts.parentHostOf = undefined;
     try {
       missed = await publish("include an example?");
       expect(missed.decision.needsHuman).toBe(true);
       await waitFor(() => close(root.daemon, missed)?.event.type === "order.closed");
-      const sourceQuestion = remote.daemon.store.threads.get(missed.threadId)!;
-      publicationId = remote.daemon.store.orderFacts.clarificationQuestion(sourceQuestion.file, missed.orderId)!.eventId!;
-      closeId = close(remote.daemon, missed)!.eventId!;
+      ({ publicationId, closeId } = sourceIds(remote.daemon, missed));
       for (const home of [remote.home, root.home]) {
         expect(committed(home, missed, publicationId)).toBe("order.created");
         expect(committed(home, missed, closeId)).toBe("order.closed");
@@ -112,7 +117,9 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
     }
     const delivered = await publish("include a fixture?");
     await waitFor(() => close(owner.daemon, delivered)?.event.type === "order.closed");
-    expect(committed(owner.home, delivered, close(owner.daemon, delivered)!.eventId!)).toBe("order.closed");
+    const deliveredSource = sourceIds(remote.daemon, delivered);
+    expect(committed(owner.home, delivered, deliveredSource.publicationId)).toBe("order.created");
+    expect(committed(owner.home, delivered, deliveredSource.closeId)).toBe("order.closed");
     const expectAbsent = () => {
       expect(owner.daemon.store.threads.get(missed.threadId)).toBeUndefined();
       expect(committed(owner.home, missed, publicationId)).toBeUndefined();

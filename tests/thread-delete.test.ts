@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { OrderHandle } from "@cafe/protocol/client";
 import { describe, expect, it, vi } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.js";
+import { restartableRoot } from "./harness/pair.ts";
 
 vi.mock("node:fs", { spy: true });
 
@@ -33,9 +36,9 @@ describe("delete a finished Thread by id (#166)", () => {
 const cleanup = useCleanup();
 const ownerKey = "a".repeat(64);
 
-async function linkedFixture() {
-  const d = await startDaemon("linked-delete", { mode: "root" });
-  cleanup.push(d.stop);
+async function linkedFixture(running?: Awaited<ReturnType<typeof startDaemon>>) {
+  const d = running ?? await startDaemon("linked-delete", { mode: "root" });
+  if (!running) cleanup.push(d.stop);
   const lead = await barista(d.addr, identity("lead"));
   cleanup.push(() => lead.client.close());
   const handles = new Map<string, OrderHandle>();
@@ -78,8 +81,10 @@ it("finds a live grandchild linked to a previous child turn", async () => {
   expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
 });
 
-it("prunes unrelated history but keeps the exact old-turn path to live work", async () => {
-  const { d, parent, ask, remove, handles } = await linkedFixture();
+it("keeps the exact old-turn path to live work across a restart and releases it on settlement", async () => {
+  const root = await restartableRoot({ host: "retained-lineage" });
+  cleanup.push(root.close);
+  const { d, parent, ask, handles } = await linkedFixture(root.current());
   const middle = await ask("middle on its first turn");
   await waitFor(() => handles.has(middle.orderId));
   await handles.get(middle.orderId)!.reply("middle finished");
@@ -93,19 +98,37 @@ it("prunes unrelated history but keeps the exact old-turn path to live work", as
   };
   const later = await complete("middle on a later turn", middle.threadId);
   const unrelated = await complete("unrelated finished work");
-  const past = (ids: string[]) => waitFor(() => ids.every((id) => Date.now() > (d.daemon.store.threads.get(id)?.lastActivityAt ?? Infinity)));
-  await past([parent.threadId, middle.threadId, unrelated.threadId]);
+  const past = (daemon: typeof d.daemon, ...ids: string[]) =>
+    waitFor(() => ids.every((id) => Date.now() > (daemon.store.threads.get(id)?.lastActivityAt ?? Infinity)));
+  await past(d.daemon, parent.threadId, middle.threadId, unrelated.threadId);
 
   expect(d.daemon.prune(0, true).threads).toBe(1);
   expect(d.daemon.prune(0, false).threads).toBe(1);
   expect(d.daemon.store.threads.get(unrelated.threadId)).toBeUndefined();
-  expect(d.daemon.store.threads.get(middle.threadId)?.orderId).toBe(later.orderId);
-  expect(remove).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(leaf.orderId) }));
-  expect(d.daemon.store.manuallyDeletedOrder(parent.threadId, parent.orderId)).toBe(false);
-  await handles.get(leaf.orderId)!.reply("leaf finished");
-  await waitFor(() => !!d.daemon.closingEvent(leaf.threadId, leaf.orderId));
-  await past([leaf.threadId]);
-  expect(d.daemon.prune(0, false).threads).toBe(3);
+
+  const other = await complete("more unrelated finished work");
+  await past(d.daemon, other.threadId);
+  await root.restart();
+  const { daemon } = root.current();
+  expect(daemon.recoveredOpenOrders).toBe(1);
+  expect(daemon.store.threads.get(leaf.threadId)).toMatchObject({ orderId: leaf.orderId, status: "working" });
+  expect(daemon.prune(0, true).threads).toBe(1);
+  expect(daemon.prune(0, false).threads).toBe(1);
+  expect(daemon.store.threads.get(other.threadId)).toBeUndefined();
+  expect(daemon.store.threads.get(middle.threadId)?.orderId).toBe(later.orderId);
+  expect(() => daemon.deleteThread(parent.threadId)).toThrow(expect.objectContaining({ code: "thread_has_dependents", message: expect.stringContaining(leaf.orderId) }));
+  expect(daemon.store.tombstoneAt(parent.threadId)).toBeUndefined();
+  expect(daemon.store.tombstoneAt(middle.threadId)).toBeUndefined();
+
+  await daemon.cancel(leaf.threadId, leaf.orderId, { ownerKey });
+  await waitFor(() => !!daemon.closingEvent(leaf.threadId, leaf.orderId));
+  expect(daemon.closingEvent(leaf.threadId, leaf.orderId)?.event).toMatchObject({ type: "order.closed", status: "cancelled" });
+  await past(daemon, leaf.threadId);
+  expect(daemon.prune(0, false).threads).toBe(3);
+  for (const { threadId } of [parent, middle, leaf]) {
+    expect(daemon.store.threads.get(threadId)).toBeUndefined();
+    expect(daemon.store.tombstoneReason(threadId)).toBe("retention");
+  }
 });
 
 it("retains an unanswered clarification and its exact parent, then releases both", async () => {
@@ -141,6 +164,64 @@ it("previews the same clarification protection as a sweep across an open write g
   expect(d.daemon.prune(0, true).threads).toBe(0);
   expect(d.daemon.prune(0, false).threads).toBe(0);
   expect(store.threads.get(threadId)?.clarification?.orderId).toBe(orderId);
+});
+
+it("keeps selected Threads and their files when the prune transaction cannot commit", async () => {
+  const { d, parent } = await linkedFixture();
+  const { daemon } = d;
+  const { store } = daemon;
+  const { threadId } = parent;
+  await waitFor(() => Date.now() > (store.threads.get(threadId)?.lastActivityAt ?? Infinity));
+  await store.drainJournal();
+  const cached = daemon.metaOf(threadId)!;
+  const before = daemon.thread(threadId);
+  expect(before?.meta.orderId).toBe(parent.orderId);
+  const journal = fs.readFileSync(cached.file, "utf8");
+  const artifactDir = join(d.home, "artifacts", threadId);
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const artifact = join(artifactDir, "fixture.txt");
+  fs.writeFileSync(artifact, "keep this until commit");
+
+  // A marker write succeeds inside the transaction, but its deferred constraint fails at COMMIT.
+  const raw = new DatabaseSync(join(d.home, "cafe.db"));
+  cleanup.push(() => raw.close());
+  raw.exec(`CREATE TABLE prune_commit_guard(id INTEGER PRIMARY KEY);
+    CREATE TABLE prune_commit_check(id INTEGER REFERENCES prune_commit_guard(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER reject_prune_commit AFTER INSERT ON deleted_threads WHEN new.origin_host = ''
+      BEGIN INSERT INTO prune_commit_check VALUES (1); END;`);
+  store.debugPragma("foreign_keys = ON");
+  const markers = raw.prepare("SELECT reason FROM deleted_threads WHERE thread_id = ?");
+  const stale = store.threads.stale.bind(store.threads);
+  const select = vi.spyOn(store.threads, "stale").mockImplementation((cutoff) => {
+    expect(store.inTransaction).toBe(true);
+    return stale(cutoff);
+  });
+  try {
+    expect(() => daemon.prune(0, false)).toThrow(/FOREIGN KEY constraint failed/);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(store.inTransaction).toBe(false);
+    expect(markers.all(threadId)).toEqual([]);
+    expect(store.tombstoneAt(threadId)).toBeUndefined();
+    expect(store.threads.get(threadId)?.orderId).toBe(parent.orderId);
+    expect(daemon.metaOf(threadId)).toBe(cached);
+    expect(daemon.thread(threadId)).toEqual(before);
+    await store.drainJournal();
+    expect(fs.readFileSync(cached.file, "utf8")).toBe(journal);
+    expect(fs.readFileSync(artifact, "utf8")).toBe("keep this until commit");
+
+    raw.exec("DROP TRIGGER reject_prune_commit");
+    expect(daemon.prune(0, false).threads).toBe(1);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(store.tombstoneReason(threadId)).toBe("retention");
+    expect(markers.all(threadId)).toContainEqual({ reason: "retention" });
+    expect(daemon.metaOf(threadId)).toBeUndefined();
+    expect(daemon.thread(threadId)).toBeUndefined();
+    await store.drainJournal();
+    expect(fs.existsSync(cached.file)).toBe(false);
+    expect(fs.existsSync(artifact)).toBe(false);
+  } finally {
+    select.mockRestore();
+  }
 });
 
 it("acknowledges a manual deletion only after its exact tombstone is visible", async () => {
