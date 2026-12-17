@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 146 — 团队接单后的任务控制；先交付旧单自助诊断
+
+**已定设计。** [团队接单与停止规格](../superpowers/specs/2026-12-17-cafe-team-task-control-design.md)独立评审后明确单一授权归属：发起 Home 预留唯一接单方，接单团队在自己的 Home 持久接受后继续负责，提问者关机不妨碍后续派活。网络可以换路，等待超时不转移执行权。早到 stop 要在接单方持久挡住迟到接受；正常完成与停单在同一权威提交竞争。用户只做一次「停止任务」，主状态为「正在停止／已停止」；无法核实时保留未确认。已停止要求禁止新增、所有既有许可已结算或不可消费，不能从 Order 关闭、收到通知或 idle 推断。当前没有启用这项功能。
+
+**实际变更。** [第一阶段计划](../superpowers/plans/2026-12-17-cafe-legacy-task-control-evidence.md)。#401：本机保留期清掉确切父单后，热缓存与已记凭据不再足以开新子单；有真实关联的入口核对确切创建，挂起换单在最后一次等待后复查。来源标记不受影响；扣住活跃本机谱系的现有保留期规则不变，远端镜像缺证仍开。#399：确切请求人或本机 operator 才能获得旧轮次诊断；闭合前门的 `stale_order` 保留退出码与零取消副作用，有证据时列双 ID、子单接纳 Host 与 operator 命令。成功取消后可说明仍见到的早期轮次工作。按确切对查历史中间节点，有访问与条数上限；不把镜像或空列表当全网结果。权限没有扩大；CLI JSON 仍只输出一个对象。
+
+**独立复核。** 第一阶段规格和实现均经独立审查。终审补了三个先红后绿的边界：访问上限用完但没有找到活单仍明确 `limited`；合法的下划线 Host 可生成指令；`--json` 成功回执不受文本格式化或新版本可选字段影响。跨 Host 对照验证父单凭据不能取消远端子单，远端本机 operator 可以。旧级联、未知镜像、旧同 ID 重派未扩大保证。#397 的隔离 Store 探针本轮复跑，仍是两页各访问 32 条、32,768 个无关键不扫描、append 水位不变却有陈旧候选。#376、#386 和更新相关五文件定向 126 项通过，仅是本地证据。
+
+**下一步和边界。** 按[本机激活续接计划](../superpowers/plans/2026-12-17-cafe-local-task-stop-activation.md)把本机稀疏归属、实际交给运行器前的许可和持久停单成套实现，再接团队跨 Home 交接与单一 UI 状态。当前 `order/receive` 只证实领取流程的一步，`markDispatched` 在 Pi/OMP 注入后才调用，不能用作执行前围栏。Pi/OMP、Bridge、session-host、serve 的真实停止证据不能互相代替。旧写者下限和运行时能力未验前不要公布功能已启用，更不要把诊断当 #409 的停止条件。#397 保持目的端 COMMIT 回执 → 默认 inbox → 离线保存答案；确切证据夹具不等于已交付协议。#386 继续用隔离原生作业验角色与未写配置，不默认上线 v2；#332 单独验第三臂。
+
+**待外部证据。** #376 缺授权双闭库、原双 ID 和同期归属，先只读对账一单。#335 缺隔离 APFS 跨物理重启正例与同路径替换负例；#344 缺已安装 Pi 发行入口的针对性执行授权与 OMP MCP 独立实装；#386/#332 缺授权原生作业；#409 仍等整轮真停单和指定仓库、模型及预算。不反复运行模拟器代替它们。不操作在用 daemon、在线业务库或交接提及的临时进程。
+
+**验证与集成。** 终审修正后在开发树全量 393 文件、2,766 通过、2 跳过；项目和 Web 类型检查通过。合入前用 GitHub 实际分支读回确认未分叉。已验收的两个源码切片与交接收进本地 `main`；整个任务控制尚未完成，暂不使用本轮附带完成条件的推送授权。保留开发分支。不把源码合入当安装、上线或现场重启；本轮未运行付费模型。
+
+**给台账维护者的建议。**
+
+```text
+#399｜按最新收窄的「确切取消诊断」判据建议复测关闭：前门已结束时文本/JSON 给出受权限限制的子单命令；当前轮次取消后如实提示早期工作。另留整轮持久停单验收，不宣称本轮已有单击停任务。
+#401｜部分解决。增加一条可关闭的本机保留期回归：父创建被清且缓存仍热时拒绝新关联，迟到换单亦拒且原工作可完成；远端镜像并非新授权仍需真实正反例，暂不关闭。
+#397｜部分解决。显示与精确读取保持；目的 Home 接纳回执、默认 inbox、离线答案仍开。
+#376｜P0 未决。来源序号只用于比较同一事件；创建与后续转移分别对同期所有权，旧 assignment 单独核对。不回拨水位。
+#335/#344/#386｜维持状态，等实际可验环境；#332 延后。#409 的指南交付，实仓验收不提前。
+#293 维持观察；#333/#341/#392/#400/#405 维持现有关闭范围，不扩一般弹窗、路由统计、自动续接或停单队列。
+```
+
 ### Round 145 — 本机维护端点、保留期回归与稀疏控制选型
 
 **方案。** [重推后的规格](../superpowers/specs/2026-12-17-cafe-durable-control-slices-design.md)经过独立评审。保留 Thread、Order 和现有复制日志；控制和送达分别保存提交后可重查的窄事实。优先比较按原轮次索引的活跃直接父节点，保留仍被引用的中间节点，不给每个后代重复存全套反向边。真实 Store 微负载（每阶段 384 条、每组 16 条、共享祖先）：四臂普通写都是 918 帧；关联写/结算分别为基线 1635/682、无祖先查询的紧凑路径 1835/858、逐后代反向边 2237/1295、保留直接节点 2013/985。单独的内存 SQLite 查询对照中，8,191 个直接子项加 8,192 个无关行，取一条深四级证据只需四次父键索引查找，按 run 翻页走覆盖索引。不把这些结果当启动、尾延迟、远端兼容或上线证据。
