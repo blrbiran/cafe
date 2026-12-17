@@ -23,13 +23,13 @@ export const parseCancelLinkedWork = (value: unknown) => CancelLinkedWork.safePa
 
 export function cancelLinkedWorkLines(value: unknown): string[] {
   const work = parseCancelLinkedWork(value);
-  if (!work?.active.length) return [];
+  if (!work) return [];
   const plainId = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
   const lines = work.active.flatMap(({ threadId, orderId, host }) =>
-    plainId.test(threadId) && plainId.test(orderId) && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(host)
+    plainId.test(threadId) && plainId.test(orderId) && /^[a-z0-9._-]{1,128}$/i.test(host)
       ? [`  On ${host}, a local operator can run: cafe cancel ${threadId} --order ${orderId} --operator`]
       : []);
-  return ["  Linked work was last seen still open. Only work known to this Host is listed.", ...lines,
+  return [...(work.active.length ? ["  Linked work was last seen still open. Only work known to this Host is listed."] : []), ...lines,
     ...(work.limited ? ["  Some linked work could not be checked here."] : [])];
 }
 

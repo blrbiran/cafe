@@ -117,12 +117,14 @@ program
   .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
     if (flags.operator && !flags.order) throw new Error("--operator requires --order <orderId>");
     const result = await cancelOrder(id, flags.order, flags.operator);
-    const residual = result.linkedWork?.active.length || result.notInThisDaemon?.length || result.partial;
+    if (jsonOut()) return out("", result);
+    const advice = cancelLinkedWorkLines(result.linkedWork);
+    const residual = advice.length || result.notInThisDaemon?.length || result.partial;
     out([residual ? `cancelled the selected Order in ${id}; other linked work may still run` : `cancelled ${id}`,
       ...(result.cascaded ?? []).map((child) => `  cancelled linked task ${child.threadId} (${child.orderId})`),
       ...(result.notInThisDaemon ?? []).map((child) => `  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`),
       ...(result.partial ? ["  note: this Host could not enumerate every linked task"] : []),
-      ...cancelLinkedWorkLines(result.linkedWork),
+      ...advice,
       ...cancelWaitingLines(result).map((line) => `  ${line}`),
     ].join("\n"), result);
   });

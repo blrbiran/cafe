@@ -1017,7 +1017,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
 
   it.each([true, false])("renders exact operator advice and emits one JSON object (stale: %s)", async (stale) => {
     const threadId = "01MA21NNSX31JHFVR345VMA28V", orderId = "01MA21NNTPNDGS7T9HFZQ0JZ7N";
-    const linkedWork = { active: [{ threadId, orderId, host: "other-host" }], limited: true };
+    const linkedWork = { active: [{ threadId, orderId, host: "_other-host" }], limited: true };
     const payload = stale ? { error: "stale_order", message: "that Order is no longer open on this Host", linkedWork }
       : { cascaded: [{ threadId: "cascaded-thread", orderId: "cascaded-order" }], linkedWork };
     const { addr } = await stubDaemon(stale, payload);
@@ -1031,6 +1031,22 @@ describe("cafe wait cancellation is honest (#60)", () => {
     expect(json.status).toBe(text.status);
     expect(json.stderr).toBe("");
     expect(JSON.parse(json.stdout)).toEqual(payload);
+  });
+
+  it("warns in text when there is not enough evidence to list open linked work", async () => {
+    const { addr } = await stubDaemon(false, { linkedWork: { active: [], limited: true } });
+    const result = await cafeAsync(home(), addr, "cancel", "t1", "--order", "o1");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("other linked work may still run");
+    expect(result.stdout).toContain("Some linked work could not be checked here.");
+  });
+
+  it("does not turn a successful JSON cancellation into failure when a newer detail is opaque", async () => {
+    const payload = { linkedWork: { limited: true }, waiting: {} };
+    const { addr } = await stubDaemon(false, payload);
+    const result = await cafeAsync(home(), addr, "--json", "cancel", "t1", "--order", "o1");
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual(payload);
   });
 
   it("does not claim the question was cancelled when the cancel request failed", async () => {

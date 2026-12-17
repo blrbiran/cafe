@@ -261,14 +261,20 @@ export function observeCancelLinkedWork(store: Store, threadId: string, scope: C
       after = page.at(-1);
     }
   };
+  let authorized = false;
+  const inspectRoot = (root: Order) => {
+    if (!ownsRoot(root)) return;
+    authorized = true;
+    visit(root, 0);
+  };
   if ("orderId" in scope) {
     const root = creation(threadId, scope.orderId);
-    if (root && ownsRoot(root)) visit(root, 0);
+    if (root) inspectRoot(root);
   } else {
     for (const orderId of parentTurns(threadId)) {
       const root = creation(threadId, orderId);
-      if (root && root.turn < scope.beforeTurn && ownsRoot(root)) visit(root, 0);
+      if (root && root.turn < scope.beforeTurn) inspectRoot(root);
     }
   }
-  return active.length ? { active, limited } : undefined;
+  return authorized && (active.length || limited) ? { active, limited } : undefined;
 }

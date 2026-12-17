@@ -161,6 +161,35 @@ describe("parent cancel cascade", () => {
     expect(result.linkedWork?.active.every(({ orderId }) => ids.has(orderId))).toBe(true);
   });
 
+  it("reports incomplete advice with no observations when closed siblings use up the budget", async () => {
+    const d = await startDaemon("cancel-wide", { mode: "root" });
+    cleanup.push(d.stop);
+    const lead = await barista(d.addr, identity("lead"));
+    cleanup.push(() => lead.client.close());
+    const worker = await barista(d.addr, identity("worker"), async (h) => { await h.ack(); });
+    cleanup.push(() => worker.client.close());
+    const key = "a".repeat(64);
+    const ask = (to: string, link = {}) => d.daemon.createOrder({ kind: "order", body: "work", to, ...link }, undefined, key);
+    const parent = await ask("lead");
+    await waitFor(() => !!d.daemon.closingEvent(parent.threadId, parent.orderId));
+    const link = { parentThreadId: parent.threadId, parentOrderId: parent.orderId };
+    const older = await ask("worker", link);
+    for (let index = 0; index < 32; index++) {
+      const child = await ask("lead", link);
+      await waitFor(() => !!d.daemon.closingEvent(child.threadId, child.orderId));
+    }
+    const cancel = async (orderId: string, owner: string) => {
+      const response = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/orders/${orderId}/cancel`, { method: "POST", headers: { "x-cafe-order-owner": owner } });
+      return { status: response.status, body: await response.json() };
+    };
+    const limited = { linkedWork: { active: [], limited: true } };
+    expect(await cancel(parent.orderId, key)).toMatchObject({ status: 400, body: { error: "stale_order", ...limited } });
+    expect((await cancel(parent.orderId, "b".repeat(64))).body).not.toHaveProperty("linkedWork");
+    const followUp = await ask("worker", { threadId: parent.threadId });
+    expect(await cancel(followUp.orderId, key)).toMatchObject({ status: 200, body: limited });
+    expect(d.daemon.thread(older.threadId)?.meta.status).toBe("working");
+  }, 15_000);
+
   it("refuses new linked work after the parent Order is cancelled", async () => {
     const d = await startDaemon("cancel-no-new-child", { mode: "root" });
     cleanup.push(d.stop);
