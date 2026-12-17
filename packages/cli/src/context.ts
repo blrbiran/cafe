@@ -14,7 +14,7 @@ import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/ur
 import { protocolMismatch, type Feature } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
-import { CliError } from "./errors.ts";
+import { CliError, parseCancelLinkedWork } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
 
@@ -92,7 +92,8 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
     const message = String((body as any)?.message ?? "");
     const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
     const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
-    throw new CliError(code, withoutPrefix || code, issues);
+    const linkedWork = code === "stale_order" && path.endsWith("/cancel") ? parseCancelLinkedWork(body?.linkedWork) : undefined;
+    throw new CliError(code, withoutPrefix || code, issues, linkedWork);
   }
   return body as T;
 }

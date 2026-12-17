@@ -986,7 +986,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
       if (url === "/api/orders") return res.end(JSON.stringify({ threadId: "t1", orderId: "o1", decision: { mode: "unicast", reason: "stub" } }));
       if (url.endsWith("/cancel")) {
         res.writeHead(cancelFails ? 400 : 200, { "content-type": "application/json" });
-        return res.end(JSON.stringify(cancelFails ? { error: "not_found", message: "no open question on thread" } : cancelResponse));
+        return res.end(JSON.stringify(cancelFails ? { error: "not_found", message: "no open question on thread", ...cancelResponse } : cancelResponse));
       }
       if (url.includes("/stream")) {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -1013,6 +1013,24 @@ describe("cafe wait cancellation is honest (#60)", () => {
     expect(lines.find((line) => line.includes("omp#1@stub"))).toMatch(/waiting for an answer.*Pick A or B/);
     expect(lines.find((line) => line.includes("omp#1@stub"))).not.toContain("someone must");
     expect(lines.find((line) => line.includes("pi#1@stub"))).toMatch(/someone must answer or close/);
+  });
+
+  it.each([true, false])("renders exact operator advice and emits one JSON object (stale: %s)", async (stale) => {
+    const threadId = "01MA21NNSX31JHFVR345VMA28V", orderId = "01MA21NNTPNDGS7T9HFZQ0JZ7N";
+    const linkedWork = { active: [{ threadId, orderId, host: "other-host" }], limited: true };
+    const payload = stale ? { error: "stale_order", message: "that Order is no longer open on this Host", linkedWork }
+      : { cascaded: [{ threadId: "cascaded-thread", orderId: "cascaded-order" }], linkedWork };
+    const { addr } = await stubDaemon(stale, payload);
+    const dir = home();
+    const args = ["cancel", "t1", "--order", "o1"];
+    const text = await cafeAsync(dir, addr, ...args);
+    expect(text.status).toBe(stale ? 1 : 0);
+    expect(stale ? text.stderr : text.stdout).toContain(`cafe cancel ${threadId} --order ${orderId} --operator`);
+    expect(stale ? text.stderr : text.stdout).toContain("other-host");
+    const json = await cafeAsync(dir, addr, "--json", ...args);
+    expect(json.status).toBe(text.status);
+    expect(json.stderr).toBe("");
+    expect(JSON.parse(json.stdout)).toEqual(payload);
   });
 
   it("does not claim the question was cancelled when the cancel request failed", async () => {

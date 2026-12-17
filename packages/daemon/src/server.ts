@@ -17,6 +17,7 @@ import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
+import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
@@ -1081,12 +1082,19 @@ const ROUTES: Route[] = [
       const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
       if (wrong) return send(res, 400, wrong);
     }
-    return send(res, 200, await daemon.cancel(match[1]!, orderId, {
-      loopback,
-      ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
-      connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
-      operatorKey: typeof operatorKey === "string" ? operatorKey : undefined,
-    }));
+    try {
+      return send(res, 200, await daemon.cancel(match[1]!, orderId, {
+        loopback,
+        ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
+        connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
+        operatorKey: typeof operatorKey === "string" ? operatorKey : undefined,
+      }));
+    } catch (error) {
+      if (error instanceof StaleOrderWithLinkedWork) {
+        return send(res, 400, { error: error.code, message: error.message, linkedWork: error.linkedWork });
+      }
+      throw error;
+    }
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, operator: "operator replies require the local operator credential on the Order-owning Host", handler: async ({ daemon, req, res }, match) => {
     const p = await readJson(req);

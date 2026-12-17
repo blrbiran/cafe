@@ -5,7 +5,7 @@ import { Command, CommanderError } from "commander";
 import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, similar } from "./context.ts";
-import { AskSubmittedError, CliError, formatApiError, type AskReceipt } from "./errors.ts";
+import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -18,10 +18,10 @@ const program = buildProgram();
 const WANTS_JSON = process.argv.slice(2).includes("--json");
 
 /** Under --json every failure is one JSON object on stdout (#87); otherwise text on stderr. */
-function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string; issues?: unknown; exitCode?: number; receipt?: AskReceipt } = {}): void {
+function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string; issues?: unknown; exitCode?: number; receipt?: AskReceipt; linkedWork?: CliError["linkedWork"] } = {}): void {
   const code = extra.exitCode ?? 1;
   if (WANTS_JSON) {
-    const data = JSON.stringify({ error, message, ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...extra.receipt });
+    const data = JSON.stringify({ error, message, ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
     // A pipe can buffer the whole error, including its receipt, past this turn.
     process.stdout.write(`${data}\n`, () => process.exit(code));
     return;
@@ -76,7 +76,8 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   }
   if (err instanceof CliError) {
     const message = WANTS_JSON ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
-    return fail(err.code, message, { issues: err.issues, receipt });
+    const advice = WANTS_JSON ? [] : cancelLinkedWorkLines(err.linkedWork);
+    return fail(err.code, message, { issues: err.issues, receipt, linkedWork: err.linkedWork, hint: advice.join("\n") });
   }
   fail("failed", (err as Error).message, { receipt });
 });

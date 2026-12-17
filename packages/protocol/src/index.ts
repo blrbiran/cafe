@@ -573,6 +573,13 @@ export function isAbortableOrderPrompt(waiting: Pick<WaitingFor, "kind" | "threa
 
 export type CancelWaiting = Pick<WaitingFor, "title" | "since"> & { address: string; omitTerminalActionHint?: true };
 
+export const MAX_CANCEL_LINKED_WORK = 12;
+export const CancelLinkedWork = z.object({
+  active: z.array(z.object({ threadId: z.string(), orderId: z.string(), host: z.string() })).max(MAX_CANCEL_LINKED_WORK),
+  limited: z.boolean(),
+});
+export type CancelLinkedWork = z.infer<typeof CancelLinkedWork>;
+
 export interface CancelResult {
   /** Dialogs observed at the start of cancellation. */
   waiting?: CancelWaiting[];
@@ -581,6 +588,8 @@ export interface CancelResult {
   cascaded?: Array<{ threadId: string; orderId: string }>;
   notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
   partial?: boolean;
+  /** Retained observations for operator advice only; never a task-wide stop receipt. */
+  linkedWork?: CancelLinkedWork;
 }
 
 export function cancelWaitingLines(result: CancelResult): string[] {

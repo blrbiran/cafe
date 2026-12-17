@@ -1,3 +1,5 @@
+import { CancelLinkedWork } from "@cafe/protocol";
+
 /**
  * A failure the CLI has already classified (#382/#387, #383). `code` is what `--json` reports, so a
  * script can branch on `foreign_daemon`, `not_initialized`, `bad_request` or `not_found` instead of
@@ -7,12 +9,28 @@ export class CliError extends Error {
   readonly code: string;
   /** Structured detail (for example the daemon's validation `issues`), reported by `--json`. */
   readonly issues?: unknown;
-  constructor(code: string, message: string, issues?: unknown) {
+  readonly linkedWork?: CancelLinkedWork;
+  constructor(code: string, message: string, issues?: unknown, linkedWork?: CancelLinkedWork) {
     super(message);
     this.name = "CliError";
     this.code = code;
     this.issues = issues;
+    this.linkedWork = linkedWork;
   }
+}
+
+export const parseCancelLinkedWork = (value: unknown) => CancelLinkedWork.safeParse(value).data;
+
+export function cancelLinkedWorkLines(value: unknown): string[] {
+  const work = parseCancelLinkedWork(value);
+  if (!work?.active.length) return [];
+  const plainId = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+  const lines = work.active.flatMap(({ threadId, orderId, host }) =>
+    plainId.test(threadId) && plainId.test(orderId) && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(host)
+      ? [`  On ${host}, a local operator can run: cafe cancel ${threadId} --order ${orderId} --operator`]
+      : []);
+  return ["  Linked work was last seen still open. Only work known to this Host is listed.", ...lines,
+    ...(work.limited ? ["  Some linked work could not be checked here."] : [])];
 }
 
 export type AskReceipt = { threadId: string; orderId: string; bodyBytes: number; bodySha256: string };

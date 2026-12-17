@@ -50,7 +50,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
-import { observeDeleteDependencies, retainDependencyThreads } from "./order-dependencies.ts";
+import { observeCancelLinkedWork, observeDeleteDependencies, retainDependencyThreads, StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, rosterRecipient, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
@@ -5604,7 +5604,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
     }
     const current = this.metaOf(threadId);
-    const stale = () => new RpcError("stale_order", "that Order is no longer open on this Host");
+    const advise = (scope: Parameters<typeof observeCancelLinkedWork>[2]) => {
+      // This is only legacy CLI/operator advice. Neither an anonymous old connection nor the
+      // credential of a different turn on this Thread can disclose the old root's descendants.
+      if (auth.peer || auth.connectorKey !== undefined) return;
+      const operator = auth.operatorKey !== undefined && auth.loopback && this.verifyOperatorCredential(auth.operatorKey);
+      if (!operator && (auth.operatorKey !== undefined || !OwnershipKey.safeParse(auth.ownerKey).success)) return;
+      try {
+        return observeCancelLinkedWork(this.store, threadId, scope, (root) =>
+          root.from.host === this.host && (!!operator || this.ownsCancellation(root, auth.ownerKey)));
+      } catch {
+        this.log("could not observe linked work for cancellation advice");
+      }
+    };
+    const stale = () => {
+      const message = "that Order is no longer open on this Host";
+      const linkedWork = current && advise({ orderId });
+      return linkedWork ? new StaleOrderWithLinkedWork(message, linkedWork) : new RpcError("stale_order", message);
+    };
     if (current?.orderId !== orderId) throw stale();
     const tracked = this.tracking.get(orderId);
     const t = tracked?.order.threadId === threadId && tracked.order.orderId === orderId && tracked.state.status === "open" ? tracked : undefined;
@@ -5671,7 +5688,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.orderInput(t, { kind: "command", command: "cancel" });
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
     const recovered = observed.size ? await this.observeCancelRecovery(observed) : [];
+    const linkedWork = t.order.turn > 1 ? advise({ beforeTurn: t.order.turn }) : undefined;
     return {
+      ...(linkedWork ? { linkedWork } : {}),
       ...(waiting.length ? { waiting } : {}),
       ...(recovered.length ? { recovered } : {}),
       ...(cascade.cascaded.length ? { cascaded: cascade.cascaded } : {}),

@@ -16,7 +16,7 @@ import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText } from "../thread-row.ts";
-import { formatApiError } from "../errors.ts";
+import { cancelLinkedWorkLines, formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
@@ -117,11 +117,14 @@ program
   .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
     if (flags.operator && !flags.order) throw new Error("--operator requires --order <orderId>");
     const result = await cancelOrder(id, flags.order, flags.operator);
-    out(`cancelled ${id}`, result);
-    for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
-    for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
-    if (result.partial) console.log("  note: this Host could not enumerate every linked task");
-    if (!jsonOut()) for (const line of cancelWaitingLines(result)) console.log(`  ${line}`);
+    const residual = result.linkedWork?.active.length || result.notInThisDaemon?.length || result.partial;
+    out([residual ? `cancelled the selected Order in ${id}; other linked work may still run` : `cancelled ${id}`,
+      ...(result.cascaded ?? []).map((child) => `  cancelled linked task ${child.threadId} (${child.orderId})`),
+      ...(result.notInThisDaemon ?? []).map((child) => `  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`),
+      ...(result.partial ? ["  note: this Host could not enumerate every linked task"] : []),
+      ...cancelLinkedWorkLines(result.linkedWork),
+      ...cancelWaitingLines(result).map((line) => `  ${line}`),
+    ].join("\n"), result);
   });
 
 

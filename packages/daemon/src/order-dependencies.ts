@@ -1,4 +1,5 @@
-import { MAX_ORDER_DEPTH, type Order, type ThreadMeta } from "@cafe/protocol";
+import { MAX_CANCEL_LINKED_WORK, MAX_ORDER_DEPTH, type CancelLinkedWork, type Order, type ThreadMeta } from "@cafe/protocol";
+import { RpcError } from "@cafe/protocol/peer";
 import { isOpenStatus } from "@cafe/protocol/status";
 import type { Store } from "./store.ts";
 
@@ -191,4 +192,83 @@ export function observeDeleteDependencies(store: Store, root: ThreadMeta): Obser
     cursor = page.at(-1);
   }
   return { kind: incomplete ? "incomplete" : "exhausted" };
+}
+
+export class StaleOrderWithLinkedWork extends RpcError {
+  readonly linkedWork: CancelLinkedWork;
+  constructor(message: string, linkedWork: CancelLinkedWork) {
+    super("stale_order", message);
+    this.linkedWork = linkedWork;
+  }
+}
+
+type CancelScope = { orderId: string } | { beforeTurn: number };
+
+/** Positive advice from retained local records, never a census or a cancellation decision. */
+export function observeCancelLinkedWork(store: Store, threadId: string, scope: CancelScope, ownsRoot: (order: Order) => boolean): CancelLinkedWork | undefined {
+  const active: CancelLinkedWork["active"] = [];
+  const seen = new Set<string>();
+  let remaining = 256;
+  let limited = false;
+  const spend = (count = 1) => {
+    if (remaining < count) { remaining = 0; limited = true; return false; }
+    remaining -= count;
+    return true;
+  };
+  // Each exact lookup uses two capped queries, up to five rows apiece.
+  const creation = (id: string, orderId: string) => spend(10) ? store.dependencyCreation(id, orderId) : undefined;
+  function* parentTurns(id: string) {
+    let orderId: string | undefined;
+    while (spend() && (orderId = store.threads.nextDependencyParentOrder(id, orderId)) !== undefined) yield orderId;
+  }
+  const visit = (order: Order, depth: number) => {
+    const key = JSON.stringify([order.threadId, order.orderId]);
+    if (seen.has(key)) { limited = true; return; }
+    seen.add(key);
+    if (depth >= MAX_ORDER_DEPTH) return;
+    let after: ReturnType<Store["threads"]["dependencyChildren"]>[number] | undefined;
+    while (spend()) {
+      const limit = Math.min(remaining, PAGE_SIZE);
+      if (!limit) { limited = true; break; }
+      const page = store.threads.dependencyChildren(order.threadId, order.orderId, limit, after);
+      spend(page.length);
+      for (const { id } of page) {
+        if (!spend()) return;
+        const meta = store.threads.get(id);
+        if (!meta) { limited = true; continue; }
+        const inspect = (idOnThread: string) => {
+          const child = creation(id, idOnThread);
+          if (!child) { limited = true; return; }
+          if (child.parentThreadId !== order.threadId || child.parentOrderId !== order.orderId) return;
+          if (meta.orderId === idOnThread && isOpenStatus(meta.status)) {
+            if ((meta.orderHost && meta.orderHost !== child.from.host) || !spend() || store.orderFacts.close(meta.file, idOnThread)) {
+              // A reopened legacy ID with an earlier terminal event has no exact active attempt.
+              limited = true;
+            } else if (active.length < MAX_CANCEL_LINKED_WORK) {
+              active.push({ threadId: id, orderId: idOnThread, host: child.from.host });
+            } else {
+              remaining = 0;
+              limited = true;
+              return;
+            }
+          }
+          visit(child, depth + 1);
+        };
+        inspect(meta.orderId);
+        for (const previous of parentTurns(id)) if (previous !== meta.orderId) inspect(previous);
+      }
+      if (page.length < limit) break;
+      after = page.at(-1);
+    }
+  };
+  if ("orderId" in scope) {
+    const root = creation(threadId, scope.orderId);
+    if (root && ownsRoot(root)) visit(root, 0);
+  } else {
+    for (const orderId of parentTurns(threadId)) {
+      const root = creation(threadId, orderId);
+      if (root && root.turn < scope.beforeTurn && ownsRoot(root)) visit(root, 0);
+    }
+  }
+  return active.length ? { active, limited } : undefined;
 }
