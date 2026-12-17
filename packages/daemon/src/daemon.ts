@@ -3901,41 +3901,86 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const publication = clarificationPublication(incoming, ref);
     if (!publication) return;
-    const [question, close] = publication;
-    if (link.hostIdentity && !question.eventHostId) return;
-    const { parentOrderId, from } = question.event.order;
-    if (!parentOrderId || this.store.manuallyDeletedOrder(parentThreadId, parentOrderId)) return;
-    const parent = this.store.dependencyCreation(parentThreadId, parentOrderId);
-    if (!parent || parent.from.host !== this.host || !this.wasDelivered(parent, from.id, from.host)) return;
-    const exact = this.metaOf(threadId);
-    const file = exact?.file ?? this.store.threadFile(threadId, question.event.order.createdAt);
-    // Keep retained halves and abort on a conflict before importing either member. These are
-    // point reads; checking a known publication does not decode the rest of its conversation.
-    const localQuestion = this.facts.creation(file, question.orderId);
-    const localClose = this.facts.close(file, question.orderId);
-    // A question starts its own Thread. This repair may fill a missing close, but must not
-    // open a new turn in another Thread or project a held close without its original creation.
-    if (!localQuestion && (exact || localClose)) return;
-    if (exact && (exact.clarification?.orderId !== question.orderId || exact.parentThreadId !== parentThreadId ||
-        exact.parentOrderId !== parentOrderId)) return;
-    const conflicts = (local: ThreadEnvelope | undefined, remote: ThreadEnvelope) => {
-      if (!local) return this.seen.has(remote.eventId) || this.store.logScan.holds(remote.eventId) || this.store.tombstoned(remote);
-      // A replica can drop a reused origin sequence without dropping the authenticated event.
-      const { originSeq: localSeq, ...localEvent } = local;
-      const { originSeq: remoteSeq, ...remoteEvent } = remote;
-      return (localSeq !== undefined && remoteSeq !== undefined && localSeq !== remoteSeq) ||
-        canonicalJson(localEvent) !== canonicalJson(remoteEvent);
-    };
-    if (conflicts(localQuestion, question) || conflicts(localClose, close)) return;
+    this.commitCaughtUpClarification(link, parentThreadId, publication);
+  }
+
+  private commitCaughtUpClarification(link: Peer, parentThreadId: string, [question, close]: NonNullable<ReturnType<typeof clarificationPublication>>): void {
+    const { order } = question.event;
+    const { threadId, orderId, parentOrderId, from } = order;
+    const route = eventRoute(question.event);
+    if (!parentOrderId || order.turn !== 1 || order.clarificationRecipient ||
+        route?.decision.targets.length || route?.collectionPolicy || eventAssignments(question.event).length || !publicRoute(question.event)) return;
+    this.store.flushBeforeDurableWrite();
+    this.store.ensureLogOpen();
+    const committed = this.store.transaction(() => {
+      if (this.stopped || this.uplink !== link || link.isClosed || this.store.manuallyDeletedOrder(parentThreadId, parentOrderId)) return;
+      const parent = this.store.dependencyCreation(parentThreadId, parentOrderId);
+      const parentMeta = this.store.threads.get(parentThreadId);
+      if (!parent || !parentMeta || parent.from.host !== this.host) return;
+      if (link.hostIdentity && (!question.eventHostId ||
+          [question, close].some((env) => env.originHost !== undefined && env.originHost !== question.eventHostId))) return;
+      const delivered = this.facts.deliveryEvidence(parentMeta.file, {
+        threadId: parentThreadId, orderId: parentOrderId, agentId: from.id, host: from.host,
+        ...(link.hostIdentity ? { eventHostId: question.eventHostId } : {}),
+      });
+      if (delivered?.event.type !== "order.delivered") return;
+      if (link.hostIdentity && delivered.event.assignmentId) {
+        const assignment = this.store.getOrderAssignment(parentMeta.file, parentOrderId, delivered.event.assignmentId);
+        if (!assignment || !isAssignedOrigin(delivered, from.id, assignment)) return;
+      }
+      const exact = this.store.threads.get(threadId);
+      const file = exact?.file ?? this.store.threadFile(threadId, order.createdAt);
+      const held = this.store.readClarificationPublicationEvents(file, orderId);
+      if (!held || held.length > 1) return;
+      const [localQuestion] = held;
+      if (localQuestion) {
+        if (localQuestion.event.type !== "order.created" || !exact || exact.orderId !== orderId || exact.turns !== 1 ||
+            exact.clarification?.orderId !== orderId || exact.parentThreadId !== parentThreadId || exact.parentOrderId !== parentOrderId) return;
+        // Dropping a reused origin sequence does not alter the immutable publication.
+        const { originSeq: localSeq, ...localEvent } = localQuestion;
+        const { originSeq: remoteSeq, ...remoteEvent } = question;
+        if ((localSeq !== undefined && remoteSeq !== undefined && localSeq !== remoteSeq) ||
+            canonicalJson(localEvent) !== canonicalJson(remoteEvent)) return;
+      } else if (exact || this.store.lastSeq(threadId) > 0) return;
+      // Stage the projection without touching caches or triggering any effect before COMMIT.
+      const missing = (localQuestion ? [close] : [question, close]).map((env) => structuredClone(env));
+      if (missing.some((env) => this.seen.has(env.eventId) || this.store.logScan.holds(env.eventId) || this.store.tombstoned(env))) return;
+      const draft = exact ?? newThreadMeta(question, file, summarize);
+      for (const env of missing) {
+        this.foldThreadEvent(draft, env);
+        if (this.store.appendEvent(file, env) === undefined) throw new InvariantError("duplicate_publication", "clarification publication was already stored");
+      }
+      if (!localQuestion) this.persistRemoteArtifacts(question, question.event.order.attachments);
+      const metaBytes = this.store.putThread(draft);
+      return { missing, draft, metaBytes };
+    });
+    if (!committed) return;
+    const { missing, draft, metaBytes } = committed;
+    const pending = this.metaFlush.get(threadId);
+    if (pending) clearTimeout(pending);
+    this.metaFlush.delete(threadId);
+    this.metas.set(threadId, draft);
+    this.knownOrders.set(orderId, order);
+    this.evictCaches();
+    this.stats.events += missing.length;
+    this.stats.metaBytes += metaBytes;
+    this.stats.metaWrites++;
     const opts = { from: link, skipTrack: true };
-    if (!localQuestion && this.recordEvent(question, opts).kind !== "stored") return;
-    if (!localClose) this.recordEvent(close, opts);
+    for (const env of missing) this.rememberEvent(env.eventId);
+    for (const env of missing) this.afterReceivedCommit(env, () => {
+      this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
+      if (env.event.type === "order.created" && draft.from.host === this.host) {
+        for (const attachment of env.event.order.attachments ?? []) this.artifacts.enqueue(attachment, threadId);
+      }
+      this.publishRecordedEvent(env, draft, opts);
+    });
+    for (const env of missing) this.afterReceivedCommit(env, () => this.replayAfterRecordedEvent(env, opts));
   }
 
   private readClarificationPublication(meta: ThreadMeta, ref: { threadId: string; parentThreadId: string; orderId?: string }) {
     const orderId = meta.clarification?.orderId;
     if (!orderId || (ref.orderId !== undefined && orderId !== ref.orderId)) return;
-    return clarificationPublication(this.store.readClarificationPublicationEvents(meta.file, orderId), ref);
+    return clarificationPublication(this.store.readClarificationPublicationEvents(meta.file, orderId) ?? [], ref);
   }
 
   /**
@@ -6396,18 +6441,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const result = this.writeRecordedEvent(env, opts);
     if (!("env" in result)) return result;
     if (!opts.received) this.consumeRecordedEvent(result, opts);
-    else {
-      // §3.4 (rev.3 M8, N34): the event is committed. Publication, the owner's acceptance and the
-      // replay of what waited for it are logged when they fail, never retried by redelivery: a
-      // redelivery is consumed as held and would not run them either.
-      try {
-        this.consumeRecordedEvent(result, opts);
-      } catch (error) {
-        this.replicationStats.afterCommitFailed++;
-        this.log(`event ${env.eventId} is stored; what follows its commit failed: ${(error as Error).message}`);
-      }
-    }
+    else this.afterReceivedCommit(env, () => this.consumeRecordedEvent(result, opts));
     return { kind: result.kind === "stored" ? "stored" : "consumed" };
+  }
+
+  /** A failure after commit cannot turn an already committed receive into a rejected write. */
+  private afterReceivedCommit(env: ThreadEnvelope, effect: () => void): void {
+    try {
+      effect();
+    } catch (error) {
+      this.replicationStats.afterCommitFailed++;
+      const problem = error instanceof Error ? error.message : typeof error === "string" ? error : "non-Error thrown";
+      this.log(`event ${env.eventId} is stored; what follows its commit failed: ${problem}`);
+    }
   }
 
   /**
@@ -6654,10 +6700,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // but the row is needed so the local Web/CLI can proxy the download.
       const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
         ? env.event.order.attachments : orderReplyView(env.event)?.attachments;
-      for (const a of carried ?? []) {
-        if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
-        this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
-      }
+      this.persistRemoteArtifacts(env, carried);
       // The Customer's own daemon pulls reply/order blobs in the background, so a
       // download still works after the origin Host goes offline again.
       if (meta?.from.host === this.host) for (const a of carried ?? []) this.artifacts.enqueue(a, env.threadId);
@@ -6710,6 +6753,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { kind: "stored", env, meta: meta!, tracking };
   }
 
+  private persistRemoteArtifacts(env: ThreadEnvelope, attachments: Order["attachments"]): void {
+    for (const a of attachments ?? []) {
+      if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
+      this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
+    }
+  }
+
   private consumeRecordedEvent({ env, meta, tracking }: WrittenEvent, opts: RecordEventOptions): void {
     // Round 93 (review): publication must follow the commit; a nested publish inside an open
     // transaction is a programming error, not a state to tolerate.
@@ -6718,6 +6768,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
+    this.replayAfterRecordedEvent(env, opts);
+  }
+
+  private replayAfterRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions): void {
+    const { event } = env;
     if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.routed" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
       // An event waits for an event, an Order or an assignment; a creation or route may carry several assignments (v14 L9).
       const ids = [env.eventId, env.orderId, ...eventAssignments(event).map((a) => a.assignmentId), ...(event.type === "order.delivered" && event.assignmentId ? [event.assignmentId] : [])];
@@ -6992,17 +7047,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       meta = newThreadMeta(env, this.store.threadFile(env.threadId, ev.order.createdAt), summarize);
     }
     this.metas.set(env.threadId, meta);
-    // Round 100 (#319): activity only moves forward. A late, older event (a gap fill, a replay) must not
-    // make a recently active Thread look stale to the list order or to retention.
-    meta.lastActivityAt = Math.max(meta.lastActivityAt ?? 0, env.at);
-    // #261: a heartbeat (and anything else that only renews a lease) keeps `lastActivityAt` moving so
-    // list ordering and card time stay truthful, but it must not count as a content change. The
-    // observer digest pages on `contentActivityAt`, so an unchanged working Thread appears once.
-    if (isContentActivity(ev)) meta.contentActivityAt = Math.max(meta.contentActivityAt ?? 0, env.at);
     this.evictCaches();
     if (ev.type === "order.created" || ev.type === "order.replaced") this.knownOrders.set(ev.order.orderId, ev.order);
-    applyThreadState(meta, env, (id) => this.registry.get(id)?.address, summarize);
+    this.foldThreadEvent(meta, env);
     return meta;
+  }
+
+  private foldThreadEvent(meta: ThreadMeta, env: ThreadEnvelope): void {
+    // Late or replayed events never move activity back. Only content changes advance the digest.
+    meta.lastActivityAt = Math.max(meta.lastActivityAt ?? 0, env.at);
+    if (isContentActivity(env.event)) meta.contentActivityAt = Math.max(meta.contentActivityAt ?? 0, env.at);
+    applyThreadState(meta, env, (id) => this.registry.get(id)?.address, summarize);
   }
 
   // -------------------------------------------------------------------------

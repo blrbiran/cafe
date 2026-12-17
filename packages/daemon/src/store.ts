@@ -2156,9 +2156,11 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        // Round 96 (A6): remembered in memory only. A rolled-back append leaves the same Thread ->
-        // file pair behind, which is still true (the path is the Thread's).
-        if (!this.mirrorFiles.has(threadId)) this.mirrorFiles.set(threadId, file);
+        // A first append can roll back without establishing a Thread or its file. Remember the
+        // file only on commit, before waking the exporter.
+        if (!this.mirrorFiles.has(threadId)) this.afterCommit(() => {
+          if (!this.mirrorFiles.has(threadId)) this.mirrorFiles.set(threadId, file);
+        });
       }
     });
     if (!duplicate) this.queueMirrorKick();
@@ -3002,13 +3004,13 @@ export class Store {
   }
 
   /** Exact publication candidates. A third row is enough to rule out an unambiguous pair. */
-  readClarificationPublicationEvents(file: string, orderId: string): ThreadEnvelope[] {
+  readClarificationPublicationEvents(file: string, orderId: string): ThreadEnvelope[] | undefined {
     const rows = this.db.prepare(`SELECT json FROM events INDEXED BY events_order_type_seq
       WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced','order.closed')
       ORDER BY type, seq LIMIT 3`).all(this.requireThreadId(file), orderId) as { json: string }[];
-    if (rows.length !== 2) return [];
+    if (rows.length > 2) return;
     const parsed = rows.map(({ json }) => parseEnvelope(json));
-    return parsed.every((env) => env !== undefined) ? parsed : [];
+    return parsed.every((env) => env !== undefined) ? parsed : undefined;
   }
 
   /** Exact event ID; a primary-key lookup inside this Thread. */

@@ -20,7 +20,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-const missedModes = ["missed-publication", "missed-publication-close", "missed-publication-close-first", "missed-publication-thread-conflict"] as const;
+const missedModes = ["missed-publication", "missed-publication-close", "missed-publication-close-first", "missed-publication-thread-conflict", "missed-publication-notice", "missed-publication-insert", "missed-publication-commit"] as const;
 it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-retry", "cancel", ...missedModes] as const)("handles a synchronized clarification on several Hosts (%s)", async (mode) => {
   const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
@@ -74,9 +74,11 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
   expect(request.status, await request.clone().text()).toBe(200);
   const parent = await request.json() as Created;
   await waitFor(() => owner.daemon.closingEvent(parent.threadId, parent.orderId)?.event.type === "order.closed");
-  const publish = (body: string) => worker.client.ask({ body, escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
-  if (mode === "missed-publication" || mode === "missed-publication-close" ||
-      mode === "missed-publication-close-first" || mode === "missed-publication-thread-conflict") {
+  const publish = (body: string) => worker.client.ask({
+    body, escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId,
+    ...(mode === "missed-publication-notice" ? { kind: "notice" as const } : {}),
+  });
+  if (missedModes.some((missed) => missed === mode)) {
     const { threadHosts } = root.daemon.store;
     const original = threadHosts.parentHostOf;
     let missed: Awaited<ReturnType<typeof publish>>;
@@ -147,6 +149,8 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
         [publication, { ...terminal, orderId: parent.orderId }],
         [publication, { ...terminal, eventId: owner.daemon.closingEvent(parent.threadId, parent.orderId)!.eventId }],
         [{ ...publication, eventHostId: undefined }, { ...terminal, eventHostId: undefined }],
+        [{ ...publication, eventHostId: root.daemon.hostId, originHost: undefined }, { ...terminal, eventHostId: root.daemon.hostId, originHost: undefined }],
+        [{ ...publication, originHost: root.daemon.hostId }, terminal],
       ]) {
         request.mockResolvedValueOnce({ events });
         await owner.daemon.catchUpClarification(parent.threadId, missed.threadId);
@@ -157,6 +161,40 @@ it.each(["direct", "retry", "stale", "revived", "deleted", "drained", "drained-r
       expectAbsent();
     } finally { request.mockRestore(); }
 
+    if (mode === "missed-publication-commit" || mode === "missed-publication-insert") {
+      // The close alone arms the fault, either while inserting or at the outer COMMIT.
+      const db = new DatabaseSync(join(owner.home, "cafe.db"));
+      cleanup.push(() => db.close());
+      db.exec(`CREATE TABLE question_commit_guard(id INTEGER PRIMARY KEY);
+        CREATE TABLE question_commit_check(id INTEGER REFERENCES question_commit_guard(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_question_commit AFTER INSERT ON events
+          WHEN new.type = 'order.closed' AND new.event_id = '${closeId}'
+          BEGIN ${mode === "missed-publication-commit" ? "INSERT INTO question_commit_check VALUES (1)" : "SELECT RAISE(ABORT, 'fixture close insert refused')"}; END;`);
+      owner.daemon.store.debugPragma("foreign_keys = ON");
+      const groupFailed = vi.spyOn(owner.daemon.store, "onGroupFailed").mockImplementation(() => {});
+      const readState = () => db.prepare("SELECT status FROM threads WHERE thread_id = ?").get(missed.threadId)?.status;
+      const visible: Array<{ creation: unknown; close: unknown; phase: unknown }> = [];
+      owner.daemon.on("thread", (env) => {
+        if (env.threadId !== missed.threadId) return;
+        visible.push({ creation: committed(owner.home, missed, publicationId), close: committed(owner.home, missed, closeId), phase: readState() });
+      });
+      try {
+        await expect(owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId))
+          .rejects.toThrow(mode === "missed-publication-commit" ? /FOREIGN KEY constraint failed/ : /fixture close insert refused/);
+      } finally { groupFailed.mockRestore(); }
+      expect(committed(owner.home, missed, publicationId)).toBeUndefined();
+      expect(committed(owner.home, missed, closeId)).toBeUndefined();
+      expect(readState()).toBeUndefined();
+      expect(owner.daemon.metaOf(missed.threadId)).toBeUndefined();
+      expect(visible).toEqual([]);
+      db.exec("DROP TRIGGER fail_question_commit");
+      owner.daemon.on("thread", (env) => {
+        if (env.threadId === missed.threadId && env.event.type === "order.created") throw null;
+      });
+      await owner.daemon.catchUpClarification(parent.threadId, missed.threadId, missed.orderId);
+      expect(visible).toEqual(Array.from({ length: 2 }, () => ({ creation: "order.created", close: "order.closed", phase: "done" })));
+      return;
+    }
     if (mode === "missed-publication-close-first") {
       const localFile = owner.daemon.store.threadFile(missed.threadId, publication.at);
       owner.daemon.store.appendEvent(localFile, terminal);
