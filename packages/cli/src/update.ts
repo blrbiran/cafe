@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { DRAIN_RESPONSE_ALLOWANCE_MS, MAX_DRAIN_MS, MAX_HTTP_JSON_BYTES, MAX_TIMER_MS } from "@cafe/protocol";
-import { homeId } from "../../daemon/src/config.ts";
+import { processAlive } from "@cafe/protocol/local-daemon";
+import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { decodeMaintenanceJson } from "../../daemon/src/api/update-maintenance-auth.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
@@ -172,10 +173,69 @@ async function health(base: string, expectedHomeId?: string, timeoutMs = 2000): 
   }
 }
 
-/**
- * A daemon answering on this Home's port must be this Home's. Without this, an update would
- * drain and shut down another Home's daemon and then start a second writer on its port.
- */
+/** The writer target is local configuration, not the CLI's general-purpose daemon address. */
+export function resolveUpdateEndpoint(home: string, mutation = false): string {
+  const { port } = loadConfig(home);
+  if (port < 1 || port > 65535) {
+    throw new Error("update_endpoint_unavailable: configure a fixed daemon port and restart that Home before updating");
+  }
+  const base = `http://127.0.0.1:${port}`;
+  const override = mutation && process.env.CAFE_DAEMON;
+  if (override) {
+    let matches = false;
+    try {
+      const requested = new URL(override.includes("://") ? override : `http://${override}`);
+      if (requested.hostname === "localhost") requested.hostname = "127.0.0.1";
+      matches = requested.href === `${new URL(base).origin}/`;
+    } catch { /* malformed override cannot select this Home */ }
+    if (!matches) throw new Error("update_endpoint_mismatch: update only operates on the configured local CAFE_HOME; unset CAFE_DAEMON and verify the Home before retrying");
+  }
+  return base;
+}
+
+type UpdateEndpoint = { base: string; verifyConfigured?: (drained?: boolean) => void };
+
+function updateEndpoint(home: string, fixtureBase?: string, expectedEndpoint?: string): UpdateEndpoint {
+  if (fixtureBase !== undefined) return { base: fixtureBase };
+  const base = resolveUpdateEndpoint(home, true);
+  if (expectedEndpoint !== undefined && expectedEndpoint !== base) {
+    throw new Error("update_endpoint_changed: the configured daemon endpoint changed before the update began; no release was switched");
+  }
+  return {
+    base,
+    verifyConfigured(drained) {
+      try { if (resolveUpdateEndpoint(home) === base) return; } catch { /* the configured endpoint is no longer usable */ }
+      throw new Error(`update_endpoint_changed: the local daemon endpoint changed during the update${drained ? "; the predecessor may still be draining" : ""}; no release was switched by this step`);
+    },
+  };
+}
+
+// A positive witness disproves the legacy offline assumption. Absence of these witnesses alone
+// is not a native quiescence proof. Never remove or signal a process on the basis of a PID marker.
+function assertNoObservedWriter(home: string, jobLock?: LockedServiceJob): void {
+  const job = jobLock?.inspect(home);
+  if (job && (job.kind === "unknown" || job.kind === "foreign" || (job.kind === "owned" && job.active))) {
+    throw new Error("update_writer_unconfirmed: the service job may still write this Home; verify it before switching releases");
+  }
+  let pid: number;
+  try { pid = Number(readFileSync(join(home, "daemon.lock"), "utf8")); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error("update_writer_unconfirmed: cannot read this Home's daemon PID marker", { cause: error });
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 0 || processAlive(pid)) {
+    throw new Error("update_writer_unconfirmed: this Home's daemon PID marker is unresolved; verify the daemon before switching releases");
+  }
+}
+
+async function assertConfiguredPublication(endpoint: UpdateEndpoint, home: string, jobLock?: LockedServiceJob, drained = false): Promise<void> {
+  if (!endpoint.verifyConfigured) return;
+  endpoint.verifyConfigured(drained);
+  if (await health(endpoint.base)) throw new Error("update_writer_unconfirmed: a daemon still answers at the configured endpoint; no release was switched by this step");
+  endpoint.verifyConfigured(drained);
+  assertNoObservedWriter(home, jobLock);
+}
+
 async function assertDaemonOwnership(base: string, home: string): Promise<void> {
   const observed = await health(base);
   if (observed && observed.homeId !== homeId(home)) {
@@ -192,6 +252,16 @@ function runCli(dir: string, args: string[], probeHome: string): string {
     timeout: 5000,
     killSignal: "SIGKILL",
   }).trim();
+}
+
+async function confirmStopTarget(endpoint: UpdateEndpoint, before: UpdateHealth, drained = false): Promise<{ pid: number; homeId: string }> {
+  endpoint.verifyConfigured?.(drained);
+  const now = await health(endpoint.base);
+  endpoint.verifyConfigured?.(drained);
+  if (!before.pid || !before.homeId || now?.homeId !== before.homeId || now.pid !== before.pid) {
+    throw new Error(`update_writer_unconfirmed: the configured daemon changed or could not be identified; no stop was requested${drained ? "; the predecessor may still be draining" : ""}`);
+  }
+  return { pid: before.pid, homeId: before.homeId };
 }
 
 async function stopDaemon(base: string, expected?: { pid: number; homeId: string }): Promise<boolean> {
@@ -227,7 +297,9 @@ function startDaemon(dir: string, home: string): void {
  * restart the old entry and the health check would see the old version (#27).
  * A failed managed start is reported, never replaced by an unsupervised spawn.
  */
-function startRelease(home: string, version: string, locked?: LockedServiceJob, ensureRunning = false): { ok: boolean; error?: string } {
+function startRelease(home: string, version: string, locked?: LockedServiceJob, ensureRunning = false, endpoint?: UpdateEndpoint): { ok: boolean; error?: string } {
+  try { endpoint?.verifyConfigured?.(); }
+  catch (error) { return { ok: false, error: `${(error as Error).message}; ${version} was selected but not started` }; }
   const bin = join(currentLink(home), "bin", "cafe.js");
   if (locked) {
     try {
@@ -292,7 +364,7 @@ async function waitHealthy(base: string, version: string, timeoutMs: number, exp
       if (h.version !== version) last = `health reports ${h.version ?? "unknown"}, expected ${version}`;
       else {
         try {
-          const snap = await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(3000) });
+          const snap = await fetch(`${base}/api/snapshot`, { redirect: "error", signal: AbortSignal.timeout(3000) });
           if (snap.ok) return { ok: true, version };
           last = `snapshot returned HTTP ${snap.status}`;
         } catch (err) {
@@ -324,7 +396,10 @@ export function currentTarget(home: string): string | undefined {
 
 export interface ApplyOptions {
   home: string;
-  base: string;
+  /** In-process fixtures only. The public CLI always uses the configured local endpoint. */
+  base?: string;
+  /** Previously selected configured endpoint, when the CLI acquired a package first. */
+  expectedEndpoint?: string;
   file: string;
   sha256?: string;
   drainTimeoutMs?: number;
@@ -340,14 +415,15 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
   if (opts.healthTimeoutMs !== undefined && (!Number.isInteger(opts.healthTimeoutMs) || opts.healthTimeoutMs < 1 || opts.healthTimeoutMs > MAX_TIMER_MS)) {
     throw new Error(`healthTimeoutMs must be an integer from 1 to ${MAX_TIMER_MS}`);
   }
+  const endpoint = updateEndpoint(opts.home, opts.base, opts.expectedEndpoint);
   const release = acquireMaintenanceLock(opts.home);
   const job = serviceJob(opts.home, opts.serviceJobOptions);
   let jobLock: ReturnType<typeof lockServiceJob> | undefined;
   try {
     jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
     assertServiceReleaseAllowed(opts.home, jobLock?.locked);
-    await assertDaemonOwnership(opts.base, opts.home);
-    return await applyLocked(opts, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
+    await assertDaemonOwnership(endpoint.base, opts.home);
+    return await applyLocked(opts, endpoint, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
   } finally {
     jobLock?.release();
     release();
@@ -416,19 +492,22 @@ function stageUpdate({ home, file, sha256 }: ApplyOptions): StagedUpdate {
   }
 }
 
-async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
+async function applyLocked(opts: ApplyOptions, endpoint: UpdateEndpoint, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
   const staged = stageUpdate(opts);
   try {
-    return await applyStaged(opts, staged, jobLock, ensureRunning);
+    return await applyStaged(opts, staged, endpoint, jobLock, ensureRunning);
   } finally {
     staged.artifact.dispose();
   }
 }
 
-async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: StagedUpdate, jobLock: LockedServiceJob | undefined, ensureRunning: boolean): Promise<ApplyResult> {
-  const { home, base, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
+async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: StagedUpdate, endpoint: UpdateEndpoint, jobLock: LockedServiceJob | undefined, ensureRunning: boolean): Promise<ApplyResult> {
+  const { home, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
+  const { base } = endpoint;
+  endpoint.verifyConfigured?.();
   const state = readUpdateState(home);
   const before = await health(base, homeId(home));
+  if (endpoint.verifyConfigured && !before) assertNoObservedWriter(home, jobLock);
   const from = before?.version ?? state.current;
   let recovery: FallbackRecovery | undefined;
   if (ensureRunning && jobLock?.job.platform === "darwin" && before?.pid && before.version && before.version !== to) {
@@ -439,8 +518,10 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   }
   let drained: ApplyResult["drained"];
   if (before) {
+    endpoint.verifyConfigured?.();
     drained = await drainPredecessor(base, drainTimeoutMs);
-    await stopDaemon(base);
+    const expected = endpoint.verifyConfigured ? await confirmStopTarget(endpoint, before, true) : undefined;
+    await stopDaemon(base, expected);
   }
   // HTTP silence is not stop proof. Hold the Home lease through backup and publication; a
   // probe that saw the lease free doesn't prevent another writer from starting in between.
@@ -448,15 +529,17 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   const releaseWriter = acquireDaemonLease(home);
   let backup: string | undefined;
   try {
+    await assertConfiguredPublication(endpoint, home, jobLock, !!drained);
     // Reject a changed artifact before claiming the first usable pre-migration backup.
     artifact.publish();
     backup = backUpDatabase(home, to);
+    endpoint.verifyConfigured?.(!!drained);
     writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
     switchCurrent(home, to);
   } finally {
     releaseWriter();
   }
-  const started = startRelease(home, to, jobLock, ensureRunning);
+  const started = startRelease(home, to, jobLock, ensureRunning, endpoint);
   const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   if (hr.ok) {
     const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
@@ -468,14 +551,14 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
     try {
-      await switchRollback(home, base, to, back, started.ok ? recovery : undefined);
+      await switchRollback(home, endpoint, to, back, jobLock, started.ok ? recovery : undefined);
     } catch (error) {
       const refusal = (error as Error).message;
       writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
       const message = [warning, refusal, `the candidate ${to} is still the current release; check the daemon status and recover forward if needed`].filter(Boolean).join("; ");
       return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning: message };
     }
-    const restarted = startRelease(home, back, jobLock, ensureRunning);
+    const restarted = startRelease(home, back, jobLock, ensureRunning, endpoint);
     const old = restarted.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: restarted.error };
     writeUpdateState(home, {
       current: back,
@@ -491,25 +574,27 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
 }
 
-type RollbackOptions = { home: string; base: string; healthTimeoutMs?: number; serviceJobOptions?: ServiceJobOptions };
+type RollbackOptions = { home: string; base?: string; healthTimeoutMs?: number; serviceJobOptions?: ServiceJobOptions };
 
 export async function rollbackUpdate(opts: RollbackOptions): Promise<ApplyResult> {
+  const endpoint = updateEndpoint(opts.home, opts.base);
   const release = acquireMaintenanceLock(opts.home);
   const job = serviceJob(opts.home, opts.serviceJobOptions);
   let jobLock: ReturnType<typeof lockServiceJob> | undefined;
   try {
     jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
     assertServiceReleaseAllowed(opts.home, jobLock?.locked);
-    await assertDaemonOwnership(opts.base, opts.home);
-    return await rollbackLocked(opts, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
+    await assertDaemonOwnership(endpoint.base, opts.home);
+    return await rollbackLocked(opts, endpoint, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
   } finally {
     jobLock?.release();
     release();
   }
 }
 
-async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
-  const { home, base, healthTimeoutMs = 30_000 } = opts;
+async function rollbackLocked(opts: RollbackOptions, endpoint: UpdateEndpoint, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
+  const { home, healthTimeoutMs = 30_000 } = opts;
+  const { base } = endpoint;
   const state = readUpdateState(home);
   // Older state files did not record the previous healthy release separately. Ignore failed
   // applies and same-version reinstalls, but never cross the previous successful rollback.
@@ -526,8 +611,8 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   const releaseDir = back && join(releasesDir(home), back);
   if (!back || !releaseDir || !existsSync(releaseDir)) throw new Error("no last-known-good release to roll back to");
   const migratedTo = state.current ?? back;
-  const before = await switchRollback(home, base, migratedTo, back);
-  const started = startRelease(home, back, jobLock, ensureRunning);
+  const before = await switchRollback(home, endpoint, migratedTo, back, jobLock);
+  const started = startRelease(home, back, jobLock, ensureRunning, endpoint);
   const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   writeUpdateState(home, {
     current: back,
@@ -540,29 +625,36 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
 
 type FallbackRecovery = { job: LockedServiceJob; oldPid: number; timeoutMs: number };
 
-async function switchRollback(home: string, base: string, candidate: string, back: string, recovery?: FallbackRecovery): Promise<UpdateHealth | undefined> {
+async function switchRollback(home: string, endpoint: UpdateEndpoint, candidate: string, back: string, jobLock?: LockedServiceJob, recovery?: FallbackRecovery): Promise<UpdateHealth | undefined> {
+  const { base } = endpoint;
+  endpoint.verifyConfigured?.();
   const releaseDir = join(releasesDir(home), back);
   // Don't stop an answering candidate if the predecessor is already incompatible.
   assertReleaseCanOpen(home, releaseDir, back, candidate);
   const expectedHome = homeId(home);
   const before = await health(base, expectedHome);
+  if (endpoint.verifyConfigured && !before) assertNoObservedWriter(home, jobLock);
   let witness: RecoveryWitness | undefined;
   if (recovery && before?.version === candidate && before.draining === false && before.pid && before.pid !== recovery.oldPid) {
     try {
       witness = witnessRecovery(home, candidate, recovery.job, before.pid);
       if (witness) {
         const local = `http://127.0.0.1:${witness.port}`;
-        if (base !== local && (await health(local, expectedHome))?.pid !== witness.pid) witness = undefined;
+        if (base !== local && (endpoint.verifyConfigured || (await health(local, expectedHome))?.pid !== witness.pid)) witness = undefined;
       }
     } catch { /* No verified candidate observation: retain the existing rollback behavior. */ }
   }
-  const acknowledged = before ? await stopDaemon(base, witness && { pid: witness.pid, homeId: expectedHome }) : false;
+  const stopTarget = before && endpoint.verifyConfigured ? await confirmStopTarget(endpoint, before) :
+    witness && { pid: witness.pid, homeId: expectedHome };
+  const acknowledged = before ? await stopDaemon(base, stopTarget) : false;
   await waitDaemonLeaseFree(home);
   const release = acquireDaemonLease(home);
   let refusal: SchemaTooNew;
   let unverified: string | undefined;
   try {
+    await assertConfiguredPublication(endpoint, home, jobLock);
     assertReleaseCanOpen(home, releaseDir, back, candidate);
+    endpoint.verifyConfigured?.();
     switchCurrent(home, back);
     return before;
   } catch (error) {
@@ -648,13 +740,19 @@ function targetSchema(home: string, releaseDir: string): number | undefined {
   }
 }
 
-export async function updateStatus(home: string, base: string) {  const state = readUpdateState(home);
+export async function updateStatus(home: string, fixtureBase?: string) {
+  const state = { ...readUpdateState(home), currentTarget: currentTarget(home) };
+  let base: string;
+  try { base = fixtureBase ?? resolveUpdateEndpoint(home); }
+  catch (error) { return { ...state, running: undefined, runningUnconfirmed: (error as Error).message }; }
   const h = await health(base);
-  return { ...state, currentTarget: currentTarget(home), running: h ? { version: h.version, pid: h.pid, draining: !!h.draining } : undefined };
+  if (!h) return { ...state, running: undefined, runningUnconfirmed: "no valid Health response from the configured endpoint" };
+  if (h.homeId !== homeId(home)) return { ...state, running: undefined, runningUnconfirmed: "the configured endpoint did not identify this Home" };
+  return { ...state, running: { version: h.version, pid: h.pid, draining: !!h.draining }, runningUnconfirmed: undefined };
 }
 
-export async function checkUpdate(base: string) {
-  const h = await health(base);
+export async function checkUpdate(home: string) {
+  const h = await health(resolveUpdateEndpoint(home), homeId(home));
   let latest: string | undefined;
   try {
     latest = execFileSync("npm", ["view", "@blrbiran/cafe", "version"], { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).trim();

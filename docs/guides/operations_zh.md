@@ -38,6 +38,8 @@ retention:
 
 同一协议代的受控升级可用 `cafe update apply --file <release.tgz>`。升级器会先排空并停 daemon，备份本机数据库，再启动新版本。回退前会检查旧版本能否打开磁盘上的数据库。如果使用本地 tarball，传入 `--sha256` 校验；省略时，升级器会提示未校验 SHA-256。`update apply`、`update rollback`、`connector install` 和 `connector remove` 在同一 Cafe Home 共用 `maintenance-lock.db`。遗留的 `update.lock` 会报 `legacy_update_lock`；确认所有维护进程都退出后，才移除这个标记。[升级器说明](../specs/v4-2-update-rollback.md) · [跨协议升级与恢复](#跨协议升级)
 
+升级和回退只操作本机：用 `CAFE_HOME` 选择要维护的 Home，使用其配置中的固定端口。`CAFE_DAEMON` 若指向另一个地址，命令会拒绝执行。遇到 `update_writer_unconfirmed` 时，先核对该 Home 的运行进程及服务作业，确认是否仍有旧进程，再重试；不要通过改目标地址绕过检查。
+
 ### 路由
 
 路由主要看 Barista 的描述；`router.learn` 只是辅助：最近在类似问题上婉拒过的 Barista 会排到后面，但不会被排除，也不会盖过描述更匹配的 Barista。`cafe stats` 查看每个 Barista 最近 7 天回答、婉拒的次数和常婉拒的话题。详见 [`docs/specs/v2-1-routing-hints.md`](../specs/v2-1-routing-hints.md)。

@@ -1,4 +1,5 @@
-import childProcess, { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import childProcess, { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { once } from "node:events";
 import { serviceFile } from "../packages/cli/src/service.ts";
 import { createHash } from "node:crypto";
@@ -57,7 +58,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; webPayload?: string; webLink?: boolean; retryableDrain?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; snapshotRedirect?: boolean; webPayload?: string; webLink?: boolean; retryableDrain?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -98,7 +99,9 @@ if (args[0] === "daemon" && args[1] === "run") {
   const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
   const server = createServer((req, res) => {
     if (req.url === "/api/health") return send(res, 200, { ok: true, host: "t", homeId, isRoot: true, pid: process.pid, version, draining: false });
+    if (${!!opts.snapshotRedirect} && req.url === "/ready") return send(res, 200, { host: "t" });
     if (req.url === "/api/snapshot") {
+      if (${!!opts.snapshotRedirect}) { res.writeHead(302, { location: "/ready" }); res.end(); return; }
       if (${!!opts.snapshotInterrupted} && !pendingCandidate) {
         res.writeHead(200, { "content-type": "application/json", "content-length": "100" });
         res.write("{"); setTimeout(() => res.destroy(), 30); return;
@@ -162,6 +165,104 @@ function diskSchema(path: string): number {
 
 
 describe("controlled update (#27)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const cli = (home: string, daemon: string, args: string[]) => promisify(execFile)(process.execPath,
+    [join(import.meta.dirname, "../packages/cli/bin/cafe.js"), ...args], {
+      env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: daemon }, timeout: 8000,
+    });
+
+  it("rejects a different configured endpoint before changing a release", async () => {
+    const { home, work, base } = await setup();
+    const file = makeRelease(work, "0.0.1");
+    for (const args of [["apply", "--file", file], ["rollback"]]) {
+      await expect(cli(home, "http://127.0.0.1:1", ["update", ...args])).rejects.toMatchObject({
+        stderr: expect.stringContaining("update_endpoint_mismatch"),
+      });
+    }
+    expect(existsSync(join(home, "current"))).toBe(false);
+    writeFileSync(join(home, "config.yml"), "port: 0\n");
+    await expect(cli(home, base, ["update", "apply", "--file", file])).rejects.toMatchObject({
+      stderr: expect.stringContaining("update_endpoint_unavailable"),
+    });
+    expect(existsSync(join(home, "current"))).toBe(false);
+  });
+
+  it("reads configured endpoint status without attributing a foreign daemon to this Home", async () => {
+    const { home, port } = await setup();
+    const server = createHttpServer((_req, res) => res.end(JSON.stringify({ homeId: "another-home", version: "9.9.9", pid: 99 })))
+      .listen(port, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const status = await cli(home, "", ["--json", "update", "status"]);
+      const payload = JSON.parse(status.stdout);
+      expect(payload.running).toBeUndefined();
+      expect(payload.runningUnconfirmed).toContain("did not identify this Home");
+    } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+  });
+
+  it("refuses offline apply and rollback with live writer evidence outside the configured endpoint", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, work, base } = await setup();
+    const file = makeRelease(work, "0.0.1");
+    const previous = makeRelease(work, "0.0.2");
+    await applyUpdate({ home, base, file: previous, healthTimeoutMs: 8000 });
+    await applyUpdate({ home, base, file, healthTimeoutMs: 8000 });
+    await fetch(`${base}/api/shutdown`, { method: "POST" });
+    await waitFor(async () => !(await updateStatus(home, base)).running);
+    // A legacy live writer can leave the PID marker without holding the cooperative lease.
+    writeFileSync(join(home, "daemon.lock"), String(process.pid));
+    const current = readlinkSync(join(home, "current"));
+    await expect(applyUpdate({ home, file: previous, healthTimeoutMs: 8000 })).rejects.toThrow(/update_writer_unconfirmed/);
+    await expect(rollbackUpdate({ home, healthTimeoutMs: 8000 })).rejects.toThrow(/update_writer_unconfirmed/);
+    expect(readlinkSync(join(home, "current"))).toBe(current);
+    expect(readFileSync(join(home, "daemon.lock"), "utf8")).toBe(String(process.pid));
+  });
+
+  it("refuses a changed daemon identity at the configured endpoint after drain", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, work, port } = await setup();
+    const requests: string[] = [];
+    let drained = false;
+    const server = createHttpServer((req, res) => {
+      requests.push(req.url!);
+      if (req.url === "/api/drain") {
+        drained = true;
+        return res.end(JSON.stringify({ waitedMs: 0, openThreads: 0, retryable: [] }));
+      }
+      return res.end(JSON.stringify({ homeId: homeId(home), version: "0.0.1", pid: drained ? 22 : 11 }));
+    }).listen(port, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      await expect(applyUpdate({ home, file: makeRelease(work, "0.0.2"), drainTimeoutMs: 0, healthTimeoutMs: 500 }))
+        .rejects.toThrow(/update_writer_unconfirmed/);
+      expect(requests).toContain("/api/drain");
+      expect(requests).not.toContain("/api/shutdown");
+      expect(existsSync(join(home, "current"))).toBe(false);
+    } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+  });
+
+  it("refuses a changed configured endpoint after drain before shutdown or publication", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, work, port } = await setup();
+    const changed = await freePort();
+    const requests: string[] = [];
+    const server = createHttpServer((req, res) => {
+      requests.push(req.url!);
+      if (req.url === "/api/drain") {
+        writeFileSync(join(home, "config.yml"), `port: ${changed}\n`);
+        return res.end(JSON.stringify({ waitedMs: 0, openThreads: 0, retryable: [] }));
+      }
+      return res.end(JSON.stringify({ homeId: homeId(home), version: "0.0.1", pid: process.pid }));
+    }).listen(port, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      await expect(applyUpdate({ home, file: makeRelease(work, "0.0.2"), drainTimeoutMs: 0, healthTimeoutMs: 500 }))
+        .rejects.toThrow(/update_endpoint_changed.*may still be draining/);
+      expect(requests).toContain("/api/drain");
+      expect(requests).not.toContain("/api/shutdown");
+      expect(existsSync(join(home, "current"))).toBe(false);
+    } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+  });
   it("serializes foreground apply and rollback before target mutations", async () => {
     const { home, work, base } = await setup();
     const file = makeRelease(work, "1.0.0", { protocol: 99 });
@@ -186,6 +287,74 @@ describe("controlled update (#27)", () => {
     expect(readFileSync(path, "utf8")).toBe("legacy fixture");
     expect(existsSync(join(home, "releases"))).toBe(false);
   });
+  it("keeps the configured endpoint selected before package acquisition", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, base, work } = await setup();
+    const changed = await freePort();
+    ports.push(changed);
+    writeFileSync(join(home, "config.yml"), `port: ${changed}\n`);
+    await expect(applyUpdate({ home, expectedEndpoint: base, file: makeRelease(work, "0.0.1"), healthTimeoutMs: 500 }))
+      .rejects.toThrow(/update_endpoint_changed/);
+    expect(existsSync(join(home, "current"))).toBe(false);
+  });
+
+  it("does not publish current when the configured endpoint changes during database backup", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, work } = await setup();
+    setDiskSchema(home, 4);
+    const changed = await freePort();
+    ports.push(changed);
+    const copy = fs.copyFileSync;
+    const hook = vi.spyOn(fs, "copyFileSync").mockImplementation((from, to, mode) => {
+      copy(from, to, mode);
+      if (from === join(home, "cafe.db")) writeFileSync(join(home, "config.yml"), `port: ${changed}\n`);
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(applyUpdate({ home, file: makeRelease(work, "0.0.1"), healthTimeoutMs: 500 }))
+        .rejects.toThrow(/update_endpoint_changed/);
+      expect(existsSync(join(home, "current"))).toBe(false);
+      expect(existsSync(join(home, "update.json"))).toBe(false);
+    } finally { hook.mockRestore(); syncBuiltinESMExports(); }
+  });
+
+  it("does not switch rollback current when the configured endpoint changes during the final schema probe", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, base, work } = await setup();
+    const old = makeRelease(work, "0.0.1");
+    const next = makeRelease(work, "0.0.2", { bumpOnStart: 4 });
+    await applyUpdate({ home, base, file: old, healthTimeoutMs: 8000 });
+    await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
+    const current = readlinkSync(join(home, "current"));
+    const changed = await freePort();
+    ports.push(changed);
+    const exec = childProcess.execFileSync;
+    let probes = 0;
+    const hook = vi.spyOn(childProcess, "execFileSync").mockImplementation((file, ...args) => {
+      const result = Reflect.apply(exec, childProcess, [file, ...args]);
+      if (Array.isArray(args[0]) && args[0].includes("schema-version") && ++probes === 2) {
+        writeFileSync(join(home, "config.yml"), `port: ${changed}\n`);
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(rollbackUpdate({ home, healthTimeoutMs: 500 })).rejects.toThrow(/update_endpoint_changed/);
+      expect(probes).toBe(2);
+      expect(readlinkSync(join(home, "current"))).toBe(current);
+    } finally { hook.mockRestore(); syncBuiltinESMExports(); }
+  });
+
+  it("rolls back a configured endpoint candidate whose readiness redirects", async () => {
+    vi.stubEnv("CAFE_DAEMON", "");
+    const { home, work } = await setup();
+    const old = await applyUpdate({ home, file: makeRelease(work, "0.0.1"), healthTimeoutMs: 8000 });
+    expect(old).toMatchObject({ ok: true, to: "0.0.1" });
+    const result = await applyUpdate({ home, file: makeRelease(work, "0.0.2", { snapshotRedirect: true }), healthTimeoutMs: 2000 });
+    expect(result).toMatchObject({ ok: false, rolledBack: true });
+    expect((await updateStatus(home)).running?.version).toBe("0.0.1");
+  });
+
   it("applies a release, health-checks it, and records lastGood", async () => {
     const { home, work, base } = await setup();
     const old = makeRelease(work, "0.0.1", { probeMarker: true, retryableDrain: true });
