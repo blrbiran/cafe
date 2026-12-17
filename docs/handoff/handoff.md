@@ -264,6 +264,34 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 145 — 本机维护端点、保留期回归与稀疏控制选型
+
+**方案。** [重推后的规格](../superpowers/specs/2026-12-17-cafe-durable-control-slices-design.md)经过独立评审。保留 Thread、Order 和现有复制日志；控制和送达分别保存提交后可重查的窄事实。优先比较按原轮次索引的活跃直接父节点，保留仍被引用的中间节点，不给每个后代重复存全套反向边。真实 Store 微负载（每阶段 384 条、每组 16 条、共享祖先）：四臂普通写都是 918 帧；关联写/结算分别为基线 1635/682、无祖先查询的紧凑路径 1835/858、逐后代反向边 2237/1295、保留直接节点 2013/985。单独的内存 SQLite 查询对照中，8,191 个直接子项加 8,192 个无关行，取一条深四级证据只需四次父键索引查找，按 run 翻页走覆盖索引。不把这些结果当启动、尾延迟、远端兼容或上线证据。
+
+**#401 / #399。** 仅当实际删掉 outcome 统计才失效路由提示。真实 HTTP 先红后绿覆盖删零 Thread 但删统计的路径。实际隔离 daemon 重开同一 Home 后仍保护活跃孙单的旧中间轮次，取消孙单后正常回收；SQLite 延迟外键迫使真实 prune 在 COMMIT 失败，独立连接查无目标墓碑，Thread、缓存、JSONL 与附件均未提前清理，解除故障后重试通过。保留正文仍是过渡。下一步把直接父、原授权轮次与可重查的所属事实接进接纳提交，区分活跃执行、仍被引用的证据及可继续接纳的授权期限。六类关键边界是接纳、末次异步路由返回、投递、领取、取消、恢复。还没有本机持久停单，不能从这些测试推断已完成；不要为无法证实的旧谱系授权，也不启用不完整的旧写者下限。
+
+**#397。** 正对照现在以来源 Home 的确切创建和关闭事件 ID，在目的 Home 独立读连接查到两条提交；漏收、浏览不写和已知 ID 补抓的负对照保留。真实 Store 现有小探针再次证实两页各访问 32 条、旧写者能在 append 水位不变时删来源记录。后续先实现两事件组成的逻辑交付：来源保留未交付义务，目的提交后才回执，同一接纳处置即使后来撤回或已答仍可在重放窗口内读回。没有上线目的端回执、默认收件箱发现或离线保存答案。
+
+**#400 / #386。** [端点切片](../superpowers/plans/2026-12-17-cafe-update-home-endpoint.md)把公开升级和回退固定到所选 Home 的端口：不同 `CAFE_DAEMON` 明确拒绝，端口零不能用于更新；已选端点贯穿包获取、排水、停机、备份、切换和回退。排水后 PID/Home 不再匹配不请求停机；进程标记或作业有正面存活证据，不从 HTTP 静默推断可切换；就绪拒绝重定向。状态保留本地发行信息，另一 Home 的 Health 不计作本机。夹具的代理插桩仍走仅供内测的接口。没有上线默认 v2，也未确认实际原生作业静默或回退接手。继续验证工件代际、确切前驱、原生作业、回执丢失和回退路径，集合第三臂另验。
+
+**实包记录补证。** Round 144 的两份 0.2.0 包，包内 `dist/cli.js` 与解包文件的 SHA-256 分别为 `8663d6628203fa16577c5823ee3e1a1a93e52cee14d044fd1fcb6cf04a4a19ab`（协作包）、`73649e7441c87791108a501347c52bb415812d59af4b71bff3cf9536b7f677dd`（租约前旧包）。用新临时 Home 回读，协作包 `schema-version` 为 13（退出 0），旧包没有该命令（退出 1）；旧包曾经打开库的 `user_version=0` 不是可读上限。这是旧夹具的工件证据，未以此声称本轮 `update apply` 已过原生实包验收。
+
+**验证。** 终审修复后在同一工作树全量 393 文件、2,756 通过、2 跳过；类型和差异检查通过。端点新增九个定向用例均通过。保留期、澄清、谱系和墓碑定向 55/55，终审的租约时限与 marker 区分另有定向复跑。没有把源码验证当现场部署。
+
+**外部门槛与取舍。** #376 仍先等授权双闭库与一单同期证据，不改在线游标；#335 等隔离 APFS 跨物理重启，#386/#332 等隔离的授权原生作业，#344 等实装 Pi 三臂和独立 OMP MCP；#409 等真停单及明确仓库、模型和预算。本轮没有使用付费模型或改变现场服务。早期端点红测在漂移后的回环端口留下三个临时候选，自动审批拒绝清理；后续测试已把两侧端口都纳入清理，勿把旧临时进程当真实服务。#392/#405 保留关闭；#293/#333/#341 不扩机制。没有新反例不能取代实装复验。
+
+**给台账维护者的建议。**
+
+```text
+#401｜部分解决。缓存回归已修；实际隔离重启和 COMMIT 回滚已验。远端与已断历史未知，不把整段保留当稀疏谱系。
+#399｜未决。直接父节点方案有真实 Store 微负载对照；持久意图、旧写者围栏、迟到领取及远端回执没上线。
+#400｜部分解决。独立验收本机固定端点、端点/PID 变化拒绝、无响应但有正面存活证据时拒绝和回退同规。默认 v2、原生交接与离线正证据仍开。
+#397｜部分解决。正常与漏收的正反对照均以两条确切事件取证；目的 Home 提交回执、inbox 与离线答案仍开。
+#376｜P0 待授权闭库对账一单。#386/#332/#335/#344 分别等原生或实装证据，不用代理夹具代替。
+#392/#405｜维持关闭。#293/#333/#341｜观察；仅反例或实装短复测，不扩弹窗、指标或自动续接。
+#409｜本机停单后再跑有人看护的真实目标；风险触发独立复核，有可复用经验才提议，不要求每单审批或必填 lesson。
+```
+
 ### Round 144 — 保留活跃谱系、排水失败收敛、澄清确切事件
 
 **#399 / #401。** [确切工作准入规格](../superpowers/specs/2026-12-17-cafe-work-admission-design.md)经独立审阅，[保留期计划](../superpowers/plans/2026-12-17-cafe-retention-dependencies.md)先交付防止本机主动割断已知谱系的一片。真实隔离 Daemon 在旧实现中会清掉仍有开放孙单的中间 Thread；之后父单手动删除成功，孙单仍开放。现在自动与手工 prune 共用一次批量保护，复用确切创建读取，从开放单、本机跟踪与待答候选按旧轮次向上查。预览和执行先观察同一提交状态；真正筛选与墓碑同事务。普通旧历史照常删，最后一支完成后释放保护。1,025 个无关开放单、64 个共享祖先的活叶及 64 个无关候选，只核对共享祖先一次。没有普通单额外写入或 schema 改动。保留期间留下的是完整旧 Thread；这不是在接纳时保存稀疏谱系，也不修补旧写者或远端已造成的断链。终审补了不同到期时间的取消证据：若撤回的澄清本批仍保留，确切的父单取消记录也保留，否则下一批会误判为待答；两者都到期时可一起清理。
