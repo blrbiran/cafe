@@ -264,6 +264,31 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 147 — 写者实包取证、确切澄清补抓、定点恢复
+
+**本轮范围。** 接着 Round 146 推进并独立复审，未激活团队真停单或新投递协议。工作在单独开发分支进行；只有已验收的切片可进入本地 `main`。用户的临时推送授权以全部工作完成为条件；只完成切片时不使用该授权。不更改外部反馈台账，不操作现场 daemon、数据库、系统服务作业或个人配置；未跑付费模型。
+
+**#399 写者门槛。** 评审纠正了旧设计：首次受管接单和旧写者下限在同一 COMMIT 生效，不能等到第一次停止；正常完成与停止意图按同一个权威提交的先后裁决。已发许可最多消费一次，回执丢失时查处置，不重新注入；关闭普通 Order 也不能丢掉未结算许可。按[本机激活计划](../superpowers/plans/2026-12-17-cafe-local-task-stop-activation.md) Task 0 从确切前驱归档构建 npm 包，核对三个可执行文件哈希。在两个独立隔离 Home 验出起始水位 12/13 均可启动，真实延迟外键 COMMIT 失败后仍可启动，合成接单记录与水位 14 提交后才拒绝；回读无新增业务事件及遗留 PID 记录。没有实现受管根状态、运行器许可或持久停单，也没有给生产 schema 分配 14。下一步是一个非联邦 Home、一款受管 headless 适配器：在真正执行前绑定确切 assignment 与进程实例，终局/不可消费独立取证，验证旧 worker 和已有旁路写者，再接单一状态。不要把旧单诊断、`order/receive`、`markDispatched` 或进程 idle 当作停止回执。
+
+**#397 确切补抓。** 旧式已知 ID 补抓可能拿着不完整响应先写入问句，之后没有发布关闭。现按确切父子双 ID 检查创建与 `done` 关闭，共用配对规则；Root 使用已有索引，最多取三条拒歧义，不扫描整轮历史；接收端保留原信封扩展字段，拒绝跨单 ID 冲突、缺身份及相反保留证据，按本机原父单和交付记录复核。已持有可信创建时补缺的关闭，复制位置因冲突被清空不等于事件不同。只有关闭的损坏历史留待成对写入与投影重建，同 Thread ID 的无关会话不改动。三 Host 夹具在独立 SQLite 连接上复读原事件，覆盖旧响应半条、错 Order、跨单 ID 碰撞、TLS 无身份、重复关闭、保留扩展字段及上述复审反例。此切片不保证目的端成对回滚或发回执。按[澄清接纳规格](../superpowers/specs/2026-12-17-cafe-clarification-acceptance-design.md)继续：来源提交发布与重试义务，目的端专用原子写入单元提交后才出回执，然后默认 inbox、离线保存答案。直接将两次现有 `recordEvent` 包进 ambient 事务会撞 `ensureLogOpen` 和出站发布不变量；不要用复制水位或 Root 屏幕代替目的证明。
+
+**#335 恢复建议。** `status`/`doctor` 共用提示只建议重试受旧终端预约阻挡的成员，空名单不给全队 `start`，阻塞中的 `sync` 仍用 `sync`。新增两条先红后绿，相关 62/62；两位 reviewer 未发现阻塞。没有改授权的目录身份或自动恢复。物理重启后的同目录正例及同路径替换负例仍需隔离 APFS。继续走一处稳定目录身份规则，别按路径或裸 inode 自动授权。
+
+**阻塞和取舍。** 自动审批拒绝执行已安装 Pi 1.7.0 的三臂九单（本地脚本模型）及外部插件的 `sdd-workspace` helper，均未改工具绕过。前者需针对该实装发行入口授权，OMP MCP 另验；后者不是产品依赖。#376 缺授权双闭库、原双 ID 和同期归属，先用只读脚本对账一单。#386/#332 等授权隔离原生作业；只修根因，不调预览报错优先级。#401 本机保护保持，r169/r170 随团队接单做正反对照：不要一刀切破坏现有跨 Host 委派，也不要把镜像提升为可签发新派工的权威。#409 等本机真停单、目标仓库及可监督窗口。#293 保持观察，不扩任意弹窗。
+
+**验证与集成。** 开发树终审修正后全量 393 文件，2,771 通过、2 跳过；项目及 Web 类型通过。相关澄清 79/79，CLI 原请求人精确答复另验 1/1。最终多 Host stress 与基线各 33 文件、191/191。真实写页对照 120 单、10,000 历史、3 Host：21,917→21,917 帧、182.642→182.642 页/单。远端 `main` 已只读核对未分叉。仅将验过的补抓、恢复提示、实包证据与交接快进到本地 `main`；保留开发分支，不推送。未部署。
+
+**给台账维护者的建议。**
+
+```text
+#399｜旧确切诊断可按收窄判据复测关闭，真停单另留验收。已证实实际前驱会拒绝合成受管接受后的高水位；未交付运行前许可、持久停止或重启续办。
+#397｜部分解决。已知 ID 补抓拒绝半条或冲突，保留合法旧信封并补缺关闭；目的端原子提交回执、默认 inbox、离线答案仍开。
+#335｜部分解决。恢复命令不再启动无关席位；物理重启自动恢复及同路径换目录拒绝仍待原生正反验收。
+#401｜部分解决。跨 Host 镜像承接不算新授权；保留 r169/r170 与正常跨 Host 委派成对验收。
+#376｜P0 等授权双闭库对账一单，不回拨游标。#386/#344 保留状态，等原生作业和实际发行入口；#332 延后。
+#409｜指南保持，真实一轮等真停单。#293 继续观察，#333/#341/#392/#400/#405 不扩大范围。
+```
+
 ### Round 146 — 团队接单后的任务控制；先交付旧单自助诊断
 
 **已定设计。** [团队接单与停止规格](../superpowers/specs/2026-12-17-cafe-team-task-control-design.md)独立评审后明确单一授权归属：发起 Home 预留唯一接单方，接单团队在自己的 Home 持久接受后继续负责，提问者关机不妨碍后续派活。网络可以换路，等待超时不转移执行权。早到 stop 要在接单方持久挡住迟到接受；正常完成与停单在同一权威提交竞争。用户只做一次「停止任务」，主状态为「正在停止／已停止」；无法核实时保留未确认。已停止要求禁止新增、所有既有许可已结算或不可消费，不能从 Order 关闭、收到通知或 idle 推断。当前没有启用这项功能。
