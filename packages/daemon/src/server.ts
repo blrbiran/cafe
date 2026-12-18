@@ -523,6 +523,15 @@ function gateResponse(res: ServerResponse, gate: OutboundGate): void {
  * The operator precondition (layer 2 of #319 v8 D): a loopback caller presenting this Host's local
  * operator credential. `message` names the operation, so each refusal stays specific.
  */
+/**
+ * The caller's owner credential on a read, only over loopback or HTTPS (the transports an owner key
+ * may use); elsewhere it is ignored, so a plain-HTTP page still reads the view without it.
+ */
+function viewerOwnerKey(req: IncomingMessage): string | undefined {
+  const key = req.headers["x-cafe-order-owner"];
+  return typeof key === "string" && (isLoopback(req) || req.socket instanceof TLSSocket) ? key : undefined;
+}
+
 function requireOperator(daemon: Daemon, req: IncomingMessage, message: string): void {
   const operatorKey = req.headers["x-cafe-operator-key"];
   if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
@@ -934,7 +943,7 @@ const ROUTES: Route[] = [
     const owner = req.headers["x-cafe-order-owner"];
     return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
   } },
-  { method: "GET", path: "/api/threads", handler: async ({ daemon, res, url }) => {
+  { method: "GET", path: "/api/threads", handler: async ({ daemon, req, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
@@ -953,9 +962,13 @@ const ROUTES: Route[] = [
       if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
       const view = await daemon.childView(parent, limit, childBefore);
       const children = view.children.filter((r) => (!status || r.status === status) && (!channel || (r.channel ?? "default") === channel));
-      return send(res, 200, url.searchParams.get("view") === "1"
-        ? { children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}) }
-        : children);
+      if (url.searchParams.get("view") !== "1") return send(res, 200, children);
+      // Spec 2026-12-19 one person §4.3: which of these questions this viewer can answer.
+      const viewerKey = viewerOwnerKey(req);
+      return send(res, 200, {
+        children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}),
+        ...(viewerKey ? { answerable: daemon.answerableChildren(children, viewerKey) } : {}),
+      });
     }
     // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
     const agent = url.searchParams.get("agent");
@@ -1026,7 +1039,7 @@ const ROUTES: Route[] = [
     page.threads = await daemon.projectTaskMetas(page.threads, url.searchParams.get("full") === "1" ? "full" : "list");
     return send(res, 200, { ...page, channel });
   } },
-  { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, res, url }, match) => {
+  { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, req, res, url }, match) => {
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : parseLimit(rawLimit, 200);
     const before = url.searchParams.get("before") ?? undefined;
@@ -1038,7 +1051,9 @@ const ROUTES: Route[] = [
     if (cursorStatus === "missing") throw new RpcError("bad_request", "history cursor not found in this Thread here; omit before to start at the latest page");
     if (cursorStatus === "unverified") throw new RpcError("unavailable", "history cursor could not be verified here; check on the Thread's Host or omit before");
     // #292: the detail view keeps the whole stored result report; lists get the clipped preview.
-    return send(res, 200, { ...detail, meta: await daemon.projectTaskMeta(t.meta, true, "detail") });
+    // Spec 2026-12-19 one person §4.3: what this viewer may do, computed here and never forwarded.
+    const viewerKey = viewerOwnerKey(req);
+    return send(res, 200, { ...detail, meta: await daemon.projectTaskMeta(t.meta, true, "detail"), ...(viewerKey ? { viewer: daemon.viewerOf(t.meta, viewerKey) } : {}) });
   } },
   // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
   // shared network token is held by every joined Host and is not a person on this machine.

@@ -6010,6 +6010,38 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
+   * #410: the root Order a stop of `orderId` acts on — one resolution for `stopTask` and the Web's
+   * `viewer.stop` (spec 2026-12-19 one person §4.3). `root` is absent when the task began on another
+   * Host (`rootRef` names it); `named` is absent when the Order is unknown here.
+   */
+  private stopRoot(threadId: string, orderId: string): { named: Order; rootRef: TaskRef; root?: Order } | undefined {
+    const named = this.findParentOrder(orderId, threadId);
+    if (!named || named.threadId !== threadId) return undefined;
+    const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
+    const root = rootRef.orderId === named.orderId ? named : this.findParentOrder(rootRef.orderId, rootRef.threadId);
+    return root && root.from.host === this.host && rootRef.host === this.host ? { named, rootRef, root } : { named, rootRef };
+  }
+
+  /**
+   * Spec 2026-12-19 one person §4.3: what this owner credential may do on a conversation, by the
+   * predicates `cancel` and `stopTask` authorize with, so the Web never offers a refused action.
+   */
+  viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean } {
+    const current = meta.orderId ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
+    const cancel = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
+    const root = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId)?.root : undefined;
+    return { cancel, stop: !!root && this.ownsCancellation(root, ownerKey) };
+  }
+
+  /** §4.3: the children on this page whose question this owner credential can answer now. */
+  answerableChildren(children: ThreadMeta[], ownerKey: string): string[] {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) return [];
+    const digest = ownershipDigest(key.data);
+    return children.filter((child) => child.clarification && this.answerableQuestion(child, digest)).map((child) => child.threadId);
+  }
+
+  /**
    * #410: stop a whole task. The stop row (and, the first time, the writer floor) commits before any
    * effect; effects are re-run from the row after a restart. Accepted from the root's requester
    * credential, the registered Agent that created the root, its Connector, or the local operator.
@@ -6019,13 +6051,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
     }
-    const named = this.findParentOrder(orderId, threadId);
-    if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
-    const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
-    const root = rootRef.orderId === named.orderId ? named : this.findParentOrder(rootRef.orderId, rootRef.threadId);
-    if (!root || root.from.host !== this.host || rootRef.host !== this.host) {
-      throw new RpcError("owned_elsewhere", `this task was started on Host ${rootRef.host}; stop it there`);
-    }
+    const resolved = this.stopRoot(threadId, orderId);
+    if (!resolved) throw new RpcError("not_found", "no such Order on this Host");
+    const { rootRef, root } = resolved;
+    if (!root) throw new RpcError("owned_elsewhere", `this task was started on Host ${rootRef.host}; stop it there`);
     const peer = auth.peer;
     const agentId = peer?.meta.agentId as string | undefined;
     let requestedBy: string;
