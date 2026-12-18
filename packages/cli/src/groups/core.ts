@@ -511,7 +511,8 @@ program
   .option("--ca-fingerprint <sha256>", "the Root's CA fingerprint (`cafe root show` on the Root); pins the trust anchor")
   .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
   .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
-    if (!o.token) throw new Error("--token is required (cafe config get token on the Root)");
+    const token = o.token;
+    if (!token) throw new Error("--token is required (cafe config get token on the Root)");
     // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
     // any write, or the Host records a token that can never authenticate.
     if (/^<[^>]*>$/.test(o.token.trim()) || /^(TOKEN|CODE)$/i.test(o.token.trim())) {
@@ -553,7 +554,7 @@ program
       const repoint = (reason: string) => {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);
-        setConfigValue("token", o.token);
+        setConfigValue("token", token);
         if (pin) setConfigValue("security.tls.caFingerprint", pin);
         out(`${reason}; this machine is already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`,
           { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
