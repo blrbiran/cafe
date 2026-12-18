@@ -271,6 +271,42 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 158 — 一个 Home 一个人：Web 只给能用的操作、「我的」页、`cafe web` 关联设备
+
+**起因（本轮查证）。** 测试者台账只剩 #376/#386/#409，都在等外部条件。重看代码发现一个更影响体验的问题：每个客户端各有一把 owner 凭据（CLI 的 `order-owner.key`、每个浏览器 localStorage 里的随机 key、手机又一把）。结果是：Web 对所有会话都显示「回答 / 取消 / 停止整个任务」，在 CLI、另一个浏览器、手机或另一个 Home 发起的会话上一点就报 `not_owner`；反过来，Web 发起的会话 `cafe inbox` 列不出来，CLI 也答不了；列表里的「需要你的答复」其实是「这台机器上有人能答」。README 推荐的「CLI 开头、Web 继续」和网络指南推荐的「手机打开 Web」都会碰到。
+
+**用户决定（本轮）。** 按建议做「设备关联 + 统一身份」，分两步；v1 含远程设备（`cafe web --link`）；不把本机回环当成本人。
+
+**设计。** [规格 rev.2](../superpowers/specs/2026-12-19-cafe-one-person-design.md)（末尾有独立评审记录：2 CRITICAL / 5 IMPORTANT，均已并入）· [计划](../superpowers/plans/2026-12-19-cafe-one-person.md)
+- 第一步（诚实显示）：`GET /api/threads/:id` 带 owner key 时返回 `viewer {cancel, stop, stopHost?}`；子会话列表 `?parent=…&view=1` 返回 `answerable[]`。两者都用动作本身的授权谓词算（`ownsCancellation`、从 `stopTask` 抽出的 `stopRoot()`、`answerableQuestion`），只在本地算，key 不转发给 Root。Web 只在这些事实为真时显示按钮，否则显示一行原因和下一步（属于另一个 Home / 运行 `cafe web` 关联 / 由 agent 或 MCP 发起 / 需要 https）。「需要你的答复」只在本人能答时出现，其余为「等人答复」。
+- 「我的」页（`#/mine`，导航计数 = 等你回答的问题数）走 `/api/inbox`；Feed 顶部一行「有 n 个问题等你回答 →」。inbox 的重读：子会话事件或本机人类会话的 created/closed，1 秒去抖；已加载的后续页在刷新时保留；`GET /api/owner` 只在启动、重连、关联/取消关联后读。
+- 第二步（同一个人）：`owner_links` 是 STATE_MAPS 的一项，首次关联时在写事务里建表，读时容忍不存在（老 Home 不会再跑 `stateSchema()`）；不设写者下限，回退后关联失效、设备变回自己，安全。`ownerMatches()` 是唯一的 owner 比较（person(存的) == person(调用方)），`ownsCancellation`/`ownsHumanOrder`/`clarificationOwner`/`answerClarification`/`inbox`（`ownedBy` 改为 `IN (…digestsOf(person))`）都走它。存的 owner 摘要和事件 actor 不改：澄清回答的 actor 仍取父单 owner 摘要，复制端 `missingClarificationEvidence` 不受影响（有测试）。
+- 关联：`POST /api/owner/pair-codes` 只在回环、需要 operator 凭据 + CLI owner key；码 26 位 base32、5 分钟、一次、最多 16 个，内存里只存摘要。`POST /api/owner/pair` 用浏览器自己的 key 兑换（回环或 HTTPS）；已关联到别人、或自己是有设备的人 → 409，绝不静默改绑；设备不能当别人的 person（一层）。`DELETE /api/owner/pair`、`POST /api/owner/unlink-all`（同时作废该人的未用码）、`GET /api/owner`。
+- CLI `cafe web [--print] [--link] [--unlink-all]`；`--link` 打印 `https://…/#token=…&pair=…`，没有加密地址就拒绝。Web 从 `#pair=` / `#token=…&pair=…` / `#/path?pair=…` 取码，立刻从地址栏去掉，只在用户点「关联」后兑换；Settings →「这个浏览器」显示状态、`cafe web` 和「取消关联」。关联按地址（origin）区分。
+- 小项：Network 页对 `tls_required`/`not_root` 的拒绝在页面打开期间记住，不再每次名册变化都请求一次。
+
+**评审。** 规格评审 approve with changes（C1 关联码可被他人铸造后静默改绑 → operator 门槛 + 点击确认 + 冲突不改绑；C2 viewer 会过期 → 拆成随详情/子列表重读的两个事实）。整支代码评审 0 CRITICAL / 3 IMPORTANT / 10 MINOR，全部修了，除两项测试缺口：远程明文 HTTP 拒绝/忽略 key、任务根在另一个 Host 时 `stop:false`（单机测试难构造；逻辑在 `viewerOwnerKey`/`ownerOverSafeTransport` 与 `stopRoot()`，`viewerReason` 的 `taskHost` 分支有单测）。
+
+**验证。** 每个任务先测后改并做反向验证（去掉 owner 判断 / 去掉 person() / 去掉拒绝记忆，测试都会变红）。完整回归一次：2 个真失败（路由表少登记 5 条新路由；Notice 提示文案改了），已修复复跑通过；偶发 0。typecheck、Web check/build、`routing:eval` 74/74、`test:release` 通过。合并后重启本机 Root：旧 Home 正常启动，`state_owner_links` 未建；`cafe web --print` → 用新 key 兑换 → `GET /api/owner` linked → 详情 `viewer {cancel:true, stop:true}` → 浏览器 key 的 inbox 看到 CLI 的会话 → 取消关联，恢复原状。`daemon.stdout.log` 末尾的 `no such table: state_task_stops` 是 12-18 11:57 的旧记录，本次重启无新输出。没跑多 Host 压测和写页闸门：本轮不碰复制，新表只在首次关联时出现。
+
+**给台账维护者的建议。**
+
+```text
+#376｜维持「部分解决 P0，待测试者在 ssh1 复测」。本轮复制/legacy 重放零改动。复测：ssh1 升级到当前 main 并重启（先备份 ~/.cafe/cafe.db 与 -wal），/api/health 的 replication.recentRejections 为空、skipped 无 bad_identity，4 个旧 Thread 的 order.routed 到齐。
+#386｜维持「部分解决 P2」，等隔离的原生作业环境；本轮 service/config 零改动。
+#409｜维持「部分解决 P2」，等指定受看护仓库与费用上限后的真实一轮；本轮 team-goals 指南零改动。
+新条目建议（已修，请复测后按已修关闭，P1）｜标题：同一个人在 CLI、Web、手机上是不同的 owner：Web 显示回答/取消/停止却点了报 not_owner，CLI inbox 不列 Web 发起的会话。现象（main 572c3c2 可复现）：在终端 cafe ask 发起、成员 escalate 一个澄清，在 http://127.0.0.1:4777 打开该会话输入答复提交 → not_owner；点「停止整个任务」→ not_order_owner；Web 发起的会话 cafe inbox 不列、cafe answer 拒绝。修复：Web 只在 daemon 说本浏览器可以时才显示回答/取消/停止，否则写明原因和下一步；新增「我的」页；cafe web 用一次性关联码（operator 凭据 + CLI key 铸造、5 分钟一次、页面上点「关联」才生效）把浏览器关联为同一个人，之后两边互相能回答、取消、停止，inbox 一致；手机用 cafe web --link（需 TLS 网络），丢失用 cafe web --unlink-all。复测：1）不关联时，在 Web 打开 CLI 发起且有待答澄清的会话：不出现答复框和停止按钮，显示「运行 cafe web 关联本浏览器」；2）运行 cafe web 点「关联」后，同一会话出现答复框，提交成功，cafe thread 能看到答复；「我的」页列出该问题与会话，导航计数正确；3）Web 新问一个问题，cafe inbox 能列出、cafe cancel 能取消；4）Settings →「这个浏览器」取消关联后回到 1）的状态；5）打开别人的关联链接：点「关联」前不发任何请求；已关联的浏览器兑换别人的码返回「已关联到别人」，不改绑；6）cafe web --unlink-all 后，之前打印但未用的 --link 链接失效。证据 tests/thread-viewer.test.ts、owner-links.test.ts、owner-pair.test.ts、web-mine.test.tsx、web-pair.test.tsx、web-viewer-reason.test.tsx、web-linked-tasks/web-task-stop（拒绝情形）；规格 docs/superpowers/specs/2026-12-19-cafe-one-person-design.md rev.2。
+新条目建议（已修，P3）｜明文 Root 的 Network 页每次名册变化都请求 /api/hosts/removed 并得到 403。修复：拒绝在页面打开期间记住，只请求一次。复测：明文 Root 打开 Network 页，让一台子机上下线，浏览器网络面板里 /api/hosts/removed 只出现一次。证据 tests/web-removed-hosts.test.tsx。
+复核（不改）｜#348：「回复成功后又无条件报告同一正文」的触发路径在当前 Pi 扩展里已不存在（有活跃 Order 时只走正常回复）；按正文去重会吞掉独立报告，维持原取舍。#299：CLI 已无 4000 字截断。#349：失败留痕是原则，维持「不是缺陷」。#346：纯技术债，用户不可见，不单独做。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍缺失（不在 git 历史里），issuemd 报 W278×348，已关闭条目的正文读不到；请测试者找回并提交。
+```
+
+**下一步 / 等人。**
+- #376：等测试者在 ssh1 复测（升级前备份 `~/.cafe/cafe.db`）。
+- #386、#409、#335：外部条件不变；Discord 真机端到端需要 bot token。
+- 测试者复测上面的新条目，特别是手机 `cafe web --link`（需要 TLS 网络和已信任的证书）。
+- 可选：「我的」页按频道筛选；`viewer` 的远程明文与跨 Host 停单两种情形补集成测试（需要非回环客户端或双 Host 夹具）。
+
 ### Round 157 — #414、#430、hub 状态共用与 Web 显示拒绝、#410 停单 ID、#397 inbox
 
 **用户决定（本轮）。**
