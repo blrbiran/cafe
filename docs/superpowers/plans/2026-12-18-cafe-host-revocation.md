@@ -13,8 +13,8 @@ Spec: `docs/superpowers/specs/2026-12-18-cafe-host-revocation-design.md`.
    - `accept`: a revoked binding → `host_revoked`.
    - `issueHostChallenge`, `renewHostLeaf`, `redeemHostInvite` replay: revoked → `host_revoked`.
    - `createHostInvite` name conflict on a revoked binding names `--replace`.
-3. **People**: CLI `host forget` text by `revoked`; Web remove dialog text by `hostId` (zh/en);
+3. **People**: CLI `host forget` text by `revoked`; Web remove dialog text by the Root-marked `enrolled` flag (zh/en; `hostId` falls back to the name on plaintext);
    network guides (en/zh); handoff §4 v4-8 line.
-4. **Separate commit**: `declaredParentHost` uses `getHostIdentityByHost`.
+4. ~~`declaredParentHost`~~: checked, not a bug (spec §6.8).
 5. Verify: related suites (forget-host, tls-*, host-*), negative control (no revoke write → test
    fails), typecheck, full suite, web check; restart daemon; push; CI.

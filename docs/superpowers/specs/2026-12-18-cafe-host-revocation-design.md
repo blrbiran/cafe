@@ -138,5 +138,6 @@ Independent review: no CRITICAL; four IMPORTANT, all adopted; two MINOR adopted,
 7. Deferred (MINOR): listing removed machines with an "invite back" action; pausing reconnects after
    `host_revoked` (the existing backoff caps retries at `reconnectMaxMs`). The CLI and Web messages
    name the exact `--replace` command, so the slug is not lost at the moment of removal.
-8. Unrelated bug found by the review, fixed separately: `declaredParentHost` looked a slug up as a
-   Host ID (`getHostIdentity`), so its enrolled-Host branch never matched.
+8. Not adopted: the review reported `declaredParentHost` looking a slug up as a Host ID. Checked:
+   `parentHost` is written from `orderCreatorHost` (`eventHostId ?? host`), so on TLS it is a Host
+   ID and `getHostIdentity` is the right lookup; on plaintext `daemonRecords.has` matches the name.
