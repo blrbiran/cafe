@@ -44,8 +44,12 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
 
   // Someone else's credential cannot stop it.
   expect((await post(`/api/threads/${root.threadId}/orders/${root.orderId}/stop`, {}, "b".repeat(64))).body).toMatchObject({ error: "not_order_owner" });
+  // #410: a stop is identified by its task; a caller-chosen operation ID is not an input.
   const stopped = await post(`/api/threads/${root.threadId}/orders/${root.orderId}/stop`, { operationId: "op-1" });
   expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+  const recorded = [...(d.daemon as unknown as { taskStops: Map<string, { operationId: string }> }).taskStops.values()];
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]!.operationId).toMatch(/^[0-9A-Z]{26}$/);
   await waitFor(() => d.daemon.closingEvent(delegation.threadId, delegation.orderId)?.event.type === "order.closed");
   expect(d.daemon.closingEvent(delegation.threadId, delegation.orderId)?.event).toMatchObject({ status: "cancelled" });
   expect(held[0]!.order.orderId).toBe(delegation.orderId);
@@ -54,7 +58,7 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
   await expect(front.client.ask({ body: "one more", to: "dev", parentOrderId: root.orderId, parentThreadId: root.threadId }))
     .rejects.toMatchObject({ code: "task_stopped" });
   // Repeating the stop returns the recorded one.
-  const again = await post(`/api/threads/${root.threadId}/orders/${root.orderId}/stop`, { operationId: "op-2" });
+  const again = await post(`/api/threads/${root.threadId}/orders/${root.orderId}/stop`, {});
   expect(again.body).toMatchObject({ threadId: root.threadId, orderId: root.orderId, requestedAt: stopped.body.requestedAt });
   // dev and front are managed only when their extension says so; these scripted clients are not.
   expect(again.body.state).toBe("unconfirmed");

@@ -1925,7 +1925,7 @@ export const Methods = {
   orderSettled: "order/settled",
   /** #410: A→D after (re)registering, the session's unsettled grants. `{grants}` → `{stopped}` grant IDs. */
   taskGrants: "task/grants",
-  /** #410: stop a whole task. `{threadId, orderId, operationId?}` → TaskStopView. */
+  /** #410: stop a whole task. `{threadId, orderId}` → TaskStopView (one stop per task; a repeat reads it back). */
   taskStop: "task/stop",
   /** #410: D→A, abort runs holding these grants and start nothing more of this task. */
   taskStopped: "task/stopped",

@@ -263,9 +263,9 @@ export class CafeClient {
   }
 
   /** #410: stop the whole task an Order belongs to (as its registered creator). */
-  async stopTask(threadId: string, orderId: string, operationId?: string): Promise<TaskStopView> {
+  async stopTask(threadId: string, orderId: string): Promise<TaskStopView> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    return this.peer.request(Methods.taskStop, { threadId, orderId, ...(operationId ? { operationId } : {}) });
+    return this.peer.request(Methods.taskStop, { threadId, orderId });
   }
 
   /** An Order delivered to this Agent was cancelled by its Customer; stop working on it. */

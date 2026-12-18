@@ -1900,8 +1900,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const { agentId, address } = managed();
       return { stopped: this.taskControl.announce(agentId, address, peer, grants.data) };
     });
-    peer.on(Methods.taskStop, (p: { threadId: string; orderId: string; operationId?: string }) =>
-      this.stopTask(p?.threadId, p?.orderId, typeof p?.operationId === "string" ? p.operationId : undefined, { peer }));
+    peer.on(Methods.taskStop, (p: { threadId: string; orderId: string }) => this.stopTask(p?.threadId, p?.orderId, { peer }));
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
     const sessionKey = (p: { threadId?: unknown; kind?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId as string) : undefined;
@@ -6019,12 +6018,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * credential, the registered Agent that created the root, its Connector, or the local operator.
    * Idempotent: a repeated stop returns the recorded one.
    */
-  async stopTask(threadId: string, orderId: string, operationId: string | undefined, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<TaskStopView> {
+  async stopTask(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<TaskStopView> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
     }
-    // The ID travels to other Homes with the stop; a bounded one is always deliverable.
-    if (operationId !== undefined && operationId.length > 200) throw new RpcError("bad_request", "operationId is at most 200 characters");
     const named = this.findParentOrder(orderId, threadId);
     if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
     const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
@@ -6058,7 +6055,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const key = taskKey(rootRef);
     const record = this.store.recordTaskStop(key, {
-      threadId: root.threadId, orderId: root.orderId, requestedAt: Date.now(), requestedBy, operationId: operationId || ulid(),
+      // #410: a stop is identified by its task (one per task, the first wins), so a repeated stop
+      // reads back the first one. The operation ID is chosen here, never by the caller, and only
+      // travels with `task/stop-forward` because protocol-7 Homes require the field.
+      threadId: root.threadId, orderId: root.orderId, requestedAt: Date.now(), requestedBy, operationId: ulid(),
     });
     this.taskStops.set(key, record);
     if (!record.applied) {

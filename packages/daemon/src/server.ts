@@ -1142,12 +1142,11 @@ const ROUTES: Route[] = [
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, req, res }, match) => {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "stopping a task remotely requires HTTPS");
-    const input = await readJson(req) as { operationId?: unknown } | undefined;
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
-    return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, typeof input?.operationId === "string" ? input.operationId : undefined, {
+    return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, {
       loopback,
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
