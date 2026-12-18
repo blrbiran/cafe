@@ -5435,6 +5435,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - Web: maybe a routing-quality view (eval numbers are only in `tests/routing-eval.test.ts` and `cafe stats`).
 
 ## 8. Traps already found
+
+- **Unhandled errors fail the suite outside the "real failures" list (Round 158).** `npm test` can print `real failures: 2` and still have Vitest "unhandled errors" (for example a store function reading `location` in a Node-environment test). The exit code and CI fail on them. Before merging, grep the full log for `Unhandled` too, not only the summary.
 - **Liveness watchers (v4-10)**: `ws.ping()` throws while the socket is CONNECTING — attach the watcher on `open`, not on creation, or a black-holed SYN / slow TLS discovery is killed after one tick. Stop on `close` and from `Daemon.stop()`. Never ping agent/UI sockets (`tests/link-liveness.test.ts` pins the CONNECTING case).
 - **Root candidate rotation (v4-10)**: advance the index on a failed/dropped dial (not inside `scheduleReconnect`, or the first retry skips `config.root`), and guard the in-flight dial with `dialTarget`, not `config.root` — comparing to `config.root` cancels every rotated dial. A learned candidate's `initialize.host` must match the stored `rootHost` (`tests/root-failover.test.ts`).
 - **`root/moved` payload**: `joinAddresses()` falls back to `127.0.0.1` when a machine has no routable IPv4; strip loopback from the payload when real addresses exist, or a remote child adopts an unusable candidate.

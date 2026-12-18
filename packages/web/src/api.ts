@@ -62,6 +62,7 @@ function orderOwnerKey(): string | undefined {
  * without it instead of failing.
  */
 export function viewerKey(): string | undefined {
+  if (typeof location === "undefined") return undefined;
   return callerCredentialTransport(location.origin) === "remote-plaintext" ? undefined : orderOwnerKey();
 }
 
