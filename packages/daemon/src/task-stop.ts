@@ -1,4 +1,4 @@
-import { isOpenStatus, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type TaskStopReason, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import type { TaskStopRecord } from "./store.ts";
 
@@ -136,7 +136,7 @@ export class TaskStopControl {
   }
 
   private compute(record: TaskStopRecord, key: string, now: number): TaskStopView {
-    const reasons: string[] = [];
+    const reasons: TaskStopReason[] = [];
     let pending = false;
     const elsewhere = new Set<string>();
     const outside = new Set<string>();
@@ -183,15 +183,15 @@ export class TaskStopControl {
       const held = [...s.grants.values()].filter((g) => g.key === key).length;
       if (!held) continue;
       pending = true;
-      reasons.push(s.peer ? `${s.address} is still finishing ${held === 1 ? "a run" : `${held} runs`} of this task` : `${s.address} disconnected while working on this task`);
+      reasons.push(s.peer ? { code: "finishing", who: s.address, count: held } : { code: "disconnected", who: s.address });
     }
     for (const [agentId, address] of this.restartWatch) {
-      if (involved.has(agentId)) { pending = true; reasons.push(`${address} has not reconnected since Cafe restarted`); }
+      if (involved.has(agentId)) { pending = true; reasons.push({ code: "not_reconnected", who: address }); }
     }
-    if (open) { pending = true; reasons.push(`${open} Order${open === 1 ? " is" : "s are"} still being cancelled`); }
-    for (const host of elsewhere) reasons.push(`work on Host ${host} cannot be confirmed from here`);
-    for (const address of outside) reasons.push(`${address} cannot confirm it stopped (an older Cafe extension or another kind of agent)`);
-    if (partial) reasons.push("the task is larger than Cafe checks at once");
+    if (open) { pending = true; reasons.push({ code: "cancelling", count: open }); }
+    for (const host of elsewhere) reasons.push({ code: "elsewhere", host });
+    for (const address of outside) reasons.push({ code: "outside", who: address });
+    if (partial) reasons.push({ code: "partial" });
     const unconfirmable = elsewhere.size > 0 || outside.size > 0 || partial;
     const state: TaskStopView["state"] = !pending && !unconfirmable ? "stopped"
       : pending && !unconfirmable && now - record.requestedAt < STOP_CONFIRM_MS ? "stopping" : "unconfirmed";

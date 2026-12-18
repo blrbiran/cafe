@@ -1096,6 +1096,12 @@ const ROUTES: Route[] = [
       throw error;
     }
   } },
+  // #410: how far a stop of this Order's task got (404 when the task was not stopped).
+  { method: "GET", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, res }, match) => {
+    const view = daemon.taskStopOf(match[1]!, match[2]!);
+    if (!view) throw new RpcError("not_found", "this task was not stopped");
+    return send(res, 200, view);
+  } },
   // #410: stop the whole task this Order belongs to (its root, linked work and later wakes).
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, req, res }, match) => {
     const loopback = isLoopback(req);

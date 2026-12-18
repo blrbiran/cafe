@@ -320,6 +320,8 @@ export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: Thread
     ...(preserve && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
     // #397: a raw push carries no derived attention; the next projected read corrects it.
     ...(preserve && source === "raw" && previous?.openQuestions !== undefined ? { openQuestions: previous.openQuestions } : {}),
+    // #410: a raw push does not carry the derived stop state; keep the last projected one.
+    ...(preserve && source === "raw" && previous?.taskStop !== undefined ? { taskStop: previous.taskStop } : {}),
     // #176: a raw push carries no derived delegation view; keep the projected counts across it.
     ...(preserve && raw.delegatedChildren === undefined && previous?.delegatedChildren !== undefined ? { delegatedChildren: previous.delegatedChildren } : {}),
     ...(preserve && raw.delegationTarget === undefined && previous?.delegationTarget !== undefined ? { delegationTarget: previous.delegationTarget } : {}),

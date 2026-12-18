@@ -1841,14 +1841,37 @@ export type TaskGrant = z.infer<typeof TaskGrant>;
  * running; `stopping`: still being confirmed; `unconfirmed`: Cafe cannot confirm it from here, see
  * `reasons` (plain language).
  */
+export const TaskStopReason = z.object({
+  code: z.enum(["finishing", "disconnected", "not_reconnected", "cancelling", "elsewhere", "outside", "partial"]),
+  /** The Agent's address, for the per-Agent reasons. */
+  who: z.string().optional(),
+  /** The Host, for `elsewhere`. */
+  host: z.string().optional(),
+  count: z.number().int().nonnegative().optional(),
+});
+export type TaskStopReason = z.infer<typeof TaskStopReason>;
+
 export const TaskStopView = z.object({
   threadId: z.string(),
   orderId: z.string(),
   requestedAt: z.number(),
   state: z.enum(["stopping", "stopped", "unconfirmed"]),
-  reasons: z.array(z.string()),
+  reasons: z.array(TaskStopReason),
 });
 export type TaskStopView = z.infer<typeof TaskStopView>;
+
+/** #410: one stop reason in plain English (the CLI; the Web has its own zh/en copy). */
+export function taskStopReasonText(r: TaskStopReason): string {
+  switch (r.code) {
+    case "finishing": return `${r.who} is still finishing ${r.count === 1 ? "a run" : `${r.count} runs`} of this task`;
+    case "disconnected": return `${r.who} disconnected while working on this task`;
+    case "not_reconnected": return `${r.who} has not reconnected since Cafe restarted`;
+    case "cancelling": return `${r.count} Order${r.count === 1 ? " is" : "s are"} still being cancelled`;
+    case "elsewhere": return `work on Host ${r.host} cannot be confirmed from here`;
+    case "outside": return `${r.who} cannot confirm it stopped (an older Cafe extension or another kind of agent)`;
+    case "partial": return "the task is larger than Cafe checks at once";
+  }
+}
 
 export const Methods = {
   initialize: "initialize",

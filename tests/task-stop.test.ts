@@ -56,7 +56,7 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
   expect(again.body).toMatchObject({ threadId: root.threadId, orderId: root.orderId, requestedAt: stopped.body.requestedAt });
   // dev and front are managed only when their extension says so; these scripted clients are not.
   expect(again.body.state).toBe("unconfirmed");
-  expect(again.body.reasons).toEqual(expect.arrayContaining([expect.stringMatching(/dev.*cannot confirm/), expect.stringMatching(/front.*cannot confirm/)]));
+  expect(again.body.reasons).toEqual(expect.arrayContaining([{ code: "outside", who: expect.stringMatching(/^dev/) }, { code: "outside", who: expect.stringMatching(/^front/) }]));
 }, 30_000);
 
 it("keeps the stop across a restart, with the writer floor raised", async () => {

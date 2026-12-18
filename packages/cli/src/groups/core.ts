@@ -15,13 +15,13 @@ import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/sr
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
-import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine } from "../thread-row.ts";
+import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, taskStopLines } from "../thread-row.ts";
 import { cancelLinkedWorkLines, formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
-import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
+import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
 
 function pendingResultNote(threadId: string, orderId: string): string {
   return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
@@ -129,6 +129,18 @@ program
     ].join("\n"), result);
   });
 
+
+program
+  .command("stop")
+  .description("stop a whole task you started: its delegated work and anything it would start next")
+  .argument("<threadId>")
+  .option("--order <orderId>", "the task's Order (default: the Thread's current Order)")
+  .option("--operator", "stop as the local operator")
+  .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
+    const view = await stopTask(id, flags.order, flags.operator);
+    if (jsonOut()) return out("", view);
+    out(taskStopLines(id, view).join("\n"), view);
+  });
 
 program
   .command("agents")

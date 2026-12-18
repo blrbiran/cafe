@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue } from "../../daemon/src/config.ts";
@@ -124,6 +124,23 @@ export async function cancelOrder(threadId: string, orderId: string | undefined,
   if (!target) throw new Error("an exact Order ID is required");
   const headers: Record<string, string> = operator ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
   return api(`/api/threads/${thread}/orders/${encodeURIComponent(target)}/cancel`, { method: "POST", headers, redirect: "error" });
+}
+
+/** #410: stop the whole task an Order belongs to, then wait briefly for the stop to be confirmed. */
+export async function stopTask(threadId: string, orderId: string | undefined, operator = false, waitMs = 10_000): Promise<TaskStopView> {
+  if (!isLocalDaemon()) throw new Error("run cafe stop on the Host where the task started");
+  const thread = encodeURIComponent(threadId);
+  const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
+  if (!target) throw new Error("an exact Order ID is required");
+  const headers: Record<string, string> = operator ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
+  const path = `/api/threads/${thread}/orders/${encodeURIComponent(target)}/stop`;
+  let view = await api<TaskStopView>(path, { method: "POST", headers, redirect: "error" });
+  const until = Date.now() + waitMs;
+  while (view.state === "stopping" && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 500));
+    view = await api<TaskStopView>(path);
+  }
+  return view;
 }
 
 export function mcpOwnerKey(): string {

@@ -1,4 +1,4 @@
-import { clarificationProgress, type AgentRecord, type ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
 
@@ -36,14 +36,15 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
   const targets = t.targets.map((id) => agents.get(id)?.address ?? id).join(",") || "-";
   const kind = t.kind === "notice" ? "notice " : "";
-  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : t.status);
+  const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
+  const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);
   return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
 }
 
@@ -57,4 +58,11 @@ export function mirrorText(m: NonNullable<ThreadMeta["mirror"]>): string {
 
 function defaultTime(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+/** #410: what `cafe stop` (and a stopped Thread) says, in plain words. */
+export function taskStopLines(threadId: string, view: Pick<TaskStopView, "state" | "reasons">): string[] {
+  const head = view.state === "stopped" ? `stopped the task in ${threadId}: nothing of it is running and nothing new will start`
+    : view.state === "stopping" ? `stopping the task in ${threadId}…`
+      : `stop requested for the task in ${threadId}; nothing new will start, but Cafe cannot confirm everything stopped:`;
+  return [head, ...view.reasons.map((r) => `  ${taskStopReasonText(r)}`)];
 }
