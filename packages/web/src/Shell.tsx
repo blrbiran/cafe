@@ -1,7 +1,7 @@
 import { useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { api } from "./api.ts";
-import { chooseChannel, refreshStore, useStore } from "./store.ts";
+import { chooseChannel, hubLinkOf, refreshStore, useStore } from "./store.ts";
 import { bucketOf } from "./outcome.ts";
 import { ChannelManager } from "./ui/ChannelManager.tsx";
 import { teamsIn } from "./teams.ts";
@@ -233,8 +233,7 @@ export function Shell({
   const webStale = useStore((s) => s.webStale);
   const pageStale = useStore((s) => s.pageStale);
   const isRoot = useStore((s) => s.isRoot);
-  const rootOnline = useStore((s) => s.rootOnline);
-  const rootExpected = useStore((s) => s.rootExpected);
+  const hub = useStore((s) => hubLinkOf(s).kind);
   const connected = useStore((s) => s.connected);
   const agents = useStore((s) => s.agents);
   const threads = useStore((s) => s.threads);
@@ -310,14 +309,11 @@ export function Shell({
     { page: "live", label: t.navLive, count: 0, route: { page: "live" } },
   ];
   const current = route.page === "thread" ? "feed" : route.page;
-  const hubUnreachable = !isRoot && !rootOnline && rootExpected === true;
-  const liveText = !connected ? t.reconnecting
-    : isRoot ? t.liveLocalHub
-    : rootOnline ? t.liveHubOnline
-    : hubUnreachable ? t.liveHubOffline
-    : rootExpected === false ? t.liveLocalOnly
-    : t.live;
-  const liveTone = !connected ? "danger" : hubUnreachable ? "warn" : "ok";
+  // One classification for the hub (shared with the CLI and doctors); a refusal is not "unreachable".
+  const liveText = !connected ? t.reconnecting : {
+    self: t.liveLocalHub, online: t.liveHubOnline, refused: t.liveHubRefused, offline: t.liveHubOffline, local: t.liveLocalOnly, unknown: t.live,
+  }[hub];
+  const liveTone = !connected || hub === "refused" ? "danger" : hub === "offline" ? "warn" : "ok";
 
   return (
     <div

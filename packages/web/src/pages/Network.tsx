@@ -5,7 +5,7 @@ import { ago, useT } from "../i18n.ts";
 import { useNow } from "../format.ts";
 import { api } from "../api.ts";
 import { hostLabel } from "../display.ts";
-import { refreshStore, useStore } from "../store.ts";
+import { hubLinkOf, refreshStore, useStore } from "../store.ts";
 import { Disclosure, Empty, Facts, PageHeader, Pill } from "../ui/bits.tsx";
 
 export function NetworkPage() {
@@ -16,8 +16,8 @@ export function NetworkPage() {
   const isRoot = useStore((s) => s.isRoot);
   const router = useStore((s) => s.router);
   const version = useStore((s) => s.registryVersion);
-  const rootOnline = useStore((s) => s.rootOnline);
-  const rootExpected = useStore((s) => s.rootExpected);
+  const hub = useStore((s) => hubLinkOf(s).kind);
+  const refusal = useStore((s) => s.rootRefusal);
   const agents = useStore((s) => s.agents);
   const threads = useStore((s) => s.threads);
   const [debug, setDebug] = useState(false);
@@ -102,10 +102,17 @@ export function NetworkPage() {
   return (
     <>
       <PageHeader title={t.networkTitle} sub={t.networkSub} />
-      <div className="well px-4 py-3 text-sm leading-relaxed text-fg">{!isRoot && !rootOnline && rootExpected === false ? t.networkLocalOnly : t.networkExplain}</div>
-      {!isRoot && !rootOnline && rootExpected === true && (
+      <div className="well px-4 py-3 text-sm leading-relaxed text-fg">{hub === "local" ? t.networkLocalOnly : t.networkExplain}</div>
+      {hub === "offline" && (
         <div role="status" className="well text-sm" data-tone="warn">
           {t.hubOfflineWarn}
+        </div>
+      )}
+      {hub === "refused" && refusal && (
+        <div role="alert" className="well flex flex-col gap-1.5 text-sm" data-tone="danger">
+          <b>{t.hubRefusedTitle}</b>
+          <span>{t.hubRefusedBody(refusal.message)}</span>
+          {refusal.next && <code className="mono break-all text-xs text-fg-strong">{refusal.next}</code>}
         </div>
       )}
       {mixed && (
@@ -114,7 +121,7 @@ export function NetworkPage() {
           <span>{t.versionsDifferBody(versionList, target ?? "latest")}</span>
         </div>
       )}
-      {!isRoot && rootOnline && <div className="hint">{t.childView}</div>}
+      {hub === "online" && <div className="hint">{t.childView}</div>}
       {removed && (
         <div role="status" className="text-sm text-ok">
           {removed}

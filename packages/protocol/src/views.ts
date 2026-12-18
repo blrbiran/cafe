@@ -1,4 +1,5 @@
 import type { AgentRecord, DaemonRecord, ThreadEnvelope, ThreadMeta } from "./index.ts";
+import type { RootRefusal } from "./hub-link.ts";
 
 /**
  * #319 v18 §3.B.6: the shapes of the HTTP views the Web consumes. They used to be hand-written in
@@ -18,6 +19,8 @@ export interface SnapshotView {
   rootOnline: boolean;
   /** This non-Root has a configured, enrolled or previously connected Root. Absent on older builds. */
   rootExpected?: boolean;
+  /** #428: the hub answered this machine and refused it (see `hubLink`); absent when not refused. */
+  rootRefusal?: RootRefusal;
   router: string;
   registryVersion: number;
   agents: AgentRecord[];

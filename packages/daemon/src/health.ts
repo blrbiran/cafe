@@ -13,7 +13,10 @@
  * at the call site and keeps the cleanup ordering in the one place that owns it.
  */
 
+import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol";
 import type { RuntimeChange } from "./proc/runtime-freshness.ts";
+
+export type { RootRefusal };
 
 export type Check = { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string };
 
@@ -78,14 +81,23 @@ export interface DoctorSnapshot {
   now: number;
 }
 
-export interface RootRefusal { code: string; message: string; at: number; next?: string }
-
 /**
- * #428: one rule for a hub that answered and said no (revoked, re-keyed, wrong version or token),
- * used by the daemon's doctor and the CLI's: it is not "unreachable", and retrying will not fix it.
+ * The doctor's `root` line, for the daemon's doctor and the CLI's alike: one rendering of the one
+ * classification (`hubLink`). `next` adds the advice only the caller can give (it knows the config).
+ * A refusal (#428) is a failure, not "unreachable": retrying will not fix it.
  */
-export function refusedRootCheck(r: RootRefusal, hub?: string): Check {
-  return { name: "root", level: "fail", detail: `the hub${hub ? ` (${hub})` : ""} refused this machine (${r.code}): ${r.message}`, ...(r.next ? { next: r.next } : {}) };
+export function rootCheck(link: HubLink, next: { local?: string; offline?: string } = {}): Check {
+  switch (link.kind) {
+    case "self": return { name: "root", level: "ok", detail: "this machine is the hub" };
+    case "online": return { name: "root", level: "ok", detail: `hub ${link.hub ?? "discovered"} online` };
+    case "refused": {
+      const r = link.refusal;
+      return { name: "root", level: "fail", detail: `the hub${link.hub ? ` (${link.hub})` : ""} refused this machine (${r.code}): ${r.message}`, ...(r.next ? { next: r.next } : {}) };
+    }
+    case "local": return { name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub", ...(next.local ? { next: next.local } : {}) };
+    case "offline": return { name: "root", level: "warn", detail: `hub unreachable${link.hub ? ` (${link.hub})` : ""}; local agents can still talk`, ...(next.offline ? { next: next.offline } : {}) };
+    case "unknown": return { name: "root", level: "warn", detail: "hub status unknown; this daemon does not report whether it expects a hub" };
+  }
 }
 
 /** The TLS check (v4-6 §10.3, #81A): mode, network, leaf expiry and the SANs machines will dial. */
@@ -143,11 +155,8 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
     checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${snap.router.runningModel ?? snap.router.runningName}${snap.router.lastError ? ` (${snap.router.lastError})` : ""}`, next: `cafe router set ${configured}` });
   } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
 
-  if (snap.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
-  else if (snap.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${snap.configuredRoot ?? "discovered"} online` });
-  else if (snap.rootRefusal) checks.push(refusedRootCheck(snap.rootRefusal, snap.configuredRoot));
-  else if (!snap.rootExpected) checks.push({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub" });
-  else checks.push({ name: "root", level: "warn", detail: "hub unreachable; cross-machine orders use direct links", ...(snap.configuredRoot ? { next: "cafe root test" } : {}) });
+  checks.push(rootCheck(hubLink({ isRoot: snap.isRoot, root: snap.configuredRoot, rootOnline: snap.rootOnline, rootRefusal: snap.rootRefusal, rootExpected: snap.rootExpected }),
+    snap.configuredRoot ? { offline: "cafe root test" } : {}));
 
   const restart = snap.pending.filter((p) => p.mode === "restart-required");
   const hot = snap.pending.filter((p) => p.mode === "hot");

@@ -1473,6 +1473,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   rootRefusal?: { code: string; message: string; at: number; next?: string };
 
+  /**
+   * #428: record (or clear) the hub's refusal. A refusal repeats on every retry: a new reason is
+   * logged once and pushed to the Web once; the same reason again only refreshes its time.
+   */
+  private setRootRefusal(refusal: { code: string; message: string; at: number; next?: string } | undefined): void {
+    const changed = refusal?.code !== this.rootRefusal?.code || refusal?.message !== this.rootRefusal?.message;
+    if (refusal && changed) this.log(`root refused this machine (${refusal.code}): ${refusal.message}`);
+    this.rootRefusal = refusal;
+    if (changed) for (const ui of this.uis) ui.notify(Methods.rootRefusal, refusal ? { refusal } : {});
+  }
+
   get rootOnline(): boolean {
     return this.isRoot || (this.uplink !== undefined && !this.uplink.isClosed);
   }
@@ -8269,7 +8280,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootLastSeenAt = Date.now();
         if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
         this.rootAddresses.rememberReachable(target);
-        this.rootRefusal = undefined;
+        this.setRootRefusal(undefined);
         this.setRootOnline(true);
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
@@ -8289,9 +8300,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
         if (code) {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
-          if (this.rootRefusal?.code !== code || this.rootRefusal.message !== message) this.log(`root refused this machine (${code}): ${message}`);
           const next = refusalNext(code, this.host);
-          this.rootRefusal = { code, message, at: Date.now(), ...(next ? { next } : {}) };
+          this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
         } else {
           this.log(`root handshake failed: ${message}`);
         }
@@ -9038,6 +9048,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       aliases: this.hostAliases,
       isRoot: this.isRoot,
       rootOnline: this.rootOnline,
+      ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       router: this.router.name,
       ...(this.routerModel ? { routerModel: this.routerModel } : {}),
       ...(this.lastRouterError ? { routerError: this.lastRouterError } : {}),

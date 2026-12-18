@@ -98,6 +98,9 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   const doctor = await (await fetch(`http://${again.addr}/api/doctor`, { headers: { authorization: "Bearer t0k" } })).json() as { checks: Array<{ name: string; level: string; next?: string }> };
   expect(doctor.checks.find((c) => c.name === "root")).toMatchObject({ level: "fail", next: expect.stringContaining("--replace pc1") });
   expect(doctor.checks.some((c) => c.name === "host-auth")).toBe(false);
+  // The Web reads the same fact from its snapshot (the header and Network page say "refused").
+  const snap = await (await fetch(`http://${again.addr}/api/snapshot`, { headers: { authorization: "Bearer t0k" } })).json() as Record<string, any>;
+  expect(snap.rootRefusal).toMatchObject({ code: "host_revoked", next: expect.stringContaining("--replace pc1") });
   // Asynchronously: this daemon runs in the test process and must keep answering.
   const rootTest = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "root", "test"], {
     env: { ...process.env, CAFE_HOME: pc1Home, CAFE_DAEMON: `http://${again.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,

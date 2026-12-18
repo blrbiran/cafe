@@ -6,6 +6,7 @@ import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts"
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { hubLink, type HubLinkInput } from "@cafe/protocol";
 import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
 import { joinText } from "../join-text.ts";
 
@@ -105,9 +106,10 @@ root
     if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
     // #428: while this Home's daemon runs, its own link is the answer. A token probe would pass for
     // a machine the hub has removed (the API takes the shared token), contradicting doctor.
-    const own = await ownDaemonRunning().catch(() => false) ? await api<{ rootOnline?: boolean; rootRefusal?: { code: string; message: string; next?: string } }>("/api/health").catch(() => undefined) : undefined;
-    if (own?.rootRefusal && !own.rootOnline) {
-      throw new Error(`root ${c.root} refused this machine (${own.rootRefusal.code}): ${own.rootRefusal.message}${own.rootRefusal.next ? `\nnext: ${own.rootRefusal.next}` : ""}`);
+    const own = await ownDaemonRunning().catch(() => false) ? await api<HubLinkInput>("/api/health").catch(() => undefined) : undefined;
+    const link = own && hubLink(own);
+    if (link?.kind === "refused") {
+      throw new Error(`root ${c.root} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }
     const tls = readTlsConfig(c);
     try {

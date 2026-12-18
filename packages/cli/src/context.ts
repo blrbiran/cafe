@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue } from "../../daemon/src/config.ts";
@@ -653,15 +653,20 @@ export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent:
 }
 
 /** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
-export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number; rootRefusal?: { code: string; message: string; next?: string } }): string {
+/** The `root:` status line: the shared hub classification (`hubLink`), rendered for a terminal. */
+export function rootLine(h: HubLinkInput): string {
   if (!h.root) return "mDNS discovery";
-  // #428: a hub that answered and refused is not "offline"; say why and what to do.
-  if (!h.rootOnline && h.rootRefusal) return `${h.root} (refused this machine: ${h.rootRefusal.message})${h.rootRefusal.next ? `\n  next: ${h.rootRefusal.next}` : ""}`;
-  if (!h.rootOnline) {
-    const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
-    return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;
+  const link = hubLink(h);
+  switch (link.kind) {
+    case "online": return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;
+    // #428: a hub that answered and refused is not "offline"; say why and what to do.
+    case "refused": return `${h.root} (refused this machine: ${link.refusal.message})${link.refusal.next ? `\n  next: ${link.refusal.next}` : ""}`;
+    case "self": return "this machine is the hub";
+    default: {
+      const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
+      return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;
+    }
   }
-  return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;
 }
 
 export function editDistance(a: string, b: string): number {
