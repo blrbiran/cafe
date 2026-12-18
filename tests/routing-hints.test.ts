@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
-import { HINT_HALF_LIFE_MS, MAX_PENALTY, hintsFromSummary, historyPenalty, orderKeywords, tokenize } from "../packages/daemon/src/hints.ts";
+import { HINT_HALF_LIFE_MS, MAX_PENALTY, hintsFromSummary, historyPenalty, identityOf, orderKeywords, tokenize } from "../packages/daemon/src/hints.ts";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -33,6 +33,15 @@ function hint(topics: Record<string, number>): RoutingHint {
 }
 
 describe("hints: tokens and decay", () => {
+  it("#418: keeps same-named members of two teams apart, and one member across restarts together", () => {
+    const teamlab = rec("tester", { team: "teamlab", member: "tester", agentId: "a1" });
+    const peer = rec("tester", { team: "peer-loop", member: "tester", agentId: "a2" });
+    expect(identityOf(teamlab)).toBe("teamlab/tester@h");
+    expect(identityOf(peer)).toBe("peer-loop/tester@h");
+    expect(identityOf({ ...teamlab, agentId: "a3" })).toBe(identityOf(teamlab));
+    expect(identityOf(rec("plain"))).toBe("plain@h");
+  });
+
   it("splits CJK text into bigrams and keeps latin words", () => {
     const t = tokenize("React组件的样式错了 css");
     expect(t.has("react")).toBe(true);
