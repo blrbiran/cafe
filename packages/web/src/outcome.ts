@@ -57,6 +57,8 @@ export function bucketOf(t: ThreadMeta): Bucket {
   // v4-20 (#154): a copy of another Host's Order whose owner has been silent for long (or that a
   // person set aside here) is not "in progress" on this machine; it waits in its own group.
   if (t.mirror) return "waiting_host";
+  // #397: a linked question this person can answer now needs them before anything else.
+  if (t.openQuestions) return "active";
   // #237: `awaiting_report` is "delegated work finished, the front door has not reported" — it is not
   // still running, so it must not sit in the active bucket or in the "in progress" count.
   // v4-22 rev.3: an Agent-asked task now waits for its report too, but the Agent is the one waiting,
@@ -137,6 +139,7 @@ export function askerOf(
 export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
   const question = meta.turns === 1 ? clarificationOutcome(t, meta) : undefined;
   if (question) return question;
+  if (meta.openQuestions) return { tone: "warn", text: t.needsHuman };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
     if (meta.resultPending) return { tone: "warn", text: t.taskResultPending };

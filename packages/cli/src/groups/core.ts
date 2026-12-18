@@ -15,7 +15,7 @@ import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/sr
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
-import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText } from "../thread-row.ts";
+import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine } from "../thread-row.ts";
 import { cancelLinkedWorkLines, formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
@@ -458,10 +458,12 @@ program
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);
     const answerHint = clarificationAnswerHint(t.meta);
+    const questions = children ? undefined : openQuestionsLine(t.meta);
     const lines = [
       `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
       ...(clarification ? [`clarification: ${clarification}`] : []),
       ...(answerHint ? [`  ${answerHint}`] : []),
+      ...(questions ? [questions] : []),
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),

@@ -127,6 +127,12 @@ describe("projectTaskStatus", () => {
     expect(mergeProjectedMeta(previous, incoming, "raw")).toMatchObject({ status: "done", taskStatus: "working", pendingChildren: 1, childrenPartial: false });
   });
 
+  it("keeps open questions across a raw push, and drops them when a projected read reports none (#397)", () => {
+    const previous = parent({ openQuestions: 1 });
+    expect(mergeProjectedMeta(previous, parent(), "raw").openQuestions).toBe(1);
+    expect(mergeProjectedMeta(previous, parent(), "projected").openQuestions).toBeUndefined();
+  });
+
   it("clears a stale projection when a complete projected response reports none", () => {
     const previous = parent({ taskStatus: "awaiting_report", reportedOrderId: "parent-order" });
     const incoming = parent({ status: "done", taskStatus: undefined, pendingChildren: 0, childrenPartial: false });

@@ -745,6 +745,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
+        openQuestion: (child) => this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
+        fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
         fullLatestReply: (meta) => this.fullLatestReply(meta),
         isFrontDoorOrder: (meta) => this.isFrontDoorOrder(meta),
@@ -3980,6 +3982,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.publishRecordedEvent(env, draft, opts);
     });
     for (const env of missing) this.afterReceivedCommit(env, () => this.replayAfterRecordedEvent(env, opts));
+  }
+
+  /** #397: question IDs whose fetch started recently (a failed or unverifiable one waits a minute). */
+  private questionFetches = new Map<string, number>();
+
+  /** #397: fetch, in the background, clarifications the Root holds for a local parent that never arrived here. */
+  private fetchMissedQuestions(parentThreadId: string, threadIds: string[]): void {
+    const now = Date.now();
+    for (const [id, at] of this.questionFetches) if (now - at > 60_000) this.questionFetches.delete(id);
+    for (const threadId of threadIds.slice(0, 8)) {
+      if (this.questionFetches.has(threadId) || this.questionFetches.size >= 256) continue;
+      this.questionFetches.set(threadId, now);
+      void this.catchUpClarification(parentThreadId, threadId).catch((error: unknown) => {
+        this.log(`clarification ${threadId}: could not fetch a missed question (${error instanceof Error ? error.message : String(error)})`);
+      });
+    }
   }
 
   private readClarificationPublication(meta: ThreadMeta, ref: { threadId: string; parentThreadId: string; orderId?: string }) {
@@ -7337,6 +7355,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.threadTaskStatuses, async (p: { parents?: unknown }) => {
       if (!Array.isArray(p.parents) || p.parents.length > 200) throw new RpcError("bad_request", "parents must be an array of at most 200 parent references");
+      // #397: one pass over the unanswered questions (a small set), grouped by their exact parent.
+      const questions = new Map<string, string[]>();
+      for (const id of this.store.pendingQuestionIds()) {
+        const question = this.metaOf(id);
+        if (!question?.clarification || question.turns !== 1 || !question.parentThreadId || !question.parentOrderId) continue;
+        const key = `${question.parentThreadId}\u0000${question.parentOrderId}`;
+        const ids = questions.get(key) ?? [];
+        if (ids.length < 16) ids.push(id);
+        questions.set(key, ids);
+      }
       return Promise.all(p.parents.map(async (raw) => {
         if (!raw || typeof raw !== "object" || typeof (raw as any).threadId !== "string" || typeof (raw as any).orderId !== "string") {
           throw new RpcError("bad_request", "each parent reference requires threadId and orderId");
@@ -7347,9 +7375,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           return { threadId, orderId, taskStatus: "unknown" as const, childrenPartial: true };
         }
         const projected = await this.projectTaskMeta(meta, false);
+        const questionIds = questions.get(`${threadId}\u0000${orderId}`);
         return {
           threadId,
           orderId,
+          ...(questionIds ? { questionIds } : {}),
           ...(projected.taskStatus ? { taskStatus: projected.taskStatus } : {}),
           ...(projected.pendingChildren !== undefined ? { pendingChildren: projected.pendingChildren } : {}),
           childrenPartial: projected.childrenPartial ?? projected.pendingChildren === undefined,

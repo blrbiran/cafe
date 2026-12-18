@@ -68,9 +68,12 @@ it("routes a question to the requester's Home when the Root cannot derive its pa
   } finally {
     daemon.orderCreatorHost = derive;
   }
+  const parentView = async () => (await owner.daemon.projectTaskMetas([owner.daemon.metaOf(parent.threadId)!]))[0]!;
+  expect((await parentView()).openQuestions).toBe(1);
   const answer = await owner.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, ownerKey);
   await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed");
   expect(owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event).toMatchObject({ status: "done" });
+  expect((await parentView()).openQuestions).toBeUndefined();
 }, 60_000);
 
 it("routes a question to the requester's Home after the Root pruned the parent", async () => {
@@ -82,18 +85,37 @@ it("routes a question to the requester's Home after the Root pruned the parent",
   await arrived(question);
 }, 60_000);
 
-it("an older Root that does not use the declared Home still loses the question (catch-up covers it)", async () => {
-  const { root, owner, ask, worker } = await network("route-old");
+it("a question an older Root never routed is fetched when the person lists their work", async () => {
+  const { root, owner, ask, worker, parent } = await network("route-old");
   const { threadHosts } = root.daemon.store;
   const original = threadHosts.parentHostOf;
   threadHosts.parentHostOf = undefined;
+  let eventId: string;
   try {
     const question = await ask("include an example?");
     await waitFor(() => !!root.daemon.closingEvent(question.threadId, question.orderId));
     const file = worker.daemon.store.threads.get(question.threadId)!.file;
-    const publication = worker.daemon.store.orderFacts.clarificationQuestion(file, question.orderId)!;
-    expect(committed(owner.home, publication.eventId!)).toBeUndefined();
+    eventId = worker.daemon.store.orderFacts.clarificationQuestion(file, question.orderId)!.eventId!;
+    expect(committed(owner.home, eventId)).toBeUndefined();
   } finally {
     threadHosts.parentHostOf = original;
   }
+  const parentView = async () => (await owner.daemon.projectTaskMetas([owner.daemon.metaOf(parent.threadId)!]))[0]!;
+  expect((await parentView()).openQuestions).toBeUndefined();
+  await waitFor(() => committed(owner.home, eventId) === "order.created");
+  await waitFor(async () => (await parentView()).openQuestions === 1);
+}, 60_000);
+
+it("a child that names a parent its asker never received is not an open question", async () => {
+  const { owner, parent } = await network("route-stray");
+  const { store } = owner.daemon;
+  const at = Date.now();
+  const threadId = "stray-question";
+  const from = { id: "stray-agent", address: "stray#1@elsewhere", host: "elsewhere" };
+  const file = store.threadFile(threadId, at);
+  store.putThread({ threadId, orderId: "stray-order", kind: "order", status: "done", from, parentThreadId: parent.threadId, parentOrderId: parent.orderId,
+    createdAt: at, lastActivityAt: at, file, turns: 1, targets: [], summary: "question", summaryTurn: 1, replies: [], declines: [],
+    clarification: { orderId: "stray-order", question: "pick one" } });
+  const [view] = await owner.daemon.projectTaskMetas([owner.daemon.metaOf(parent.threadId)!]);
+  expect(view!.openQuestions).toBeUndefined();
 }, 60_000);

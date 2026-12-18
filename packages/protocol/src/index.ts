@@ -1400,6 +1400,11 @@ export const ThreadMeta = z.object({
   repliesOmitted: z.number().int().nonnegative().optional(),
   /** Derived in Thread detail: visible child Orders of this turn that still need work. */
   pendingChildren: z.number().int().nonnegative().optional(),
+  /**
+   * #397: derived on read by the Home that holds this Thread: linked clarifications this Home can
+   * answer now. Attention, not work: it never changes `taskStatus`. A lower bound on a partial view.
+   */
+  openQuestions: z.number().int().positive().optional(),
   /** #176: linked child Threads of this Thread (any turn), from a complete view. Lets a person see
    * whether a front door delegated work or finished it alone. Undefined when the view is partial. */
   delegatedChildren: z.number().int().nonnegative().optional(),
