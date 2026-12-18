@@ -1848,6 +1848,14 @@ export const TaskStopView = z.object({
 });
 export type TaskStopView = z.infer<typeof TaskStopView>;
 
+/** #410: another Home's answer to `task/stop-forward`: its own part, and the other Homes it saw work on. */
+export const TaskStopReport = z.object({
+  state: z.enum(["stopping", "stopped", "unconfirmed"]),
+  reasons: z.array(TaskStopReason),
+  hosts: z.array(z.string()).max(64),
+});
+export type TaskStopReport = z.infer<typeof TaskStopReport>;
+
 /** #410: one stop reason in plain English (the CLI; the Web has its own zh/en copy). */
 export function taskStopReasonText(r: TaskStopReason): string {
   switch (r.code) {
@@ -1916,6 +1924,17 @@ export const Methods = {
   taskStop: "task/stop",
   /** #410: D→A, abort runs holding these grants and start nothing more of this task. */
   taskStopped: "task/stopped",
+  /**
+   * #410 Host ↔ Host: the task's Home tells another Home to stop the task's work there.
+   * `{task, requestedAt, operationId, to?, origin?}` → TaskStopReport. Relayed by the Root (`to`), which
+   * sets `origin` to the sending child; accepted only when the origin is `task.host`.
+   */
+  taskStopForward: "task/stop-forward",
+  /**
+   * #401 Host ↔ Host: the creator Home deleted these Orders; refuse new linked work under them.
+   * `{threadId, orderIds, to?, origin?}` → `{}`. Same relay and origin rule as `task/stop-forward`.
+   */
+  orderWithdrawn: "order/withdrawn",
   orderReport: "order/report",
   orderResult: "order/result",
   orderResumeResults: "order/resume-results",

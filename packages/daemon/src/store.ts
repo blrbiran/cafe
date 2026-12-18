@@ -39,7 +39,19 @@ const LOCAL_COLLECTION_SCHEMA = 13;
  */
 export const TASK_STOP_SCHEMA = 14;
 /** #410: one stopped task (never pruned; one small row per stopped task). */
-export type TaskStopRecord = { threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true };
+export type TaskStopRecord = {
+  threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true;
+  /** Forwarded rows: the task's Home (the authenticated origin). Absent: this Home's own task. */
+  host?: string;
+  /** On the task's Home: the other Homes that reported Stopped. */
+  confirmed?: string[];
+  /** On the task's Home: every involved Home confirmed, so a restart forwards nothing. */
+  settled?: true;
+};
+/** #401: Orders this Home deleted that other Homes must hear about, by Thread. */
+export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[]; queuedAt: number };
+/** #401: an Order its creator Home deleted, as that Home told this one. */
+export type WithdrawnOrder = { host: string; at: number };
 /** The highest schema this release can open (`PRAGMA user_version` ceiling). */
 export const SCHEMA_VERSION = TASK_STOP_SCHEMA;
 /** The schema reached by daemon startup before any local-collection policy commits. */
@@ -3089,28 +3101,85 @@ export class Store {
   recordTaskStop(key: string, record: TaskStopRecord): TaskStopRecord {
     let stored = record;
     this.durably(() => {
-      // An existing Home has no stop table until its first stop (the schema ladder ends at 12; 14 is
-      // a fence, not a step). Created in the same transaction as the row and the floor.
-      this.db.exec("CREATE TABLE IF NOT EXISTS state_task_stops (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      this.fencedTable("task_stops");
       const prior = this.state.get<TaskStopRecord>("task_stops", key);
       if (prior) { stored = prior; return; }
       this.state.put("task_stops", key, record);
-      const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-      if (version < TASK_STOP_SCHEMA) this.db.exec(`PRAGMA user_version = ${TASK_STOP_SCHEMA}`);
     });
     return stored;
   }
 
+  /**
+   * #410/#401: an existing Home has none of the stop-era tables until it first writes one (the schema
+   * ladder ends at 12; 14 is a fence, not a step). Created in the caller's transaction together with
+   * the writer floor, so an older release never opens a Home whose stop or withdrawal it would ignore.
+   */
+  private fencedTable(table: "task_stops" | "withdrawn_orders" | "withdrawal_outbox", fence = true): void {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS state_${table} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+    if (!fence) return;
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (version < TASK_STOP_SCHEMA) this.db.exec(`PRAGMA user_version = ${TASK_STOP_SCHEMA}`);
+  }
+
+  private hasTable(table: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(`state_${table}`);
+  }
+
+  /** #410: change a recorded stop's progress (`applied`, `confirmed`). */
+  updateTaskStop(key: string, change: Pick<TaskStopRecord, "applied" | "confirmed" | "settled">): void {
+    if (!this.hasTable("task_stops")) return;
+    const record = this.state.get<TaskStopRecord>("task_stops", key);
+    if (record && Object.entries(change).some(([k, v]) => JSON.stringify(record[k as keyof TaskStopRecord]) !== JSON.stringify(v))) {
+      this.durably(() => this.state.put("task_stops", key, { ...record, ...change }));
+    }
+  }
+
   /** #410: the stop's effects ran once; recovery need not walk this task again. */
   markTaskStopApplied(key: string): void {
-    if (!Object.hasOwn(this.taskStops(), key)) return;
-    const record = this.state.get<TaskStopRecord>("task_stops", key);
-    if (record && !record.applied) this.durably(() => this.state.put("task_stops", key, { ...record, applied: true }));
+    this.updateTaskStop(key, { applied: true });
   }
 
   taskStops(): Record<string, TaskStopRecord> {
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_task_stops'").get()) return {};
-    return this.state.map<TaskStopRecord>("task_stops");
+    return this.hasTable("task_stops") ? this.state.map<TaskStopRecord>("task_stops") : {};
+  }
+
+  /** #401: record the Orders their creator Home deleted (first record per Order wins). */
+  recordWithdrawn(entries: ReadonlyArray<{ key: string; record: WithdrawnOrder }>): void {
+    if (!entries.length) return;
+    this.durably(() => {
+      this.fencedTable("withdrawn_orders");
+      for (const { key, record } of entries) if (!this.state.get("withdrawn_orders", key)) this.state.put("withdrawn_orders", key, record);
+    });
+  }
+
+  withdrawnOrders(): Record<string, WithdrawnOrder> {
+    return this.hasTable("withdrawn_orders") ? this.state.map<WithdrawnOrder>("withdrawn_orders") : {};
+  }
+
+  /**
+   * #401: queue a deletion for other Homes; call inside the deleting transaction. No writer floor: an
+   * ordinary delete must not lock out a downgrade, and an older release only stops resending.
+   */
+  queueWithdrawal(entry: WithdrawalOutbox): void {
+    this.fencedTable("withdrawal_outbox", false);
+    this.state.put("withdrawal_outbox", entry.threadId, entry);
+  }
+
+  /** #401: `host` acknowledged; the row goes when no Host is left. */
+  withdrawalDelivered(threadId: string, host: string): void {
+    if (!this.hasTable("withdrawal_outbox")) return;
+    const entry = this.state.get<WithdrawalOutbox>("withdrawal_outbox", threadId);
+    if (!entry?.hosts.includes(host)) return;
+    const hosts = entry.hosts.filter((h) => h !== host);
+    this.durably(() => hosts.length ? this.state.put("withdrawal_outbox", threadId, { ...entry, hosts }) : this.state.delete("withdrawal_outbox", threadId));
+  }
+
+  withdrawalEntry(threadId: string): WithdrawalOutbox | undefined {
+    return this.hasTable("withdrawal_outbox") ? this.state.get<WithdrawalOutbox>("withdrawal_outbox", threadId) : undefined;
+  }
+
+  withdrawalOutbox(): WithdrawalOutbox[] {
+    return this.hasTable("withdrawal_outbox") ? Object.values(this.state.map<WithdrawalOutbox>("withdrawal_outbox")) : [];
   }
 
   pendingQuestionIds(): ReadonlySet<string> {

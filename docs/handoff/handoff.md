@@ -264,6 +264,73 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 151 — 跨机器整任务停止（#410 剩余）、远端删除事实（#401 远端）、观察唤醒收紧
+
+**用户决定（本轮开始时选择）。** 跨机器停止采用「停止转发 + 远端准入围栏」，不转移控制权；#401 远端采用「删除事实转发」，不做逐单在线核验。[规格 rev.2](../superpowers/specs/2026-12-18-cafe-cross-home-stop-and-withdrawal-design.md)（§6 是规格评审的修正，§7 是代码评审的修正）· [计划](../superpowers/plans/2026-12-18-cafe-cross-home-stop-and-withdrawal.md)。
+
+**跨机器停止。**
+- 任务所在的 Home（A）停止任务后，会把停止转发给所有持有这个任务工作的 Home。这些 Home 从三处找出：A 手里的开放副本、参与过的 Agent 所在机器、各 Home 回报里点名的其他机器（可以逐跳发现）。
+- 收到转发的 Home（B）的处理：
+  - 按 A 的名义记一行停止，键里带 A。
+  - 取消 B 自己建的这个任务的单，并级联到它们的子单。
+  - 中断 B 上持有这个任务许可的运行。
+  - 从此 B 上的创建、升级、答复、派发和 `order/start` 都拒绝这个任务。
+  - 回报 B 这一部分的状态。
+- A 的状态合并各 Home 的回报。确认已停止的 Home 记入行里的 `confirmed`。所有 Home 都给出最终答复后记 `settled`，此后不再转发。
+- 关联链路放宽：别的 Home 建的父单，它的 `task` 也会被继承。
+
+**远端删除事实（#401）。**
+- 在创建它的 Home 上删除已结束的 Thread 时，在同一个删除事务里写一条待发记录（outbox）。收件方是：写过它事件的 Host、它投递过的 Agent 所在 Host、Root。
+- 对方收到后记一条撤回记录，键里带发件 Home。之后这张单下的新关联工作（委派、关联跟进、升级）一律拒绝，提示与本机手动删除相同。
+- 路由 await 之后的复查覆盖所有关联类型。
+- 删除镜像副本不算撤回。
+
+**两轮独立评审。**
+- 规格评审：1 CRITICAL、5 IMPORTANT，已全部写入 §6。CRITICAL 是：停止键原来不带 Home，任意 Home 都能伪造停止别人的任务；现在键里带发件 Home，所有匹配都按单自身的任务 Home 计算键。
+- 代码评审：4 IMPORTANT，已全部修复（§7）：
+  - 单 Home 的停止每次启动都要重扫；
+  - 回报「无法确认」的 Home 会被无限重试；
+  - 明文网络下待发记录会无限增长；
+  - 超长的 `operationId` 会让停止发不出去。
+
+**传输与边界。**
+- 转发只走有证书身份的 Host 链路：Root 在线时经 Root 转，否则按需建直连。明文网络不转发，状态照旧显示「无法确认」。
+- 收到转发时，来源按链路认定。Root↔子机链路上由 Root 盖章，子机只信上行链路给的来源。
+- 后台重试从 5 s 翻倍到 5 min，链路恢复时立即重试，最长一天。旧版本 Home、被遗忘的 Home、回报「无法确认」的 Home 都算已给出最终答复。
+- 新表 `withdrawn_orders` 和 `withdrawal_outbox` 都是按需建表（吸取 Round 150 的教训）。撤回记录会抬写者下限；待发记录不抬，普通删除仍然可以降级。
+
+**观察唤醒收紧（#410 已知限制）。** 一次唤醒涉及多张单时，只携带拿到许可的那几张；对话框等待仍会单独唤醒。「只靠来源关联、且已结束的单不遍历」这一限制经评估后保留：这类单的接收方不会再被这个任务唤醒，影响可以忽略。
+
+**验证。**
+- `tests/cross-home-stop.test.ts`（三台 TLS Home）4 例：
+  - 远端子单被取消，远端许可和升级被拒，状态变为 Stopped 并记 settled；
+  - 无路由时显示无法确认，重试后送达；
+  - 第三方 Home 伪造的停止无效，而且不遮挡真正的停止；
+  - 删除后远端拒绝新的关联子单，删除前跨机委派正常（正反成对）。
+- 三个反向验证各自对应的用例变红：去掉转发、去掉撤回检查、键不带 Home。
+- 「旧 Home 缺新表」的读写测试；观察唤醒用例及其反向验证。
+- 完整回归：399 个文件，2,813 通过，2 跳过。
+- 写页门 pagesPerOrder 182.642 → 182.642（+0.00%）。
+- 真跑 `node scripts/task-stop-e2e.ts`（已安装 Pi + 本地脚本模型）：8 项全部通过。
+- 多 Host 压测：对 main 交错跑 3 轮，每轮 33 个文件、191 例，两边都是 0 失败。
+- 本轮没有调用付费模型。真实 Pi 的跨机器真跑没有做：两台 Home 的 TLS 注册脚本还没有写，跨机器部分由上面的三 Home 测试覆盖。
+
+**给台账维护者的建议。**
+
+```text
+#410｜建议维持「已修复，待复测」，并补充：跨机器的任务也能停了。在发问的那台机器上 cafe stop（或 Web「停止整个任务」）后，另一台机器上由那边成员建出的子单也会被取消，那台机器不再启动这个任务的新工作，状态会合并各机器的回报（已停止／正在停止／无法确认，并点名联系不上的机器）。需要机器之间启用 TLS；明文网络仍显示「无法确认」。复测：A 机的人问 B 机成员，B 机成员再委派给 B 机另一成员；在 A 机停止任务，B 机两张单都应停下，状态最终为「已停止」。
+#401｜建议改为「已修复，待复测」（远端部分）。在创建它的机器上删除已结束的 Thread 后，会通知收到过它工作的机器；那些机器收到后，拒绝挂在它下面的新关联子单和关联跟进（提示与本机删除相同）。父单未删除时跨机器委派照常。复测：r169/r170 序列——Root 上 cafe thread <parent> --rm 后，在 child Host 上让成员对该父单委派，应被拒绝（unknown_parent）；正常跨 Host 委派仍成功。已知不做：别的机器只在收到通知后才拒绝（中间有窗口）；Root 不会把通知转给与这张单无关、只是持有副本的其他机器。
+#335｜维持「已修复，待真机复测」。#344、#397 维持。#376 维持 P0 未决等授权样本。#386、#409 维持（#409 仍等指定仓库）。
+```
+
+**下一步 / 等人。**
+- #335 的真机 APFS 重启。
+- #376 的授权样本。
+- #386 的原生作业。
+- #409 需要用户指定一个有人照看的真实仓库。
+- 运行中的 Pi/OMP 成员要重启，才会用上新扩展（观察唤醒的改动）。
+- 跨机器真跑脚本（两台 Home 的 TLS 注册 + 已安装 Pi）可以作为下一步补上。
+
 ### Round 150 — 整任务停止落地（#410）、改名运行时识别、保留期更正
 
 **#410 整任务停止（已实现）。** [规格 rev.3](../superpowers/specs/2026-12-18-cafe-task-stop-design.md) · [计划](../superpowers/plans/2026-12-18-cafe-task-stop.md)，按计划 Task 1–5 完成，并经过一次独立代码评审。评审提出 2 个 CRITICAL、5 个 IMPORTANT，均已修复，并做了反向验证。

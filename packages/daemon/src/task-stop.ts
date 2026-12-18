@@ -1,10 +1,29 @@
-import { isOpenStatus, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopReason, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopReason, type TaskStopReport, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import type { TaskStopRecord } from "./store.ts";
 
 /** #410: the key of a task root (its Thread and Order). */
 export function taskKey(root: { threadId: string; orderId: string }): string {
   return `${root.threadId}\u0000${root.orderId}`;
+}
+
+/**
+ * The key a stop of the task rooted at `root` on Home `host` is stored and matched under. This Home's
+ * own tasks keep the plain key; another Home's carry that Home, so a stop forwarded by one Home never
+ * matches work of a task another Home owns (rev.2 §6).
+ */
+export function stopKey(root: { threadId: string; orderId: string }, host: string, self: string): string {
+  return host === self ? taskKey(root) : `${host}\u0000${taskKey(root)}`;
+}
+
+/** The stop key of the task an Order (any copy) belongs to: its `task`, or the Order itself as a root. */
+export function orderStopKey(order: { task?: TaskRef; threadId: string; orderId: string; from: { host: string } }, self: string): string {
+  return order.task ? stopKey(order.task, order.task.host, self) : stopKey(order, order.from.host, self);
+}
+
+/** The key a stop row is stored under. */
+export function recordKey(record: TaskStopRecord, self: string): string {
+  return stopKey(record, record.host ?? self, self);
 }
 
 /** How long a stop may still read "stopping" before it reads "not confirmed". */
@@ -25,15 +44,17 @@ type StopState = {
   /** Open Orders of the task owned by another Home, and that Home. */
   remote: Map<string, string>;
   /** Agents given or creating work of the task, captured while their records are known. */
-  involved: Map<string, { address: string; managed: boolean; local: boolean }>;
+  involved: Map<string, { address: string; managed: boolean; host: string }>;
   partial: boolean;
+  /** Cross-Home design §3: the last report of each other Home this stop was forwarded to. */
+  reports: Map<string, TaskStopReport>;
 };
 
 export type TaskStopDeps = {
   host(): string;
   stops: ReadonlyMap<string, TaskStopRecord>;
-  /** The Order this Home created, by exact pair (never a replicated copy). */
-  localOrder(threadId: string, orderId: string): Order | undefined;
+  /** The Order by exact pair, any copy (a stop of its task decides whether it may start here). */
+  order(threadId: string, orderId: string): Order | undefined;
   openOrders(): Iterable<Order>;
   openThreads(): Iterable<ThreadMeta>;
   listByParent(threadId: string, limit: number): ThreadMeta[];
@@ -69,12 +90,10 @@ export class TaskStopControl {
     }
   }
 
-  /** The stopped-task key an Order belongs to, if this Home created it. */
+  /** The stop key of the task an Order belongs to, from any copy of it. */
   keyOf(threadId: string, orderId: string): string | undefined {
-    const order = this.deps.localOrder(threadId, orderId);
-    if (!order || order.from.host !== this.deps.host()) return undefined;
-    const root: TaskRef | Order = order.task ?? order;
-    return "host" in root && root.host !== this.deps.host() ? undefined : taskKey(root);
+    const order = this.deps.order(threadId, orderId);
+    return order ? orderStopKey(order, this.deps.host()) : undefined;
   }
 
   private session(agentId: string, address: string, peer: Peer): Session {
@@ -145,19 +164,19 @@ export class TaskStopControl {
    * given or created its work. Done at the stop, or on the first read after a restart.
    */
   prime(record: TaskStopRecord): StopState {
-    const key = taskKey(record);
-    const state: StopState = { open: new Set(), remote: new Map(), involved: new Map(), partial: false };
     const host = this.deps.host();
+    const key = recordKey(record, host);
+    const state: StopState = { open: new Set(), remote: new Map(), involved: new Map(), partial: false, reports: this.states.get(key)?.reports ?? new Map() };
     const note = (agentId: string) => {
       if (state.involved.has(agentId) || agentId.startsWith("cli:")) return;
       const rec = this.deps.agent(agentId);
-      if (rec) state.involved.set(agentId, { address: rec.address, managed: !!rec.toolFeatures?.includes(ORDER_START_FEATURE), local: rec.host === host });
+      if (rec) state.involved.set(agentId, { address: rec.address, managed: !!rec.toolFeatures?.includes(ORDER_START_FEATURE), host: rec.host });
     };
     for (const order of this.deps.openOrders()) {
-      if (taskKey(order.task ?? order) === key && order.from.host === host) state.open.add(taskKey(order));
+      if (order.from.host === host && orderStopKey(order, host) === key) state.open.add(taskKey(order));
     }
     for (const meta of this.deps.openThreads()) {
-      if (meta.task && taskKey(meta.task) === key && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
+      if (meta.task && stopKey(meta.task, meta.task.host, host) === key && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
     }
     let level = [record.threadId];
     const seen = new Set(level);
@@ -186,9 +205,39 @@ export class TaskStopControl {
     return state;
   }
 
-  view(record: TaskStopRecord, now = Date.now()): TaskStopView {
-    const key = taskKey(record);
-    const state = this.states.get(key) ?? this.prime(record);
+  /**
+   * The other Homes a stop is forwarded to: those holding open Orders of the task, those whose Agents
+   * were given or created its work, and every Home a report named. Grows during a stop, never shrinks.
+   */
+  involvedHosts(record: TaskStopRecord): Set<string> {
+    const host = this.deps.host();
+    const state = this.stateOf(record);
+    const out = new Set<string>(state.remote.values());
+    for (const a of state.involved.values()) out.add(a.host);
+    for (const r of state.reports.values()) for (const h of r.hosts) out.add(h);
+    out.delete(host);
+    if (record.host) out.delete(record.host);
+    return out;
+  }
+
+  /** Drop what `prime` built for a stop that was not recorded. */
+  forget(record: TaskStopRecord): void {
+    this.states.delete(recordKey(record, this.deps.host()));
+  }
+
+  /** A Home answered a forward. */
+  reported(record: TaskStopRecord, host: string, report: TaskStopReport): void {
+    this.stateOf(record).reports.set(host, report);
+  }
+
+  private stateOf(record: TaskStopRecord): StopState {
+    return this.states.get(recordKey(record, this.deps.host())) ?? this.prime(record);
+  }
+
+  /** This Home's own part of a stop: its grants, open Orders, Agents it cannot confirm. */
+  private localPart(record: TaskStopRecord, state: StopState, now: number) {
+    const key = recordKey(record, this.deps.host());
+    const host = this.deps.host();
     const reasons: TaskStopReason[] = [];
     let pending = false;
     for (const s of this.sessions.values()) {
@@ -204,18 +253,53 @@ export class TaskStopControl {
       }
     }
     if (state.open.size) { pending = true; reasons.push({ code: "cancelling", count: state.open.size }); }
-    const hosts = new Set(state.remote.values());
-    for (const host of hosts) reasons.push({ code: "elsewhere", host });
     let outside = 0;
     for (const a of state.involved.values()) {
-      if (a.managed || !a.local) continue;
+      if (a.managed || a.host !== host) continue;
       outside++;
       reasons.push({ code: "outside", who: a.address });
     }
     if (state.partial) reasons.push({ code: "partial" });
-    const unconfirmable = hosts.size > 0 || outside > 0 || state.partial;
-    const stateName: TaskStopView["state"] = !pending && !unconfirmable ? "stopped"
-      : pending && !unconfirmable && now - record.requestedAt < STOP_CONFIRM_MS ? "stopping" : "unconfirmed";
-    return { threadId: record.threadId, orderId: record.orderId, requestedAt: record.requestedAt, state: stateName, reasons };
+    return { reasons, pending, unconfirmable: outside > 0 || state.partial };
   }
+
+  private stateName(pending: boolean, unconfirmable: boolean, record: TaskStopRecord, now: number): TaskStopView["state"] {
+    return !pending && !unconfirmable ? "stopped"
+      : pending && !unconfirmable && now - record.requestedAt < STOP_CONFIRM_MS ? "stopping" : "unconfirmed";
+  }
+
+  /** Cross-Home §3: the answer to a forwarded stop, this Home's part only, each reason tagged with it. */
+  report(record: TaskStopRecord, now = Date.now()): TaskStopReport {
+    const host = this.deps.host();
+    const state = this.stateOf(record);
+    const part = this.localPart(record, state, now);
+    const hosts = new Set<string>(state.remote.values());
+    for (const a of state.involved.values()) hosts.add(a.host);
+    hosts.delete(host);
+    if (record.host) hosts.delete(record.host);
+    return { state: this.stateName(part.pending, part.unconfirmable, record, now), reasons: part.reasons.map((r) => ({ ...r, host })), hosts: [...hosts].slice(0, 64) };
+  }
+
+  view(record: TaskStopRecord, now = Date.now()): TaskStopView {
+    const state = this.stateOf(record);
+    const part = this.localPart(record, state, now);
+    const reasons = part.reasons;
+    let { pending, unconfirmable } = part;
+    const confirmed = new Set(record.confirmed);
+    for (const other of this.involvedHosts(record)) {
+      const report = state.reports.get(other);
+      // A Home that reported Stopped wins over this Home's own copies of its Orders, which may lag.
+      if (confirmed.has(other) || report?.state === "stopped") continue;
+      if (report) reasons.push(...report.reasons.map((r) => ({ ...r, host: other })));
+      if (report?.state === "stopping" || (!report && now - record.requestedAt < STOP_CONFIRM_MS)) pending = true;
+      else unconfirmable = true;
+      if (!report || report.state === "unconfirmed") reasons.push({ code: "elsewhere", host: other });
+    }
+    return { threadId: record.threadId, orderId: record.orderId, requestedAt: record.requestedAt, state: this.stateName(pending, unconfirmable, record, now), reasons };
+  }
+}
+
+/** #401: the key of a withdrawal record: the Order's creator Home and the Order (cross-Home rev.2 §6). */
+export function withdrawalKey(host: string, pair: { threadId: string; orderId: string }): string {
+  return `${host}\u0000${taskKey(pair)}`;
 }

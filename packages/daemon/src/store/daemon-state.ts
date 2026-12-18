@@ -12,7 +12,7 @@ import type { SqliteDb } from "./core.ts";
  * Statements only: callers run them inside `Store.durably`, which commits before it returns.
  */
 export const STATE_LISTS = ["barista_specs", "team_write_scopes", "team_path_grants"] as const;
-export const STATE_MAPS = ["barista_runtime", "team_sync", "team_relocated_roots", "team_rosters", "task_stops"] as const;
+export const STATE_MAPS = ["barista_runtime", "team_sync", "team_relocated_roots", "team_rosters", "task_stops", "withdrawal_outbox", "withdrawn_orders"] as const;
 export type StateList = (typeof STATE_LISTS)[number];
 export type StateMap = (typeof STATE_MAPS)[number];
 

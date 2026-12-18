@@ -118,7 +118,8 @@ import {
   canonicalJson,
   isOpenStatus,
   TaskGrant,
-  type TaskRef,
+  TaskRef,
+  TaskStopReport,
   type TaskStopView,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
@@ -133,7 +134,8 @@ import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
-import { TaskStopControl, taskKey } from "./task-stop.ts";
+import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
+import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
@@ -325,6 +327,16 @@ const REGISTRY_CACHE_MS = 2_000;
  * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
  */
 
+/** Cross-Home forwards: Order IDs per withdrawal message, and how long a forward keeps retrying. */
+const WITHDRAWAL_CHUNK = 256;
+const FORWARD_LIFETIME_MS = 24 * 3600_000;
+
+/** A refusal retrying cannot change: an older release or a link without enrolment. */
+function refusesForwards(error: unknown): boolean {
+  const code = (error as { code?: unknown })?.code;
+  return code === "unknown_method" || code === "unauthorized" || code === "not_task_owner" || code === "bad_request";
+}
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -473,13 +485,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private tracking = new Map<string, Tracking>();
   /** #410: stopped tasks by root (`taskKey`), loaded before recovery; mirrors the durable rows. */
   private taskStops = new Map<string, TaskStopRecord>();
+  /** #401 cross-Home: Orders their creator Home withdrew (`withdrawalKey`), mirrors `withdrawn_orders`. */
+  private withdrawn = new Set<string>();
+  /** Cross-Home stops and withdrawals still being delivered to other Homes. */
+  private readonly forwards = new ForwardRetry((id, error) => this.log(`forward ${id} failed: ${error.message}`));
   /** #410: grants of managed sessions and what a stop has achieved. */
   private readonly taskControl = new TaskStopControl({
     host: () => this.host,
     stops: this.taskStops,
-    localOrder: (threadId, orderId) => {
+    order: (threadId, orderId) => {
       const order = this.findParentOrder(orderId, threadId);
-      return order?.threadId === threadId && order.from.host === this.host ? order : undefined;
+      return order?.threadId === threadId ? order : undefined;
     },
     openOrders: () => [...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order),
     openThreads: () => this.openThreads(),
@@ -767,9 +783,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
-        openQuestion: (child) => this.taskAdmits({ threadId: child.threadId, orderId: child.orderId, ...(child.task ? { task: child.task } : {}) }) &&
+        openQuestion: (child) => this.taskAdmits(child) &&
           this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
-        taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task),
+        taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task ?? { threadId: view.threadId, orderId: view.orderId, host: view.from.host }),
         fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
         fullLatestReply: (meta) => this.fullLatestReply(meta),
@@ -3283,6 +3299,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // address ambiguous or resolve to a machine that is no longer part of the network.
     this.rosterBook.deleteMany(this.rosterBook.entries().map(([key]) => key).filter((key) => key.startsWith(`${host}/`)));
     this.emitDaemons();
+    this.forgetWithdrawalHost(host);
     for (const child of this.children.values()) child.notify(Methods.hostForgotten, { host });
     this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})`);
     // v4-20: its open Orders' copies here now wait on it; say how many and how to set them aside.
@@ -3294,6 +3311,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private onHostForgotten(x: { host: string }): void {
     const host = x?.host;
     if (!host || host === this.host || host === this.rootHost || host === "__root__") return;
+    this.forgetWithdrawalHost(host);
     this.linkTable.dropHost(host);
     if (this.linkTable.forgetUrl(host) === undefined) return;
     this.log(`hub forgot host ${host}; dropped its address`);
@@ -3801,6 +3819,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     if (!replacing) stageOwner();
     const routeNew = () => this.route(order, prior, p.broadcast ?? false);
+    const recheckParent = () => {
+      if (linkedParent && (linkedTask || linkedFollowup)) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
+      if (p.escalate && parent) this.assertLinkedParentAvailable(parent, p.parentThreadId);
+    };
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
     let replacementPolicy: CollectionPolicy | undefined;
@@ -3854,7 +3876,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
       }
       // The parent could be deleted while routeNew awaited. Cached authority is not a commit fence.
-      if (linkedTask && linkedParent) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
+      recheckParent();
       const predecessors = this.replacementPredecessors(order.threadId, replacing.order.orderId);
       // From here through append there is no await. The legacy staging writes are still not atomic.
       if (staged) this.artifacts.move(staged, threadId);
@@ -3875,6 +3897,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         assignments.set(assignment.targetAgentId, { ...this.assignmentProof(assignment, replacement, replacement), predecessors });
       }
     } else {
+      // Cross-Home rev.2 §6: a withdrawal that arrived during an earlier await wins, for every linked kind.
+      recheckParent();
       if (peer) this.subscribe(order.threadId, peer);
       // v14 L9: a route that needs no router is known now; the creation carries it and the initial
       // assignments (one event instead of created + routed + one assigned per target). Otherwise the
@@ -4237,27 +4261,26 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * #410: the task a new linked Order joins from its authenticated parent. Only Orders this Home
-   * created count: a replicated `task` is never trusted. A parent that is itself linked but carries no
-   * task (an older release, or created before upgrade) gives none, so a legacy middle never becomes a
-   * root; an unlinked parent is the root.
+   * #410: the task a new linked Order joins from its authenticated parent, wherever the parent was
+   * created (cross-Home design §2): its `task`, or the parent itself when it is an unlinked root on its
+   * creator Home. A replicated `task` can only tie work under its creator's own Orders to a task, and
+   * only that task's Home can stop it (stop keys carry the Home). A parent that is itself linked but
+   * carries no task (an older release) gives none, so a legacy middle never becomes a root.
    */
   private affiliate(parent: Order | undefined): TaskRef | undefined {
-    if (!parent || parent.from.host !== this.host) return undefined;
-    if (parent.task) return parent.task.host === this.host ? parent.task : undefined;
+    if (!parent) return undefined;
+    if (parent.task) return parent.task;
     if (parent.parentThreadId || parent.escalate || parent.needsHuman || parent.clarificationRecipient) return undefined;
-    return { threadId: parent.threadId, orderId: parent.orderId, host: this.host };
+    return { threadId: parent.threadId, orderId: parent.orderId, host: parent.from.host };
   }
 
   /** #410: the one admission rule. New work of a stopped task is refused wherever it would start. */
-  private taskAdmits(order: { task?: TaskRef; threadId: string; orderId: string }): boolean {
-    if (!this.taskStops.size) return true;
-    const root = order.task ?? order;
-    return !this.taskStops.has(taskKey(root));
+  private taskAdmits(order: { task?: TaskRef; threadId: string; orderId: string; from: { host: string } }): boolean {
+    return !this.taskStops.size || !this.taskStops.has(orderStopKey(order, this.host));
   }
 
   private assertTaskAdmits(task: TaskRef | undefined): void {
-    if (task && !this.taskAdmits({ ...task, task })) throw new RpcError("task_stopped", "this task was stopped; no new work can start in it");
+    if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) throw new RpcError("task_stopped", "this task was stopped; no new work can start in it");
   }
 
   /** Resume an already committed answer after a transient dispatch failure; never create a new answer. */
@@ -4412,7 +4435,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const { threadId, orderId } = parent;
     // Cached payloads can outlive retention. Only this Home can vouch for the lifetime of its own
     // Orders; a retained copy on another Home is neither a local deletion nor a fresh grant.
-    if (this.store.manuallyDeletedOrder(threadId, orderId) ||
+    if (this.store.manuallyDeletedOrder(threadId, orderId) || this.withdrawn.has(withdrawalKey(parent.from.host, parent)) ||
         (parent.from.host === this.host && this.store.dependencyCreation(threadId, orderId)?.from.host !== this.host)) {
       throw this.missingLinkedParent(orderId, threadHint);
     }
@@ -5392,6 +5415,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Handlers shared by both ends of a direct link. */
   private bindLink(peer: Peer): void {
+    this.bindHostFacts(peer, "direct");
     this.bindOrderRelay(peer, (proof, order) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host) ||
           (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== peer.meta.host))) {
@@ -5907,6 +5931,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
     }
+    // The ID travels to other Homes with the stop; a bounded one is always deliverable.
+    if (operationId !== undefined && operationId.length > 200) throw new RpcError("bad_request", "operationId is at most 200 characters");
     const named = this.findParentOrder(orderId, threadId);
     if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
     const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
@@ -5948,6 +5974,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.markTaskStopApplied(key);
     }
     this.taskControl.prime(record);
+    this.forwardStop(this.taskStops.get(key) ?? record);
     return this.taskStopView(record);
   }
 
@@ -5956,12 +5983,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * cascade also reaches legacy children without a task). Safe to repeat: only open Orders change.
    */
   private applyTaskStop(record: TaskStopRecord, actor: ThreadEnvelope["actor"]): void {
-    const key = taskKey(record);
+    const key = recordKey(record, this.host);
     // Workers are told who stopped the task: the person (or Agent) who started it.
     const by = this.findParentOrder(record.orderId, record.threadId)?.from.address ?? "the task's requester";
     for (const t of [...this.tracking.values()]) {
       if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
-      if (taskKey(t.order.task ?? t.order) !== key) continue;
+      if (orderStopKey(t.order, this.host) !== key) continue;
       this.emitEvent(t.order, { type: "order.cancelled", by, reason: "task_stopped" }, { actor });
       this.orderInput(t, { kind: "command", command: "cancel" });
       this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
@@ -5978,8 +6005,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   taskStopOf(threadId: string, orderId: string, task?: TaskRef, resolve = false): TaskStopView | undefined {
     if (!this.taskStops.size) return undefined;
-    const root = task ?? (resolve ? this.findParentOrder(orderId, threadId)?.task : undefined) ?? { threadId, orderId };
-    const record = this.taskStops.get(taskKey(root));
+    const order = !task && resolve ? this.findParentOrder(orderId, threadId) : undefined;
+    const key = task ? stopKey(task, task.host, this.host) : order ? orderStopKey(order, this.host) : taskKey({ threadId, orderId });
+    const record = this.taskStops.get(key);
     return record ? this.taskStopView(record) : undefined;
   }
 
@@ -5996,6 +6024,213 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private taskStopView(record: TaskStopRecord): TaskStopView {
     return this.taskControl.view(record);
+  }
+
+  // -------------------------------------------------------------------------
+  // Cross-Home stop and withdrawal (#410 remainder, #401 remote; spec rev.2)
+  // -------------------------------------------------------------------------
+
+  /** A Host-to-Host fact: through the Root while linked to it, otherwise a direct link on demand. */
+  private async forwardFact(host: string, method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (this.isRoot) {
+      const child = this.children.get(host);
+      if (child && !child.isClosed) return child.request(method, params, 5000);
+    } else if (this.rootOnline && this.uplink && !this.uplink.isClosed) {
+      return this.uplink.request(method, { ...params, to: host }, 5000);
+    }
+    return (await this.link(host)).request(method, params, 5000);
+  }
+
+  /**
+   * Accept forwarded facts on a Host link. Only certificate-bound Hosts: a plaintext Host name is
+   * self-declared. The origin is the sending Host on a direct or child link, and what the Root says
+   * on the uplink (the Root is the trust anchor there, as for assignment status). The Root relays a
+   * fact meant for another child and stamps the sender as its origin.
+   */
+  private bindHostFacts(peer: Peer, role: "child" | "uplink" | "direct"): void {
+    const handle = (method: string, apply: (origin: string, p: Record<string, unknown>) => unknown) => {
+      peer.on(method, (raw: unknown) => {
+        const p = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+        const sender = peer.meta.host as string | undefined;
+        if (!peer.hostIdentity || !sender) throw new RpcError("unauthorized", "forwarded facts are accepted only over an enrolled Host link");
+        if (role === "uplink") return apply(typeof p.origin === "string" && p.origin ? p.origin : sender, p);
+        const to = typeof p.to === "string" ? p.to : undefined;
+        if (role === "child" && to && to !== this.host) {
+          const target = this.children.get(to);
+          if (!target || target.isClosed) throw new RpcError("host_offline", `Host ${to} is not connected to the Root`);
+          const { to: _to, origin: _origin, ...rest } = p;
+          return target.request(method, { ...rest, origin: sender }, 4000);
+        }
+        return apply(sender, p);
+      });
+    };
+    handle(Methods.taskStopForward, (origin, p) => this.receiveTaskStop(origin, p));
+    handle(Methods.orderWithdrawn, (origin, p) => this.receiveWithdrawal(origin, p));
+  }
+
+  /** Another Home stopped a task it owns: stop its work here and report this Home's part. */
+  private receiveTaskStop(origin: string, p: Record<string, unknown>): TaskStopReport {
+    const parsed = z.object({ task: TaskRef, requestedAt: z.number(), operationId: z.string().min(1).max(200) }).safeParse(p);
+    if (!parsed.success) throw invalidInput(parsed.error.issues);
+    const { task, requestedAt, operationId } = parsed.data;
+    if (task.host !== origin || origin === this.host) throw new RpcError("not_task_owner", "only the Home that started a task can stop it");
+    const key = stopKey(task, origin, this.host);
+    const draft: TaskStopRecord = { threadId: task.threadId, orderId: task.orderId, requestedAt, requestedBy: `host:${origin}`, operationId, host: origin };
+    if (!this.taskStops.has(key)) {
+      // A Home that holds nothing of the task (named by a report, or the Root on the way) answers
+      // without a durable row: no writer floor, and its admission keeps its empty fast path.
+      const state = this.taskControl.prime(draft);
+      if (!state.open.size && !state.remote.size && !state.involved.size && !this.findParentOrder(task.orderId, task.threadId) &&
+          !this.store.threads.listByParent(task.threadId, 1).length) {
+        this.taskControl.forget(draft);
+        return { state: "stopped", reasons: [], hosts: [] };
+      }
+    }
+    let record = this.store.recordTaskStop(key, draft);
+    this.taskStops.set(key, record);
+    if (!record.applied) {
+      this.applyTaskStop(record, undefined);
+      this.store.markTaskStopApplied(key);
+      this.taskStops.set(key, record = { ...record, applied: true });
+      this.taskControl.prime(record);
+    }
+    return this.taskControl.report(record);
+  }
+
+  /** The Home that created these Orders deleted them: no new linked work under them here. */
+  private receiveWithdrawal(origin: string, p: Record<string, unknown>): Record<string, never> {
+    const parsed = z.object({ threadId: z.string().min(1), orderIds: z.array(z.string().min(1)).min(1).max(WITHDRAWAL_CHUNK) }).safeParse(p);
+    if (!parsed.success) throw invalidInput(parsed.error.issues);
+    if (origin === this.host) throw new RpcError("bad_request", "a Home does not withdraw Orders to itself");
+    const at = Date.now();
+    const fresh = parsed.data.orderIds.map((orderId) => withdrawalKey(origin, { threadId: parsed.data.threadId, orderId })).filter((key) => !this.withdrawn.has(key));
+    this.store.recordWithdrawn(fresh.map((key) => ({ key, record: { host: origin, at } })));
+    for (const key of fresh) this.withdrawn.add(key);
+    return {};
+  }
+
+  /** Forwards travel only between enrolled Homes; a plaintext network keeps "not confirmed" (rev.2 §6). */
+  private get forwardsEnabled(): boolean {
+    return !!this.tlsContext?.network;
+  }
+
+  /**
+   * Forward a stop of this Home's task to every other involved Home until each has given a final
+   * answer: Stopped, or "not confirmed" (an Agent there cannot confirm). A Home that refuses forwards
+   * (an older release or no enrolment), a forgotten Home, and anything still unanswered a day after the
+   * stop also end the retries; the status keeps saying what is unconfirmed. `settled` (durable) means
+   * forwarding is finished — a task with no other Home involved settles at once.
+   */
+  private forwardStop(record: TaskStopRecord): void {
+    if (record.host || record.settled || !this.forwardsEnabled) return;
+    const key = recordKey(record, this.host);
+    const settle = (current: TaskStopRecord, confirmed: Set<string>, settled: boolean): boolean => {
+      const change = { confirmed: [...confirmed].sort(), ...(settled ? { settled: true as const } : {}) };
+      if (settled || JSON.stringify(change.confirmed) !== JSON.stringify(current.confirmed ?? [])) {
+        this.store.updateTaskStop(key, change);
+        this.taskStops.set(key, { ...current, ...change });
+      }
+      return settled;
+    };
+    if (!this.taskControl.involvedHosts(record).size) {
+      settle(record, new Set(record.confirmed), true);
+      return;
+    }
+    const answered = new Set<string>();
+    this.forwards.add(`stop:${key}`, async () => {
+      const current = this.taskStops.get(key) ?? record;
+      const confirmed = new Set(current.confirmed);
+      const task = { threadId: current.threadId, orderId: current.orderId, host: this.host };
+      const expired = Date.now() - current.requestedAt > FORWARD_LIFETIME_MS;
+      const sent = new Set<string>();
+      // A report can name further Homes (transitive discovery); a few rounds reach them at once.
+      for (let round = 0; round < 4 && !expired; round++) {
+        const pending = [...this.taskControl.involvedHosts(current)].filter((h) => !confirmed.has(h) && !answered.has(h) && !sent.has(h) && !this.forgotten.has(h));
+        if (!pending.length) break;
+        await Promise.all(pending.map(async (host) => {
+          sent.add(host);
+          try {
+            const report = TaskStopReport.safeParse(await this.forwardFact(host, Methods.taskStopForward, { task, requestedAt: current.requestedAt, operationId: current.operationId }));
+            if (!report.success) { answered.add(host); return; }
+            this.taskControl.reported(current, host, report.data);
+            if (report.data.state === "stopped") confirmed.add(host);
+            else if (report.data.state === "unconfirmed") answered.add(host);
+          } catch (error) {
+            if (refusesForwards(error)) answered.add(host);
+            this.log(`task stop not delivered to ${host}: ${(error as Error).message}`);
+          }
+        }));
+      }
+      const settled = expired || [...this.taskControl.involvedHosts(current)].every((h) => confirmed.has(h) || answered.has(h) || this.forgotten.has(h));
+      return settle(current, confirmed, settled);
+    });
+  }
+
+  /**
+   * #401: inside the deleting transaction, queue the deletion of this Home's Orders in the Thread for
+   * every other Home that may hold a copy: the Hosts that wrote its events, the Hosts of the Agents it
+   * was delivered to, and the Root.
+   */
+  private queueWithdrawal(meta: ThreadMeta): void {
+    if (!this.forwardsEnabled) return;
+    const orderIds = new Set<string>();
+    const hosts = new Set<string>();
+    for (const env of this.store.readEvents(meta.file)) {
+      if (env.host) hosts.add(env.host);
+      const ev = env.event;
+      if ((ev.type === "order.created" || ev.type === "order.replaced") && ev.order.from.host === this.host) orderIds.add(ev.order.orderId);
+      if (ev.type === "order.delivered") {
+        const host = this.registry.get(ev.agentId)?.host;
+        if (host) hosts.add(host);
+      }
+    }
+    if (!this.isRoot && this.rootHost) hosts.add(this.rootHost);
+    hosts.delete(this.host);
+    if (!orderIds.size || !hosts.size) return;
+    this.store.queueWithdrawal({ threadId: meta.threadId, orderIds: [...orderIds], hosts: [...hosts].sort(), queuedAt: Date.now() });
+  }
+
+  /**
+   * Deliver one queued withdrawal, in chunks. A Host that refuses forwards (an older release, no
+   * enrolment) is dropped from the row: retrying cannot change its answer.
+   */
+  private sendWithdrawal(threadId: string): void {
+    if (!this.store.withdrawalEntry(threadId)) return;
+    this.forwards.add(`withdraw:${threadId}`, async () => {
+      const entry = this.store.withdrawalEntry(threadId);
+      if (!entry) return true;
+      const expired = Date.now() - entry.queuedAt > FORWARD_LIFETIME_MS;
+      await Promise.all(entry.hosts.map(async (host) => {
+        if (expired || this.forgotten.has(host)) return this.store.withdrawalDelivered(threadId, host);
+        try {
+          for (let i = 0; i < entry.orderIds.length; i += WITHDRAWAL_CHUNK) {
+            await this.forwardFact(host, Methods.orderWithdrawn, { threadId, orderIds: entry.orderIds.slice(i, i + WITHDRAWAL_CHUNK) });
+          }
+          this.store.withdrawalDelivered(threadId, host);
+        } catch (error) {
+          if (refusesForwards(error)) this.store.withdrawalDelivered(threadId, host);
+          this.log(`withdrawal of Thread ${threadId} not delivered to ${host}: ${(error as Error).message}`);
+        }
+      }));
+      return !this.store.withdrawalEntry(threadId);
+    });
+  }
+
+  /** A forgotten Host no longer waits for withdrawals: it is no longer part of the network. */
+  private forgetWithdrawalHost(host: string): void {
+    for (const entry of this.store.withdrawalOutbox()) if (entry.hosts.includes(host)) this.store.withdrawalDelivered(entry.threadId, host);
+  }
+
+  /**
+   * Resume forwarding what an earlier run did not finish, once a route exists: on the Root after
+   * recovery, on a child at its first Root connection (each later link-up only kicks the retries).
+   */
+  private forwardsResumed = false;
+  private resumeForwards(): void {
+    if (this.forwardsResumed || !this.forwardsEnabled) return;
+    this.forwardsResumed = true;
+    for (const record of this.taskStops.values()) this.forwardStop(record);
+    for (const entry of this.store.withdrawalOutbox()) this.sendWithdrawal(entry.threadId);
   }
 
   private async observeCancelRecovery(sessions: Map<string, Peer>): Promise<string[]> {
@@ -7345,6 +7580,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recover(): number {
     // #410: stopped tasks are known before any recovered Order can dispatch.
     for (const [key, record] of Object.entries(this.store.taskStops())) this.taskStops.set(key, record);
+    for (const key of Object.keys(this.store.withdrawnOrders())) this.withdrawn.add(key);
     // A crash after appending answer acceptance can leave a closed publication in SQLite.
     // Repair the index from the journal so normal Order recovery can resume the original ID.
     for (const meta of this.store.loadPendingQuestions()) {
@@ -7490,13 +7726,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     for (const t of [...this.tracking.values()]) {
       if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
-      const record = this.taskStops.get(taskKey(t.order.task ?? t.order));
+      const record = this.taskStops.get(orderStopKey(t.order, this.host));
       if (!record) continue;
       this.emitEvent(t.order, { type: "order.cancelled", by: "the task's requester", reason: "task_stopped" });
       this.orderInput(t, { kind: "command", command: "cancel" });
     }
     // Called on its own (not from startup, which wakes in `finishOrderRecovery`): hand off what it parked.
     if (!this.recoveringOrders && this.awaitingRoute.size) this.scheduleWake(undefined);
+    if (this.isRoot) this.resumeForwards();
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
     this.recoveredOpenOrders = n;
     return n;
@@ -7551,6 +7788,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (x.records.length) this.broadcastDelta(this.registry.upsert(x.records.map((r) => ({ ...r, host }))));
       return {};
     });
+    this.bindHostFacts(peer, "child");
+    // A child came (back): retry what it may have missed.
+    this.forwards.kick();
     // The Root re-dispatches; only the authenticated owner may send the Order here.
     this.bindRootMediatedRelay(peer, (proof, order, frame) => {
       const sender = peer.hostIdentity?.hostId;
@@ -7904,6 +8144,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (this.uplinkSocket !== ws || peer.isClosed) return;
         registrySynced = true;
         this.reconnectDelay = 0;
+        // The Root is back: resume (first time) or retry forwards that were waiting for a route.
+        this.resumeForwards();
+        this.forwards.kick();
         // Only a completed handshake earns the first reconnect attempt at this address.
         this.rootAddresses.connected(target);
         // A roster learned while the Root was offline was stored but never published. The Root
@@ -7997,6 +8240,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ws.close();
       }
     });
+    this.bindHostFacts(peer, "uplink");
     this.bindRootMediatedRelay(peer, (proof, _order, frame) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
         throw new RpcError("bad_assignment", `${frame} targets a different Host`);
@@ -8166,6 +8410,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
+    // #401 cross-Home: only the creator's own delete is a fact other Homes act on; a mirror's is local.
+    const withdraw = !setAside && meta.from.host === this.host;
     const beforeDelete = setAside ? undefined : () => {
       const observation = observeDeleteDependencies(this.store, meta);
       if (observation.kind === "incomplete") {
@@ -8176,9 +8422,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const state = kind === "clarification" ? "is waiting for an answer" : "is still active";
         throw new RpcError("thread_has_dependents", `Thread ${child}, Order ${orderId} ${state}; the Thread was kept`);
       }
+      if (withdraw) this.queueWithdrawal(meta);
     };
     // #319 v17 §3.A: a person's delete is final — its Orders' late rows are refused, never repaired back.
-    return { threadId, bytes: this.removeThreads([meta], "manual", beforeDelete) };
+    const bytes = this.removeThreads([meta], "manual", beforeDelete);
+    if (withdraw) this.sendWithdrawal(threadId);
+    return { threadId, bytes };
   }
 
   /**
@@ -8754,6 +9003,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   stop(): void {
     this.stopped = true;
+    this.forwards.close();
     for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
     for (const stop of this.linkWatchers) stop();
     this.linkWatchers.clear();

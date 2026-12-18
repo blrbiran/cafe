@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { asCustom, orders, usePiExtensionFixture } from "./harness/pi-extension.ts";
 import { barista, identity, waitFor } from "./helpers.ts";
@@ -75,6 +77,39 @@ describe("managed Pi session and task stop (#410)", () => {
     const threadId = /threadId "?([0-9A-Z]{26})/.exec(JSON.stringify(out.content))![1]!;
     await waitFor(() => !!root.daemon.metaOf(threadId));
     expect(root.daemon.metaOf(threadId)?.task).toEqual({ threadId: task.threadId, orderId: task.orderId, host: root.daemon.host });
+  }, 30_000);
+
+  it("lists in an observation only the failed Orders whose task can still start work", async () => {
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    try {
+      const { pi, root } = await setup(35);
+      // The observer is busy while both Orders fail, so one observation covers both.
+      pi.setIdle(false);
+      const dev = await barista(root.addr, identity("dev", { channels: ["demo"] }), async (h) => { await h.decline("cannot do it"); });
+      const failed = async (body: string) => {
+        const res = await fetch(`http://${root.addr}/api/orders`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": OWNER }, body: JSON.stringify({ body, to: "dev", channel: "demo" }) });
+        expect(res.status).toBe(200);
+        const created = await res.json() as { threadId: string; orderId: string };
+        await waitFor(() => root.daemon.thread(created.threadId)?.meta.status === "failed");
+        return created;
+      };
+      const stopped = await failed("first job");
+      const live = await failed("second job");
+      await stop(root.addr, stopped);
+      await new Promise((r) => setTimeout(r, 300));
+      pi.setIdle(true);
+      await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+      await waitFor(() => pi.sent.some((s) => s.options.triggerTurn && s.message.customType === "cafe-observation"), 5000);
+      const wake = pi.sent.find((s) => s.message.customType === "cafe-observation")!;
+      expect(wake.message.content).toContain(live.orderId);
+      expect(wake.message.content).not.toContain(stopped.orderId);
+      dev.client.close();
+    } finally {
+      delete process.env.CAFE_TEAM_DIR;
+      delete process.env.CAFE_TEAM_MEMBER;
+    }
   }, 30_000);
 
   it("starts nothing when the daemon cannot answer the start request", async () => {
