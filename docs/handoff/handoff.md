@@ -264,6 +264,69 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 157 — #414、#430、hub 状态共用与 Web 显示拒绝、#410 停单 ID、#397 inbox
+
+**用户决定（本轮）。**
+- 按建议顺序做：#414 → #430 → hub 状态共用（含 Web 显示 `rootRefusal`）→ #410 删 `operationId` 入口 → #397 inbox（规格 → 独立评审 → 计划 → 实现）。
+- #410：跨 Home 控制权交接改为延后；停单以任务为唯一身份，调用方不再能传 `operationId`。
+- #397：删去「目的端回执」「离线保存答案」两项，只做 inbox。
+- #344：按已知限制收窄后关闭（OMP 无关闭 MCP 的开关；`mcp.shared=true`）。
+- #376：开发侧拿不到 ssh1 与测试者的 Root，现场复测交给测试者。
+- `tests/.flaky.jsonl` 那条未提交记录已还原：它是 Round 155 开发时 `host-revocation` 第 149 行 403 断言的红灯残留，不是偶发失败。
+
+**#414。** `cafe thread --children` 不再用 `.catch(() => [])` 吞掉服务端 400。规则：主数据请求一律不吞错，装饰数据（名字、health）可以降级。CLI 里其余 54 处 `.catch` 都是装饰，未动。
+
+**#430。** `removedHosts()` 在子机抛 `not_root`，在明文 Root 抛 `tls_required`（403）；只有 TLS Root 才返回列表（可能为空）。Web 遇到错误时本来就隐藏「已移除的机器」一节。join-command 在明文 Root 上带 `replaceHost` 时，也从误导性的 `operator_required` 变成 `tls_required`。
+
+**hub 状态共用（#428 收尾）。**
+- `packages/protocol/src/hub-link.ts` 的 `hubLink()` 是唯一分类：self / online / refused / local / offline / unknown。
+- 渲染方：CLI `rootLine`、`cafe root test`、两个 doctor（共用 `health.ts` 的 `rootCheck`）、Web 顶栏（`Shell.tsx`）和 Network 页。
+- daemon：snapshot 带 `rootRefusal`；`setRootRefusal()` 在原因变化时写一次日志并推送 `root/refusal`；连上、或 `setRoot` 换 hub 时清除。
+- Web：被拒绝时顶栏显示「中心节点拒绝了本机」（红色），Network 页显示原因和下一步命令。中英文都有。
+
+**#410。** HTTP 与 peer RPC 都不再接收 `operationId`。daemon 用 `ulid()` 生成，只为兼容 protocol 7 节点随 `task/stop-forward` 转发；等全网升级后可以整体删除。
+
+**#397 inbox。** [规格 rev.2](../superpowers/specs/2026-12-19-cafe-inbox-design.md)（末尾是独立评审记录）· [计划](../superpowers/plans/2026-12-19-cafe-inbox.md)
+- 「我的」= 本客户端 owner 凭据的摘要。Order 的 owner 由 `orderOwnerSql()` 唯一定义（`cancel-owner ?? human-owner`），inbox 和 `cafe cancel`/`stop`（`Store.orderOwnerDigest` → `ownsCancellation`）共用。
+- 会话列表：`threads` 上的 VIRTUAL 生成列 `human`（`from.id` 以 `cli:` 开头，带 `json_valid` 保护）加部分索引 `threads_human_created`，首次使用时按需、幂等地添加。**不是 schema 阶梯步骤**：阶梯步骤会抬高写者下限，挡住回退。`ownedBy()` 做 keyset 分页，每次最多遍历 5,000 条人类会话，超出时返回 `partial` 和续页游标。
+- 待答问题：复用 Store 内存中的 `pendingQuestionIds()`，用 `answerableQuestion(meta, digest)` 过滤。这个谓词就是 `cafe answer` 的授权条件（`clarificationOwner`：本机人类父单、owner 摘要、提问者已送达；加上任务未停、状态 awaiting）。列表里的 `openQuestions` 计数也改用它，所以列表不会再提示答不了的问题。
+- `GET /api/inbox`：只允许本机回环或 HTTPS，需要 `x-cafe-order-owner`；`as` 在 daemon 端过滤，分页和计数因此保持准确。
+- CLI：`cafe inbox [--as] [--limit] [--cursor]`。先列「needs your answer (n)」并带 `cafe answer` 命令，再列「your conversations」。`--json` 是视图对象。遇到旧 daemon 只提示重启。
+- 实测：2 万条时，全部匹配 0.13 ms，每 50 条匹配 1 条 4.8 ms，触到上限 9 ms；每次写 meta 多约 3.5 µs（`putThread` 约 4.4 ms）。
+- 已知边界：Web 和 MCP 有各自的凭据，CLI 的 inbox 不列它们发起的会话。同一 Home 上通过 shell 调用 `cafe ask` 的 agent 与 CLI 共用凭据。
+
+**评审。**
+- 规格评审：需要修改后通过（0 CRITICAL / 5 IMPORTANT），已全部并入 rev.2。
+- 代码评审：0 CRITICAL / 0 IMPORTANT / 7 MINOR。修了 5 条：换 hub 时清除拒绝原因、`--as` 改到服务端过滤、他人的问题在读日志前就跳过、`rootLine` 死分支、规格文字。没修的 2 条：明文 Root 的 Network 页每次多一个返回 403 的请求（无害）；极老 daemon 下 CLI doctor 从「unknown」变成「offline」（可以接受）。
+
+**验证。**
+- TDD 先红后绿。反向验证：去掉 owner 比较后，`tests/inbox.test.ts` 变红。
+- 完整回归：发现 2 个真失败（命令树快照，以及一条孤立的文档注释），都已修复，相关文件复跑通过；偶发失败 0 条。
+- typecheck、Web check 和 build、`routing:eval` 74/74、`test:release` 全部通过。
+- 合并后重启了本机 Root daemon：旧 Home 正常启动，团队成员自动重新注册，`cafe inbox` 在真实库上可用（索引按需建出）。
+- 没跑多 Host 压测和写页闸门：本轮不碰复制；新索引只在第一次读 inbox 时建，之后才增加写入成本（实测 +3.5 µs）。
+
+**给台账维护者的建议。**
+
+```text
+#414｜建议关闭（已修）。CLI 不再吞掉服务端 400：cafe thread <P> --children --children-cursor <未知/跨父/已删> 以 rc=1 输出「unknown children cursor … start again without a cursor」，--json 输出 {error:"bad_request", message}；合法游标与末尾游标（children:[]）不变。复测：真实 Root 上 cafe thread 01MA42P5D04PW802KTJR3R1H0Y --children --children-cursor bogus 应 rc=1。证据 tests/thread-paging.test.ts「#414: the CLI reports a refused children cursor」。
+#430｜建议关闭（已修）。子机上 GET /api/hosts/removed 返回 400 not_root（「only the hub lists removed machines; run this on the hub」），cafe host removed rc=1；明文 Root 返回 403 tls_required（「machines are removed (certificate revoked) only on a TLS network …」），CLI rc=1；TLS Root 无移除时仍 200 [] 与 no removed machines（rc=0），有移除时列表与 --replace 提示不变；Web「已移除的机器」在子机/明文 Root 上不显示。复测同 probes-20261218-r186/removed-list.mts。证据 tests/host-revocation.test.ts「#430」。
+#428 追加（Web 小项已做）｜被吊销机器的 Web 顶栏显示「实时更新中 · 中心节点拒绝了本机」（红色），Network 页显示「中心节点拒绝了这台机器」、原因与下一步命令（cafe host invite --replace <host> …），不再显示「连不上中心节点」；daemon 重连成功后立即恢复为在线（root/refusal 推送，无需刷新）。CLI status/daemon status/doctor/root test 与 Web 现在共用同一个分类 hubLink()（self/online/refused/local/offline/unknown）。复测：TLS 隔离 Root，forget pc1 后在 pc1 打开 Web。证据 tests/web-hub-status.test.tsx「#428」、tests/hub-link.test.ts、tests/host-revocation.test.ts（snapshot.rootRefusal）。
+#397｜建议关闭（判据收窄后已修，owner Round 157 决定）。cafe inbox 改为按本客户端的 owner 凭据（cancel-owner ?? human-owner，与 cafe cancel/stop 同一规则）由 daemon 选出，不再取全机最近 200 条再按 cli@ 过滤：先列「needs your answer (n)」——本人现在能回答的澄清（与 cafe answer 授权同一谓词：本机人类父单、owner 摘要匹配、提问者已送达、任务未停、仍 awaiting），每条带 cafe answer <parent> <child> '<answer>'；再列「your conversations」，keyset 分页（--cursor，默认 30 条），单次最多走 5,000 条人类会话，超出时标 partial 并给续页命令；--as 只按显示名过滤；--json 为 {questions, threads, hasMore, nextCursor?, partial?}；旧 daemon 提示 cafe daemon restart。GET /api/inbox 只允许本机或 HTTPS。判据调整：删去「目的端正回执」「离线保存答案」两项（owner 决定不做：多一套投递状态机，收益只是提前打字；对方 Home 上线后问题就在 inbox 顶部）。已知边界：Web/MCP 用各自凭据，CLI inbox 不列它们发起的会话（CLI 也答不了那些问题）；同一 Home 上 shell 调用 cafe ask 的 agent 共用 CLI 凭据。复测：teamlab 上 headless dev2 escalate 一个澄清后，再制造 >200 条新 Thread，cafe inbox 首屏仍列出该问题与原会话；回答后问题消失。证据 tests/inbox.test.ts（250 条噪声之下、他人凭据不列、HTTP 401、CLI 文本/JSON、回答后移除，含反向验证）、tests/inbox-store.test.ts；规格 docs/superpowers/specs/2026-12-19-cafe-inbox-design.md rev.2（含独立评审记录）。
+#410｜建议收窄后关闭（owner Round 157 决定）。本机与跨 Home 停单均已实测闭合（r186 真机 TUI）。operationId 判据按设计消除：停单以任务为唯一身份（同任务重复停单读回首次结论），调用方不再能传 operationId（HTTP 与 peer RPC 均不接收，daemon 自行生成，仅为兼容 protocol 7 节点随 stop-forward 转发），因此「同一 ID 异范围复用须冲突」不再适用。跨 Home 控制权交接（发起方预留唯一接单方、接单方持久接受、早到 stop）改为延后：Round 151 已定不转移控制权，目前无真实案例；重开条件为出现「发起 Home 长期离线导致团队任务无人能停或无法收尾」的真实报告。证据 tests/task-stop.test.ts（调用方传入的 operationId 被忽略、记录为 daemon 生成的 ULID）。
+#344｜建议按已知限制收窄后关闭（owner Round 157 决定）。Pi headless 隔离默认值自 r174 上线并经真实 Pi 验证；OMP 19.4.1 已复核：无 --no-mcp，配置无 MCP 总开关，--no-tools 会连 cafe 扩展一起关掉；OMP 默认 mcp.shared=true，MCP 进程由常驻进程共享、不随每个 worker 复制。记录为已知限制；三臂九单不再是关闭条件。重开条件：OMP 提供关闭开关，或实测共享 MCP 仍占明显内存。
+#293｜建议关闭（判据 1–3 已满足）。TUI 弹窗有 waitingFor（/api/agents、team status、digest）；headless 由 RpcDialogCanceller 自动取消并有 escalate/abort 上限；#344 的 headless 隔离是结构性解法；#423 起不属于任何单的弹窗只通知人。判据 4 本身是升级触发条件（出现真实「下一单无法交付」再开），不构成未完成项。
+#376｜维持「已修，待现场复测」。开发侧拿不到 ssh1 与 U-V6DYPJ6V-0002，复测需测试者：ssh1 升级到当前 main 并重启后，/api/health 的 replication.recentRejections 为空、skipped 无 bad_identity，4 个旧 Thread 的 order.routed 到齐。建议先备份 ~/.cafe/cafe.db（含 -wal）。
+#386、#409｜不变（#386 等隔离原生作业；#409 等指定受看护仓库与费用上限）。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 缺失，issuemd 报 W277/W278，已关闭条目（如 #346、#348）的正文与判据读不到；请找回或提交归档文件。
+```
+
+**下一步 / 等人。**
+- #376：等测试者在 ssh1 复测（升级前先备份 `~/.cafe/cafe.db`）。
+- #425：真实 TUI 已由测试者在 r186 复测通过。
+- #386、#409、#335：外部条件不变。Discord 真机端到端仍需要 bot token。
+- 可选小项：明文 Root 的 Network 页不请求 `/api/hosts/removed`（需要 snapshot 暴露 TLS 状态）；Web 用自己的凭据接入 `/api/inbox`，做「我的」视图。
+
 ### Round 156 — 台账 #411–#429 处理、#376 合法历史重放、#425 停单保险
 
 **用户决定（本轮）。**
