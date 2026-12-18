@@ -99,7 +99,7 @@ When every involved Home has reported `stopped` and the local part is stopped, A
 - The window before a Home hears the fact: a remote Home that is unreachable at the stop keeps running and admitting until a link returns; the stop status says so. Stops are retried, never assumed.
 - Work created on a Home that A cannot discover (no open copy, no involved Agent, not named by any report) is reached only when that Home is named later. Discovery is transitive through reports.
 - A Root that deletes a mirror copy withdraws nothing; only the creator's delete counts.
-- The Root does not fan a withdrawal out to other children that hold the Thread; a third Home that got a copy without any delivery or event from it is not told.
+- The Root does not fan a withdrawal out further. Round 152 checked the multi-hop case: a Home further down a delegation chain (it received a child of a child) holds no copy of the deleted parent, so linked work under it is already refused there (`unknown_parent`; `tests/cross-home-stop.test.ts`). A fan-out would add a relayed-origin outbox for no reachable case.
 
 ## Verification
 

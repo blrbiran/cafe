@@ -122,3 +122,15 @@ it("after the owner deletes a finished Thread, the other Home refuses new linked
   await expect(delegate("second step")).rejects.toMatchObject({ code: "unknown_parent" });
   void post;
 }, 60_000);
+
+it("a Home further down a delegation chain holds no copy of the parent, so it cannot link work under it", async () => {
+  const { owner, third, rootOrder, delegate } = await network("xchain", { third: true, devReplies: true });
+  const far = await barista(third!.addr, identity("far", { toolFeatures: ["order-start"] }), async (h) => { await h.ack(); await h.reply("checked"); });
+  cleanup.push(() => far.client.close());
+  await waitFor(() => owner.daemon.registry.all().some((r) => r.address.startsWith("far")));
+  await waitFor(() => owner.daemon.closingEvent(rootOrder.threadId, rootOrder.orderId)?.event.type === "order.closed");
+  const child = await delegate("check the edge cases", { to: "far" });
+  await waitFor(() => !!third!.daemon.closingEvent(child.threadId, child.orderId), 10_000);
+  // So a withdrawal need not reach it: the creator tells the Homes that hold copies (spec rev.2 residuals).
+  await expect(far.client.ask({ body: "one more check", threadId: child.threadId, to: "helper" })).rejects.toMatchObject({ code: "unknown_parent" });
+}, 60_000);
