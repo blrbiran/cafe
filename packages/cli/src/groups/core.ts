@@ -91,7 +91,11 @@ program
         continue;
       }
       if (!res.ok || !res.body) {
-        if (res.status === 401) throw new Error(`cannot stream events: ${res.status}`);
+        // #420: only a daemon that is briefly unavailable is retried; a refusal says why and stops.
+        if (res.status < 500) {
+          const body = await res.json().catch(() => ({})) as { error?: string; message?: string };
+          throw new Error(`cannot stream events: ${body.message ?? body.error ?? `HTTP ${res.status}`}`);
+        }
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }

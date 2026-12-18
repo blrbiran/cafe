@@ -19,7 +19,7 @@ import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
-import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
+import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
 import { envelopeJson } from "./wire.ts";
@@ -1699,6 +1699,10 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
 /** SSE: every Thread event on the network, filtered. Heartbeats are hidden unless asked for. */
 async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: ServerResponse, recent: ThreadEnvelope[]): Promise<void> {
   const filter = parseEventFilter(url);
+  checkEventFilter(filter, {
+    hosts: () => [...new Set([daemon.host, ...daemon.daemons().map((d) => d.host)])],
+    hasThread: (threadId) => daemon.metaOf(threadId) !== undefined,
+  });
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;
   // Round 90 (#319 v7 B5): subscribe BEFORE replaying, de-duplicate by event id, exactly as the
