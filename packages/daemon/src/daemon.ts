@@ -332,6 +332,11 @@ const WITHDRAWAL_CHUNK = 256;
 const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
 /** A refusal retrying cannot change: an older release or a link without enrolment. */
+/** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
+function revokedMessage(host: string): string {
+  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub, then \`cafe connect <hub> --invite <code>\` on this machine`;
+}
+
 function refusesForwards(error: unknown): boolean {
   const code = (error as { code?: unknown })?.code;
   return code === "unknown_method" || code === "unauthorized" || code === "not_task_owner" || code === "bad_request";
@@ -970,6 +975,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       if (input.name && !/^[a-zA-Z0-9_.-]{1,64}$/.test(input.name)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
       host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
+      if (this.store.hosts.getHostIdentityByHost(host)?.state === "revoked") {
+        throw new RpcError("conflict", `'${host}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${host}`);
+      }
       if (this.daemonRecords.has(host) || this.store.hosts.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
       hostId = ulid();
     }
@@ -991,6 +999,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const publicKeyFingerprint = keyFingerprintOfPublicKey(input.publicKey);
     const sansHash = createHash("sha256").update(JSON.stringify(sans)).digest("hex");
     const existingRedemption = this.store.hosts.getInviteRedemption(inviteDigest);
+    // The original invitation replayed after a removal must not hand back the old certificate (review §6.5).
+    const bound = this.store.hosts.getHostIdentity(invite.hostId);
+    if (existingRedemption && bound?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(bound.host));
     const replacementHostOnline = !!(invite.replaceHostSlug && this.daemonRecords.get(invite.replaceHostSlug)?.online);
     if (existingRedemption) {
       const replay = this.store.commitHostEnrollment({
@@ -1038,6 +1049,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   issueHostChallenge(hostId: string): { nonce: string; expiresAt: number } {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root issues Host renewal challenges");
     const identity = this.store.hosts.getHostIdentity(hostId);
+    if (identity?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(identity.host));
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const now = Date.now();
     for (const [id, challenge] of this.hostChallenges) if (challenge.expiresAt <= now) this.hostChallenges.delete(id);
@@ -1050,6 +1062,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async renewHostLeaf(input: { hostId: string; nonce: string; signature: string; publicKey: string; sans: string[] }): Promise<{ cert: string; hostId: string; caFingerprint: string }> {
     if (!this.isRoot || !this.tlsContext?.issueHost) throw new RpcError("not_root", "only the Root issues Host certificates");
     const identity = this.store.hosts.getHostIdentity(input.hostId);
+    if (identity?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(identity.host));
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const challenge = this.hostChallenges.get(input.hostId);
     if (!challenge || challenge.nonce !== input.nonce || challenge.expiresAt <= Date.now()) {
@@ -1504,6 +1517,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         }
         const id = hostIdFromCertificate(certificate.toString());
         const binding = id ? this.trustBinding(id) : undefined;
+        if (binding?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(binding.host));
         if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(certificate.toString()) ||
             p.hostId !== id || p.host !== binding.host || p.rootHostId !== this.rootHostId || id === this.hostId) {
           throw new RpcError("bad_identity", "Host identity does not match the enrolled certificate binding");
@@ -3261,12 +3275,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * Root: forget an offline Host everywhere the network remembers it (v4-8). Not a ban: a machine that
-   * still has the token reconnects and reappears. Threads are kept.
+   * Root: forget an offline Host everywhere the network remembers it (v4-8). Threads are kept. On a
+   * plaintext network it is not a ban: a machine that still has the token reconnects and reappears.
+   * On a TLS network its certificate binding is revoked (spec 2026-12-18 host revocation): it comes
+   * back only through a new `--replace` invitation.
    */
-  async forgetHost(name: string): Promise<{ host: string; agents: number; config: string[]; openCopies?: number }> {
+  async forgetHost(name: string): Promise<{ host: string; agents: number; config: string[]; openCopies?: number; revoked?: true }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the hub can remove a machine; open the hub's Network page");
-    const host = this.resolveHostId(name);
+    // A machine an older release forgot has no record left, only its binding (review §6.2).
+    const host = this.resolveHostId(name) ?? this.store.hosts.getHostIdentityByHost(name.trim())?.host;
     if (!host) throw new RpcError("not_found", `no machine '${name}'`);
     if (host === this.host) throw new RpcError("bad_request", "this is the hub itself; it cannot be removed");
     const online = () => new RpcError("host_online", `${this.daemonRecords.get(host)?.displayName ?? host} is connected right now. Stop cafe on it first (cafe daemon stop), then remove it.`);
@@ -3274,6 +3291,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (pinged && (await this.uplinkAlive(host))) throw online();
     // No await from here on: a child that reconnected during the check is a new peer and stays (§3.2).
     if (this.children.get(host) !== pinged) throw online();
+    // Written first, so a failed write leaves the forget undone rather than half-done (review §6.3).
+    const identity = this.store.hosts.getHostIdentityByHost(host);
+    if (identity?.state === "enrolled") {
+      // The revision moves on: an invitation issued against the enrolled binding, or one being
+      // redeemed right now, no longer matches it (review §6.1); `--replace` reads the new one.
+      this.store.transaction(() => this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 }));
+    }
     if (pinged) {
       // A connection that no longer answers: close it, so a machine that is in fact alive reconnects.
       this.children.delete(host);
@@ -3301,10 +3325,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.emitDaemons();
     this.forgetWithdrawalHost(host);
     for (const child of this.children.values()) child.notify(Methods.hostForgotten, { host });
-    this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})`);
+    const revoked = identity !== undefined;
+    if (identity) {
+      for (const link of this.hostLinks) if (link.hostIdentity?.hostId === identity.hostId) link.close();
+      // Children close their own links to it when the binding they hold stops being enrolled.
+      const bindings = this.store.hosts.listHostIdentities();
+      for (const child of this.children.values()) if (child.hostIdentity) child.notify(Methods.hostBindings, bindings);
+    }
+    this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})${revoked ? "; its certificate is revoked" : ""}`);
     // v4-20: its open Orders' copies here now wait on it; say how many and how to set them aside.
     const openCopies = this.openCopies().filter((c) => c.owner === host).length;
-    return { host, agents: ids.length, config, ...(openCopies ? { openCopies } : {}) };
+    return { host, agents: ids.length, config, ...(openCopies ? { openCopies } : {}), ...(revoked ? { revoked: true as const } : {}) };
   }
 
   /** Child: the Root forgot `host` (v4-8). Drop its address and direct link. */
@@ -8510,7 +8541,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rec.online && this.verifiedAddress(host) !== pin) continue;
       rec.url = pin;
     }
-    return [...this.daemonRecords.values()];
+    if (!this.isRoot) return [...this.daemonRecords.values()];
+    // The Root marks the machines a certificate admits: removing one of them revokes it.
+    const enrolled = new Set(this.store.hosts.listHostIdentities().filter((b) => b.state === "enrolled").map((b) => b.host));
+    return [...this.daemonRecords.values()].map((d) => (enrolled.has(d.host) && d.host !== this.host ? { ...d, enrolled: true } : d));
   }
 
   private emitDaemons(): void {

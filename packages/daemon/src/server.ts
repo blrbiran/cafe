@@ -373,7 +373,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       }
       if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
       // #391: an RpcError carrying structured validation detail keeps it on the HTTP body too.
-      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
+      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" || e.code === "host_revoked" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
     } finally {
       if (timed) daemon.ops.observeHttp(timed, performance.now() - started, res.statusCode >= 400);
     }

@@ -675,6 +675,8 @@ export const DaemonRecord = z.object({
   features: z.array(z.string()).optional(),
   /** Its last connection was refused (#89: plaintext link to a TLS Root); cleared when it joins. */
   refused: z.object({ reason: z.literal("plaintext"), at: z.number() }).optional(),
+  /** Set by the Root: an enrolled certificate admits this Host, so removing it revokes it (TLS). */
+  enrolled: z.boolean().optional(),
 });
 export type DaemonRecord = z.infer<typeof DaemonRecord>;
 
