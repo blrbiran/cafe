@@ -281,6 +281,9 @@ export function NetworkPage() {
  */
 function RemovedHosts({ reload }: { reload: number }) {
   const t = useT();
+  const now = useNow();
+  // A machine that rejoins (or anything else about the roster) refreshes the list.
+  const roster = useStore((s) => s.daemons.map((d) => `${d.host}:${d.online ? 1 : 0}`).join(","));
   const [list, setList] = useState<Array<{ host: string; hostId: string }>>([]);
   const [invites, setInvites] = useState<Record<string, { command?: string; expiresAt?: number; error?: string }>>({});
   const [copied, setCopied] = useState<string>();
@@ -290,15 +293,18 @@ function RemovedHosts({ reload }: { reload: number }) {
     return () => {
       live = false;
     };
-  }, [reload]);
+  }, [reload, roster]);
   if (!list.length) return null;
   const inviteBack = async (host: string) => {
+    setCopied(undefined);
     try {
       const r = await api.joinCommand({ replaceHost: host });
       const command = r.commands.find((c) => c.includes("--invite"));
       setInvites((x) => ({ ...x, [host]: command ? { command, ...(r.inviteExpiresAt ? { expiresAt: r.inviteExpiresAt } : {}) } : { error: t.hostInviteBackElsewhere(host) } }));
-    } catch {
-      setInvites((x) => ({ ...x, [host]: { error: t.hostInviteBackElsewhere(host) } }));
+    } catch (err) {
+      // Only another device is refused for being elsewhere; anything else is the hub's own answer.
+      const elsewhere = (err as { code?: string }).code === "forbidden";
+      setInvites((x) => ({ ...x, [host]: { error: elsewhere ? t.hostInviteBackElsewhere(host) : (err as Error).message } }));
     }
   };
   return (
@@ -306,7 +312,9 @@ function RemovedHosts({ reload }: { reload: number }) {
       <b>{t.hostsRemovedTitle}</b>
       <span className="text-xs text-muted">{t.hostsRemovedExplain}</span>
       {list.map(({ host }) => {
-        const invite = invites[host];
+        const issued = invites[host];
+        // A one-use invitation lasts 30 minutes; an expired one is not shown as runnable.
+        const invite = issued?.expiresAt && issued.expiresAt <= now ? { error: t.hostInviteBackExpired } : issued;
         return (
           <div key={host} className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">

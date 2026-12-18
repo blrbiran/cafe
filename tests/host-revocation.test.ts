@@ -103,8 +103,10 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   expect(joinBody.inviteHost).toBe("pc1");
   expect(joinBody.commands.some((c) => c.includes("--invite"))).toBe(true);
 
-  // The way back: a new --replace invitation; the machine connects again, enrolled.
-  const back = await startEnrolledChild(root, "pc1", { home: pc1Home, timing });
+  // The way back: the invitation the hub just minted, redeemed with a new key; it connects again, enrolled.
+  const code = /--invite\s+(\S+)/.exec(joinBody.commands.find((c) => c.includes("--invite"))!)![1]!;
+  const rejoined = await enroll(root, pc1Home, "pc1", { inviteCode: code.replace(/^['"]|['"]$/g, "") });
+  const back = await startChild(root, pc1Home, "pc1", rejoined.caFingerprint);
   cleanup.push(back.stop);
   await waitFor(() => back.daemon.rootOnline);
   expect(binding(root, "pc1")).toMatchObject({ state: "enrolled", hostId: invite.hostId });
@@ -123,6 +125,10 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   await waitFor(() => pc1.daemon.rootOnline);
   await pc1.stop();
   await waitFor(() => !root.daemon.daemons().find((d) => d.host === "pc1")?.online);
+  // The loopback join command does not re-key a machine that is only offline: that is the operator's.
+  const refused = await fetch(`http://${root.addr}/api/host/join-command`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ replaceHost: "pc1" }) });
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ error: "operator_required" });
   // A re-key invitation issued while the machine was still enrolled.
   const stale = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
   expect((await forget(root, "pc1")).body.revoked).toBe(true);

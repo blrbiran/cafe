@@ -49,12 +49,36 @@ it("tells another device the CLI step when it cannot mint the invitation", async
   expect(await screen.findByText(/cafe host invite --replace old-mac/)).toBeTruthy();
 });
 
-it("shows nothing when no machine was removed, and nothing on a child", async () => {
+it("shows the hub's own answer when the invitation fails on the hub", async () => {
+  setLang("en");
+  stubApi({
+    "/api/snapshot": snapshot({ isRoot: true }),
+    "/api/hosts/removed": [{ host: "old-mac", hostId: "H1" }],
+    "/api/host/join-command": new Response(JSON.stringify({ error: "host_online", message: "Host 'old-mac' must be offline before re-enrollment" }), { status: 409 }),
+  });
+  await act(async () => { await refreshStore(); });
+  render(<NetworkPage />);
+  await screen.findByRole("region", { name: "Removed machines" });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Invite back" })); });
+  expect(await screen.findByText(/must be offline before re-enrollment/)).toBeTruthy();
+  expect(screen.queryByText(/Invitations are created on the hub itself/)).toBeNull();
+});
+
+it("shows nothing on a hub with no removed machine", async () => {
+  setLang("en");
+  const api = stubApi({ "/api/snapshot": snapshot({ isRoot: true }), "/api/hosts/removed": [] });
+  await act(async () => { await refreshStore(); });
+  render(<NetworkPage />);
+  await act(async () => {});
+  expect(api.count("/api/hosts/removed")).toBe(1);
+  expect(screen.queryByRole("region", { name: "Removed machines" })).toBeNull();
+});
+
+it("does not ask a child for removed machines", async () => {
   setLang("en");
   const api = stubApi({ "/api/snapshot": snapshot({ isRoot: false }), "/api/hosts/removed": [] });
   await act(async () => { await refreshStore(); });
   render(<NetworkPage />);
   await act(async () => {});
-  expect(screen.queryByRole("region", { name: "Removed machines" })).toBeNull();
   expect(api.count("/api/hosts/removed")).toBe(0);
 });

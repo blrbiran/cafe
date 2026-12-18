@@ -676,6 +676,11 @@ const ROUTES: Route[] = [
     // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
     // The command a person copies from the Web therefore runs as-is on the machine they are sitting at.
     // A removed machine is invited back with `--replace` (its revoked binding's revision is pinned).
+    // Only a revoked one: replacing an enrolled machine that is merely offline hands its Host ID and
+    // name to a new key, which is the operator credential's to authorize (`/api/host/invites`).
+    if (typeof body.replaceHost === "string" && body.replaceHost && !daemon.removedHosts().some((r) => r.host === body.replaceHost)) {
+      throw new RpcError("operator_required", `'${body.replaceHost}' was not removed from the network; to re-key a machine, run \`cafe host invite --replace ${body.replaceHost}\` on this Root`);
+    }
     const invite = daemon.createHostInvite(typeof body.replaceHost === "string" && body.replaceHost
       ? { replaceHost: body.replaceHost }
       : { ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
