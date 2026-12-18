@@ -38,7 +38,7 @@ describe("hints: tokens and decay", () => {
     const peer = rec("tester", { team: "peer-loop", member: "tester", agentId: "a2" });
     expect(identityOf(teamlab)).toBe("teamlab/tester@h");
     expect(identityOf(peer)).toBe("peer-loop/tester@h");
-    expect(identityOf({ ...teamlab, agentId: "a3" })).toBe(identityOf(teamlab));
+    expect(identityOf(rec("tester", { team: "teamlab", member: "tester", agentId: "a3" }))).toBe(identityOf(teamlab));
     expect(identityOf(rec("plain"))).toBe("plain@h");
   });
 

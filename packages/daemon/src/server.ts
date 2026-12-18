@@ -591,6 +591,9 @@ function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found";
   return { error: "not_found", message: deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)` };
 }
 
+/** #415: a channel as lists print it (`#name`) names the channel `name`. */
+const withoutHash = (raw: string): string => (raw.startsWith("#") ? raw.slice(1) : raw);
+
 /**
  * #415: the one reading of a channel a caller names (query or path), for every client: an optional
  * leading `#` (as lists print it), then a valid channel name. A malformed name is an error, never
@@ -598,7 +601,7 @@ function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found";
  */
 export function channelArg(raw: string | null | undefined): string | undefined {
   if (raw === null || raw === undefined || raw === "") return undefined;
-  const name = raw.startsWith("#") ? raw.slice(1) : raw;
+  const name = withoutHash(raw);
   if (!ChannelName.safeParse(name).success) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
   return name;
 }
@@ -1056,7 +1059,8 @@ const ROUTES: Route[] = [
     }
     const raw = await readJson(req) as Record<string, unknown> | undefined;
     // #415: `channel` reads as every other channel argument does (`#name` or `name`).
-    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = channelArg(raw.channel);
+    // The Order schema validates it, so a bad name is reported with the other field issues (#383).
+    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = withoutHash(raw.channel);
     const parsed = CreateOrderParams.safeParse(raw);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     const ownerKey = req.headers["x-cafe-order-owner"];
