@@ -36,6 +36,12 @@ describe("takeTokenFromUrl (#97)", () => {
   it("returns no token and no rewrite when the URL has none", () => {
     expect(takeTokenFromUrl("http://h:4777/#/threads/t1")).toEqual({ url: undefined });
   });
+  it("takes a one-use pair code from the fragment only, alone or with the token (spec 2026-12-19 one person)", () => {
+    expect(takeTokenFromUrl("http://127.0.0.1:4777/#pair=ABC")).toEqual({ pair: "ABC", url: "/#/" });
+    expect(takeTokenFromUrl("https://h:4778/#token=t0k&pair=ABC")).toEqual({ token: "t0k", pair: "ABC", url: "/#/" });
+    expect(takeTokenFromUrl("http://h:4777/#/mine?pair=ABC")).toEqual({ pair: "ABC", url: "/#/mine" });
+    expect(takeTokenFromUrl("http://h:4777/?pair=ABC#/")).toEqual({ url: undefined });
+  });
 });
 
 describe("token storage (#97)", () => {

@@ -6,7 +6,7 @@ import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
 import { loadedEntryScript, pageIsStale } from "./webBuild.ts";
-import { api, token, viewerKey, wsUrl, type ChannelInfo, type InboxView, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
+import { api, bootPair, token, viewerKey, wsUrl, type ChannelInfo, type InboxView, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
 
 /** #266: the build this page started from; the DOM keeps the original script tag. */
 const LOADED_ENTRY = loadedEntryScript();
@@ -66,6 +66,10 @@ export interface State {
   inbox?: InboxState;
   /** Spec 2026-12-19 one person §4.2: this browser (at this address) acts as the person on this Home. */
   ownerLinked?: boolean;
+  /** §4.2: a pair code from the address this page was opened with, waiting for the person to confirm. */
+  pendingPair?: string;
+  /** §4.2: the outcome of the last link/unlink, shown once. */
+  pairNotice?: { tone: "ok" | "warn"; text: string };
   /** Feed search; results replace the list while `q` is non-empty. */
   search: { q: string; loading: boolean; results?: SearchResult[]; error?: string };
 }
@@ -112,6 +116,7 @@ let state: State = {
   events: [],
   older: { loading: false, loaded: false, done: false },
   search: { q: "", loading: false },
+  ...(bootPair ? { pendingPair: bootPair } : {}),
 };
 
 const listeners = new Set<() => void>();
@@ -703,12 +708,45 @@ export async function refreshInbox(): Promise<void> {
   const key = viewerKey();
   if (!key) return set({ inbox: { keyless: true } });
   const seq = ++inboxSeq;
+  const [view, status] = await Promise.all([api.inbox(key).catch(() => undefined), api.ownerStatus(key).catch(() => undefined)]);
+  // An older daemon has neither; the page keeps whatever it last showed.
+  if (seq !== inboxSeq) return;
+  set({ ...(view ? { inbox: view } : {}), ...(status ? { ownerLinked: status.linked } : {}) });
+}
+
+/**
+ * §4.2: link this browser after the person confirmed the prompt a `cafe web` link opened. A code is
+ * never redeemed without that click, so a link someone else sent cannot link this browser silently.
+ */
+export async function confirmPair(accept: boolean): Promise<void> {
+  const code = state.pendingPair;
+  if (!code) return;
+  set({ pendingPair: undefined });
+  if (!accept) return;
   try {
-    const view = await api.inbox(key);
-    if (seq === inboxSeq) set({ inbox: view });
-  } catch {
-    // An older daemon has no inbox; the page keeps whatever it last showed.
+    await api.pair(code);
+    set({ ownerLinked: true, pairNotice: { tone: "ok", text: "linked" } });
+    void refreshInbox();
+    const open = state.detail?.meta.threadId;
+    if (open) void openThread(open);
+  } catch (err) {
+    set({ pairNotice: { tone: "warn", text: (err as Error).message } });
   }
+}
+
+/** §4.2: Settings → unlink this browser. */
+export async function unlinkBrowser(): Promise<void> {
+  try {
+    await api.unpair();
+    set({ ownerLinked: false, pairNotice: { tone: "ok", text: "unlinked" } });
+    void refreshInbox();
+  } catch (err) {
+    set({ pairNotice: { tone: "warn", text: (err as Error).message } });
+  }
+}
+
+export function dismissPairNotice(): void {
+  set({ pairNotice: undefined });
 }
 
 /** The next page of this browser's conversations. */

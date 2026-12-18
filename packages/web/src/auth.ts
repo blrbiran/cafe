@@ -9,34 +9,43 @@
 
 const KEY = "cafe.token";
 
-/** The token a URL carries, and the same URL (path + query + hash) without it; `url` is undefined when nothing changes. */
-export function takeTokenFromUrl(href: string): { token?: string; url?: string } {
+/**
+ * The token a URL carries, and the same URL (path + query + hash) without it; `url` is undefined when
+ * nothing changes. Spec 2026-12-19 one person §4.2: also a one-use pair code (`#pair=…`,
+ * `#token=…&pair=…`, `#/path?pair=…`), only ever from the fragment, which never reaches a server.
+ */
+export function takeTokenFromUrl(href: string): { token?: string; pair?: string; url?: string } {
   const u = new URL(href);
   let token: string | undefined;
+  let pair: string | undefined;
   const search = new URLSearchParams(u.search);
   if (search.has("token")) {
     token = search.get("token") || undefined;
     search.delete("token");
   }
   let hash = u.hash.replace(/^#/, "");
-  if (/^token=/.test(hash)) {
-    token = new URLSearchParams(hash).get("token") || token;
+  if (/^(token|pair)=/.test(hash)) {
+    const q = new URLSearchParams(hash);
+    token = q.get("token") || token;
+    pair = q.get("pair") || undefined;
     hash = "/";
   } else {
     const [path = "", query] = hash.split("?");
     if (query !== undefined) {
       const q = new URLSearchParams(query);
-      if (q.has("token")) {
+      if (q.has("token") || q.has("pair")) {
         token = q.get("token") || token;
+        pair = q.get("pair") || undefined;
         q.delete("token");
+        q.delete("pair");
         const rest = q.toString();
         hash = rest ? `${path}?${rest}` : path;
       }
     }
   }
-  if (token === undefined && !u.searchParams.has("token")) return { url: undefined };
+  if (token === undefined && pair === undefined && !u.searchParams.has("token")) return { url: undefined };
   const qs = search.toString();
-  return { token, url: `${u.pathname}${qs ? `?${qs}` : ""}#${hash || "/"}` };
+  return { token, ...(pair ? { pair } : {}), url: `${u.pathname}${qs ? `?${qs}` : ""}#${hash || "/"}` };
 }
 
 export interface TokenStore {
@@ -72,12 +81,13 @@ export function tokenStore(storage: Storage | undefined): TokenStore {
   };
 }
 
-/** The token for this page load; `cleanUrl` is what the address bar should show instead. */
-export function bootToken(href: string, storage: Storage | undefined): { token?: string; cleanUrl?: string } {
+/** The token (and a pair code) for this page load; `cleanUrl` is what the address bar should show instead. */
+export function bootToken(href: string, storage: Storage | undefined): { token?: string; pair?: string; cleanUrl?: string } {
   const store = tokenStore(storage);
   const fromUrl = takeTokenFromUrl(href);
   if (fromUrl.token) store.set(fromUrl.token);
-  return { token: fromUrl.token ?? store.get(), cleanUrl: fromUrl.url };
+  // The pair code is kept in memory only: the page asks before it is used, once.
+  return { token: fromUrl.token ?? store.get(), ...(fromUrl.pair ? { pair: fromUrl.pair } : {}), cleanUrl: fromUrl.url };
 }
 
 export function authHeaders(token: string | undefined): Record<string, string> {

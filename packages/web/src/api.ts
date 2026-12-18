@@ -20,6 +20,8 @@ export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit, InboxVie
 const boot = typeof location === "undefined" ? {} : bootToken(location.href, typeof localStorage === "undefined" ? undefined : localStorage);
 if (boot.cleanUrl) history.replaceState(history.state, "", boot.cleanUrl);
 export const token: string | undefined = boot.token;
+/** Spec 2026-12-19 one person §4.2: a one-use pair code this page was opened with (`cafe web`); used only after the person confirms. */
+export const bootPair: string | undefined = "pair" in boot ? boot.pair : undefined;
 
 /** Save a token typed into the prompt and start over with it. */
 export function useToken(value: string): void {
@@ -164,6 +166,12 @@ export const api = {
     const q = qs.toString();
     return call<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean }>("GET", `/api/channels/${encodeURIComponent(name)}/threads${q ? `?${q}` : ""}`);
   },
+  /** §4.2: link this browser to the person who ran `cafe web` (after the person confirms on the page). */
+  pair: (code: string) => call<{ linked: true }>("POST", "/api/owner/pair", { code }, undefined, orderOwnerKey()),
+  /** §4.2: unlink this browser (Settings). */
+  unpair: () => call<{ linked: false }>("DELETE", "/api/owner/pair", undefined, undefined, orderOwnerKey()),
+  /** §4.2: whether this browser (at this address) is linked to a person here. */
+  ownerStatus: (key: string) => call<{ linked: boolean }>("GET", "/api/owner", undefined, undefined, key),
   /** #397: this browser's inbox (questions it can answer, then the conversations it started). */
   inbox: (key: string, cursor?: string) =>
     call<InboxView>("GET", `/api/inbox?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, undefined, undefined, key),
