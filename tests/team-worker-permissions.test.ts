@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -63,13 +63,25 @@ if (process.env.CAFE_PROBE_OUT) {
 `);
 }
 
-async function waitForWorker(sup: Supervisor, dir: string, state: "running" | "failed"): Promise<void> {
-  for (let i = 0; i < 150; i++) {
+// #424: wait on facts with a deadline, not on fixed sleeps: a loaded machine boots fakes slowly.
+async function waitForWorker(sup: Supervisor, dir: string, state: "running" | "failed", timeoutMs = 15_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
     const worker = sup.list().find((w) => w.dir === dir);
     if (worker?.state === state) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`worker in ${dir} never became ${state}: ${JSON.stringify(sup.list())}`);
+}
+
+/** The fake runtime appends its argv once it has booted: wait until `count` launches recorded it. */
+async function waitForArgv(file: string, count: number, timeoutMs = 15_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  const lines = () => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).length : 0);
+  while (lines() < count) {
+    if (Date.now() > until) throw new Error(`only ${lines()} of ${count} launches recorded their argv in ${file}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 describe("read-only worker launch", () => {
@@ -132,9 +144,9 @@ describe("read-only worker launch", () => {
     sup.start({ dir: dirs[2]!, access: "workspace-write" });
     sup.start({ dir: dirs[3]!, bin: ompBin, access: "workspace-write" });
     await Promise.all(dirs.map((dir) => waitForWorker(sup, dir, "running")));
-    // The guard marks a worker running the moment its child spawns; the fake still needs to boot
-    // before it can record its argv, so settle briefly before stopping.
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    // The guard marks a worker running the moment its child spawns; the fake records its argv once
+    // it has booted. Wait for that record, not for a guessed delay.
+    await waitForArgv(argsFile, dirs.length);
     await sup.shutdown();
     const argvs = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
     expect(argvs.filter((a) => a.includes("--tools")).every((a) => a.includes("-e") && a.includes(extension))).toBe(true);
@@ -165,7 +177,7 @@ describe("read-only worker launch", () => {
     const sup = new Supervisor({ home: join(root, "renamed-home"), daemonAddr: "127.0.0.1:1", piBin: renamed, extension, graceMs: 100, backoffBaseMs: 5000, probeScript: PROBE });
     sup.start({ dir, access: "workspace-write" });
     await waitForWorker(sup, dir, "running");
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await waitForArgv(argsFile, 1);
     await sup.shutdown();
     const argvs = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
     expect(argvs.some((a) => a.includes("--no-extensions") && a.includes("--no-mcp") && a.includes(extension))).toBe(true);

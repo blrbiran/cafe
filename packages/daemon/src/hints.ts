@@ -57,9 +57,14 @@ export function orderKeywords(body: string): string[] {
   return [...tokenize(body)].sort((a, b) => b.length - a.length).slice(0, MAX_ORDER_TOKENS);
 }
 
-/** `name@host`: an Agent's identity across restarts (its Address without `#n`). */
-export function identityOf(rec: { name: string; host: string }): string {
-  return `${rec.name}@${rec.host}`;
+/**
+ * An Agent's identity across restarts: `name@host` (its Address without `#n`), and for a team member
+ * `team/member@host` — #418: two teams on one Host may each have a `tester`, and one team's
+ * declines must not weigh on the other's. Outcomes recorded under the old `name@host` of a team
+ * member no longer apply to it; its history rebuilds from its next outcomes.
+ */
+export function identityOf(rec: { name: string; host: string; team?: string; member?: string }): string {
+  return rec.team ? `${rec.team}/${rec.member ?? rec.name}@${rec.host}` : `${rec.name}@${rec.host}`;
 }
 
 /**

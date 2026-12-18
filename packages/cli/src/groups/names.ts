@@ -27,7 +27,7 @@ host
   .command("invite")
   .description("Root only: create a one-use invitation for another Host (printed once; expires in 30 minutes)")
   .option("--name <name>", "the joining Host's routing name")
-  .option("--replace <host>", "re-enroll this offline Host after a key change")
+  .option("--replace <host>", "re-enroll this Host: to let a removed machine back in, or after a key change (it must be offline)")
   .action(async (o: { name?: string; replace?: string }) => {
     if (!(await healthy())) throw new Error("cafe daemon is not running");
     const r = await api<{ inviteCode: string; hostId: string; host: string; expiresAt: number }>("/api/host/invites", {

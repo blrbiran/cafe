@@ -131,6 +131,30 @@ describe("team path authorization", () => {
     ]);
   });
 
+  it("#417: one active grant per member directory; revoking any copy revokes the access", () => {
+    const store = stateStore(dir("cafe-grant-home-"));
+    const root = dir();
+    const external = dir("cafe-grant-target-");
+    symlinkSync(external, join(root, "external"));
+    roster(root, "external");
+    const first = trustMemberPath(store, root, "team", "worker", "external");
+    const [grant] = readPathGrants(store);
+    // Duplicates an older release left: the same directory, one even under the team's old name.
+    store.durably(() => store.state.replaceList("team_path_grants", [grant!, { ...grant!, grantId: "dup-1" }, { ...grant!, grantId: "dup-2", team: "old-name" }]));
+    // Revoking one copy leaves no access through the others.
+    revokeMemberPath(store, "dup-1");
+    expect(readPathGrants(store).map((g) => g.state)).toEqual(["revoked", "revoked", "revoked"]);
+    expect(() => validateMemberPath(store, root, "worker", "external")).toThrow(/grant/i);
+    // Trusting again writes one grant; trusting over leftover duplicates folds them into one.
+    const again = trustMemberPath(store, root, "team", "worker", "external");
+    const active = () => readPathGrants(store).filter((g) => g.state === "active");
+    expect(active().map((g) => g.grantId)).toEqual([again.grantId]);
+    store.durably(() => store.state.replaceList("team_path_grants", [...readPathGrants(store), { ...active()[0]!, grantId: "dup-3" }]));
+    expect(trustMemberPath(store, root, "team", "worker", "external").grantId).toBe(again.grantId);
+    expect(active().map((g) => g.grantId)).toEqual([again.grantId]);
+    expect(first.grantId).not.toBe(again.grantId);
+  });
+
   it("allows multiple exact grants for one member and revokes by ID after path loss", () => {
     const home = dir("cafe-grants-home-");
     const root = dir("cafe-grants-root-");

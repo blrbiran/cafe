@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -147,6 +149,27 @@ describe("thread stream", () => {
     expect(res.status).toBe(404);
     expect(((await res.json()) as { error: string }).error).toBe("not_found");
   });
+
+  it("#419: says which Thread is missing, and whether it was deleted here, on every Thread route and the CLI", async () => {
+    const d = await startDaemon("pc1-missing", { mode: "root" });
+    cleanup.push(d.stop);
+    const body = async (path: string) => { const res = await fetch(`http://${d.addr}${path}`); return { status: res.status, ...(await res.json() as { error: string; message?: string }) }; };
+    for (const path of ["/api/threads/nosuch", "/api/threads/nosuch/result?orderId=x", "/api/threads/nosuch/stream"]) {
+      expect(await body(path), path).toMatchObject({ status: 404, error: "not_found", message: expect.stringContaining("no Thread nosuch here") });
+    }
+    const order = await d.daemon.createOrder({ kind: "order", body: "One question" });
+    expect((await fetch(`http://${d.addr}/api/threads/${order.threadId}`, { method: "DELETE" })).status).toBe(200);
+    expect(await body(`/api/threads/${order.threadId}`)).toMatchObject({ status: 404, message: expect.stringContaining(`Thread ${order.threadId} was deleted here`) });
+    expect(await body("/api/no-such-route")).toMatchObject({ status: 404, message: expect.stringContaining("no such API route") });
+    const run = (...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+      env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+    }).then(() => ({ code: 0, stderr: "", stdout: "" }), (e: { code?: number; stderr?: string; stdout?: string }) => ({ code: e.code, stderr: String(e.stderr), stdout: String(e.stdout) }));
+    const text = await run("thread", "nosuch");
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain("no Thread nosuch here");
+    const json = await run("--json", "thread", "nosuch");
+    expect(JSON.parse(json.stdout || json.stderr)).toMatchObject({ error: "not_found", message: expect.stringContaining("no Thread nosuch") });
+  });
 });
 
 describe("snapshot summaries", () => {
@@ -242,6 +265,30 @@ describe("child Thread paging (#134)", () => {
       const page2 = await (await fetch(`http://${d.addr}/api/threads?parent=parent-x&limit=2&view=1&beforeId=${page1.nextCursor}`)).json() as { children: ThreadMeta[]; hasMore: boolean };
       expect(page2.children).toHaveLength(2);
       expect(page2.children.map((c) => c.threadId)).not.toEqual(page1.children.map((c) => c.threadId));
+    } finally {
+      await d.stop();
+    }
+  });
+
+  it("#414: refuses a cursor that is unknown, another parent's or deleted; the last child still ends the list", async () => {
+    const d = await startDaemon("child-cursor-bad", { mode: "root" });
+    try {
+      for (let i = 0; i < 3; i++) seedChild(d.daemon.store, "parent-y", `y-${i}`, 3000 + i);
+      seedChild(d.daemon.store, "parent-z", "z-0", 3000);
+      const page = async (cursor: string) => {
+        const res = await fetch(`http://${d.addr}/api/threads?parent=parent-y&limit=2&view=1&beforeId=${cursor}`);
+        return { status: res.status, body: await res.json() as { children?: ThreadMeta[]; hasMore?: boolean; message?: string } };
+      };
+      for (const bad of ["not-a-thread", "z-0"]) {
+        const res = await page(bad);
+        expect(res.status, bad).toBe(400);
+        expect(res.body.message).toMatch(/unknown children cursor/);
+      }
+      d.daemon.store.deleteThreads([d.daemon.store.threads.get("y-1")!], "manual");
+      expect(d.daemon.store.threads.childCreatedAt("parent-y", "y-1")).toBeUndefined();
+      expect((await page("y-1")).status).toBe(400);
+      // The oldest child is a real end, not an error.
+      expect((await page("y-0")).body).toMatchObject({ children: [], hasMore: false });
     } finally {
       await d.stop();
     }

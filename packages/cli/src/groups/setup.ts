@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { tlsLine } from "../tls-line.ts";
 
-import { api, base, ownDaemonRunning, out, rootLine } from "../context.ts";
+import { api, base, ownDaemonRunning, out, rootLine, threadCount } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `setup` commands, registered by main.ts in their original order. */
 export function registerSetup(program: Command): void {
@@ -44,7 +44,7 @@ program
       `router:  ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}${h.error ? ` — ${h.error}` : ""}`,
       `root:    ${h.isRoot ? "this machine is the hub" : rootLine(h)}`,
       `tls:     ${tlsLine(h.tls)}`,
-      `traffic: ${snap.threads.length} recent thread(s), ${snap.agents.length} agent(s), ${snap.daemons.length} machine(s)`,
+      `traffic: ${threadCount(h, snap.threads.length)} thread(s), ${snap.agents.length} agent(s), ${snap.daemons.length} machine(s)`,
     ];
     if (pending.length) {
       lines.push(`pending: ${pending.map((p) => `${p.key} (${p.mode})`).join(", ")}`);
@@ -53,6 +53,6 @@ program
       lines.push("pending: none; config.yml and the running daemon agree");
     }
     if (snap.webStale) lines.push("web:     the built UI on disk is newer; cafe daemon restart");
-    out(lines.join("\n"), { running: true, health: h, threads: snap.threads.length, agents: snap.agents.length, machines: snap.daemons.length, pending, webStale: !!snap.webStale });
+    out(lines.join("\n"), { running: true, health: h, threads: snap.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), agents: snap.agents.length, machines: snap.daemons.length, pending, webStale: !!snap.webStale });
   });
 }

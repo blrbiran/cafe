@@ -304,13 +304,16 @@ function postTlsJson(addr: string, caPem: string, path: string, payload: string,
           const status = res.statusCode ?? 0;
           if (status !== 200) {
             let detail = "";
+            let code: string | undefined;
             try {
               const body = JSON.parse(text) as { error?: string; message?: string };
               detail = body.message ? `: ${body.message}` : body.error ? `: ${body.error}` : "";
+              code = body.error;
             } catch {
               // Keep the status-only explanation when the Root did not send JSON.
             }
-            return reject(new Error(`the Root refused Host certificate enrollment: HTTP ${status}${detail}`));
+            // The Root's error code (e.g. invite_not_found, host_revoked) lets the caller decide.
+            return reject(Object.assign(new Error(`the Root refused Host certificate enrollment: HTTP ${status}${detail}`), code ? { code } : {}));
           }
           try {
             resolve(JSON.parse(text));

@@ -117,6 +117,66 @@ describe("cafe connect --invite", () => {
       await root.stop();
     }
   }, 30_000);
+
+  it("#427: a removed machine comes back by running the --replace command in its own Home; a used code stays harmless", async () => {
+    const root = await startDaemon("rejoin-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const childHome = home();
+    let child: Awaited<ReturnType<typeof startDaemon>> | undefined;
+    const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
+    const run = async (cafeHome: string, addr: string, ...args: string[]) => {
+      try {
+        const { stdout } = await promisify(execFile)(process.execPath, [bin, ...args, "--json"], {
+          env: { ...process.env, CAFE_HOME: cafeHome, CAFE_DAEMON: addr, CAFE_DISCOVERY: "0", CAFE_TOKEN: "t0k" }, timeout: 15_000,
+        });
+        return JSON.parse(stdout);
+      } catch (error) {
+        const failure = error as { code?: unknown; stderr?: string; stdout?: string };
+        throw new Error(`fixture CLI ${args[0]} failed (${String(failure.code)}): ${`${failure.stdout ?? ""}${failure.stderr ?? ""}`.replace(/[0-9a-f]{64}/g, "<code>")}`);
+      }
+    };
+    const startChild = () => {
+      const config = parse(readFileSync(join(childHome, "config.yml"), "utf8"));
+      return startDaemon("rejoin-child", { home: childHome, config: { ...config, port: 0, security: { ...config.security, tls: { ...config.security.tls, port: 0 } } } });
+    };
+    try {
+      const first = await run(root.home, root.addr, "host", "invite", "--name", "rejoin-child");
+      await run(childHome, "127.0.0.1:1", ...first.command.split(" ").slice(1));
+      child = await startChild();
+      await waitFor(() => child?.daemon.rootOnline === true, 10_000);
+      await child.stop();
+      child = undefined;
+      const certPath = join(childHome, "tls", "rejoin-child.crt");
+      const oldCert = readFileSync(certPath, "utf8");
+
+      await run(root.home, root.addr, "host", "forget", "rejoin-child");
+      const revoked = (root.daemon as any).store.hosts.getHostIdentityByHost("rejoin-child") as { state: string; revision: number };
+      expect(revoked.state).toBe("revoked");
+
+      // The used first code cannot bring a removed machine back; the refusal says what to do.
+      await expect(run(childHome, "127.0.0.1:1", ...first.command.split(" ").slice(1))).rejects.toThrow(/removed from the network[\s\S]*--replace rejoin-child/);
+      expect(readFileSync(certPath, "utf8")).toBe(oldCert);
+
+      const again = await run(root.home, root.addr, "host", "invite", "--replace", "rejoin-child");
+      const result = await run(childHome, "127.0.0.1:1", ...again.command.split(" ").slice(1));
+      expect(result).toMatchObject({ hostId: first.hostId, restartRequired: true });
+      expect(result.alreadyEnrolled).toBeUndefined();
+      expect(readFileSync(certPath, "utf8")).not.toBe(oldCert);
+      const back = (root.daemon as any).store.hosts.getHostIdentityByHost("rejoin-child") as { state: string; revision: number };
+      expect(back.state).toBe("enrolled");
+      expect(back.revision).toBeGreaterThan(revoked.revision);
+      child = await startChild();
+      await waitFor(() => child?.daemon.rootOnline === true, 10_000);
+      // #247: re-running the same (now used) command on the enrolled machine replays, changes nothing.
+      const replay = await run(childHome, "127.0.0.1:1", ...again.command.split(" ").slice(1));
+      expect(replay).toMatchObject({ hostId: first.hostId });
+      // An expired or unknown code on an enrolled machine only re-points it, and says so.
+      const unknown = await run(childHome, "127.0.0.1:1", ...again.command.replace(/--invite [0-9a-f]{64}/, `--invite ${"0".repeat(64)}`).split(" ").slice(1));
+      expect(unknown).toMatchObject({ alreadyEnrolled: true, restartRequired: true });
+    } finally {
+      await child?.stop();
+      await root.stop();
+    }
+  }, 60_000);
 });
 
 describe("cafe connect --ca-fingerprint", () => {

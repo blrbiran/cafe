@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
-import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
+import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation } from "./domain/assignment-evidence.ts";
+import { StorageConflict } from "./store/errors.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
 import type { SnapshotView } from "@cafe/protocol/views";
@@ -333,7 +334,23 @@ const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
 /** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
 function revokedMessage(host: string): string {
-  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub, then \`cafe connect <hub> --invite <code>\` on this machine`;
+  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
+}
+
+/** #376 §3.5: the kv mark of the one replay of the Root's log after the legacy-history fix. */
+const LEGACY_REPLAY_MARK = "legacyHistoryReplay376";
+
+/** #414: the answer to a children cursor that is not a linked task of that Thread here. */
+function unknownChildCursor(threadId: string, beforeId: string): RpcError {
+  return new RpcError("bad_request", `unknown children cursor ${beforeId}: it is not a linked task of Thread ${threadId} (deleted, or from another Thread); start again without a cursor`);
+}
+
+/** #428: what a person does about a Root's refusal of this Host, by its code. */
+function refusalNext(code: string, host: string): string | undefined {
+  if (code === "host_revoked" || code === "credential_superseded") return `on the hub: cafe host invite --replace ${host}, then run the command it prints on this machine`;
+  if (code === "protocol_mismatch") return "upgrade cafe so this machine and the hub run the same version, then cafe daemon restart";
+  if (code === "unauthorized") return "cafe config get token on the hub, then cafe connect <hub> --token <token> here";
+  return undefined;
 }
 
 /** A refusal retrying cannot change: an older release or a link without enrolment. */
@@ -695,6 +712,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // §4.4 (rev.7 M10): a peer read rows this Host lost — ask every peer for this Host's own rows.
         onLostRows: () => { this.logReceiver.armOwnOrigin(); },
       });
+      // #376 §3.5: rows this child refused from the Root's legacy history before this release are behind
+      // its position for good. Read the Root's log once more from its start (held rows cost one key
+      // read each); a kv mark keeps it to one time.
+      if (!this.isRoot && !this.store.getKv<boolean>(LEGACY_REPLAY_MARK)) {
+        this.store.transaction(() => {
+          const dropped = this.store.logReceived.forgetMode("fromRoot");
+          this.store.setKv(LEGACY_REPLAY_MARK, true);
+          if (dropped) this.log(`replaying the Root's log from its start once, so history refused by an older release is read again (#376)`);
+        });
+      }
       (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
         store: this.store,
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
@@ -882,7 +909,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
       // Replica restored from disk; the Root will resync on connect.
       const cached = this.store.agents.loadRegistry();
-      this.taskControl.watchRestart(cached.records);
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
       this.retention.start();
@@ -1439,6 +1465,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!id || hello.hostId !== id || hello.rootHostId !== this.rootHostId) throw new RpcError("bad_identity", "remote Host hello does not match the certificate or pinned Root");
     return id;
   }
+
+  /**
+   * #428: the Root's last refusal of this Host's handshake (its code and reason), cleared by the next
+   * connection. Status, doctor and `cafe root test` read it, so a refused machine is not reported as
+   * one that merely cannot reach the hub.
+   */
+  rootRefusal?: { code: string; message: string; at: number; next?: string };
 
   get rootOnline(): boolean {
     return this.isRoot || (this.uplink !== undefined && !this.uplink.isClosed);
@@ -3296,9 +3329,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Written first, so a failed write leaves the forget undone rather than half-done (review §6.3).
     // Only a TLS network checks bindings; a Root switched to plaintext would revoke nothing that matters.
     const identity = this.tlsContext?.network ? this.store.hosts.getHostIdentityByHost(host) : undefined;
-    if (identity?.state === "enrolled") {
-      // The revision moves on: an invitation issued against the enrolled binding, or one being
-      // redeemed right now, no longer matches it (review §6.1); `--replace` reads the new one.
+    if (identity?.state === "enrolled" || identity?.state === "revoked") {
+      // The revision moves on: an invitation issued against the binding, or one being redeemed right
+      // now, no longer matches it (review §6.1); `--replace` reads the new one. #429: this holds for a
+      // machine already removed too, so every removal cancels the `--replace` invitations before it.
       this.store.transaction(() => this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 }));
     }
     if (pinged) {
@@ -6774,7 +6808,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (delivered.assignmentId !== proof.parentAssignmentId) throw new RpcError("bad_assignment", "clarification parent assignment does not match");
   }
 
-  private missingOwnerEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
+  /**
+   * `attested` (#376 §3.1): the Root relays this as its own history and it carries no `eventHostId`.
+   * Its provenance (owner, assignment) is not re-derived here; every shape check still runs.
+   */
+  private missingOwnerEvidence(env: ThreadEnvelope, attested = false): MissingEventAuthority | undefined {
     const { event } = env;
     const meta = this.metaOf(env.threadId);
     const canonicalCreation = (orderId: string) => meta && this.facts.creation(meta.file, orderId);
@@ -6783,7 +6821,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "Order creation does not match its owning Host and Thread");
       }
       const previous = canonicalCreation(env.orderId);
-      if (previous && canonicalJson(previous) !== canonicalJson(env)) {
+      // An attested creation of a held Order was judged by `sameCreation` before this point.
+      if (previous && !attested && canonicalJson(previous) !== canonicalJson(env)) {
         throw new RpcError("bad_identity", "Order creation conflicts with the journal");
       }
       // v14 L9: a creation that carries its route commits only the public decision and references.
@@ -6813,8 +6852,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         event.type !== "order.overridden" && event.type !== "order.final-accepted") return;
     const orderId = event.type === "order.replaced" ? event.previousOrderId : env.orderId;
     const creation = canonicalCreation(orderId);
+    // The Root's log comes in its row order: an attested transition without its creation means the
+    // creation itself was refused. Staged, it would lose the exemption (the pending table does not
+    // remember the link), so it is refused by name.
+    if (!creation && attested) throw new RpcError("bad_identity", "no creation of this Order here (its creation was refused or is missing)");
     if (!creation) return { kind: "order", id: orderId };
-    if (!isRecordedOwner(env, creation)) {
+    if (!attested && !isRecordedOwner(env, creation)) {
       // Older Host Auth peers use order.failed for a recipient-side dispatch
       // failure. Accept it only for an exact, public assignment to that Host.
       if (creation.eventHostId && meta && event.type === "order.failed" && event.agentId && env.eventHostId) {
@@ -6840,8 +6883,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private missingAssignmentEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
-    const missingOwner = this.missingOwnerEvidence(env);
+  private missingAssignmentEvidence(env: ThreadEnvelope, attested = false): MissingEventAuthority | undefined {
+    const missingOwner = this.missingOwnerEvidence(env, attested);
     if (missingOwner) return missingOwner;
     const event = env.event;
     if (event.type === "order.final-accepted") {
@@ -6851,14 +6894,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!matchesAcceptedReply(env, source)) {
         throw new RpcError("bad_assignment", "owner decision does not match its source reply");
       }
-      return this.missingAssignmentEvidence(source);
+      return this.missingAssignmentEvidence(source, attested && !source.eventHostId);
     }
     if (event.type === "order.declined" && event.skipped) return;
     if (event.type === "subthread.closed") {
-      // System event, written only by the Daemon that owns the parent Thread (#194). It is never
-      // accepted from a peer: otherwise a linked Host could append arbitrary "finished" text to a
-      // Thread it does not own.
-      throw new RpcError("bad_identity", "subthread.closed is written by the parent Thread's own Host");
+      // System event, written only by the Daemon that owns the parent Thread (#194). #376 §3.3: from a
+      // peer it is accepted only from the recorded owner of the Order it is written under, so a linked
+      // Host still cannot append "finished" text to a Thread it does not own.
+      if (attested) return;
+      const meta = this.metaOf(env.threadId);
+      const creation = meta && this.facts.creation(meta.file, env.orderId);
+      if (!creation) return { kind: "order", id: env.orderId };
+      if (!isRecordedOwner(env, creation)) throw new RpcError("bad_identity", "subthread.closed is written by the parent Thread's own Host");
+      return;
     }
     if (event.type === "order.reported" && event.source === "operator") {
       // A human owner or the local operator wrote this on the Order-owning Host (#197). It is not an
@@ -6872,6 +6920,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         event.type !== "order.declined" && event.type !== "order.reported" && event.type !== "order.delivered" &&
         event.type !== "order.dispatch-failed") return;
     if (!event.agentId) throw new RpcError("bad_identity", "Agent event requires a nonempty Agent ID");
+    // #376 §3.1: the Root already accepted this legacy Agent event; it has no assignment to look up.
+    if (attested) return;
     const meta = this.metaOf(env.threadId);
     let assignmentId = event.assignmentId;
     if (!assignmentId) {
@@ -6966,12 +7016,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.from && typeof env?.eventId === "string") this.store.receiving = { eventId: env.eventId, via: opts.from };
     try {
       const outcome = this.recordEvent(env, { ...opts, received: true });
-      if (outcome.kind === "rejected") this.countSkipped(outcome.code);
+      if (outcome.kind === "rejected") {
+        this.countSkipped(outcome.code);
+        this.noteRejection(env, outcome.code, outcome.code, peerName);
+      }
       return outcome;
     } catch (error) {
       const failure = classifyRecordFailure(error, this.isRoot);
       if (failure.kind === "rejected") {
         this.countSkipped(failure.code);
+        this.noteRejection(env, failure.code, (error as Error).message, peerName);
         this.log(`event ${env?.eventId ?? "?"} from ${peerName ?? "a Host"} rejected (${failure.code}): ${(error as Error).message}`);
         return failure;
       }
@@ -7023,6 +7077,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return env.at < Date.now() - days * 24 * 3600_000 && !this.metaOf(env.threadId);
   }
 
+  /** #376 §3.4: the last refusals of received events, by Thread and event (expected codes left out). */
+  private recentRejections: Array<{ threadId?: string; eventId?: string; type?: string; code: string; message: string; from?: string; at: number }> = [];
+
+  private noteRejection(env: ThreadEnvelope | undefined, code: string, message: string, from?: string): void {
+    if (code === "tombstoned" || code === "orphan" || code === "orphan_expired") return;
+    this.recentRejections.push({
+      ...(typeof env?.threadId === "string" ? { threadId: env.threadId } : {}),
+      ...(typeof env?.eventId === "string" ? { eventId: env.eventId } : {}),
+      ...(typeof env?.event?.type === "string" ? { type: env.event.type } : {}),
+      code, message: message.slice(0, 300), ...(from ? { from } : {}), at: Date.now(),
+    });
+    if (this.recentRejections.length > 20) this.recentRejections.shift();
+  }
+
   private countSkipped(code: string): void {
     this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
   }
@@ -7049,6 +7117,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       },
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
+      recentRejections: [...this.recentRejections],
     };
   }
 
@@ -7107,7 +7176,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       env = { ...env, event };
     }
     if (opts.from?.hostIdentity) {
-      const missing = this.missingAssignmentEvidence(env);
+      // #376 §3.1: history the authenticated Root relays in its log, written without `eventHostId`
+      // (older releases, plaintext operation, the one-time import), is the Root's own history.
+      const attested = !this.isRoot && opts.log?.mode === "fromRoot" && !env.eventHostId &&
+        !!this.rootHostId && opts.from.hostIdentity.hostId === this.rootHostId;
+      if (attested && (event.type === "order.created" || event.type === "order.replaced")) {
+        const meta = this.metaOf(env.threadId);
+        const held = meta && this.facts.creation(meta.file, env.orderId);
+        if (held) {
+          // §3.2: one creation per Order. Never a second row: the newest creation would become this one.
+          if (sameCreation(held, env)) { this.rememberEvent(env.eventId); return { kind: "consumed" }; }
+          throw new StorageConflict("event_conflict", `another creation of Order ${env.orderId} is held here (${held.eventId})`);
+        }
+      }
+      const missing = this.missingAssignmentEvidence(env, attested);
       if (missing) {
         if (event.type === "order.heartbeat") return { kind: "consumed" };
         this.store.stagePendingEvent(env, missing);
@@ -7847,6 +7929,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
       const beforeId = typeof p.beforeId === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(p.beforeId) ? p.beforeId : undefined;
+      if (beforeId !== undefined && this.store.threads.childCreatedAt(p.threadId, beforeId) === undefined) throw unknownChildCursor(p.threadId, beforeId);
       return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)), beforeId)
         .filter((child) => this.linkedParent(child)?.from.host === host);
     });
@@ -8182,6 +8265,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootLastSeenAt = Date.now();
         if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
         this.rootAddresses.rememberReachable(target);
+        this.rootRefusal = undefined;
         this.setRootOnline(true);
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
@@ -8197,7 +8281,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         for (const team of this.rosterBook.values()) if (team.host === this.host) this.publishToRoot(team, peer);
         this.log(`connected to root ${target}`);
       } catch (err) {
-        this.log(`root handshake failed: ${(err as Error).message}`);
+        const message = (err as Error).message;
+        const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
+        if (code) {
+          // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
+          if (this.rootRefusal?.code !== code || this.rootRefusal.message !== message) this.log(`root refused this machine (${code}): ${message}`);
+          const next = refusalNext(code, this.host);
+          this.rootRefusal = { code, message, at: Date.now(), ...(next ? { next } : {}) };
+        } else {
+          this.log(`root handshake failed: ${message}`);
+        }
         ws.close();
       }
     });
@@ -8640,7 +8733,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const legacyHosts = this.isRoot && this.tlsContext
       ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
       : undefined;
-    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
+    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline && !this.rootRefusal
       ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
       : undefined;
     let logBytes: number | undefined;
@@ -8657,6 +8750,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       knownMachines: known.length,
       router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
       rootOnline: this.rootOnline,
+      ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       rootExpected: this.expectsRoot(),
       configuredRoot: this.config.root,
       pending: this.runtimeConfig().pending,
@@ -8703,7 +8797,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   async childView(threadId: string, limit: number, beforeId?: string): Promise<{ children: ThreadMeta[]; partial: boolean; nextCursor?: string }> {
     const pageLimit = Math.max(1, Math.min(limit, 200));
-    const localPage = this.localChildren(threadId, pageLimit + 1, beforeId);
+    // #414: a cursor this Home cannot place is an error, never a restart at the first page. A child
+    // Home may hold only part of the children; then the Root, which holds them all, decides.
+    const known = beforeId === undefined || this.store.threads.childCreatedAt(threadId, beforeId) !== undefined;
+    const askRoot = !this.isRoot && this.rootOnline && this.metaOf(threadId)?.from.host === this.host;
+    if (!known && !askRoot) throw unknownChildCursor(threadId, beforeId!);
+    const localPage = known ? this.localChildren(threadId, pageLimit + 1, beforeId) : [];
     const localPartial = localPage.length > pageLimit;
     const local = localPage.slice(0, pageLimit);
     // `all` is the probe page (limit + 1) so `hasMore` is truthful; only `pageLimit` rows go out.
@@ -8718,7 +8817,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host || !this.rootOnline) return partialPage();
     try {
       const remote = await this.requestRootView<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
-      if (!remote) return partialPage();
+      if (!remote) {
+        if (!known) throw unknownChildCursor(threadId, beforeId!);
+        return partialPage();
+      }
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
       for (const child of remote) {
         const known = byId.get(child.threadId);
@@ -8735,7 +8837,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
       return pageOf(all, localPartial || all.length > pageLimit);
-    } catch {
+    } catch (err) {
+      if (!known) throw err instanceof RpcError ? err : unknownChildCursor(threadId, beforeId!);
       return partialPage();
     }
   }

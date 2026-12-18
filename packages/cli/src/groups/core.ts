@@ -1,4 +1,5 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
+import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
@@ -22,6 +23,12 @@ import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
+
+/** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
+function stamped(line: string, at: number): string {
+  const heading = /^\n## [^\n]*/.exec(line);
+  return heading ? `${heading[0]}  · ${clock(at)}${line.slice(heading[0].length)}` : `${clock(at)}  ${line}`;
+}
 
 function pendingResultNote(threadId: string, orderId: string): string {
   return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
@@ -84,7 +91,11 @@ program
         continue;
       }
       if (!res.ok || !res.body) {
-        if (res.status === 401) throw new Error(`cannot stream events: ${res.status}`);
+        // #420: only a daemon that is briefly unavailable is retried; a refusal says why and stops.
+        if (res.status < 500) {
+          const body = await res.json().catch(() => ({})) as { error?: string; message?: string };
+          throw new Error(`cannot stream events: ${body.message ?? body.error ?? `HTTP ${res.status}`}`);
+        }
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
@@ -207,7 +218,7 @@ program
       .description("hide a channel from channel lists (its Threads stay; using it again brings it back)")
       .action(async (name: string) => {
         await ensureDaemon();
-        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name)}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
         out(`#${res.name} is hidden from channel lists. Its Threads are kept; new activity or a team using it shows it again. Undo: cafe channel unhide ${res.name}`, res);
       }),
   )
@@ -217,7 +228,7 @@ program
       .description("show a hidden channel in channel lists again")
       .action(async (name: string) => {
         await ensureDaemon();
-        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name)}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
         out(`#${res.name} is listed again.`, res);
       }),
   )
@@ -236,8 +247,9 @@ program
         if (o.after !== undefined) q.set("after", String(o.after));
         if (o.before !== undefined) q.set("before", String(o.before));
         if (o.cursor) q.set("cursor", o.cursor);
-        const res = await api<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean; nextCursor?: string }>(`/api/channels/${encodeURIComponent(name)}/threads?${q}`);
-        if (!res.exists) return out(`channel #${name}: no Threads and no team uses it`, res);
+        const res = await api<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean; nextCursor?: string; channel?: string }>(`/api/channels/${encodeURIComponent(name)}/threads?${q}`);
+        // #415: the daemon reads the name (`#` or not) and says which channel it was.
+        if (!res.exists) return out(`channel #${res.channel ?? name}: no Threads and no team uses it`, res);
         const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
         const more = res.nextCursor ? `\nOlder Threads remain. Keep your filters and add --cursor ${res.nextCursor}.`
           : res.hasMore ? "\nOlder Threads remain. Use --before to narrow the time range." : "";
@@ -466,7 +478,7 @@ program
     const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
     const history = t.events.map((event) => {
       const line = describe(event, agents, lateIds.has(event.eventId), recorded);
-      return line && pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line;
+      return line && stamped(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, event.at);
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);
     const answerHint = clarificationAnswerHint(t.meta);
@@ -480,7 +492,8 @@ program
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(delegation ? [delegation.replace("<id>", id)] : []),
-      ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
+      // #426: a stopped task reads as the list and the Web read it; its task status would mislead.
+      ...(t.meta.taskStop ? taskStopLines(id, t.meta.taskStop) : taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...orderWaitingLines(agents.values(), id, orderId, status),
       ...att,
       ...history,
@@ -511,10 +524,11 @@ program
   .option("--ca-fingerprint <sha256>", "the Root's CA fingerprint (`cafe root show` on the Root); pins the trust anchor")
   .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
   .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
-    if (!o.token) throw new Error("--token is required (cafe config get token on the Root)");
+    const token = o.token;
+    if (!token) throw new Error("--token is required (cafe config get token on the Root)");
     // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
     // any write, or the Host records a token that can never authenticate.
-    if (/^<[^>]*>$/.test(o.token.trim()) || /^(TOKEN|CODE)$/i.test(o.token.trim())) {
+    if (/^<[^>]*>$/.test(token.trim()) || /^(TOKEN|CODE)$/i.test(token.trim())) {
       throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
     }
     const clean = assertDaemonAddress(addr);
@@ -535,9 +549,6 @@ program
     let enrolledHostId: string | undefined;
     let enrolledRootId: string | undefined;
     if (o.invite) {
-      // #247: an invitation is one-use. A machine already enrolled with this Root does not need a
-      // second one: re-pasting the Web template (with an expired or placeholder CODE) reuses its
-      // enrollment. This check is local, so it also works while the Root is briefly unreachable.
       const home = cafeHome();
       const config = loadConfig(home);
       const enrolledRoot = config.security.tls.rootHostId;
@@ -549,15 +560,21 @@ program
           throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
         }
       }
-      if (enrolledRoot && config.mode === "daemon" && config.root === clean) {
+      // #247/#427: whether this machine may (re)join is the Root's decision, so a real code is always
+      // redeemed (a replay of the same code is idempotent at the Root). Only a code that cannot be
+      // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
+      // re-pointing an already-enrolled machine.
+      const repoint = (reason: string) => {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);
-        setConfigValue("token", o.token);
+        setConfigValue("token", token);
         if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        out(`already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
-        return;
-      }
-      if (/^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim())) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
+        out(`${reason}; this machine is already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`,
+          { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
+      };
+      const placeholder = /^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim());
+      if (placeholder && enrolledRoot && config.mode === "daemon" && config.root === clean) return repoint("the invitation is still the placeholder (CODE)");
+      if (placeholder) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
       if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
       const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
       if (!discovered.ca || !discovered.rootHostId) throw new Error(`the Root at ${clean} does not expose TLS Host identity; upgrade and restart the Root first`);
@@ -565,14 +582,6 @@ program
       const fingerprint = fingerprintOf(rootCa);
       if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {
         throw new Error("this Host is configured for a different Root Host identity");
-      }
-      if (enrolledRoot === discovered.rootHostId) {
-        setConfigValue("mode", "daemon");
-        setConfigValue("root", clean);
-        setConfigValue("token", o.token);
-        if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        out(`already enrolled with Root ${discovered.rootHostId}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: discovered.rootHostId, ...(pin ? { caFingerprint: pin } : {}) });
-        return;
       }
       const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
       if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
@@ -598,9 +607,17 @@ program
       }
       const saved = readPending();
       if (saved.fingerprint !== fingerprint || saved.rootHostId !== discovered.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
-      const enrolled = await enrollHostFromRoot(rootTls, rootCa, o.token, {
-        rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
-      });
+      let enrolled: Awaited<ReturnType<typeof enrollHostFromRoot>>;
+      try {
+        enrolled = await enrollHostFromRoot(rootTls, rootCa, token, {
+          rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === "invite_not_found" && enrolledRoot === discovered.rootHostId && readLeaf(home, config.host)) {
+          return repoint("the Root no longer knows this invitation (used up or expired)");
+        }
+        throw err;
+      }
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(enrolled.host) || !enrolled.cert || !enrolled.hostId ||
           hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
           keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
@@ -612,7 +629,7 @@ program
       config.host = enrolled.host;
       config.mode = "daemon";
       config.root = clean;
-      config.token = o.token;
+      config.token = token;
       config.security.mode = "tls";
       config.security.tls.caFingerprint = fingerprint;
       config.security.tls.rootHostId = saved.rootHostId;
@@ -634,7 +651,7 @@ program
       }
       setConfigValue("mode", "daemon");
       setConfigValue("root", clean);
-      setConfigValue("token", o.token);
+      setConfigValue("token", token);
       if (pin) setConfigValue("security.tls.caFingerprint", pin);
     }
     out(

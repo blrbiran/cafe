@@ -36,6 +36,11 @@ export class LogReceived {
     return rows.map((r) => ({ ...r, ownOrigin: r.ownOrigin === 1 }));
   }
 
+  /** #376 §3.5: drop every position read over `mode`; the next link reads that log from its start. */
+  forgetMode(mode: LinkMode): number {
+    return Number(this.db.prepare("DELETE FROM log_received WHERE mode = ?").run(mode).changes);
+  }
+
   /** Write one record; a row of another `log_id` for the same `(peer, mode)` goes. */
   put(row: LogReceivedRow): void {
     this.db.prepare("DELETE FROM log_received WHERE peer = ? AND mode = ? AND log_id <> ?").run(row.peer, row.mode, row.logId);

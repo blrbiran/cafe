@@ -16,6 +16,7 @@ import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFil
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
 import { textRows } from "./rows.ts";
+import { ownGroups, reapRunGroups } from "./reap.ts";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -91,6 +92,7 @@ export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000, signal
   // Under oh-my-pi (Bun) process.execPath is the omp binary itself: start the daemon with Node.
   const node = process.versions.bun ? (process.env.CAFE_NODE ?? "node") : process.execPath;
   const child = spawn(node, [cli, "daemon", "start"], { detached: true, stdio: "ignore", env: process.env });
+  if (child.pid) ownGroups.add(child.pid);
   child.on("error", () => {});
   child.unref();
   const start = Date.now();
@@ -563,11 +565,14 @@ export default function cafe(pi: ExtensionAPI) {
   const stoppedGrants = new Set<string>();
   let runSeq = 0;
   let activeRun: number | undefined;
+  /** #425: when the active run started, and whether a task stop ended it (its commands are reaped). */
+  let runStartedAt = 0;
+  let reapAfterRun = false;
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   type Pair = { threadId: string; orderId: string };
-  /** A wake about several Orders rebuilds its message from the granted ones; `always` wakes even with none. */
-  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string; always?: boolean };
+  /** A wake about several Orders rebuilds its message from the granted ones. */
+  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string };
   const wakes: Wake[] = [];
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
   let starting: { orderId: string; cancelled: boolean } | undefined;
@@ -591,14 +596,22 @@ export default function cafe(pi: ExtensionAPI) {
     for (const id of ids) { grants.delete(id); stoppedGrants.delete(id); }
     if (ids.length) void client?.orderSettled(ids).catch(() => {});
   }
-  /** Every Cafe wake goes through here; a managed session asks first and wakes only when idle. */
-  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string, always = false): void {
+  /**
+   * Every Cafe wake goes through here, under one rule (#410, #423): a managed session starts a model
+   * turn only for an Order whose start the daemon granted, and only when idle. A wake that names no
+   * Order (nothing to grant) is shown to the person, never given to the model.
+   */
+  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string): void {
     const pairs = pair === undefined ? [] : Array.isArray(pair) ? pair : [pair];
-    if (!pairs.length || !managedStarts()) {
+    if (!managedStarts()) {
       pi.sendMessage(typeof message === "function" ? message(pairs) : message, { triggerTurn: true, deliverAs: "followUp" });
       return;
     }
-    wakes.push({ message, pairs, notice, ...(always ? { always } : {}) });
+    if (!pairs.length) {
+      if (ctxRef?.hasUI && notice) ctxRef.ui.notify(notice, "info");
+      return;
+    }
+    wakes.push({ message, pairs, notice });
     void drain();
   }
   /**
@@ -722,25 +735,34 @@ export default function cafe(pi: ExtensionAPI) {
     }
     const failures = [...failedOrders.entries()];
     const waits = [...waitingMembers.entries()];
-    const waitLines = waits.map(([, w]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`);
-    // #410: a managed session lists only the failures whose task may still start work.
+    const waitLine = (w: (typeof waits)[number][1]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`;
+    // #410/#423: the Orders this observation is about — failed ones, and those a waiting member holds.
+    // A managed session is woken only for granted ones, and lists only those (and waits with no Order).
+    const pairs: Pair[] = [
+      ...failures.map(([orderId, f]) => ({ threadId: f.threadId, orderId })),
+      ...waits.flatMap(([, w]) => (w.threadId && w.orderId ? [{ threadId: w.threadId, orderId: w.orderId }] : [])),
+    ];
     const observation = (granted: Pair[]): WakeMessage => {
       const keep = new Set(granted.map((p) => p.orderId));
       const shown = failures.filter(([orderId]) => keep.has(orderId));
+      const waitLines = waits.filter(([, w]) => !w.orderId || keep.has(w.orderId)).map(([, w]) => waitLine(w));
       return {
         customType: "cafe-observation",
         content: [
           ...(shown.length ? [`Review these failed Cafe Orders. Summarize what needs attention. Open a Thread for more context before drawing conclusions.`,
             ...shown.map(([orderId, t]) => `- Order ${orderId} in Thread ${t.threadId}: ${t.summary.slice(0, 120)}`)] : []),
           // v4-25: a member stuck at a dialog only a person at its terminal can answer.
-          ...(waits.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
+          ...(waitLines.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
         ].join("\n"),
         display: true,
         details: { orders: shown.map(([orderId]) => orderId), waiting: waits.map(([key]) => key), wake: true },
       };
     };
-    sendWake(observation, failures.map(([orderId, f]) => ({ threadId: f.threadId, orderId })), "☕ cafe: the failed Orders to review belong to stopped tasks; nothing new was started", waits.length > 0);
-    lastObservation = Date.now();
+    sendWake(observation, pairs, pairs.length
+      ? "☕ cafe: the failed Orders or waiting members to review belong to stopped tasks; nothing new was started"
+      : `☕ cafe: waiting for a person at their terminal:\n${waits.map(([, w]) => waitLine(w)).join("\n")}`);
+    // The interval spaces model wakes; a notice for the person alone does not use it up.
+    if (pairs.length || !managedStarts()) lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
     waitingChannel.clear();
@@ -1076,7 +1098,7 @@ export default function cafe(pi: ExtensionAPI) {
         setTimeout(() => void drain(), 2_000);
         return;
       }
-      if (!granted.length && !wake.always) {
+      if (!granted.length) {
         if (ctxRef?.hasUI && wake.notice) ctxRef.ui.notify(wake.notice, "info");
         again = true;
         return;
@@ -1399,7 +1421,10 @@ export default function cafe(pi: ExtensionAPI) {
           const g = grants.get(id);
           if (g && g.run !== undefined && g.run === activeRun) abortRun = true;
         }
-        if (abortRun) try { ctxRef?.abort(); } catch { /* stale ctx */ }
+        if (abortRun) {
+          reapAfterRun = true;
+          try { ctxRef?.abort(); } catch { /* stale ctx */ }
+        }
       });
       c.onThreadEvent((env) => {
         if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
@@ -1594,7 +1619,7 @@ export default function cafe(pi: ExtensionAPI) {
     // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
     // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
     // the run is one until it settles.
-    if (activeRun === undefined) activeRun = ++runSeq;
+    if (activeRun === undefined) { activeRun = ++runSeq; runStartedAt = Date.now(); }
     let stopped = false;
     for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
     if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
@@ -1656,6 +1681,11 @@ export default function cafe(pi: ExtensionAPI) {
     const run = activeRun;
     activeRun = undefined;
     wokenBy = undefined;
+    if (reapAfterRun) {
+      // #425: a stopped task's run settles only once the commands it started have ended.
+      reapAfterRun = false;
+      await reapRunGroups(runStartedAt).catch(() => []);
+    }
     if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id));
     if (current?.seen) {
       // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not

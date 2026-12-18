@@ -123,7 +123,9 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
   Orders. Run an observer on the Root or on the team's own Host; a child's
   digest is marked `partial` while the Root is down. Digests are only shown:
   an observer is woken for a failed Order, for a member waiting at a dialog
-  in its terminal, and for an Order addressed to it. A watch shows what the
+  while it handles an Order, and for an Order addressed to it — never for work
+  of a stopped task. A dialog that holds no Order is shown to the person at the
+  observer's terminal, without waking its model. A watch shows what the
   observer has seen through digests. Keep routine findings for a requested
   review. The front door can deliver verified work while supplemental review
   is pending. A required review or approval stays part of the work. Send a

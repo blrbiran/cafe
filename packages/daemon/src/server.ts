@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -19,7 +19,7 @@ import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
-import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
+import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
 import { envelopeJson } from "./wire.ts";
@@ -585,6 +585,27 @@ function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
   };
 }
 
+/** #419: one answer for a Thread this Home does not hold: its ID, and whether it was deleted here. */
+function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found"; message: string } {
+  const deletedAt = daemon.store.tombstoneAt(threadId);
+  return { error: "not_found", message: deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)` };
+}
+
+/** #415: a channel as lists print it (`#name`) names the channel `name`. */
+const withoutHash = (raw: string): string => (raw.startsWith("#") ? raw.slice(1) : raw);
+
+/**
+ * #415: the one reading of a channel a caller names (query or path), for every client: an optional
+ * leading `#` (as lists print it), then a valid channel name. A malformed name is an error, never
+ * a silently empty result.
+ */
+export function channelArg(raw: string | null | undefined): string | undefined {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  const name = withoutHash(raw);
+  if (!ChannelName.safeParse(name).success) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
+  return name;
+}
+
 /**
  * Round 92 (#319 v9 D): the route table, in the order the old `api()` if-chain tested them. Exact
  * paths are looked up in a map; patterns are tried in order after them — no exact path is also
@@ -595,7 +616,7 @@ const ROUTES: Route[] = [
   { method: "GET", path: "/api/health", handler: async ({ daemon, res }) => {
     const root = {
       rootExpected: daemon.expectsRoot(),
-      ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen }),
+      ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen, ...(daemon.rootRefusal ? { rootRefusal: daemon.rootRefusal } : {}) }),
     };
     return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
@@ -625,7 +646,7 @@ const ROUTES: Route[] = [
     return eventStream(daemon, url, req, res, recentEvents.get(daemon) ?? []);
   } },
   { method: "GET", path: "/api/snapshot", handler: async ({ daemon, res, url, webStale, webEntry }) => {
-    const snap = await daemon.snapshotView(url.searchParams.get("channel") ?? undefined);
+    const snap = await daemon.snapshotView(channelArg(url.searchParams.get("channel")));
     return send(res, 200, { ...snap, ...(webEntry ? { webEntry } : {}), ...(webStale() ? { webStale: true } : {}) });
   } },
   { method: "POST", path: "/api/tls/renew", handler: async ({ daemon, req, res }) => {
@@ -903,7 +924,7 @@ const ROUTES: Route[] = [
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
     const beforeId = url.searchParams.get("beforeId") ?? undefined;
-    const channel = url.searchParams.get("channel");
+    const channel = channelArg(url.searchParams.get("channel"));
     const parent = url.searchParams.get("parent");
     if (!parent && beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
       // Feed paging pairs the timestamp with the id; a child page uses `beforeId` alone (#134).
@@ -935,7 +956,7 @@ const ROUTES: Route[] = [
     const q = url.searchParams.get("q") ?? "";
     if (!q.trim()) throw new RpcError("bad_request", "q required");
     const limit = parseLimit(url.searchParams.get("limit"), 20, { zeroOk: true });
-    const channel = url.searchParams.get("channel") ?? undefined;
+    const channel = channelArg(url.searchParams.get("channel"));
     // `stats=1` adds scan/elapsed/truncated without changing the default array shape the CLI and Web use.
     if (url.searchParams.get("stats") === "1") {
       const stats = { scanned: 0, elapsedMs: 0, truncated: false };
@@ -962,7 +983,7 @@ const ROUTES: Route[] = [
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "hiding a channel requires loopback access or HTTPS");
     const body = await readJsonObject(req);
     if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
-    return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
+    return send(res, 200, daemon.setChannelHidden(channelArg(decodeURIComponent(match[1]!))!, body.hidden));
   } },
   { method: "GET", path: /^\/api\/channels\/([^/]+)\/threads$/, handler: async ({ daemon, res, url }, match) => {
     const timestamp = (name: "after" | "before"): number | undefined => {
@@ -979,7 +1000,8 @@ const ROUTES: Route[] = [
     if (cursorRaw !== null && (!cursorParts || !Number.isSafeInteger(Number(cursorParts[1])))) {
       throw new RpcError("bad_request", "invalid channel page cursor");
     }
-    const page = daemon.channelThreads(decodeURIComponent(match[1]!), {
+    const channel = channelArg(decodeURIComponent(match[1]!))!;
+    const page = daemon.channelThreads(channel, {
       ...(cursorParts ? { cursor: { at: Number(cursorParts[1]), threadId: cursorParts[2]! } } : {}),
       ...(after !== undefined ? { after } : {}),
       ...(before !== undefined ? { before } : {}),
@@ -987,7 +1009,7 @@ const ROUTES: Route[] = [
     });
     // #123/#292: `full=1` carries the latest reply's whole body and the unclipped report (`threadView`).
     page.threads = await daemon.projectTaskMetas(page.threads, url.searchParams.get("full") === "1" ? "full" : "list");
-    return send(res, 200, page);
+    return send(res, 200, { ...page, channel });
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, res, url }, match) => {
     const rawLimit = url.searchParams.get("limit");
@@ -996,7 +1018,7 @@ const ROUTES: Route[] = [
     if (before === "") throw new RpcError("bad_request", "empty history cursor; omit before to start at the latest page");
     const heartbeats = url.searchParams.get("heartbeat") === "1";
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
-    if (!t) return send(res, 404, { error: "not_found" });
+    if (!t) return send(res, 404, threadNotFound(daemon, match[1]!));
     const { cursorStatus, ...detail } = t;
     if (cursorStatus === "missing") throw new RpcError("bad_request", "history cursor not found in this Thread here; omit before to start at the latest page");
     if (cursorStatus === "unverified") throw new RpcError("unavailable", "history cursor could not be verified here; check on the Thread's Host or omit before");
@@ -1026,7 +1048,7 @@ const ROUTES: Route[] = [
     if (result) return send(res, 200, result);
     const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
     if (wrong) return send(res, 400, wrong);
-    return send(res, 404, { error: "not_found" });
+    return send(res, 404, daemon.metaOf(match[1]!) ? { error: "not_found", message: `Order ${orderId} in Thread ${match[1]} has no result yet` } : threadNotFound(daemon, match[1]!));
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)\/stream$/, handler: async ({ daemon, req, res, url }, match) => {
     return stream(daemon, match[1]!, url.searchParams.get("orderId") ?? undefined, req, res);
@@ -1035,7 +1057,11 @@ const ROUTES: Route[] = [
     if (!isLoopback(req) && (req.socket as { encrypted?: boolean }).encrypted !== true) {
       throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");
     }
-    const parsed = CreateOrderParams.safeParse(await readJson(req));
+    const raw = await readJson(req) as Record<string, unknown> | undefined;
+    // #415: `channel` reads as every other channel argument does (`#name` or `name`).
+    // The Order schema validates it, so a bad name is reported with the other field issues (#383).
+    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = withoutHash(raw.channel);
+    const parsed = CreateOrderParams.safeParse(raw);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     const ownerKey = req.headers["x-cafe-order-owner"];
     const connectorKey = req.headers["x-cafe-connector-key"];
@@ -1230,7 +1256,7 @@ const ROUTES: Route[] = [
     if (!team) throw new RpcError("bad_request", "team is required");
     const host = url.searchParams.get("host") || daemon.host;
     if (host !== daemon.host) throw new RpcError("bad_request", `team '${team}' is published by ${host}; remove it on that Host`);
-    const channel = url.searchParams.get("channel") || undefined;
+    const channel = channelArg(url.searchParams.get("channel"));
     const all = [...daemon.allTeamRecords()].filter((t) => t.team === team && t.host === host && (!channel || t.channel === channel));
     if (!all.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
     // #264: removing an already removed team is an idempotent success, never not_found.
@@ -1494,7 +1520,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   if (route) await route.handler(c, match ?? ([path] as unknown as RegExpExecArray));
   // A handler that declines a method it does not serve (`/api/baristas` takes `*`) writes nothing; the
   // if-chain then fell through to its final 404, and so does this.
-  if (!res.headersSent && !res.writableEnded) send(res, 404, { error: "not_found" });
+  if (!res.headersSent && !res.writableEnded) send(res, 404, { error: "not_found", message: `no such API route: ${m} ${path}` });
 }
 
 /** The most events an SSE `after=` resume replays; beyond that the client is told about a gap (#31). */
@@ -1558,7 +1584,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const meta = waitEvidence ? daemon.metaOf(threadId) : legacy?.meta;
   if (!meta) {
     // Without this, SSE opens a 200 stream that never closes: `cafe wait <typo>` hangs forever.
-    send(res, 404, { error: "not_found", message: `no thread '${threadId}'` });
+    send(res, 404, threadNotFound(daemon, threadId));
     return;
   }
   const until = orderId ?? meta.orderId;
@@ -1677,6 +1703,10 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
 /** SSE: every Thread event on the network, filtered. Heartbeats are hidden unless asked for. */
 async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: ServerResponse, recent: ThreadEnvelope[]): Promise<void> {
   const filter = parseEventFilter(url);
+  checkEventFilter(filter, {
+    hosts: () => [...new Set([daemon.host, ...daemon.daemons().map((d) => d.host)])],
+    hasThread: (threadId) => daemon.metaOf(threadId) !== undefined,
+  });
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;
   // Round 90 (#319 v7 B5): subscribe BEFORE replaying, de-duplicate by event id, exactly as the

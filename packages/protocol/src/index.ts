@@ -1506,6 +1506,8 @@ export function clarificationProgress(t: Pick<ThreadMeta, "clarification"> & Par
  */
 export interface RosterDrift {
   state: "matches" | "differs" | "missing" | "unreadable";
+  /** #411: `missing` because the roster directory itself is gone (not only its `.cafe` file). */
+  dirGone?: true;
   error?: string;
   onlyInFile: string[];
   onlyRunning: string[];
@@ -1516,7 +1518,7 @@ export interface RosterDrift {
 /** v4-31: one line per difference, narrowings first, in words a person can act on. */
 export function rosterDriftLines(drift: RosterDrift): string[] {
   if (drift.state === "matches") return [];
-  if (drift.state === "missing") return ["the .cafe file is missing"];
+  if (drift.state === "missing") return [drift.dirGone ? "the roster directory no longer exists" : "the .cafe file is missing"];
   if (drift.state === "unreadable") return [`the .cafe file cannot be read: ${drift.error ?? "unknown error"}`];
   const field = (f: { field: string; running?: string; file?: string }) =>
     f.field === "description" || (f.running === undefined && f.file === undefined) ? `${f.field} changed in the file` : `${f.field} ${f.running ?? "(none)"} → ${f.file ?? "(none)"} in the file`;

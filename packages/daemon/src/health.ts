@@ -50,6 +50,8 @@ export interface DoctorSnapshot {
     lastError?: string;
   };
   rootOnline: boolean;
+  /** #428: the Root refused this Host's handshake (see `refusedRootCheck`). */
+  rootRefusal?: RootRefusal;
   rootExpected: boolean;
   configuredRoot?: string;
   /** `runtimeConfig().pending`: saved-but-not-applied config keys and how each applies. */
@@ -74,6 +76,16 @@ export interface DoctorSnapshot {
   offlineMachines: Array<{ displayName?: string; host: string }>;
   refusedForgetMs: number;
   now: number;
+}
+
+export interface RootRefusal { code: string; message: string; at: number; next?: string }
+
+/**
+ * #428: one rule for a hub that answered and said no (revoked, re-keyed, wrong version or token),
+ * used by the daemon's doctor and the CLI's: it is not "unreachable", and retrying will not fix it.
+ */
+export function refusedRootCheck(r: RootRefusal, hub?: string): Check {
+  return { name: "root", level: "fail", detail: `the hub${hub ? ` (${hub})` : ""} refused this machine (${r.code}): ${r.message}`, ...(r.next ? { next: r.next } : {}) };
 }
 
 /** The TLS check (v4-6 §10.3, #81A): mode, network, leaf expiry and the SANs machines will dial. */
@@ -133,6 +145,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
 
   if (snap.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
   else if (snap.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${snap.configuredRoot ?? "discovered"} online` });
+  else if (snap.rootRefusal) checks.push(refusedRootCheck(snap.rootRefusal, snap.configuredRoot));
   else if (!snap.rootExpected) checks.push({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub" });
   else checks.push({ name: "root", level: "warn", detail: "hub unreachable; cross-machine orders use direct links", ...(snap.configuredRoot ? { next: "cafe root test" } : {}) });
 

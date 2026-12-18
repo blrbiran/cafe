@@ -80,6 +80,14 @@ export function canonicalPathOrMissing(path: string): string {
 }
 function requireSeparator(): string { return process.platform === "win32" ? "\\" : "/"; }
 
+/**
+ * #417: what a grant authorizes, and so its identity: a member's directory under one roster root (a
+ * roster root declares one team). `validateMemberPath` matches on this, so trust and revoke do too.
+ */
+function sameGrantKey(a: Pick<PathGrant, "rosterRoot" | "member" | "target">, b: Pick<PathGrant, "rosterRoot" | "member" | "target">): boolean {
+  return a.rosterRoot === b.rosterRoot && a.member === b.member && a.target === b.target;
+}
+
 function readRaw(store: PathGrantStore): PathGrant[] {
   store.state.check("team-path-grants.json");
   return store.state.list<PathGrant>("team_path_grants");
@@ -124,10 +132,14 @@ export function trustMemberPath(store: PathGrantStore, rosterRoot: string, team:
   if (declaredTarget !== realPath) throw new Error(`path grant target does not match member '${member}' current declared directory`);
   const grants = readRaw(store);
   const live = liveIdentity(stat);
-  const existing = grants.find((g) => g.rosterRoot === root && g.team === team && g.member === member && g.target === realPath && grantState(g) === "active");
+  const key = { rosterRoot: root, member, target: realPath };
+  const existing = grants.find((g) => sameGrantKey(g, key) && grantState(g) === "active");
   if (existing) {
-    // A grant written before birth times were kept gains one on this explicit write path.
-    if (!existing.birth && live.birth) save(store, grants.map((g) => g === existing ? { ...g, birth: live.birth } : g));
+    // #417: one active grant per key. Duplicates an older release wrote fold into this one; a grant
+    // written before birth times were kept gains one on this explicit write path.
+    const kept = grants.filter((g) => g === existing || !sameGrantKey(g, key) || grantState(g) !== "active")
+      .map((g) => g === existing ? { ...g, team, ...(!g.birth && live.birth ? { birth: live.birth } : {}) } : g);
+    if (kept.length !== grants.length || existing.team !== team || (!existing.birth && live.birth)) save(store, kept);
     return { grantId: existing.grantId, realPath };
   }
   const grant: PathGrant = { grantId: randomUUID(), rosterRoot: root, team, member, target: realPath, dev: Number(stat.dev), ino: Number(stat.ino),
@@ -173,10 +185,13 @@ export function revokeMemberPath(store: PathGrantStore, grantId: string, state: 
   const grants = readRaw(store);
   const grant = grants.find((g) => g.grantId === grantId);
   if (!grant) throw new Error(`unknown path grant '${grantId}'`);
-  if (grant.state !== state) {
-    grant.state = state;
-    save(store, grants);
+  // #417: revoking a grant revokes access, so every grant of the same key goes with it (an older
+  // duplicate must not keep authorizing what the person just revoked).
+  let changed = false;
+  for (const g of grants) {
+    if ((g === grant || (sameGrantKey(g, grant) && g.state !== "revoked")) && g.state !== state) { g.state = state; changed = true; }
   }
+  if (changed) save(store, grants);
   return { ...grant };
 }
 

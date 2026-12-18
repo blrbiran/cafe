@@ -1,3 +1,4 @@
+import { clock } from "./clock.ts";
 import { clarificationProgress, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
@@ -56,9 +57,7 @@ export function mirrorText(m: NonNullable<ThreadMeta["mirror"]>): string {
     : `waiting on ${m.owner} (${m.forgotten ? "removed from the network" : `last seen ${new Date(m.since).toISOString().slice(0, 16).replace("T", " ")}`}); a copy, not counted as in progress`;
 }
 
-function defaultTime(at: number): string {
-  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
+const defaultTime = (at: number): string => clock(at);
 /** #410: what `cafe stop` (and a stopped Thread) says, in plain words. */
 export function taskStopLines(threadId: string, view: Pick<TaskStopView, "state" | "reasons">): string[] {
   const head = view.state === "stopped" ? `stopped the task in ${threadId}: nothing of it is running and nothing new will start`

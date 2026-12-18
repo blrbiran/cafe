@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -503,7 +504,7 @@ export function out(human: string, data: unknown): void {
   console.log(JSON_OUT ? JSON.stringify(data, null, 2) : human);
 }
 
-export const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString() : "-");
+export const time = (ms?: number) => (ms ? clock(ms) : "-");
 
 /** #294: the heading suffix for a reply that arrived after its task was cancelled. */
 export const AFTER_CANCEL = " (arrived after the task was cancelled; not used)";
@@ -643,9 +644,19 @@ export function versionLines(daemons: DaemonRecord[]): string[] {
   ];
 }
 
+/**
+ * #416: how many Threads a daemon holds — its database total when it reports one, otherwise the
+ * size of the snapshot's recent window, said as such.
+ */
+export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent: number): string {
+  return typeof h.metrics?.threadsTotal === "number" ? String(h.metrics.threadsTotal) : `${recent} most recent`;
+}
+
 /** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
-export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number }): string {
+export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number; rootRefusal?: { code: string; message: string; next?: string } }): string {
   if (!h.root) return "mDNS discovery";
+  // #428: a hub that answered and refused is not "offline"; say why and what to do.
+  if (!h.rootOnline && h.rootRefusal) return `${h.root} (refused this machine: ${h.rootRefusal.message})${h.rootRefusal.next ? `\n  next: ${h.rootRefusal.next}` : ""}`;
   if (!h.rootOnline) {
     const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
     return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;

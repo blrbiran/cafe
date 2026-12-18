@@ -8,11 +8,12 @@ import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
+import { refusedRootCheck } from "../../daemon/src/health.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
-import { copyOfSyncedRoot, discoverTeamRoster, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
+import { copyOfSyncedRoot, discoverTeamRoster, rosterDriftNext, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -225,6 +226,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
     } else if (daemonInfo.rootOnline === true) {
       checks.push({ name: "root", level: "ok", detail: `hub ${hub ?? "discovered"} online` });
+    } else if (daemonInfo.rootRefusal) {
+      checks.push(refusedRootCheck(daemonInfo.rootRefusal, hub));
     } else if (daemonInfo.rootExpected === false) {
       const next = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
         ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
@@ -319,8 +322,8 @@ export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" |
     }
     return [{
       name: "team roster", level: "warn",
-      detail: `${r.team ?? r.rosterDir}: ${file.state === "differs" ? `the .cafe file differs from the running team (${rosterDriftSummary(file)})` : rosterDriftSummary(file)}; a daemon restart keeps the running team`,
-      next: `cafe team sync --dir ${r.rosterDir} to apply the file (it stops members the file no longer names), or restore the file`,
+      detail: `${r.team ?? r.rosterDir}: ${file.state === "differs" ? `the .cafe file differs from the running team (${rosterDriftSummary(file)})` : rosterDriftSummary(file)}${file.dirGone ? ` (${r.rosterDir})` : "; a daemon restart keeps the running team"}`,
+      next: rosterDriftNext(r.rosterDir, file, r.team),
     }, ...restore];
   });
 }

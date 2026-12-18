@@ -344,25 +344,26 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     await waitFor(() => me()?.status === "idle");
   });
 
-  it("wakes the observer once per dialog, however many digests list it", async () => {
+  it("tells the observer's person once per dialog, however many digests list it (#423: no Order, no model wake)", async () => {
     writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
     process.env.CAFE_TEAM_DIR = dir;
     process.env.CAFE_TEAM_MEMBER = "widgets";
     const { pi, root } = await setup(35);
+    await pi.fire("session_start", { type: "session_start" }, dir);
     const { CafeClient } = await import("@cafe/protocol/client");
     const dev = new CafeClient({ daemon: root.addr });
     cleanup.push(() => dev.close());
     await dev.connect(identity("dev", { channels: ["demo"] }));
     await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
-    await waitFor(() => pi.sent.some((s) => s.options.triggerTurn && s.message.customType === "cafe-observation"), 5000);
-    const wake = pi.sent.find((s) => s.message.customType === "cafe-observation")!;
-    expect(wake.message.content).toContain('waiting for an answer in its terminal: "Pick A or B"');
-    // The same dialog listed again (e.g. alongside a Thread change) does not wake a second time.
+    const told = () => pi.notices.filter((n) => n.includes('waiting for an answer in its terminal: "Pick A or B"'));
+    await waitFor(() => told().length === 1, 5000);
+    // The same dialog listed again (e.g. alongside a Thread change) is not told a second time.
     await dev.setWaitingFor(undefined);
     await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
     await new Promise((r) => setTimeout(r, 300));
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
-    expect(pi.sent.filter((s) => s.message.customType === "cafe-observation")).toHaveLength(1);
+    expect(told()).toHaveLength(1);
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-observation")).toHaveLength(0);
   });
 
   it("a cancel while the Order's own dialog is open tells the person at the terminal (r53)", async () => {

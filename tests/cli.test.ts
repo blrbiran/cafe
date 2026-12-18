@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { clock } from "../packages/cli/src/clock.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -686,12 +687,12 @@ describe("thread child results", () => {
       d.daemon.store.putThread({ ...row, status, createdAt, closedAt });
       const result = await cafeAsync(d.home, d.addr, "threads");
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain(`closed ${new Date(closedAt).toLocaleTimeString()}`);
-      expect(result.stdout).not.toContain(`created ${new Date(createdAt).toLocaleTimeString()}`);
+      expect(result.stdout).toContain(`closed ${clock(closedAt)}`);
+      expect(result.stdout).not.toContain(`created ${clock(createdAt)}`);
     }
     d.daemon.store.putThread({ ...row, status: "working", createdAt, closedAt: undefined });
     const result = await cafeAsync(d.home, d.addr, "threads");
-    expect(result.stdout).toContain(`created ${new Date(createdAt).toLocaleTimeString()}`);
+    expect(result.stdout).toContain(`created ${clock(createdAt)}`);
   });
 
   it("labels an HTTP reply as an operator override in Thread output", async () => {

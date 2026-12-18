@@ -264,6 +264,135 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 156 — 台账 #411–#429 处理、#376 合法历史重放、#425 停单保险
+
+**用户决定（本轮）。**
+- 按 Round 155 之后的建议顺序做：
+  - A：吊销收尾；
+  - B：停单正确性；
+  - C：读取参数在服务端统一；
+  - #376 先写规格、独立评审，再写计划并实现。
+- 批准改写必要的判据，允许必要的付费真跑。本轮没用到付费真跑：#425 用回环脚本模型在真实 Pi TUI 里复现。
+- 三处推翻了旧裁定：
+  - #422 去掉 10 分钟窗口；
+  - #423 去掉对话框等待的唤醒例外；
+  - #376 不再以双闭库对账作为修复的前提。
+
+**A. 机器接入。**
+- **#427**：`cafe connect --invite <真码>` 一律向 Root 兑换。Root 对同一机器重放同一个码本来就是幂等的。只有两种情况仍按已登记处理，只改地址和 token 并输出 `alreadyEnrolled: true`：
+  - 占位符模板；
+  - Root 回答 `invite_not_found`，而本机仍有证书。
+
+  被吊销的机器重用旧码会得到 `host_revoked`，并提示 `--replace`。`enrollHostFromRoot` 的错误现在带上 Root 的错误码。新增真实 CLI 用例：在已登记的 Home 上 forget → `--replace` → 原样运行打印出的命令 → 重新上线。
+- **#428**：daemon 记录 Root 最近一次拒绝握手的情况（错误码、原因、下一步），保存在 `daemon.rootRefusal`，连接成功后清除。
+  - 读它的地方：`/api/health.rootRefusal`、`cafe status`、`cafe daemon status` 的 root 行（`rootLine`）、两个 doctor（共用 `health.ts` 的 `refusedRootCheck`，级别为 fail）。
+  - `cafe root test`：daemon 运行时以 daemon 自己的上行链路为准，被拒绝就以非零退出；只有 daemon 没在运行时才用 token 探测。
+  - 同一原因只记一次日志；`revokedMessage` 不再出现 `<hub>`、`<code>` 占位符。
+  - 被拒绝时不再显示 host-auth 那条「Root offline」警告。
+  - Web 尚未接入 refusal：Network 页仍显示 hub 离线。小项，留待以后。
+- **#429**：已吊销的机器再 forget 一次，revision 也会加 1。
+
+**B. 停单。**
+- **#421**：`prime()` 遍历子单时，按与开放 Order 相同的 `task` 归属规则过滤；没有 task 的老子单按父子关系判断。
+- **#422**：去掉 `watchRestart()` 和 10 分钟计时器。新规则：本 Home 的受管参与者，只要自本次启动以来还没申报过（按 agentId 或地址），就是 `not_reconnected`，一直保持到它申报为止。
+  - 测试夹具 `barista()` 改成和真实扩展一样：声明 `order-start` 就会申报。
+- **#426**：`cafe thread` 详情改用 `taskStopLines`。
+- **#423**：`sendWake` 是唯一能触发模型轮次的入口。
+  - 受管会话只有拿到许可才唤醒。
+  - 等待成员的 `waitingFor` 里的 Order pair 加入许可请求。
+  - 不属于任何单的弹窗只通知人，不占用 60 秒观察间隔。
+  - 去掉 `always` 例外，文档（teams 中英）同步修改。
+- **#425**：
+  - 根因核实：Pi 1.7.0 在 TUI 下的 `ctx.abort()` 路径与 headless 相同，最终经 `restoreQueuedMessagesToEditor({abort})` → `session.abort()` → `agent.abort()` → bash 工具对进程组调用 `killProcessTree`；agent loop 会用 `Promise.all` 等工具结束。
+  - 复现：新增 `scripts/task-stop-tui-e2e.ts`（tmux + 真实 Pi TUI + 回环模型；`TUI_GLOBAL_EXTENSIONS=1` 会连同个人的全局扩展一起加载）。两种配置都通过，现场问题没有复现。
+  - 加了一道不依赖根因的保险 `packages/pi-extension/src/reap.ts`：因停单中止的 run 结束后，先结束这轮 run 期间出生、仍存活的本进程子进程组（检测方法是一次 `ps`，只在停单时执行），再结算许可。
+  - 扩展自己拉起的 daemon 启动器记录在 `ownGroups` 里，永远不会被结束。
+
+**C. 读取边界在服务端统一（每条规则只维护一处）。**
+- **#415**：`channelArg()` 统一处理 query、path 和 Order 里的频道：可选的前导 `#` 加 `ChannelName` 校验，不合法返回 400。
+  - Order 创建只去掉 `#`，由 schema 报错，保留 #383 的结构化 issues。
+  - 频道 Thread 页返回 `channel`。
+- **#414**：子单游标未知、属于其他父单或已删除时返回 400。
+  - 由 store 的 `childCreatedAt()` 判断。
+  - child Home 不认识这个游标时交给 Root 判断。
+- **#419**：`threadNotFound()` 统一处理 detail、result、stream 三个路由，消息里带 Thread ID 和是否在本机被删除；路由兜底的 404 也带上说明。
+- **#420**：`checkEventFilter()` 在流开始前拒绝三类过滤值：
+  - 未知的事件类型（列出全部合法类型）；
+  - 本机不存在的 Thread；
+  - 未知的机器。
+
+  `cafe tail` 只对 5xx 和断连重试。
+- **#416**：CLI 改读 health 里已有的 `metrics.threadsTotal`，daemon 不增加任何开销。
+- **#413**：新增 `packages/cli/src/clock.ts`，是 CLI 唯一的时间标签：今天显示 `15:32:11`，其他日期显示 `Dec 16 15:32`，跨年再带上年份。`cafe thread` 的事件行带时间。
+- **#411/#412**：
+  - drift 增加 `dirGone`，下一步由 `rosterDriftNext()` 唯一决定：目录已删除给 `team remove`，否则给 `team sync`；
+  - 没有 team 块的 `.cafe` 是身份文件，不再算作「skipped」，也不再提示 repair。
+- **#417**：路径授权的唯一键是 (rosterRoot, member, target)，即 validate 一直使用的那个键。
+  - trust 时合并重复授权；
+  - revoke 时撤销同一个键下所有尚未撤销的授权。
+- **#418**：团队成员的 hint 身份改为 `team/member@host`。
+- **#424**：测试改为等待 fake runtime 写出 argv 行。
+
+**#376（P0）：Root 合法历史的重放。** [规格 rev.2](../superpowers/specs/2026-12-18-cafe-legacy-history-replay-design.md)（§7 为独立评审记录）· [计划](../superpowers/plans/2026-12-18-cafe-legacy-history-replay.md)
+- **事实**（代码取证，经子代理调查与评审复核）：TLS 模式的 Root 不可能新写出没有 `eventHostId` 的行。
+  - 本地构造事件时，只要 `network` 为真就写入 `eventHostId`；
+  - 明文链路会被拒绝；
+  - Root 的来源检查要求 `eventHostId` 等于链路身份。
+
+  这类行只有四个来源：旧版本、任何版本的明文运行期、一次性 JSONL 导入、以及将来被提升为 Root 的子节点。它们都是 Root 当年在没有身份验证时接受、并早已展示给所有人的内容。
+- **§3.1**：子节点在已认证的 Root 上行日志（`fromRoot`）上收到没有 `eventHostId` 的行时，视为 Root 自己的历史。
+  - 不再重新推导来源证据（owner、assignment、delivery）；
+  - 形状校验照常执行；
+  - 没有 creation 的状态转移按名拒绝，不暂存。
+- **§3.2**：每个 Order 只写一条 creation（`sameCreation`）。
+  - 脚手架留下的 `<orderId>:created` 按形状识别；
+  - 其他情况比较 Order 本身；
+  - 不同的 creation 按 `StorageConflict("event_conflict")` 拒绝。
+- **§3.3**：订单所有者写的 `subthread.closed` 可以跨链路接受（此前在每条链路上都被无条件拒绝）。
+- **§3.4**：`replication.recentRejections` 记录最近 20 条拒绝，带 Thread、事件、错误码和原因。
+- **§3.5**：升级后首次启动时，子节点删除自己的 `fromRoot` 接收记录，从位置 0 重新补齐一次（kv 标记 `legacyHistoryReplay376`）。已持有的行每条只需一次键读取，以前被拒绝的行这次会写入。
+- **测试**：`tests/legacy-history-replay.test.ts`，7 个用例。夹具是一个明文 Root 跑完一个真实 Order，写出的行天然就是老格式。修复前同一段历史有 4 条被拒，与现场一致；反向验证时 6 个用例中有 5 个转红。
+
+**验证。**
+- 每项都按 TDD，先红后绿；关键项做了反向验证（#429、#423、#417、#376）。
+- 完整回归：409 个文件（1 个默认跳过），2,849 通过，3 跳过，无不稳定用例。第一次完整运行查出两处由本轮引起的问题，都已修复：Order 频道的结构化 issues 被 `channelArg` 抢先拒绝；有一条文档注释挂空。
+- 多 Host 压测：3 轮，分支 0 失败、base 0 失败（34 个文件，负载 49.9）。
+- `node scripts/task-stop-e2e.ts` 8/8；`node scripts/task-stop-tui-e2e.ts` 两种配置均通过。
+
+**给台账维护者的建议。**
+
+```text
+#427｜建议关闭（已修）。cafe connect --invite <真码> 一律向 Root 兑换；被移除的机器原样运行 cafe host invite --replace 打印的命令即可回来。复测：TLS 隔离 Root，forget pc1 → 在 Root 上 cafe host invite --replace pc1 → 在 pc1 原 Home 原样运行打印的命令（不再出现 already enrolled）→ cafe daemon restart 后 rootOnline=true、binding 为 enrolled 且 revision 更高；重跑同一命令只重放、不变；占位/未知码在已登记机器上输出 alreadyEnrolled。证据 tests/tls-cli.test.ts「#427」。
+#428｜建议关闭（已修）。被吊销机器的 cafe status、cafe daemon status、cafe doctor（含 --json）显示「hub refused this machine (host_revoked)」及 next: cafe host invite --replace <host>；cafe root test 在 daemon 运行时以其上行为准，被拒非零退出；同一原因只记一次日志，无 <hub>/<code> 占位。复测同 #427 前半段。证据 tests/host-revocation.test.ts。Web 的 Network 页尚未显示拒绝原因（另记小项）。
+#429｜建议关闭（已修）。对已吊销机器再 forget 一次 revision 也 +1，之前签发的 --replace 邀请失效，之后新签的可用。证据 tests/host-revocation.test.ts（含反向验证）。
+#421｜建议关闭（已修）。停单参与者只沿本任务的 task 归属遍历。复测 r179-410-cross-task-prime：停止 A 的 reasons 不含 devB，B 的子单仍开。证据 tests/task-stop.test.ts「#421」。
+#422｜建议关闭（已修，判据 1 按新设计）。去掉 10 分钟窗口：自本次启动以来未申报的受管参与者一直是 not_reconnected，直到申报（或被移出）。复测 r179-410-restart-watch-window：now+10min+1 与 +7 天都不是 stopped；成员重新申报无 grants 后为 stopped。证据 tests/task-stop-restart.test.ts。
+#423｜建议关闭（已修）。所有 observer 唤醒走同一许可入口：等待成员带 Order 时随 order/start 申请，拿到许可才唤醒；不属于任何单的弹窗只在 observer 终端提示人、不进模型；失败单与等待项一起只列出获许可的。证据 tests/pi-extension-task-stop.test.ts「#423」两例、tests/pi-extension-session.test.ts。
+#425｜建议改为「部分解决，待真实 TUI 复测」。现场未能复现（scripts/task-stop-tui-e2e.ts：真实 Pi 1.7.0 TUI + tmux + 回环模型，含个人全局扩展的变体，均通过：命令被终止、从未在命令运行时显示 stopped）。Pi 源码核实 TUI 的 ctx.abort 与 headless 走同一 killProcessTree 路径。新增保险：因停单中止的 run 结束后，扩展结束这轮 run 期间出生、仍存活的本进程子进程组，再结算许可（packages/pi-extension/src/reap.ts，tests/pi-extension-reap.test.ts）。复测：teamlab 真实 TUI 中 dev 跑 sleep 300，父 Thread cafe stop，确认 sleep 退出后才显示 stopped。
+#426｜建议关闭（已修）。cafe thread 详情对已停任务显示 stop 行与原因，不再只显示 task status: awaiting_report。证据 tests/task-stop.test.ts。
+#413｜建议关闭（已修）。CLI 唯一时间标签：今天 15:32:11，其他天 Dec 16 15:32，跨年 2025-01-02 09:05；threads/inbox/channel threads/search/tail 一致，cafe thread 事件行带时间；--json 不变。证据 tests/cli-clock.test.ts、tests/cli.test.ts。
+#414｜建议关闭（已修）。子单游标未知/跨父/已删返回 400「unknown children cursor … start again without a cursor」，CLI 非零；最后一个子单作游标仍返回 children:[] hasMore:false。证据 tests/thread-paging.test.ts「#414」。
+#415｜建议关闭（已修）。所有频道参数（channel threads、threads --channel、ask --channel、hide/unhide、snapshot/search/team remove）统一接受 #name；非法频道名 400；提示不再出现 ##。证据 tests/channel-args.test.ts。
+#416｜建议关闭（已修）。cafe status / daemon status 显示真实总数（traffic: 788 thread(s)），--json 保留 threads 并增加 threadsTotal；复用 health 已有计数，无新开销。证据 tests/cli-thread-count.test.ts。
+#419｜建议关闭（已修）。未知 Thread 的 404 带 message「no Thread <id> here (unknown ID, or not on this Host)」，本机删除过的说明 deleted here；detail/result/stream 与路由兜底一致；cafe thread/wait 与 --json 输出该说明。证据 tests/thread-paging.test.ts「#419」。
+#420｜建议关闭（已修）。/api/events 在开流前拒绝未知 type（列出合法类型）、本机不存在的 Thread、未知机器；cafe tail 输出原因并退出，只对 5xx 与断连重试。证据 tests/tail-filters.test.ts。
+#411｜建议关闭（已修）。名册目录已删除时 doctor 与 team status 的 next 为 cafe team remove <team>，不再称 running team；只缺 .cafe 时仍为 team sync --dir。证据 tests/team-roster-gone.test.ts。
+#412｜建议关闭（已修）。只有身份的 .cafe 不再被列为 skipped/repair；提示「<path> is an agent identity, not a team roster」并给 --dir / team status <team>；上层名册发现不受影响。证据 tests/team-roster-discovery.test.ts。
+#417｜建议关闭（已修）。路径授权唯一键 (roster root, member, directory)：trust 合并历史重复，revoke 任一条即撤销该目录的全部授权。真实 Root 上 teamlab/mon 的两条重复：下次 trust-path 会合并，或 revoke-path 任一条即全部撤销。证据 tests/team-path-auth.test.ts「#417」（含反向验证）。
+#418｜建议关闭（已修）。团队成员的 hint 身份为 team/member@host，同 Host 不同团队的同名成员分开统计与惩罚；旧 name@host 记录对团队成员不再适用、由新结果重建。证据 tests/routing-hints.test.ts。
+#424｜建议关闭（已修）。测试等待 fake runtime 的 argv 记录，4 路并行连跑稳定。
+#376｜建议改为「已修，待现场复测」并按新判据验收（判据 8 由代码取证替代双闭库对账，owner 本轮决定）。子节点在已认证的 Root 上行日志里收到无 eventHostId 的行时视为 Root 自己的历史（不再重推来源证据，形状校验照旧）；每个 Order 只写一条 creation（合成 :created 按形状识别）；subthread.closed 可从订单所有者跨链路接受；health 新增 replication.recentRejections；升级后首次启动从位置 0 重读 Root 日志一次。复测：ssh1 升级并重启后，/api/health 的 replication.skipped 不再有 bad_identity，recentRejections 为空，4 个旧 Thread 的 order.routed 已到齐。证据 tests/legacy-history-replay.test.ts（明文 Root 真实历史作夹具，修复前 4 条被拒）；规格 docs/superpowers/specs/2026-12-18-cafe-legacy-history-replay-design.md。
+#410｜维持部分解决；#421/#422/#423/#426 已关，#425 待真实 TUI 复测；跨 Home 交接判据不变。
+#344｜建议收窄后关闭：隔离默认值自 r174 已上线（Pi --no-mcp --no-extensions -e cafe），本轮真实 Pi 测试（task-stop-e2e、TUI e2e、real-pi-cross-home）均在隔离参数下通过；剩余「OMP 无 --no-mcp」作为已知限制记录，「三臂九单」生命周期演练不再作为关闭条件。若测试者认为仍需，保持未决、不阻塞其他工作。
+#293、#397、#409、#386｜不变。
+```
+
+**下一步 / 等人。**
+- 外部条件：#409、#335、#386。#376 的现场复测（ssh1 升级后看 `recentRejections` 是否为空）需要用户的机器。
+- #344：本轮不做（理由见台账建议）。
+- Discord 真机端到端仍需 bot token。
+- 小项：Web 显示 `rootRefusal`。
+
 ### Round 155 — 已移除机器列表与「邀请回来」、Web 列表实测（不做虚拟化）
 
 **用户决定（本轮）。**

@@ -15,8 +15,22 @@ describe("team roster discovery (#283)", () => {
     writeFileSync(join(repo, ".cafe"), "name: repo\n");
     const found = discoverTeamRoster(repo);
     expect(found.team).toBeUndefined();
-    expect(found.skipped).toEqual([`${join(repo, ".cafe")}: no team block`]);
-    expect(found.skipped.join("\n")).not.toMatch(/is a directory/);
+    // #412: an identity .cafe is valid as it is: named, never listed as something to repair.
+    expect(found.skipped).toEqual([]);
+    expect(found.identity).toBe(join(repo, ".cafe"));
+    const message = teamRosterNotFound(repo, found.skipped, found.validationError, found.identity).message;
+    expect(message).toMatch(/^no team roster in this directory \(.*\.cafe is an agent identity, not a team roster\)/);
+    expect(message).not.toMatch(/repair|no team block/);
+  });
+
+  it("#412: finds the roster above a member's identity .cafe without warning about it", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-r412-"));
+    writeFileSync(join(home, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: dev, dir: dev }\n");
+    mkdirSync(join(home, "dev"));
+    writeFileSync(join(home, "dev", ".cafe"), "name: dev\n");
+    const found = discoverTeamRoster(join(home, "dev"));
+    expect(found.rosterDir).toBe(home);
+    expect(found.skipped).toEqual([]);
   });
 
   it("with only a data directory above, says there is no roster (nothing to repair)", () => {
