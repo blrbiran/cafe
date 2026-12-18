@@ -94,6 +94,14 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   // A plain invitation for the name points at --replace.
   expect(() => priv(root.daemon).createHostInvite({ name: "pc1" })).toThrow(/--replace/);
   await again.stop();
+  // The hub lists it, and mints the way back (loopback, as the Web's join command).
+  const removedList = await (await fetch(`http://${root.addr}/api/hosts/removed`)).json();
+  expect(removedList).toEqual([{ host: "pc1", hostId: invite.hostId }]);
+  const joinBack = await fetch(`http://${root.addr}/api/host/join-command`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ replaceHost: "pc1" }) });
+  const joinBody = await joinBack.json() as { commands: string[]; inviteHost?: string };
+  expect(joinBack.status, JSON.stringify(joinBody)).toBe(200);
+  expect(joinBody.inviteHost).toBe("pc1");
+  expect(joinBody.commands.some((c) => c.includes("--invite"))).toBe(true);
 
   // The way back: a new --replace invitation; the machine connects again, enrolled.
   const back = await startEnrolledChild(root, "pc1", { home: pc1Home, timing });
@@ -101,6 +109,8 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   await waitFor(() => back.daemon.rootOnline);
   expect(binding(root, "pc1")).toMatchObject({ state: "enrolled", hostId: invite.hostId });
   expect(binding(root, "pc1")!.revision).toBeGreaterThan(before.revision + 1);
+  // Back in: no longer listed as removed.
+  expect(await (await fetch(`http://${root.addr}/api/hosts/removed`)).json()).toEqual([]);
 }, 60_000);
 
 it("an invitation issued before the removal cannot bring the machine back", async () => {

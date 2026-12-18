@@ -648,6 +648,9 @@ Commands:
                                   kept). On a TLS network its certificate is
                                   revoked; elsewhere it reappears if it connects
                                   again
+  removed                         Root only: machines removed from a TLS network
+                                  (certificate revoked), and how to invite one
+                                  back
   help [command]                  display help for command
 
 === cafe host rename
@@ -709,6 +712,15 @@ Usage: cafe host forget [options] <host>
 Root only: remove an offline machine and its agents from the network
 (conversations are kept). On a TLS network its certificate is revoked; elsewhere
 it reappears if it connects again
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host removed
+Usage: cafe host removed [options]
+
+Root only: machines removed from a TLS network (certificate revoked), and how to
+invite one back
 
 Options:
   -h, --help  display help for command

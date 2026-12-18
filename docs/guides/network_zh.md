@@ -59,7 +59,7 @@ cafe ask --thread "$THREAD_ID" "哪个测试覆盖了追问流程？"
 - Daemon 只接受属于本机的 `Host` 头（`localhost`、`127.0.0.1`、本机 host 名、`advertise` 或其 IP）。被 DNS rebinding 骗进本机的页面会被拒绝，连静态文件也不给。
 - 带外部 `Origin` 的请求不能写。写请求只有在 `Origin` 与本次请求到达时的 scheme、主机、端口完全一致时才放行——同一主机名换个端口或 scheme 也会被拒。Web UI 与 CLI 不受影响；`curl` / MCP 不带 `Origin`，照常可用。loopback 仍免 token，远程访问仍需 token。
 - `advertise` 可以只写主机（`192.168.1.20`），也可以写 `host:port`；已经带端口时不会再拼一遍。`cafe root set` 与 `cafe connect` 会先校验再写盘（`POST /api/root` 同样拒绝畸形地址），所以停着的 daemon 不会被写进一个它解析不了的地址。
-- **移除已经不用的机器。** 在中心节点的 Network 页打开该离线机器的卡片，点「移除」，或执行 `cafe host forget <host>`。这台机器和其 agent 会从网络列表移除，对话记录保留。在 TLS 网络（默认）里，这台机器的证书会同时作废：它的 cafe 无法再接入网络，其他机器也会断开与它的连接。它仍知道网络 token，可以打开中心节点的网页和 API；如有必要，同时更换 token。以后要让它重新加入，在中心节点上运行 `cafe host invite --replace <host>`，再在那台机器上用新邀请连接。明文网络里，被移除的机器只要还有 token，连上来就会重新出现。[移除机器的设计](../specs/v4-8-forget-host.md) · [吊销](../superpowers/specs/2026-12-18-cafe-host-revocation-design.md)
+- **移除已经不用的机器。** 在中心节点的 Network 页打开该离线机器的卡片，点「移除」，或执行 `cafe host forget <host>`。这台机器和其 agent 会从网络列表移除，对话记录保留。在 TLS 网络（默认）里，这台机器的证书会同时作废：它的 cafe 无法再接入网络，其他机器也会断开与它的连接。它仍知道网络 token，可以打开中心节点的网页和 API；如有必要，同时更换 token。已移除的机器列在中心节点 Network 页的「已移除的机器」里（也可用 `cafe host removed` 查看）。要让其中一台回来，在中心节点本机的这个列表里点「邀请回来」，或运行 `cafe host invite --replace <host>`，再在那台机器上用新邀请连接。明文网络里，被移除的机器只要还有 token，连上来就会重新出现。[移除机器的设计](../specs/v4-8-forget-host.md) · [吊销](../superpowers/specs/2026-12-18-cafe-host-revocation-design.md)
 - 子机 `advertise` 从 Root 不可达（Docker/NAT）时不再污染直连：Root 只广播验证过的地址，用 `cafe host address`（或 Network 页「改地址」）可以固定一个可用地址。手工固定的地址要等可达性探测成功才会下发给其它子机；`cafe host address <host> --clear` 会回退到 Root 最后验证过的地址。
 - **通过 TLS 登记机器。** 在中心节点运行 `cafe root show` 查看可达地址和 CA 指纹，`cafe host invite` 生成一次性邀请码，`cafe config get token` 查看共享 token。在要加入的机器上，把这些值填入 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，再启动或重启 daemon。用 `cafe daemon status` 确认连接。daemon 之间默认使用 TLS。如果 SSH 隧道只把中心节点的 TLS 监听映射到另一个端口，`cafe connect` 的地址填隧道端的 `host:port`，省略协议前缀。证书续期、自定义地址和排障见 [TLS 指南](../specs/v4-6-tls.md)。
 
@@ -82,6 +82,7 @@ cafe daemon rename ssh1 ssh1-docker # Root 上改另一台 Daemon 的展示名
 cafe host address ssh1 192.0.2.10:4777   # 仅 Root：固定其他机器访问这台机器用的地址
 cafe host address ssh1 --clear             # 清除固定的地址
 cafe host forget ssh9                      # 仅 Root：移除一台离线机器和它的 Agent（Network 页「移除」）
+cafe host removed                          # 仅 Root：列出已从 TLS 网络移除的机器，以及如何邀请回来
 ```
 
 内部 `host`、`agentId` 和 Address 不变，旧 Thread/统计继续有效。改名不再把旧名字放进展示候选：旧名进入 `legacyAliases` 只用于路由；`aliases` 是用户显式添加的别名，展示优先级是 `alias → displayName → 稳定名`。Web 会把两类都显示为 chip，只有用户别名有删除按钮。

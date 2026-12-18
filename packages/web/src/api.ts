@@ -202,7 +202,9 @@ export const api = {
   renameHost: (host: string, displayName: string, aliases: string[] = [], removeAliases: string[] = []) =>
     call<unknown>("POST", "/api/hosts/rename", { host, displayName, aliases, removeAliases }),
   testHost: (host: string) => call<{ host: string; online: boolean; via?: "direct" | "uplink"; address?: string; latencyMs?: number; version?: string; error?: string; code?: string }>("POST", "/api/hosts/test", { host }),
-  forgetHost: (host: string) => call<{ host: string; agents: number; config: string[] }>("POST", "/api/hosts/forget", { host }),
+  forgetHost: (host: string) => call<{ host: string; agents: number; config: string[]; revoked?: boolean }>("POST", "/api/hosts/forget", { host }),
+  /** Root on a TLS network: machines removed from it (their certificate revoked). */
+  removedHosts: () => call<Array<{ host: string; hostId: string }>>("GET", "/api/hosts/removed"),
   reconnectHost: (host: string) => call<{ host: string; online: boolean; latencyMs?: number; version?: string; error?: string; code?: string }>("POST", "/api/hosts/reconnect", { host }),
   /** Root only: pin the address other machines use for `host`; `null` forgets it (#75). */
   setHostAddress: (host: string, url: string | null) => call<DaemonRecord & { verified?: boolean; error?: string; code?: string }>("POST", "/api/hosts/address", { host, url }),
@@ -219,7 +221,7 @@ export const api = {
   settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
   /** #247: a join command from the Root itself (loopback only). The Web cannot hold the operator
    * credential, so when no invite can be minted the command names the one step that produces a code. */
-  joinCommand: () => call<import("./join.ts").JoinCommand>("POST", "/api/host/join-command", {}),
+  joinCommand: (p: { replaceHost?: string } = {}) => call<import("./join.ts").JoinCommand>("POST", "/api/host/join-command", p),
   /** Public (no token needed): the CA, its fingerprint and the TLS port, or nulls when TLS is off. */
   tls: () => call<{ ca: string | null; fingerprint256: string | null; tlsPort?: number }>("GET", "/api/tls"),
   /** What the daemon is running plus config.yml changes it has not applied yet. */

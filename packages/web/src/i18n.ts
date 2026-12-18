@@ -372,6 +372,11 @@ const zh = {
   hostForget: "移除",
   hostForgetConfirm: (name: string) => `移除 ${name}？`,
   hostForgetExplain: "从网络里忘掉这台离线机器和它的 Agent；对话记录保留。它若再连上来会重新出现——要彻底挡住它，需更换网络 token（cafe config set token <新值>，之后每台机器都要用新 token 重连）。",
+  hostsRemovedTitle: "已移除的机器",
+  hostsRemovedExplain: "这些机器已从网络移除，证书已作废。要让其中一台回来，点「邀请回来」，把生成的命令拿到那台机器上运行（邀请只能用一次，30 分钟内有效）。",
+  hostInviteBack: "邀请回来",
+  hostInviteBackRun: (host: string, until: string) => `在 ${host} 上运行下面的命令${until ? `（${until} 前有效）` : ""}：`,
+  hostInviteBackElsewhere: (host: string) => `邀请只能在中心机器本机生成。请在中心机器上运行 cafe host invite --replace ${host}，再在 ${host} 上用新邀请连接。`,
   hostForgetExplainTls: (host: string) => `从网络里移除这台离线机器和它的 Agent；对话记录保留。它的证书会立即作废，它的 cafe 无法再接入网络。以后要让它重新加入，在中心机器上运行 cafe host invite --replace ${host}，再在那台机器上用新邀请连接。注意：它仍知道网络 token，可以用来打开中心机器的网页和 API；要连这个也挡住，需更换 token（cafe config set token <新值>）。`,
   hostForgotten: (name: string, n: number) => `已移除 ${name}（${n} 个 Agent）`,
   hostOnlineViaUplink: (address: string, why: string) =>
@@ -1020,6 +1025,11 @@ const en: Dict = {
   hostForget: "Remove",
   hostForgetConfirm: (name: string) => `Remove ${name}?`,
   hostForgetExplain: "Forgets this offline machine and its agents; conversations are kept. If it connects again it reappears — to keep it out for good, change the network token (cafe config set token <new>; every machine then reconnects with it).",
+  hostsRemovedTitle: "Removed machines",
+  hostsRemovedExplain: "These machines were removed from the network and their certificates revoked. To bring one back, choose Invite back and run the command on that machine (the invitation works once, for 30 minutes).",
+  hostInviteBack: "Invite back",
+  hostInviteBackRun: (host: string, until: string) => `Run this on ${host}${until ? ` (valid until ${until})` : ""}:`,
+  hostInviteBackElsewhere: (host: string) => `Invitations are created on the hub itself. On the hub run cafe host invite --replace ${host}, then connect from ${host} with the new invitation.`,
   hostForgetExplainTls: (host: string) => `Removes this offline machine and its agents; conversations are kept. Its certificate stops working at once, so its cafe cannot join the network again. To let it back in later, run cafe host invite --replace ${host} on the hub, then connect from that machine with the new invitation. It still knows the network token, which opens the hub's Web and API; to cut that too, change the token (cafe config set token <new>).`,
   hostForgotten: (name: string, n: number) => `Removed ${name} (${n} agent${n === 1 ? "" : "s"})`,
   hostOnlineViaUplink: (address: string, why: string) =>

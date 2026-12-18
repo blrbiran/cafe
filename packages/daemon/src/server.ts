@@ -670,11 +670,15 @@ const ROUTES: Route[] = [
     if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
     const body = await readJsonObject(req);
     if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
+    if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
     const join = daemon.joinHint();
     // #249/#247: a loopback request may already read the token from /api/settings, and the token is
     // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
     // The command a person copies from the Web therefore runs as-is on the machine they are sitting at.
-    const invite = daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
+    // A removed machine is invited back with `--replace` (its revoked binding's revision is pinned).
+    const invite = daemon.createHostInvite(typeof body.replaceHost === "string" && body.replaceHost
+      ? { replaceHost: body.replaceHost }
+      : { ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
     const addresses = join.addresses?.length ? join.addresses : [join.address];
     const token = daemon.config.token ?? "";
     // #247: ONE one-use invite exists, so only ONE command may carry it. Repeating it on every
@@ -760,6 +764,7 @@ const ROUTES: Route[] = [
     return send(res, 200, await daemon.setHostAddress(host, url === null ? null : url.trim()));
   } },
   hostAction("/api/hosts/forget", (daemon, host) => daemon.forgetHost(host)),
+  { method: "GET", path: "/api/hosts/removed", handler: async ({ daemon, res }) => send(res, 200, daemon.removedHosts()) },
   hostAction("/api/hosts/test", (daemon, host) => daemon.testHost(host)),
   hostAction("/api/hosts/reconnect", (daemon, host) => daemon.reconnectHost(host)),
   { method: "POST", path: "/api/agents/rename", handler: async ({ daemon, req, res }) => {

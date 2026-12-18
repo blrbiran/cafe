@@ -3341,6 +3341,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { host, agents: ids.length, config, ...(openCopies ? { openCopies } : {}), ...(revoked ? { revoked: true as const } : {}) };
   }
 
+  /**
+   * Root on a TLS network: the machines removed from it (binding revoked), so a person can find one
+   * again and invite it back with `--replace` (spec 2026-12-18 host revocation, user decision Round 155).
+   */
+  removedHosts(): Array<{ host: string; hostId: string }> {
+    if (!this.isRoot || !this.tlsContext?.network) return [];
+    return this.store.hosts.listHostIdentities().filter((b) => b.state === "revoked").map((b) => ({ host: b.host, hostId: b.hostId }));
+  }
+
   /** Child: the Root forgot `host` (v4-8). Drop its address and direct link. */
   private onHostForgotten(x: { host: string }): void {
     const host = x?.host;
