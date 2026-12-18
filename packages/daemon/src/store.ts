@@ -33,8 +33,15 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The minimum schema for a Home containing a committed local-collection policy. */
 const LOCAL_COLLECTION_SCHEMA = 13;
+/**
+ * #410: the minimum schema for a Home that has stopped a task. A release below it could resume a
+ * stopped task's work, so the first stop raises the floor in its own transaction.
+ */
+export const TASK_STOP_SCHEMA = 14;
+/** #410: one stopped task (never pruned; one small row per stopped task). */
+export type TaskStopRecord = { threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true };
 /** The highest schema this release can open (`PRAGMA user_version` ceiling). */
-export const SCHEMA_VERSION = LOCAL_COLLECTION_SCHEMA;
+export const SCHEMA_VERSION = TASK_STOP_SCHEMA;
 /** The schema reached by daemon startup before any local-collection policy commits. */
 export const OPEN_SCHEMA_VERSION = 12;
 /**
@@ -3073,6 +3080,32 @@ export class Store {
     const pending = this.threads.unansweredClarifications();
     this.pendingQuestions = new Set(pending.map((meta) => meta.threadId));
     return pending;
+  }
+
+  /**
+   * #410: record a task stop and, the first time, raise the writer floor in the same transaction so
+   * an older release refuses this Home from then on. Returns the stored record (the first one wins).
+   */
+  recordTaskStop(key: string, record: TaskStopRecord): TaskStopRecord {
+    let stored = record;
+    this.durably(() => {
+      const prior = this.state.get<TaskStopRecord>("task_stops", key);
+      if (prior) { stored = prior; return; }
+      this.state.put("task_stops", key, record);
+      const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+      if (version < TASK_STOP_SCHEMA) this.db.exec(`PRAGMA user_version = ${TASK_STOP_SCHEMA}`);
+    });
+    return stored;
+  }
+
+  /** #410: the stop's effects ran once; recovery need not walk this task again. */
+  markTaskStopApplied(key: string): void {
+    const record = this.state.get<TaskStopRecord>("task_stops", key);
+    if (record && !record.applied) this.durably(() => this.state.put("task_stops", key, { ...record, applied: true }));
+  }
+
+  taskStops(): Record<string, TaskStopRecord> {
+    return this.state.map<TaskStopRecord>("task_stops");
   }
 
   pendingQuestionIds(): ReadonlySet<string> {

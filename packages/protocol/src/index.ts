@@ -730,6 +730,10 @@ export const Attachment = z.object({
 });
 export type Attachment = z.infer<typeof Attachment>;
 
+/** #410: a task's root Order and the Home that created it. */
+export const TaskRef = z.object({ threadId: z.string().min(1), orderId: z.string().min(1), host: z.string().min(1) });
+export type TaskRef = z.infer<typeof TaskRef>;
+
 export const Order = z.object({
   orderId: z.string(),
   threadId: z.string(),
@@ -764,6 +768,12 @@ export const Order = z.object({
    * parent itself (not received yet, pruned). A routing hint only, never authority.
    */
   parentHost: z.string().optional(),
+  /**
+   * #410: the task this linked Order belongs to: the original unlinked Order that started it, and the
+   * Home that created that Order. Written once by the creating Home from an authenticated link and
+   * never changed; trusted only on Orders that Home created itself. Ordinary Orders carry nothing.
+   */
+  task: TaskRef.optional(),
   /** Short excerpt of the parent task, derived by the sending daemon for a known participant. */
   parentContext: z.string().max(640).optional(),
   /**
@@ -1009,7 +1019,7 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** v4-30: with `unavailable`, whether the work began (recorded by the decliner; absent = unknown). */ started: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
   z.object({ type: z.literal("order.dispatch-failed"), agentId: z.string(), assignmentId: z.string(), reason: z.string() }),
   z.object({ type: z.literal("order.failed"), agentId: z.string().optional(), assignmentId: z.string().optional(), reason: z.string(), /** Operational failure (timeout), not "this topic is not mine". */ unavailable: z.boolean().optional() }),
-  z.object({ type: z.literal("order.cancelled"), by: z.string(), /** Derived from an explicit parent cancel. */ reason: z.literal("parent_cancelled").optional() }),
+  z.object({ type: z.literal("order.cancelled"), by: z.string(), /** Derived from an explicit parent cancel, or (#410) a stop of the whole task. */ reason: z.enum(["parent_cancelled", "task_stopped"]).optional() }),
   OrderReplacement,
   z.object({ type: z.literal("order.overridden"), targetAgentId: z.string(), text: z.string(), final: z.boolean(), attachments: z.array(Attachment).optional() }),
   /** One Order finished. The Thread stays open for Follow-ups. */
@@ -1323,6 +1333,8 @@ export const ThreadMeta = z.object({
   /** Set when this Thread is a clarification/escalation of another Thread (v4-11). */
   parentThreadId: z.string().optional(),
   parentOrderId: z.string().optional(),
+  /** #410: the current turn's task affiliation (see `Order.task`). */
+  task: TaskRef.optional(),
   /** Set only after the parent Human Order owner credential was verified. */
   parentOwnerVerified: z.literal(true).optional(),
   /**
@@ -1405,6 +1417,8 @@ export const ThreadMeta = z.object({
    * answer now. Attention, not work: it never changes `taskStatus`. A lower bound on a partial view.
    */
   openQuestions: z.number().int().positive().optional(),
+  /** #410: derived on read: this Thread's task was stopped, and how far the stop got. */
+  taskStop: z.lazy(() => TaskStopView).optional(),
   /** #176: linked child Threads of this Thread (any turn), from a complete view. Lets a person see
    * whether a front door delegated work or finished it alone. Undefined when the view is partial. */
   delegatedChildren: z.number().int().nonnegative().optional(),
@@ -1766,6 +1780,12 @@ export const CreateOrderParams = z.object({
    * the parent Order's sender. Without this flag, parentOrderId keeps its provenance meaning.
    */
   escalate: z.boolean().optional(),
+  /**
+   * #410: the Order the asking Agent is working on, so an independent ask joins that task. Used only
+   * for task affiliation (never routing, depth or context), and only when the authenticated Agent
+   * was delivered that Order.
+   */
+  taskProvenance: z.object({ threadId: z.string().min(1), orderId: z.string().min(1) }).optional(),
   /** Follow-up: continue this Thread (default targets: Baristas that replied in it). */
   threadId: z.string().optional(),
   deadlineMs: z.number().int().min(1).max(2_147_483_647).optional(),
@@ -1796,6 +1816,50 @@ export const RegistryDelta = z.object({
   remove: z.array(z.string()).default([]),
 });
 export type RegistryDelta = z.infer<typeof RegistryDelta>;
+
+/** #410: a managed session that asks before every start and wake (daemon feature and tool feature). */
+export const ORDER_START_FEATURE = "order-start";
+
+/** #410: one start or wake a managed session asks for. */
+export const TaskGrant = z.object({ grantId: z.string().min(1).max(64), threadId: z.string().min(1), orderId: z.string().min(1) });
+export type TaskGrant = z.infer<typeof TaskGrant>;
+
+/**
+ * #410: what a stop of a whole task has achieved. `stopped`: nothing of it is open and nothing can be
+ * running; `stopping`: still being confirmed; `unconfirmed`: Cafe cannot confirm it from here, see
+ * `reasons` (plain language).
+ */
+export const TaskStopReason = z.object({
+  code: z.enum(["finishing", "disconnected", "not_reconnected", "cancelling", "elsewhere", "outside", "partial"]),
+  /** The Agent's address, for the per-Agent reasons. */
+  who: z.string().optional(),
+  /** The Host, for `elsewhere`. */
+  host: z.string().optional(),
+  count: z.number().int().nonnegative().optional(),
+});
+export type TaskStopReason = z.infer<typeof TaskStopReason>;
+
+export const TaskStopView = z.object({
+  threadId: z.string(),
+  orderId: z.string(),
+  requestedAt: z.number(),
+  state: z.enum(["stopping", "stopped", "unconfirmed"]),
+  reasons: z.array(TaskStopReason),
+});
+export type TaskStopView = z.infer<typeof TaskStopView>;
+
+/** #410: one stop reason in plain English (the CLI; the Web has its own zh/en copy). */
+export function taskStopReasonText(r: TaskStopReason): string {
+  switch (r.code) {
+    case "finishing": return `${r.who} is still finishing ${r.count === 1 ? "a run" : `${r.count} runs`} of this task`;
+    case "disconnected": return `${r.who} disconnected while working on this task`;
+    case "not_reconnected": return `${r.who} has not reconnected since Cafe restarted`;
+    case "cancelling": return `${r.count} Order${r.count === 1 ? " is" : "s are"} still being cancelled`;
+    case "elsewhere": return `work on Host ${r.host} cannot be confirmed from here`;
+    case "outside": return `${r.who} cannot confirm it stopped (an older Cafe extension or another kind of agent)`;
+    case "partial": return "the task is larger than Cafe checks at once";
+  }
+}
 
 /**
  * Method catalogue. Direction: A = agent, D = daemon (local), R = root, U = web UI.
@@ -1839,6 +1903,19 @@ export const Methods = {
   orderDecline: "order/decline",
   orderCancel: "order/cancel",
   orderCancelExact: "order/cancel-exact",
+  /**
+   * #410 (feature `order-start`): A→D before a managed session injects an Order or wakes for a Cafe
+   * event. `{grantId, threadId, orderId}` → `{granted, reason?}`; refused once the task is stopped.
+   */
+  orderStart: "order/start",
+  /** #410: A→D, the runs holding these grants settled (or never started). `{grantIds}`. */
+  orderSettled: "order/settled",
+  /** #410: A→D after (re)registering, the session's unsettled grants. `{grants}` → `{stopped}` grant IDs. */
+  taskGrants: "task/grants",
+  /** #410: stop a whole task. `{threadId, orderId, operationId?}` → TaskStopView. */
+  taskStop: "task/stop",
+  /** #410: D→A, abort runs holding these grants and start nothing more of this task. */
+  taskStopped: "task/stopped",
   orderReport: "order/report",
   orderResult: "order/result",
   orderResumeResults: "order/resume-results",

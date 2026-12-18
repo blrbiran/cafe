@@ -133,6 +133,13 @@ describe("projectTaskStatus", () => {
     expect(mergeProjectedMeta(previous, parent(), "projected").openQuestions).toBeUndefined();
   });
 
+  it("keeps the task stop state across a raw push (#410)", () => {
+    const taskStop = { threadId: "t", orderId: "o", requestedAt: 1, state: "stopping" as const, reasons: [] };
+    const previous = parent({ taskStop });
+    expect(mergeProjectedMeta(previous, parent(), "raw").taskStop).toEqual(taskStop);
+    expect(mergeProjectedMeta(previous, parent(), "projected").taskStop).toBeUndefined();
+  });
+
   it("clears a stale projection when a complete projected response reports none", () => {
     const previous = parent({ taskStatus: "awaiting_report", reportedOrderId: "parent-order" });
     const incoming = parent({ status: "done", taskStatus: undefined, pendingChildren: 0, childrenPartial: false });

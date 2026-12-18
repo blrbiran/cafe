@@ -18,7 +18,7 @@ import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
 import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
-import { observeRuntimeLaunch, runtimeChange, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
+import { observeRuntimeLaunch, runtimeChange, runtimeOf, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
 export interface BaristaSpec {
   /** Directory the headless pi runs in (its `.cafe` decides identity). */
@@ -1605,7 +1605,7 @@ export class Supervisor {
       }
     }
     const bin = this.workerBin(w);
-    const agent = w.spec.agent ? undefined : agentKind(bin);
+    const agent = this.runtimeKind(w);
     if (!w.spec.agent && w.spec.access !== "workspace-write") {
       // A test-only fixture binary is trusted as-is; production still refuses an unverified runtime.
       if (!agent && this.trustUnverifiedRuntime) {
@@ -1662,6 +1662,13 @@ export class Supervisor {
     this.spawn(w);
   }
 
+  /** #344: Pi or OMP by executable name, else by the installed package that owns the executable. */
+  private runtimeKind(w: Worker): "pi" | "omp" | undefined {
+    if (w.spec.agent) return undefined;
+    const bin = this.workerBin(w);
+    return agentKind(bin) ?? runtimeOf(bin, w.writeScope?.path ?? w.cwd ?? w.spec.dir, this.env.PATH);
+  }
+
   private workerBin(w: Worker): string {
     return w.spec.agent ? process.execPath : (w.spec.bin ?? this.piBin);
   }
@@ -1685,7 +1692,7 @@ export class Supervisor {
         ...(w.spec.thread ? ["--thread", w.spec.thread] : []),
       ];
     }
-    const kind = agentKind(this.workerBin(w));
+    const kind = this.runtimeKind(w);
     const tools = !kind ? ["-e", this.extension]
       : w.spec.access === "workspace-write" ? isolationArgs(kind, this.extension) : readonlyToolArgs(kind, this.extension);
     return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
@@ -1717,7 +1724,7 @@ export class Supervisor {
       } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
     });
-    const runtime = w.spec.agent ? undefined : agentKind(bin);
+    const runtime = this.runtimeKind(w);
     w.runtimeLaunch = runtime ? observeRuntimeLaunch(runtime, bin, workDir, env.PATH) : undefined;
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });

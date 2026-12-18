@@ -55,7 +55,8 @@ TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 
 （不限于 `dir`），但只加载 Cafe 扩展，不加载本机安装的其他扩展（pi 也不连接 MCP
 服务器；omp 没有对应开关，已配置的 MCP 服务器仍会连接）。由扩展提供的模型
 provider（包括 pi 内置的 llama.cpp）对 headless 成员不可用，请把默认模型设为
-`models.json` 里的 provider。以上针对名为 `pi` 或 `omp` 的可执行文件。Codex 使用 `workspace-write` 沙箱，Claude Code 启用 `Edit` 和 `Write`。前台和
+`models.json` 里的 provider。Cafe 按文件名或可执行文件所属的安装包识别 pi/omp；
+识别不了的包装脚本不做隔离。Codex 使用 `workspace-write` 沙箱，Claude Code 启用 `Edit` 和 `Write`。前台和
 observer 默认只读；目录与其他成员（终端、写权限成员或另一个干活成员）相同或嵌在
 其中的干活成员也默认只读——给它一个自己的目录即可，例如一个 git worktree。只读
 的 pi/omp 没有 shell（只有 read、grep、find、ls 和 cafe 工具），它的 playbook

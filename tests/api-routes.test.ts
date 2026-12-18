@@ -58,6 +58,8 @@ const BEFORE: string[] = [
   "POST /api/operator/rotate",
   "POST ^\\/api\\/threads\\/([^/]+)\\/orders\\/([^/]+)\\/report$",
   "POST ^\\/api\\/threads\\/([^/]+)(?:\\/orders\\/([^/]+))?\\/cancel$",
+  "GET ^\\/api\\/threads\\/([^/]+)\\/orders\\/([^/]+)\\/stop$",
+  "POST ^\\/api\\/threads\\/([^/]+)\\/orders\\/([^/]+)\\/stop$",
   "POST ^\\/api\\/threads\\/([^/]+)(?:\\/orders\\/([^/]+))?\\/reply$",
   "DELETE ^\\/api\\/agents\\/([^/]+)$",
   "POST /api/team-relocate",

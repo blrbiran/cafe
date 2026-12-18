@@ -85,6 +85,19 @@ it("routes a question to the requester's Home after the Root pruned the parent",
   await arrived(question);
 }, 60_000);
 
+it("the Root keeps a parent with an unanswered question through retention, and the answer completes", async () => {
+  const { root, owner, parent, ask, arrived, ownerKey } = await network("route-retain");
+  const question = await ask("include an example?");
+  await arrived(question);
+  await waitFor(() => root.daemon.store.pendingQuestionIds().has(question.threadId));
+  await waitFor(() => Date.now() > (root.daemon.store.threads.get(parent.threadId)?.lastActivityAt ?? Infinity));
+  root.daemon.prune(0, false);
+  expect(root.daemon.store.threads.get(parent.threadId)).toBeDefined();
+  const answer = await owner.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "yes" }, ownerKey);
+  await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed");
+  expect(owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event).toMatchObject({ status: "done" });
+}, 60_000);
+
 it("a question an older Root never routed is fetched when the person lists their work", async () => {
   const { root, owner, ask, worker, parent } = await network("route-old");
   const { threadHosts } = root.daemon.store;

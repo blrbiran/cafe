@@ -117,6 +117,9 @@ import {
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
   isOpenStatus,
+  TaskGrant,
+  type TaskRef,
+  type TaskStopView,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
@@ -129,7 +132,9 @@ import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { InvariantError, Store, type MissingEventAuthority } from "./store.ts";
+import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
+import { TaskStopControl, taskKey } from "./task-stop.ts";
+import { z } from "zod";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
@@ -466,6 +471,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private subscriptionsOf = new WeakMap<Peer, Set<string>>();
   /** Orders originated here. */
   private tracking = new Map<string, Tracking>();
+  /** #410: stopped tasks by root (`taskKey`), loaded before recovery; mirrors the durable rows. */
+  private taskStops = new Map<string, TaskStopRecord>();
+  /** #410: grants of managed sessions and what a stop has achieved. */
+  private readonly taskControl = new TaskStopControl({
+    host: () => this.host,
+    stops: this.taskStops,
+    localOrder: (threadId, orderId) => {
+      const order = this.findParentOrder(orderId, threadId);
+      return order?.threadId === threadId && order.from.host === this.host ? order : undefined;
+    },
+    openOrders: () => [...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order),
+    openThreads: () => this.openThreads(),
+    listByParent: (threadId, limit) => this.store.threads.listByParent(threadId, limit),
+    thread: (threadId) => this.metaOf(threadId),
+    readEvents: (file) => this.store.readEvents(file),
+    agent: (agentId) => this.local.get(agentId) ?? this.registry.get(agentId),
+  });
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
   private activeTracking?: Tracking;
   /**
@@ -745,7 +767,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
-        openQuestion: (child) => this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
+        openQuestion: (child) => this.taskAdmits({ threadId: child.threadId, orderId: child.orderId, ...(child.task ? { task: child.task } : {}) }) &&
+          this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
+        taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task),
         fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
         fullLatestReply: (meta) => this.fullLatestReply(meta),
@@ -837,6 +861,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
       // Replica restored from disk; the Root will resync on connect.
       const cached = this.store.agents.loadRegistry();
+      this.taskControl.watchRestart(cached.records);
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
       this.retention.start();
@@ -1503,6 +1528,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private onPeerClosed(peer: Peer): void {
     this.uis.delete(peer);
+    this.taskControl.disconnected(peer);
     this.detachLog(peer);
     if (peer.meta.kind === "peer") this.linkTable.drop(peer);
     // Drop the key with its last subscriber, as dropLink() does for threadLinks; otherwise every
@@ -1774,6 +1800,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cancel = (p: { threadId: string; orderId: string }) => this.cancel(p?.threadId, p?.orderId, { peer });
     peer.on(Methods.orderCancel, cancel);
     peer.on(Methods.orderCancelExact, cancel);
+    // #410: managed sessions ask before every start and wake, and say when the run settled.
+    const managed = () => {
+      const agentId = peer.meta.agentId as string | undefined;
+      const rec = agentId && this.agents.get(agentId) === peer ? this.local.get(agentId) : undefined;
+      if (!agentId || !rec) throw new RpcError("not_registered", "agent/register first");
+      return { agentId, address: rec.address };
+    };
+    peer.on(Methods.orderStart, (p: unknown) => {
+      const grant = TaskGrant.safeParse(p);
+      if (!grant.success) throw invalidInput(grant.error.issues);
+      const { agentId, address } = managed();
+      return this.taskControl.start(agentId, address, peer, grant.data);
+    });
+    peer.on(Methods.orderSettled, (p: { grantIds?: unknown }) => {
+      const ids = Array.isArray(p?.grantIds) ? p.grantIds.filter((id): id is string => typeof id === "string").slice(0, 256) : [];
+      this.taskControl.settled(managed().agentId, ids);
+      return {};
+    });
+    peer.on(Methods.taskGrants, (p: { grants?: unknown }) => {
+      const grants = z.array(TaskGrant).max(256).safeParse(p?.grants ?? []);
+      if (!grants.success) throw invalidInput(grants.error.issues);
+      const { agentId, address } = managed();
+      return { stopped: this.taskControl.announce(agentId, address, peer, grants.data) };
+    });
+    peer.on(Methods.taskStop, (p: { threadId: string; orderId: string; operationId?: string }) =>
+      this.stopTask(p?.threadId, p?.orderId, typeof p?.operationId === "string" ? p.operationId : undefined, { peer }));
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
     const sessionKey = (p: { threadId?: unknown; kind?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId as string) : undefined;
@@ -3689,6 +3741,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const linkParentThreadId = p.escalate ? effectiveParentThreadId ?? parent?.threadId : effectiveParentThreadId;
     const parentHost = !prior && linkParentThreadId && effectiveParentOrderId ? this.orderCreatorHost(linkParentThreadId, effectiveParentOrderId) : undefined;
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
+    // #410: the task this Order joins, only through an authenticated link: the linked parent this
+    // caller was allowed to delegate from, the parent it escalates from, or (for an independent ask)
+    // the Order this registered Agent is working on. A provenance-only parentOrderId never joins.
+    const provenance = !effectiveParentThreadId && !p.escalate && p.taskProvenance && agentId && this.agents.get(agentId) === peer
+      ? this.findParentOrder(p.taskProvenance.orderId, p.taskProvenance.threadId) : undefined;
+    const task = this.affiliate(p.escalate ? parent : effectiveParentThreadId ? linkedParent
+      : provenance && provenance.threadId === p.taskProvenance!.threadId &&
+        (this.wasDelivered(provenance, agentId!, this.host) || (provenance.from.id === agentId && provenance.from.host === this.host)) ? provenance : undefined);
+    this.assertTaskAdmits(task);
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
       orderId: ulid(),
@@ -3711,6 +3772,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
       ...(p.escalate ? { parentThreadId: effectiveParentThreadId ?? parent?.threadId, escalate: true } : effectiveParentThreadId ? { parentThreadId: effectiveParentThreadId } : {}),
       ...(parentHost ? { parentHost } : {}),
+      ...(task ? { task } : {}),
       chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],
       depth,
       deadlineMs: p.deadlineMs,
@@ -3745,6 +3807,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const negotiateCollection = p.collection === LOCAL_COLLECTION_FEATURE && this.features().includes(LOCAL_COLLECTION_FEATURE);
     const assertReplacementCaller = () => {
       this.assertOrderAdmission();
+      // #410: a stop that committed during the routing await wins.
+      this.assertTaskAdmits(task);
       if (peer?.isClosed || (agentId && this.agents.get(agentId) !== peer)) {
         throw new RpcError("not_order_owner", "the original requester connection is no longer active");
       }
@@ -4074,6 +4138,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // failed `not_owner` even on the Host that asked the question.
     const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
     if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) throw notOwner();
+    // #410: a question of a stopped task is answered with that, not with "cancelled".
+    this.assertTaskAdmits(this.affiliate(parent));
     if (this.parentCancelled(parent)) {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
@@ -4130,9 +4196,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
       }
     }
+    const task = this.affiliate(parent);
+    this.assertTaskAdmits(task);
     const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
+      ...(task ? { task } : {}),
       ...(parentAssignmentId && recipientHostId ? { parentOwnerAttestation: {
         attestationId: ulid(), parentOrderId: parent.orderId, parentThreadId, clarificationOrderId,
         recipientAgentId: requesterId, recipientHostId, parentAssignmentId, answerRequestId: orderId,
@@ -4167,9 +4236,34 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { orderId: order.orderId, threadId, decision };
   }
 
+  /**
+   * #410: the task a new linked Order joins from its authenticated parent. Only Orders this Home
+   * created count: a replicated `task` is never trusted. A parent that is itself linked but carries no
+   * task (an older release, or created before upgrade) gives none, so a legacy middle never becomes a
+   * root; an unlinked parent is the root.
+   */
+  private affiliate(parent: Order | undefined): TaskRef | undefined {
+    if (!parent || parent.from.host !== this.host) return undefined;
+    if (parent.task) return parent.task.host === this.host ? parent.task : undefined;
+    if (parent.parentThreadId || parent.escalate || parent.needsHuman || parent.clarificationRecipient) return undefined;
+    return { threadId: parent.threadId, orderId: parent.orderId, host: this.host };
+  }
+
+  /** #410: the one admission rule. New work of a stopped task is refused wherever it would start. */
+  private taskAdmits(order: { task?: TaskRef; threadId: string; orderId: string }): boolean {
+    if (!this.taskStops.size) return true;
+    const root = order.task ?? order;
+    return !this.taskStops.has(taskKey(root));
+  }
+
+  private assertTaskAdmits(task: TaskRef | undefined): void {
+    if (task && !this.taskAdmits({ ...task, task })) throw new RpcError("task_stopped", "this task was stopped; no new work can start in it");
+  }
+
   /** Resume an already committed answer after a transient dispatch failure; never create a new answer. */
   private retryFailedClarification(meta: ThreadMeta, answer: Order): CreatedOrder {
     this.assertOrderAdmission();
+    this.assertTaskAdmits(answer.task);
     const requester = this.liveRequester(answer.clarificationRecipient!);
     if (!requester || requester.id !== answer.clarificationRecipient!.id) {
       throw new RpcError("requester_offline", "the member who asked is offline; the recorded answer can be retried when that member returns");
@@ -4846,6 +4940,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private dispatch(t: Tracking, agentId: string): void {
+    // #410: recovery or a retry never hands a stopped task's Order to an Agent.
+    if (!this.taskAdmits(t.order)) return;
     if (this.stopped) return;
     if (t.state.collectionPolicy) {
       const assignment = t.assignments.get(agentId)?.assignment;
@@ -5799,6 +5895,107 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(cascade.notInThisDaemon.length ? { notInThisDaemon: cascade.notInThisDaemon } : {}),
       ...(cascade.partial ? { partial: true } : {}),
     };
+  }
+
+  /**
+   * #410: stop a whole task. The stop row (and, the first time, the writer floor) commits before any
+   * effect; effects are re-run from the row after a restart. Accepted from the root's requester
+   * credential, the registered Agent that created the root, its Connector, or the local operator.
+   * Idempotent: a repeated stop returns the recorded one.
+   */
+  async stopTask(threadId: string, orderId: string, operationId: string | undefined, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<TaskStopView> {
+    if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
+      throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
+    }
+    const named = this.findParentOrder(orderId, threadId);
+    if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
+    const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
+    const root = rootRef.orderId === named.orderId ? named : this.findParentOrder(rootRef.orderId, rootRef.threadId);
+    if (!root || root.from.host !== this.host || rootRef.host !== this.host) {
+      throw new RpcError("owned_elsewhere", `this task was started on Host ${rootRef.host}; stop it there`);
+    }
+    const peer = auth.peer;
+    const agentId = peer?.meta.agentId as string | undefined;
+    let requestedBy: string;
+    let actor: NonNullable<ThreadEnvelope["actor"]>;
+    if (agentId && this.agents.get(agentId) === peer && root.from.id === agentId) {
+      requestedBy = agentId;
+      actor = { kind: "agent", principalId: agentId };
+    } else if (auth.operatorKey !== undefined) {
+      if (!auth.loopback || !this.verifyOperatorCredential(auth.operatorKey)) throw new RpcError("unauthorized", "stopping a task requires the local operator credential on its Host");
+      requestedBy = "operator";
+      actor = { kind: "operator", principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+    } else if (auth.connectorKey !== undefined) {
+      const principal = this.resolveCallerPrincipal(undefined, undefined, { kind: "connector", credential: auth.connectorKey });
+      if (!principal || this.store.getKv<string>(`connector-owner:${root.orderId}`) !== principal.principalId) {
+        throw new RpcError("not_order_owner", "the installed connector does not own this task");
+      }
+      requestedBy = `connector:${principal.principalId}`;
+      actor = { kind: "connector", principalId: principal.principalId };
+    } else if (!peer && this.ownsCancellation(root, auth.ownerKey)) {
+      requestedBy = root.from.id;
+      actor = { kind: "human", principalId: this.store.principals.put({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
+    } else {
+      throw new RpcError("not_order_owner", "only the requester or a local operator can stop this task");
+    }
+    const key = taskKey(rootRef);
+    const record = this.store.recordTaskStop(key, {
+      threadId: root.threadId, orderId: root.orderId, requestedAt: Date.now(), requestedBy, operationId: operationId || ulid(),
+    });
+    this.taskStops.set(key, record);
+    if (!record.applied) {
+      this.applyTaskStop(record, actor);
+      this.store.markTaskStopApplied(key);
+    }
+    this.taskControl.prime(record);
+    return this.taskStopView(record);
+  }
+
+  /**
+   * #410: cancel every open Order of a stopped task this Home owns, and its linked children (the
+   * cascade also reaches legacy children without a task). Safe to repeat: only open Orders change.
+   */
+  private applyTaskStop(record: TaskStopRecord, actor: ThreadEnvelope["actor"]): void {
+    const key = taskKey(record);
+    // Workers are told who stopped the task: the person (or Agent) who started it.
+    const by = this.findParentOrder(record.orderId, record.threadId)?.from.address ?? "the task's requester";
+    for (const t of [...this.tracking.values()]) {
+      if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
+      if (taskKey(t.order.task ?? t.order) !== key) continue;
+      this.emitEvent(t.order, { type: "order.cancelled", by, reason: "task_stopped" }, { actor });
+      this.orderInput(t, { kind: "command", command: "cancel" });
+      this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
+    }
+    this.cascadeCancel(record.threadId, record.orderId, actor);
+    for (const { peer, grantIds } of this.taskControl.holders(key)) {
+      peer.notify(Methods.taskStopped, { threadId: record.threadId, orderId: record.orderId, grantIds });
+    }
+  }
+
+  /**
+   * #410: the stop of the task this Order belongs to, if any. Views pass the Thread's projected task
+   * (no lookup per row); `resolve` reads the Order for an exact request.
+   */
+  taskStopOf(threadId: string, orderId: string, task?: TaskRef, resolve = false): TaskStopView | undefined {
+    if (!this.taskStops.size) return undefined;
+    const root = task ?? (resolve ? this.findParentOrder(orderId, threadId)?.task : undefined) ?? { threadId, orderId };
+    const record = this.taskStops.get(taskKey(root));
+    return record ? this.taskStopView(record) : undefined;
+  }
+
+  /** Every open Thread row, in keyset pages (stop priming only). */
+  private *openThreads(): Generator<ThreadMeta> {
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    for (;;) {
+      const page = this.store.threads.openPage(1000, cursor);
+      yield* page;
+      if (page.length < 1000) return;
+      cursor = page.at(-1);
+    }
+  }
+
+  private taskStopView(record: TaskStopRecord): TaskStopView {
+    return this.taskControl.view(record);
   }
 
   private async observeCancelRecovery(sessions: Map<string, Peer>): Promise<string[]> {
@@ -7078,6 +7275,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.noteLiveActivity(env.threadId, env.at);
       return this.metaOf(env.threadId);
     }
+    if (ev.type === "order.closed") this.taskControl.closed(env.threadId, env.orderId);
     let meta = this.metaOf(env.threadId);
     if (!meta) {
       if (ev.type !== "order.created" && ev.type !== "order.replaced") return undefined;
@@ -7145,6 +7343,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * timeouts fail the Order.
    */
   recover(): number {
+    // #410: stopped tasks are known before any recovered Order can dispatch.
+    for (const [key, record] of Object.entries(this.store.taskStops())) this.taskStops.set(key, record);
     // A crash after appending answer acceptance can leave a closed publication in SQLite.
     // Repair the index from the journal so normal Order recovery can resume the original ID.
     for (const meta of this.store.loadPendingQuestions()) {
@@ -7281,6 +7481,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     if (n) this.log(`recovered ${n} open order(s)`);
+    // #410: a stop committed before a crash may not have finished its effects; finish those. Every
+    // other stop needs only one pass over the recovered open Orders.
+    for (const [key, record] of this.taskStops) {
+      if (record.applied) continue;
+      this.applyTaskStop(record, undefined);
+      this.store.markTaskStopApplied(key);
+    }
+    for (const t of [...this.tracking.values()]) {
+      if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
+      const record = this.taskStops.get(taskKey(t.order.task ?? t.order));
+      if (!record) continue;
+      this.emitEvent(t.order, { type: "order.cancelled", by: "the task's requester", reason: "task_stopped" });
+      this.orderInput(t, { kind: "command", command: "cancel" });
+    }
     // Called on its own (not from startup, which wakes in `finishOrderRecovery`): hand off what it parked.
     if (!this.recoveringOrders && this.awaitingRoute.size) this.scheduleWake(undefined);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);

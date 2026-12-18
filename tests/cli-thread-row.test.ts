@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatThreadRow, openQuestionsLine } from "../packages/cli/src/thread-row.ts";
+import { formatThreadRow, openQuestionsLine, taskStopLines } from "../packages/cli/src/thread-row.ts";
 
 // #143: a notice is fire-and-forget. The Web shows it as "notice sent", but `cafe threads` printed a
 // bare status, so a delivered notice read like an ordinary failed conversation.
@@ -34,5 +34,16 @@ describe("cafe threads row (#143)", () => {
     const line = formatThreadRow(row({ kind: "order" }) as never, new Map());
     expect(line).not.toContain("notice");
     expect(line).toContain("done");
+  });
+});
+
+describe("task stop lines (#410)", () => {
+  it("says what happened in plain words", () => {
+    expect(taskStopLines("T1", { state: "stopped", reasons: [] })).toEqual(["stopped the task in T1: nothing of it is running and nothing new will start"]);
+    expect(taskStopLines("T1", { state: "unconfirmed", reasons: [{ code: "outside", who: "dev#1@h" }, { code: "elsewhere", host: "lab" }] })).toEqual([
+      "stop requested for the task in T1; nothing new will start, but Cafe cannot confirm everything stopped:",
+      "  dev#1@h cannot confirm it stopped (an older Cafe extension or another kind of agent)",
+      "  work on Host lab cannot be confirmed from here",
+    ]);
   });
 });

@@ -1,4 +1,4 @@
-import type { AgentRecord, Attachment, CancelResult, ConnectorStatusRow, DaemonRecord, RoutingDecision, RoutingHint, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { AgentRecord, Attachment, CancelResult, ConnectorStatusRow, DaemonRecord, RoutingDecision, RoutingHint, TaskStopView, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { JoinHint } from "./join.ts";
 import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
@@ -178,6 +178,13 @@ export const api = {
       throw new Error("Open Cafe over HTTPS to cancel this Order.");
     }
     return call<CancelResult>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, undefined, undefined, orderOwnerKey());
+  },
+  /** #410: stop the whole task this Order belongs to. */
+  stopTask: (threadId: string, orderId: string) => {
+    if (location.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      throw new Error("Open Cafe over HTTPS to stop this task.");
+    }
+    return call<TaskStopView>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/stop`, undefined, undefined, orderOwnerKey());
   },
   kick: (agentId: string) => call<{}>("DELETE", `/api/agents/${encodeURIComponent(agentId)}`),
   /** Last 7 days per Barista identity (`name@host`); survives Barista restarts. */

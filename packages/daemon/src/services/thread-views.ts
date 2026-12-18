@@ -1,4 +1,4 @@
-import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 import type { ThreadDetailView } from "@cafe/protocol/views";
 import { clipThreadSummary, currentFinalReport } from "../domain/thread-view.ts";
 import type { ThreadRows } from "../store/threads.ts";
@@ -22,6 +22,8 @@ interface ViewDeps {
   clarificationState(meta: ThreadMeta): Pick<NonNullable<ThreadMeta["clarification"]>, "state" | "expiredReason">;
   /** #397: a first-turn clarification child this Home can answer now (the same evidence `answerClarification` needs). */
   openQuestion(child: ThreadMeta): boolean;
+  /** #410: the stop of the task this Thread's current Order belongs to. */
+  taskStop(view: ThreadMeta): TaskStopView | undefined;
   /** #397: fetch clarifications the Root holds for a local parent that this Home never received. */
   fetchMissedQuestions(parentThreadId: string, threadIds: string[]): void;
   mirrorOf(meta: ThreadMeta): ThreadMeta["mirror"];
@@ -154,7 +156,8 @@ export class ThreadViews {
         const missed = projected.questionIds.filter((id) => !this.deps.cachedMeta(id) && !this.deps.metaOf(id));
         if (missed.length) this.deps.fetchMissedQuestions(meta.threadId, missed);
       }
-      const attention = openQuestions ? { openQuestions } : {};
+      const taskStop = this.deps.taskStop(view);
+      const attention = { ...(openQuestions ? { openQuestions } : {}), ...(taskStop ? { taskStop } : {}) };
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
         // fills a status Root omitted (work created here that has not synced yet) or a view Root

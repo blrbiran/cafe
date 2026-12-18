@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 import type { Order, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { runDaemon } from "../packages/daemon/src/index.ts";
-import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store, TASK_STOP_SCHEMA } from "../packages/daemon/src/store.ts";
+
+const COLLECTION = 13;
 import { acquireWriterLease } from "../packages/daemon/src/writer-lease.ts";
 import { openStore } from "./harness/store.ts";
 
@@ -46,7 +48,8 @@ function homeWithThread(prefix: string): { home: string; file: string } {
 describe("local collection schema fence (#332)", () => {
   it("opens a fresh Home at the ladder target, not the readable ceiling", () => {
     expect(OPEN_SCHEMA_VERSION).toBe(12);
-    expect(SCHEMA_VERSION).toBe(13);
+    expect(SCHEMA_VERSION).toBe(TASK_STOP_SCHEMA);
+    expect(TASK_STOP_SCHEMA).toBe(14);
     const home = tempDir(cleanup, "cafe-fence-fresh-");
     openStore(home).close();
     expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
@@ -64,11 +67,11 @@ describe("local collection schema fence (#332)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(COLLECTION);
     // The fenced Home still opens (the ladder has nothing above 12 to run).
     const again = openStore(home);
     try {
-      expect(again.schemaStatus()).toMatchObject({ version: SCHEMA_VERSION, target: OPEN_SCHEMA_VERSION, migrated: false });
+      expect(again.schemaStatus()).toMatchObject({ version: COLLECTION, target: OPEN_SCHEMA_VERSION, migrated: false });
     } finally {
       again.close();
     }
@@ -85,7 +88,7 @@ describe("local collection schema fence (#332)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(COLLECTION);
   });
 
   it("does not raise a plain event or a malformed policy marker", () => {
@@ -121,7 +124,7 @@ describe("local collection schema fence (#332)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(COLLECTION);
   });
 
   it("refuses a schema above the ceiling with the unchanged message", () => {
@@ -145,8 +148,46 @@ describe("local collection schema fence (#332)", () => {
   });
 });
 
-// Proof only: the running build is the predecessor. Do not assign a stop schema or add a stop
-// marker to product code until the writer that understands it can enforce and recover the intent.
+describe("task stop schema fence (#410)", () => {
+  const record = { threadId: "t", orderId: "o", requestedAt: 1, requestedBy: "cli:t", operationId: "op" };
+
+  it("raises the floor with the first stop only, and keeps the first record", () => {
+    const { home } = homeWithThread("cafe-fence-stop-");
+    const store = openStore(home);
+    try {
+      expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
+      expect(store.recordTaskStop("t\u0000o", record)).toEqual(record);
+      expect(store.recordTaskStop("t\u0000o", { ...record, operationId: "other" })).toEqual(record);
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(TASK_STOP_SCHEMA);
+    const again = openStore(home);
+    try { expect(again.taskStops()).toEqual({ "t\u0000o": record }); } finally { again.close(); }
+  });
+
+  it("keeps the floor when the stop transaction rolls back", () => {
+    const { home } = homeWithThread("cafe-fence-stop-rollback-");
+    const store = openStore(home);
+    try {
+      // Fail right after the floor is raised, inside the stop's own transaction.
+      const db = (store as unknown as { db: { exec(sql: string): void } }).db;
+      const exec = db.exec.bind(db);
+      db.exec = (sql: string) => { exec(sql); if (sql.startsWith("PRAGMA user_version")) throw new Error("abort after the floor"); };
+      try {
+        expect(() => store.recordTaskStop("t\u0000o", record)).toThrow(/abort after the floor/);
+      } finally {
+        db.exec = exec;
+      }
+      expect(store.taskStops()).toEqual({});
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
+  });
+});
+
+// The synthetic candidate floor proves the writer gate itself; the real stop floor is above.
 describe("exact-stop writer gate evidence (#399)", () => {
   it.each([false, true])("rejects the predecessor only after atomic promotion (existing collection: %s)", async (collection) => {
     const { home, file } = homeWithThread("cafe-stop-writer-");

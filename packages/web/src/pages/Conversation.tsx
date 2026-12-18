@@ -148,6 +148,17 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const now = useNow(30_000);
   const [showLog, setShowLog] = useState(false);
   const [cancelOperation, setCancelOperation] = useState<{ threadId: string; orderId: string; busy: boolean; recovered?: string[]; error?: string }>();
+  // #410: the Stop task confirmation and its error.
+  const [stopTaskConfirm, setStopTaskConfirm] = useState(false);
+  const [stopTaskError, setStopTaskError] = useState<string>();
+  // A stop reads "Stopping…" for a bounded time, then "not confirmed" if it still is; nothing pushes
+  // that change, so look again once it is due.
+  const pendingStop = detail?.meta.taskStop?.state === "stopping" ? detail.meta.taskStop : undefined;
+  useEffect(() => {
+    if (!pendingStop) return;
+    const timer = setTimeout(() => void openThread(detail!.meta.threadId), Math.max(1_000, pendingStop.requestedAt + 31_000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [pendingStop?.requestedAt, detail?.meta.threadId]);
   const [copied, setCopied] = useState(false);
 
   const events = detail?.events ?? [];
@@ -272,6 +283,19 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
 
   const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
   const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
+  // #410: a task still running after its first reply (delegated work) gets one Stop task action.
+  const taskStop = meta.taskStop;
+  const taskStopText = taskStop && (taskStop.state === "stopped" ? t.taskStopped : taskStop.state === "stopping" ? t.taskStopping : t.taskStopUnconfirmed);
+  const canStopTask = !taskStop && !meta.mirror && !isOpenStatus(meta.status) && (taskStatus === "working" || taskStatus === "awaiting_report");
+  const stopWholeTask = async () => {
+    setStopTaskError(undefined);
+    try {
+      await api.stopTask(meta.threadId, meta.orderId);
+      setStopTaskConfirm(false);
+    } catch (e) {
+      setStopTaskError((e as Error).message);
+    }
+  };
   const stop = async (orderId: string) => {
     const request = { threadId: meta.threadId, orderId, busy: true };
     setCancelOperation(request);
@@ -290,7 +314,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           <div>
             <div className="cap">{t.ctxStatus}</div>
             <div className="text-fg-strong">{lastOutcome ?? t.loading}</div>
-            {taskStatusText && <div className="mt-1 text-warn">{taskStatusText}</div>}
+            {(taskStopText ?? taskStatusText) && <div className="mt-1 text-warn">{taskStopText ?? taskStatusText}</div>}
           </div>
           <div>
             <div className="cap">{t.ctxPeople}</div>
@@ -343,7 +367,26 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       )}
 
       {childView?.threadId === threadId && childView.partial && (taskStatus === "unknown" || linkedTasks.length > 0) && <p className="hint" role="status">{t.linkedTasksPartial}</p>}
-      <p className={taskStatusText ? "well text-sm" : "sr-only"} role="status" aria-live="polite" aria-atomic="true">{taskStatusText ?? ""}</p>
+      {taskStop ? (
+        <div className="well flex flex-col gap-1 px-3 py-2 text-sm" data-tone={taskStop.state === "stopped" ? undefined : "warn"} role="status" aria-live="polite">
+          <div>{taskStopText}</div>
+          {taskStop.state !== "stopped" && taskStop.reasons.map((r, i) => <div key={i} className="text-muted">· {t.taskStopReason(r)}</div>)}
+        </div>
+      ) : (
+        <p className={taskStatusText ? "well text-sm" : "sr-only"} role="status" aria-live="polite" aria-atomic="true">{taskStatusText ?? ""}</p>
+      )}
+      {canStopTask && (stopTaskConfirm ? (
+        <div className="well flex flex-col gap-2 px-3 py-2 text-sm">
+          <div>{t.stopTaskConfirm}</div>
+          <div className="flex gap-2">
+            <button type="button" className="btn-sm btn-danger" onClick={() => void stopWholeTask()}>{t.stopTaskGo}</button>
+            <button type="button" className="btn-sm" onClick={() => setStopTaskConfirm(false)}>{t.cancel}</button>
+          </div>
+        </div>
+      ) : (
+        <div><button type="button" className="btn-sm btn-danger" onClick={() => setStopTaskConfirm(true)}>{t.stopTask}</button></div>
+      ))}
+      {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
       {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} />)}
       {turns.map((turn, i) => {
         const active = threadActive && turn === last;

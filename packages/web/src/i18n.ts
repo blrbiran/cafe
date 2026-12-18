@@ -468,6 +468,20 @@ const zh = {
 
   back: "← 返回问答",
   stopWaiting: "停止等待",
+  stopTask: "停止整个任务",
+  stopTaskConfirm: "停止后，交出去的工作会被中断，这个任务不会再开始任何新工作。已经完成的结果会保留。",
+  stopTaskGo: "停止任务",
+  taskStopping: "正在停止…",
+  taskStopped: "任务已停止：没有仍在进行的工作，也不会再开始新工作",
+  taskStopUnconfirmed: "已要求停止，不会再开始新工作，但 Cafe 无法确认全部都停了：",
+  taskStopReason: (r: { code: string; who?: string; host?: string; count?: number }) =>
+    r.code === "finishing" ? `${r.who} 还在结束这个任务的 ${r.count ?? 1} 次运行`
+      : r.code === "disconnected" ? `${r.who} 在处理这个任务时断开了连接`
+      : r.code === "not_reconnected" ? `Cafe 重启后 ${r.who} 还没有重新连上`
+      : r.code === "cancelling" ? `还有 ${r.count ?? 1} 个工作正在取消`
+      : r.code === "elsewhere" ? `机器 ${r.host} 上的工作无法从这里确认`
+      : r.code === "outside" ? `${r.who} 无法确认已停止（较旧的 Cafe 扩展或其他类型的 Agent）`
+      : "任务太大，Cafe 一次查不完",
   routedTo: "交给了",
   replies: "回答",
   noRepliesYet: "还没有回答。对方正在处理，处理期间会持续报平安，不会超时。",
@@ -1101,6 +1115,20 @@ const en: Dict = {
 
   back: "← Back to conversations",
   stopWaiting: "Stop waiting",
+  stopTask: "Stop the whole task",
+  stopTaskConfirm: "Work handed out is interrupted and this task starts nothing new. Results already in stay.",
+  stopTaskGo: "Stop task",
+  taskStopping: "Stopping…",
+  taskStopped: "Task stopped: nothing of it is running and nothing new will start",
+  taskStopUnconfirmed: "Stop requested and nothing new will start, but Cafe cannot confirm everything stopped:",
+  taskStopReason: (r) =>
+    r.code === "finishing" ? `${r.who} is still finishing ${r.count === 1 || r.count === undefined ? "a run" : `${r.count} runs`} of this task`
+      : r.code === "disconnected" ? `${r.who} disconnected while working on this task`
+      : r.code === "not_reconnected" ? `${r.who} has not reconnected since Cafe restarted`
+      : r.code === "cancelling" ? `${r.count ?? 1} piece(s) of work still being cancelled`
+      : r.code === "elsewhere" ? `work on machine ${r.host} cannot be confirmed from here`
+      : r.code === "outside" ? `${r.who} cannot confirm it stopped (an older Cafe extension or another kind of agent)`
+      : "the task is larger than Cafe checks at once",
   routedTo: "Sent to",
   replies: "Replies",
   noRepliesYet: "No reply yet. The agent is working and checks in regularly, so this will not time out.",
