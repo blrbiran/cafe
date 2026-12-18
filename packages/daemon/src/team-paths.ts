@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DaemonState } from "./store/daemon-state.ts";
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync, type BigIntStats } from "node:fs";
+import { birthOf, sameDir, type DirIdentity } from "./teams/dir-identity.ts";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { memberAccess, sameJson, type AccessMember, type TeamRestoreFailure } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
@@ -23,8 +24,11 @@ export interface PathGrant {
   team: string;
   member: string;
   target: string;
+  /** Written for older releases only; never compared (#335). */
   dev: number;
   ino: number;
+  /** #335: birth time in ns when the platform records one. */
+  birth?: string;
   state: PathGrantState;
   createdAt: string;
 }
@@ -83,12 +87,21 @@ function readRaw(store: PathGrantStore): PathGrant[] {
 function save(store: PathGrantStore, grants: PathGrant[]): void {
   store.durably(() => store.state.replaceList("team_path_grants", grants));
 }
+/**
+ * #335: the same directory as when it was trusted. `dev` is stored for older releases but never
+ * compared (macOS changes it on restart); the inode decides, and the birth time when both know it.
+ */
+function grantIdentity(grant: PathGrant): DirIdentity {
+  return { ino: String(grant.ino), birth: grant.birth ?? "" };
+}
+function liveIdentity(stat: BigIntStats): DirIdentity {
+  return { ino: String(Number(stat.ino)), birth: birthOf(stat) };
+}
 function grantState(grant: PathGrant): PathGrantState {
   if (grant.state === "revoked" || grant.state === "revoked-pending") return grant.state;
   try {
     const target = realpathSync(grant.target);
-    const stat = statSync(target);
-    return target === grant.target && stat.dev === grant.dev && stat.ino === grant.ino ? "active" : "stale";
+    return target === grant.target && sameDir(grantIdentity(grant), liveIdentity(statSync(target, { bigint: true }))) ? "active" : "stale";
   } catch { return "stale"; }
 }
 
@@ -98,7 +111,7 @@ export function trustMemberPath(store: PathGrantStore, rosterRoot: string, team:
   let realPath: string;
   try { realPath = realpathSync(resolve(root, memberDir)); }
   catch { throw new Error(`member target must exist before it can be trusted: ${memberDir}`); }
-  const stat = statSync(realPath);
+  const stat = statSync(realPath, { bigint: true });
   if (!stat.isDirectory()) throw new Error(`member target is not a directory: ${memberDir}`);
   if (realPath === root || realPath.startsWith(root + requireSeparator())) throw new Error("path grants are only needed for directories outside the roster root");
   const document = readCafeFile(join(root, ".cafe"));
@@ -110,9 +123,15 @@ export function trustMemberPath(store: PathGrantStore, rosterRoot: string, team:
   catch { throw new Error(`declared member directory does not exist: ${declaredMember.dir}`); }
   if (declaredTarget !== realPath) throw new Error(`path grant target does not match member '${member}' current declared directory`);
   const grants = readRaw(store);
-  const existing = grants.find((g) => g.rosterRoot === root && g.team === team && g.member === member && g.target === realPath && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
-  if (existing) return { grantId: existing.grantId, realPath };
-  const grant: PathGrant = { grantId: randomUUID(), rosterRoot: root, team, member, target: realPath, dev: stat.dev, ino: stat.ino, state: "active", createdAt: new Date().toISOString() };
+  const live = liveIdentity(stat);
+  const existing = grants.find((g) => g.rosterRoot === root && g.team === team && g.member === member && g.target === realPath && grantState(g) === "active");
+  if (existing) {
+    // A grant written before birth times were kept gains one on this explicit write path.
+    if (!existing.birth && live.birth) save(store, grants.map((g) => g === existing ? { ...g, birth: live.birth } : g));
+    return { grantId: existing.grantId, realPath };
+  }
+  const grant: PathGrant = { grantId: randomUUID(), rosterRoot: root, team, member, target: realPath, dev: Number(stat.dev), ino: Number(stat.ino),
+    ...(live.birth ? { birth: live.birth } : {}), state: "active", createdAt: new Date().toISOString() };
   save(store, [...grants, grant]);
   return { grantId: grant.grantId, realPath };
 }
@@ -123,25 +142,25 @@ export function validateMemberPath(store: PathGrantStore, rosterRoot: string, me
   let realPath: string;
   try { realPath = realpathSync(resolve(root, memberDir)); }
   catch { throw new TeamPathError("directory_unavailable", member, `member directory does not exist or cannot be resolved: ${memberDir}`); }
-  const stat = statSync(realPath);
+  const stat = statSync(realPath, { bigint: true });
   if (!stat.isDirectory()) throw new TeamPathError("directory_unavailable", member, `member path is not a directory: ${memberDir}`);
   const insideRoot = realPath === root || realPath.startsWith(root + requireSeparator());
   if (!insideRoot) {
+    const live = liveIdentity(stat);
     const matching = readRaw(store).filter((g) => g.rosterRoot === root && g.member === member && g.target === realPath);
-    const granted = matching.some((g) => g.state === "active" && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
+    const granted = matching.some((g) => g.state === "active" && sameDir(grantIdentity(g), live));
     if (!granted) {
       const stale = matching.findLast((g) => g.state === "active" || g.state === "stale");
       const args = [root, member, realPath].map((arg) => `'${arg.replaceAll("'", "'\"'\"'")}'`).join(" ");
       const next = `next: if .cafe still declares this directory, verify it and run cafe team trust-path -- ${args}; otherwise review the roster change before running cafe team sync`;
       if (stale) {
-        const reason = stale.dev !== stat.dev ? "filesystem device changed"
-          : stale.ino !== stat.ino ? "directory inode changed" : "directory identity could not be verified";
+        const reason = grantIdentity(stale).ino !== live.ino ? "directory inode changed" : "the directory was replaced";
         throw new TeamPathError("path_grant", member, `stale local grant for ${member} at ${realPath} (${reason}); ${next}`);
       }
       throw new TeamPathError("path_grant", member, `external member path requires an exact local grant for ${member}: ${realPath}; ${next}`);
     }
   }
-  return { rosterRoot: root, realPath, dev: stat.dev, ino: stat.ino, insideRoot };
+  return { rosterRoot: root, realPath, dev: Number(stat.dev), ino: Number(stat.ino), insideRoot };
 }
 
 export function readPathGrants(store: PathGrantStore): PathGrant[] {

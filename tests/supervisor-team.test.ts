@@ -306,7 +306,59 @@ describe("supervisor teams (v4-11)", () => {
     expect(() => restored.start({ dir: replacement, access: "workspace-write" })).toThrow(/reserved by human/);
   });
 
-  it("keeps a device-mismatched terminal reservation blocking until explicitly released (#335)", async () => {
+  it("keeps a terminal reservation whose device ID changed, as after a macOS restart (#335)", async () => {
+    const { home, roster } = setup();
+    const headless = { ...team.members[0]!, access: "read-only" as const };
+    const spec = { ...team, members: [team.members[3]!, headless] };
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, spec);
+    sup.startTeam(roster, { ...spec, members: [headless] }, true, spec.members);
+    const scopes = readState(home, "team-write-scopes.json") as Array<{
+      scope: { ancestors: string[]; births?: string[] }; tui: { reservationId: string; stale: boolean };
+    }>;
+    // A record from an older release (no birth times) whose boot-time device numbers all changed.
+    for (const entry of scopes) {
+      delete entry.scope.births;
+      entry.scope.ancestors = entry.scope.ancestors.map((a) => { const [dev, ino] = a.split(":"); return `${BigInt(dev!) + 1n}:${ino}`; });
+    }
+    writeState(home, "team-write-scopes.json", scopes);
+    await sup.shutdown();
+
+    const restarted = supervisor(home);
+    await restarted.restore();
+    expect(restarted.syncedRosters()[0]?.restoreFailures ?? []).toEqual([]);
+    expect(restarted.staleTuiReservations()).toEqual([]);
+    expect(restarted.planTeamSync(roster, spec)).toMatchObject({ restarted: [] });
+    restarted.commitRosterWriteScopes(roster, spec);
+    expect(restarted.staleTuiReservations()).toEqual([]);
+    await restarted.shutdown();
+  });
+
+  it("does not restart the team for a launch hash stored before a restart (#335)", async () => {
+    const { home, roster } = setup();
+    const spec = { ...team, members: [team.members[0]!] };
+    const sup = supervisor(home);
+    sup.startTeam(roster, spec);
+    await waitFor(() => sup.list().every((worker) => worker.running));
+    const states = readState(home, "team-sync.json") as Record<string, { members: Record<string, { launchHash: string }> }>;
+    for (const state of Object.values(states)) state.members = { [spec.members[0]!.name]: { launchHash: "computed-with-the-old-device-number" } };
+    writeState(home, "team-sync.json", states);
+    expect(sup.planTeamSync(roster, spec).restarted).toEqual([]);
+  });
+
+  it("restarts a running worker whose directory was replaced at the same path (#335)", async () => {
+    const { home, roster } = setup();
+    mkdirSync(join(roster, "work"));
+    const spec = { ...team, members: [{ ...team.members[0]!, dir: "work" }] };
+    const sup = supervisor(home);
+    sup.startTeam(roster, spec);
+    await waitFor(() => sup.list().every((worker) => worker.running));
+    rmSync(join(roster, "work"), { recursive: true });
+    mkdirSync(join(roster, "work"));
+    expect(sup.planTeamSync(roster, spec).restarted).toEqual([spec.members[0]!.name]);
+  });
+
+  it("keeps an inode-mismatched terminal reservation blocking until explicitly released", async () => {
     const { home, roster } = setup();
     const headless = { ...team.members[0]!, access: "read-only" as const };
     const spec = { ...team, members: [team.members[3]!, headless] };
@@ -320,7 +372,7 @@ describe("supervisor teams (v4-11)", () => {
     const { reservationId } = entry!.tui;
     expect(sup.releaseTuiReservation(reservationId)).toBe(false);
     const [dev, ino] = entry!.scope.ancestors[0]!.split(":");
-    entry!.scope.ancestors[0] = `${BigInt(dev!) + 1n}:${ino}`;
+    entry!.scope.ancestors[0] = `${dev}:${BigInt(ino!) + 1n}`;
     writeState(home, "team-write-scopes.json", scopes);
     await sup.shutdown();
 
@@ -393,7 +445,8 @@ describe("supervisor teams (v4-11)", () => {
     sup.startTeam(roster, spec);
     await sup.shutdown();
 
-    const grants = readPathGrants(store).map((grant) => ({ ...grant, dev: grant.dev + 1 }));
+    // A replaced directory (another inode); a device-number change alone is accepted (#335).
+    const grants = readPathGrants(store).map((grant) => ({ ...grant, ino: grant.ino + 1 }));
     store.durably(() => store.state.replaceList("team_path_grants", grants));
     const restarted = supervisor(home);
     const { skipped } = await restarted.restore();

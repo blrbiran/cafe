@@ -90,7 +90,25 @@ describe("team path authorization", () => {
     expect(readPathGrants(stateStore(home))[0]?.state).toBe("revoked");
   });
 
-  it("keeps a grant with a changed device ID stale until the directory is explicitly trusted again (#335)", () => {
+  it("keeps a grant active when only the device ID changed, as after a macOS restart (#335)", () => {
+    const store = stateStore(dir("cafe-grant-home-"));
+    const root = dir();
+    const external = dir("cafe-grant-target-");
+    symlinkSync(external, join(root, "external"));
+    roster(root, "external");
+    const first = trustMemberPath(store, root, "team", "worker", "external");
+    const [original] = readPathGrants(store);
+    // A grant written by an older release: no birth time, and a boot-time device number since changed.
+    const { birth: _birth, ...legacy } = original!;
+    store.durably(() => store.state.replaceList("team_path_grants", [{ ...legacy, dev: original!.dev + 1 }]));
+    expect(readPathGrants(store)).toMatchObject([{ grantId: first.grantId, state: "active" }]);
+    expect(validateMemberPath(store, root, "worker", "external").realPath).toBe(first.realPath);
+    // Re-trusting adds the birth time to the same grant instead of creating a second one.
+    expect(trustMemberPath(store, root, "team", "worker", "external").grantId).toBe(first.grantId);
+    expect(readPathGrants(store)).toHaveLength(1);
+  });
+
+  it("keeps a grant whose inode changed stale until the directory is explicitly trusted again", () => {
     const store = stateStore(dir("cafe-grant-home-"));
     const root = dir();
     const external = dir("cafe-grant-target-");
@@ -100,10 +118,10 @@ describe("team path authorization", () => {
 
     const first = trustMemberPath(store, root, "team", "worker", "external");
     const [original] = readPathGrants(store);
-    store.durably(() => store.state.replaceList("team_path_grants", [{ ...original!, dev: original!.dev + 1 }]));
+    store.durably(() => store.state.replaceList("team_path_grants", [{ ...original!, ino: original!.ino + 1 }]));
     expect(readPathGrants(store)).toMatchObject([{ grantId: first.grantId, state: "stale" }]);
     expect(() => validateMemberPath(store, root, "worker", "external"))
-      .toThrow(/stale local grant.*filesystem device changed.*next:.*cafe team trust-path/);
+      .toThrow(/stale local grant.*directory inode changed.*next:.*cafe team trust-path/);
 
     const next = trustMemberPath(store, root, "team", "worker", "external");
     expect(next.grantId).not.toBe(first.grantId);

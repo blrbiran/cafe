@@ -2,7 +2,7 @@ import { workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
@@ -15,7 +15,8 @@ import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
-import { type WriteScope, captureWriteScope, overlapFix, writeScopesOverlap } from "./teams/write-scope.ts";
+import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
+import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
 import { type ProbeCode, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
 import { observeRuntimeLaunch, runtimeChange, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
@@ -52,6 +53,8 @@ export interface Worker {
   cwd?: string;
   /** Canonical directory reserved at admission for a managed writer. */
   writeScope?: WriteScope;
+  /** #335: the directory object a team worker was launched in (memory only; workers never outlive the daemon). */
+  dirIdentity?: DirIdentity;
   rosterDir?: string;
   child?: ChildProcess;
   dialogCancellations?: { at: number; count: number; launchId: string; pending?: number; team?: string; channel?: string };
@@ -175,8 +178,7 @@ function tuiReservationReleaseReason(entry: RosterWriteScope): TuiReleaseReason 
   if (entry.tui.stale) return "retired";
   try {
     const path = realpathSync(entry.scope.path);
-    const { dev, ino } = statSync(path, { bigint: true });
-    if (path !== entry.scope.path || `${dev}:${ino}` !== entry.scope.ancestors[0]) return "directory_identity_changed";
+    if (path !== entry.scope.path || !sameDir(captureDirIdentity(path), scopeIdentity(entry.scope))) return "directory_identity_changed";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return "directory_missing";
@@ -194,10 +196,6 @@ function reservationRecovery(entry: RosterWriteScope): string | undefined {
   const detail = reason === "retired" ? "the reservation is stale"
     : reason === "directory_missing" ? "the reserved directory is missing" : "the reserved directory identity changed";
   return `terminal reservation for ${entry.member} in ${entry.scope.path} (${detail}); next: close its old terminal, then run cafe team release-tui ${entry.tui!.reservationId} --closed`;
-}
-
-function sameWriteDirectory(before: WriteScope, after: WriteScope): boolean {
-  return before.path === after.path && before.ancestors[0] === after.ancestors[0];
 }
 
 interface TeamSyncIntent {
@@ -622,8 +620,7 @@ export class Supervisor {
     const allowedTuiNesting = (a: RosterWriteScope, b: RosterWriteScope): boolean => {
       if (!a.tui || !b.tui) return false;
       const [front, child] = a.member === frontDoor ? [a, b] : [b, a];
-      return front.member === frontDoor && front.scope.path === root &&
-        child.scope.ancestors.slice(1).includes(front.scope.ancestors[0]!);
+      return front.member === frontDoor && front.scope.path === root && ancestorIndex(child.scope, front.scope) >= 1;
     };
     for (const member of team.members) {
       if (member.mode !== "tui" && effectiveMemberAccess(member, team.members) !== "write") continue;
@@ -822,16 +819,25 @@ export class Supervisor {
     return !sameJson(fields(before, old), fields(after, next));
   }
 
+  /** #335: the directory a running team worker was launched in is no longer the one at its path. */
+  private directoryReplaced(worker: Worker, path: string): boolean {
+    if (!worker.dirIdentity) return false;
+    try { return !sameDir(worker.dirIdentity, captureDirIdentity(path)); }
+    catch { return true; }
+  }
+
+  /**
+   * #335: what the roster declares for a launch, nothing about the directory object (that is checked
+   * by identity, `dirIdentity`). Compared live, never against a stored copy: a running worker's own
+   * spec is the record of how it was launched.
+   */
   private launchHash(team: TeamSpec, member: TeamMember, canonicalDir: string): string {
-    const identity = statSync(canonicalDir, { bigint: true });
     return createHash("sha256").update(JSON.stringify({
       agent: member.agent ?? team.agent ?? "pi",
       bin: member.bin,
       model: (member as TeamMember & { model?: string }).model,
       mode: member.mode,
       dir: canonicalDir,
-      dev: String(identity.dev),
-      ino: String(identity.ino),
       // v4-24: the declared access, so a changed default alone is not an edited roster (see syncTeam).
       access: declaredMemberAccess(member),
       environment: (member as TeamMember & { environment?: Record<string, string> }).environment,
@@ -853,11 +859,9 @@ export class Supervisor {
       for (const member of fullRoster) merged.set(member.name, member);
     }
     for (const member of team.members) merged.set(member.name, member);
-    const members = { ...(prior?.members ?? {}) };
-    for (const member of team.members) {
-      const launchHash = this.launchHash(team, member, validateMemberPath(this.store, rosterDir, member.name, member.dir).realPath);
-      members[member.name] = { launchHash };
-    }
+    for (const member of team.members) validateMemberPath(this.store, rosterDir, member.name, member.dir);
+    // #335: no stored launch hash; older releases read the empty map and use the worker's spec.
+    const members = {};
     const spec = { ...prior?.spec, ...team, members: [...merged.values()] } as TeamSpec;
     const stopped = new Set((prior?.stopped ?? []).filter((name) => !selected.has(name)));
     if (!prior && fullRoster) for (const member of fullRoster) if (member.mode !== "tui" && !selected.has(member.name)) stopped.add(member.name);
@@ -907,6 +911,9 @@ export class Supervisor {
       const previousMember = previousTeam?.members.find((entry) => entry.name === member.name);
       if (previousTeam && previousMember && (this.launchHash(previousTeam, previousMember, running.cwd ?? dir) !== this.launchHash(team, member, validatedPaths.get(member.name)!) || this.registrationChanged(previousTeam, previousMember, team, member))) {
         throw new Error(`${member.name}'s launch settings changed while its worker is running; run cafe team sync`);
+      }
+      if (this.directoryReplaced(running, validatedPaths.get(member.name)!)) {
+        throw new Error(`${member.name}'s directory was replaced while its worker is running; run cafe team sync`);
       }
       // v4-24: same hash, different access (a default changed): the worker must be restarted by sync.
       if (member.mode !== "tui" && running.spec.access !== (accessOf(member) === "write" ? "workspace-write" : "read-only")) {
@@ -962,6 +969,7 @@ export class Supervisor {
         slot: 1,
         member: member.name,
         cwd: memberDir,
+        dirIdentity: captureDirIdentity(memberDir),
         writeScope: writeScopes.get(member.name),
         rosterDir: dir,
         restarts: 0,
@@ -1011,8 +1019,8 @@ export class Supervisor {
       }
       const old = worker.spec.team?.spec;
       const oldMember = old?.members.find((entry) => entry.name === name);
-      const previousHash = prior?.members[name]?.launchHash ?? (old && oldMember ? this.launchHash(old, oldMember, worker.cwd ?? dir) : undefined);
-      if (previousHash !== this.launchHash(spec, next, paths.get(name)!) ||
+      const previousHash = old && oldMember ? this.launchHash(old, oldMember, worker.cwd ?? dir) : undefined;
+      if (previousHash !== this.launchHash(spec, next, paths.get(name)!) || this.directoryReplaced(worker, paths.get(name)!) ||
         (old && oldMember && this.registrationChanged(old, oldMember, spec, next)) ||
         worker.spec.access !== (effectiveMemberAccess(next, spec.members) === "write" ? "workspace-write" : "read-only")) restarted.push(name);
     }
@@ -1059,7 +1067,7 @@ export class Supervisor {
       try {
         if (!oldMember) throw new Error("missing committed member");
         const oldPath = validateMemberPath(this.store, dir, name, oldMember.dir);
-        if (oldPath.realPath !== worker.cwd || (prior?.members[name]?.launchHash && prior.members[name]!.launchHash !== this.launchHash(prior.spec, oldMember, oldPath.realPath))) {
+        if (oldPath.realPath !== worker.cwd || this.directoryReplaced(worker, oldPath.realPath)) {
           revoked.add(name);
         }
       } catch { revoked.add(name); }
@@ -1181,8 +1189,8 @@ export class Supervisor {
     }
 
     const currentState = this.syncStates()[dir] ?? current;
+    // #335: no stored launch hash (see persistExplicitStarts).
     const members: Record<string, { launchHash: string }> = {};
-    for (const member of team.members) members[member.name] = { launchHash: this.launchHash(team, member, resolved.get(member.name)!) };
     const committedHash = createHash("sha256").update(JSON.stringify(team)).digest("hex");
     // v4-32: the sync keeps the person's stops and clears the safety holds (the file is applied).
     const stoppedNow = currentState?.stopped ?? [];
@@ -1254,7 +1262,7 @@ export class Supervisor {
       try {
         const path = validateMemberPath(this.store, canonical, member.name, member.dir).realPath;
         if (path !== worker.cwd) return true;
-        return !!worker.writeScope && captureWriteScope(path).ancestors[0] !== worker.writeScope.ancestors[0];
+        return this.directoryReplaced(worker, path) || (!!worker.writeScope && !sameWriteDirectory(worker.writeScope, captureWriteScope(path)));
       } catch { return true; }
     });
     const groups = unsafe.flatMap((worker) => worker.child?.pid ? [{ pid: worker.child.pid, member: worker.member!, startedAt: worker.startedAt, scope: worker.writeScope }] : []);
@@ -1373,9 +1381,8 @@ export class Supervisor {
     const states = this.syncStates();
     const state = states[relocation.fromPath];
     if (state) {
-      const members = Object.fromEntries(relocation.targetSpec.members.map((member) => [member.name, {
-        launchHash: this.launchHash(relocation.targetSpec, member, validateMemberPath(this.store, relocation.toPath, member.name, member.dir).realPath),
-      }]));
+      for (const member of relocation.targetSpec.members) validateMemberPath(this.store, relocation.toPath, member.name, member.dir);
+      const members = {};
       states[relocation.toPath] = { ...state, rosterDir: relocation.toPath, spec: relocation.targetSpec, committedHash: relocation.targetHash, members };
       delete states[relocation.fromPath];
     }
@@ -1587,7 +1594,7 @@ export class Supervisor {
       }
       try {
         const current = captureWriteScope(realpathSync(scope.path));
-        if (current.path !== scope.path || current.ancestors[0] !== scope.ancestors[0] ||
+        if (!sameWriteDirectory(scope, current) ||
           this.workers.some((other) => other !== w && other.writeScope && writeScopesOverlap(current, other.writeScope))) {
           throw new Error("the write-enabled worker's directory changed or overlaps another writer");
         }
