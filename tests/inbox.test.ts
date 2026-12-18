@@ -24,7 +24,7 @@ it("lists the questions this owner can answer and the Threads it started, past a
   // Bury both under 250 newer agent-started Threads: the old 200-row window never saw them.
   for (let i = 0; i < 250; i++) {
     d.daemon.store.putThread({
-      threadId: `noise-${i}`, orderId: `noise-${i}-o`, kind: "order", from: { id: dev.agentId, address: "dev#1@x", host: d.daemon.host },
+      threadId: `noise-${i}`, orderId: `noise-${i}-o`, kind: "order", from: { id: dev.rec.agentId, address: "dev#1@x", host: d.daemon.host },
       targets: [], status: "done", summary: "noise", createdAt: Date.now() + 1000 + i, file: `/sessions/noise-${i}.jsonl`, turns: 1, replies: [], declines: [],
     } as never);
   }
@@ -53,11 +53,17 @@ it("lists the questions this owner can answer and the Threads it started, past a
   expect(text).toContain("your conversations");
   expect(text).not.toContain("someone else's work");
   expect(JSON.parse((await cli("--json", "inbox")).stdout)).toMatchObject({ threads: [{ threadId: parent.threadId }] });
-  expect(JSON.parse((await cli("--json", "inbox", "--as", "nobody")).stdout)).toMatchObject({ questions: [], threads: [] });
+  expect(JSON.parse((await cli("--json", "inbox", "--as", "nobody")).stdout)).toMatchObject({ questions: [], threads: [], hasMore: false });
+  // --as narrows by the customer name on the daemon (so pages and counts stay true), never widens.
+  const ops = await d.daemon.createOrder({ kind: "order", body: "ops work", to: "dev", as: "ops" }, undefined, mine);
+  expect((await d.daemon.inbox(mine, { asName: "ops" })).threads.map((t) => t.threadId)).toEqual([ops.threadId]);
+  expect((await d.daemon.inbox(mine, { asName: "ops" })).questions).toEqual([]);
+  expect((await d.daemon.inbox(mine)).threads.map((t) => t.threadId)).toEqual([ops.threadId, parent.threadId]);
+  expect((await get(mine).then(() => fetch(`http://${d.addr}/api/inbox?as=${encodeURIComponent("bad name!")}`, { headers: { "x-cafe-order-owner": mine } }))).status).toBe(400);
 
   // Answered: the question leaves the inbox (the Thread stays).
   await d.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "Friday" }, mine);
   const after = await d.daemon.inbox(mine);
   expect(after.questions).toEqual([]);
-  expect(after.threads.map((t) => t.threadId)).toEqual([parent.threadId]);
+  expect(after.threads.map((t) => t.threadId)).toEqual([ops.threadId, parent.threadId]);
 });

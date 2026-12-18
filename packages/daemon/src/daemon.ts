@@ -7536,11 +7536,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
    * reachability, so either form is accepted.
    */
-  private clarificationOwner(meta: ThreadMeta): { parent: Order; digest: string } | undefined {
+  private clarificationOwner(meta: ThreadMeta, only?: string): { parent: Order; digest: string } | undefined {
     const parent = this.linkedParent(meta);
     if (parent?.from.host !== this.host) return undefined;
     const digest = this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    if (!digest) return undefined;
+    // `only`: someone else's question costs no journal read (the inbox scans every unanswered one).
+    if (!digest || (only !== undefined && digest !== only)) return undefined;
     const delivered = this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host);
     return delivered ? { parent, digest } : undefined;
   }
@@ -7552,8 +7553,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * question still awaiting (not answered, expired, or under a deleted or cancelled parent).
    */
   private answerableQuestion(meta: ThreadMeta, digest?: string): boolean {
-    const owner = this.clarificationOwner(meta);
-    if (!owner || (digest !== undefined && owner.digest !== digest)) return false;
+    const owner = this.clarificationOwner(meta, digest);
+    if (!owner) return false;
     const task = this.affiliate(owner.parent);
     if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) return false;
     return this.clarificationState(meta).state === "awaiting";
@@ -8479,6 +8480,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     saveRuntimeConfig({ ...this.config, root: clean }, this.store.home);
     this.config.root = clean;
     if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
+    // The old hub's refusal says nothing about the new one; the new hub answers for itself.
+    this.setRootRefusal(undefined);
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
@@ -8958,11 +8961,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * predicate `cafe answer` authorizes with; Threads by the owner walk. A question that has not
    * reached this Home yet is fetched by the parent's projection (the Root's `questionIds`).
    */
-  async inbox(ownerKey: string | undefined, opts: { limit?: number; cursor?: ThreadCursor } = {}): Promise<InboxView> {
+  async inbox(ownerKey: string | undefined, opts: { limit?: number; cursor?: ThreadCursor; asName?: string } = {}): Promise<InboxView> {
     const key = OwnershipKey.safeParse(ownerKey);
     if (!key.success) throw new RpcError("caller_identity_required", "send this client's owner credential to read its inbox");
     const digest = ownershipDigest(key.data);
-    const page = this.store.threads.ownedBy(digest, opts.limit ?? 50, opts.cursor);
+    // `asName` narrows by the customer name shown to others (display only; ownership decides).
+    const page = this.store.threads.ownedBy(digest, opts.limit ?? 50, opts.cursor, undefined, opts.asName);
+    const named = (t: ThreadMeta) => !opts.asName || t.from.address.startsWith(`${opts.asName}@`);
     const threads = await this.projectTaskMetas(page.threads);
     const more = page.next ? { nextCursor: `${page.next.createdAt}:${page.next.threadId}` } : {};
     const base = { threads, hasMore: !!page.next, ...more, ...(page.partial ? { partial: true as const } : {}) };
@@ -8973,7 +8978,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const question = this.metaOf(id);
       if (!question?.parentThreadId || !this.answerableQuestion(question, digest)) continue;
       const parent = this.metaOf(question.parentThreadId);
-      if (parent) asked.push({ parent, question });
+      if (parent && named(parent)) asked.push({ parent, question });
     }
     asked.sort((a, b) => b.question.createdAt - a.question.createdAt || (a.question.threadId < b.question.threadId ? 1 : -1));
     const shown = asked.slice(0, INBOX_QUESTIONS);

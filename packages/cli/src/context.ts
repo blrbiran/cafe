@@ -652,8 +652,11 @@ export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent:
   return typeof h.metrics?.threadsTotal === "number" ? String(h.metrics.threadsTotal) : `${recent} most recent`;
 }
 
-/** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
-/** The `root:` status line: the shared hub classification (`hubLink`), rendered for a terminal. */
+/**
+ * The `root:` status line of a non-Root (callers print the Root's own line): the shared hub
+ * classification (`hubLink`) for a terminal. `configured (online via <addr>)` when the connected
+ * address differs after a move (#104); `(offline, last heard Ns ago)`.
+ */
 export function rootLine(h: HubLinkInput): string {
   if (!h.root) return "mDNS discovery";
   const link = hubLink(h);
@@ -661,7 +664,6 @@ export function rootLine(h: HubLinkInput): string {
     case "online": return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;
     // #428: a hub that answered and refused is not "offline"; say why and what to do.
     case "refused": return `${h.root} (refused this machine: ${link.refusal.message})${link.refusal.next ? `\n  next: ${link.refusal.next}` : ""}`;
-    case "self": return "this machine is the hub";
     default: {
       const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
       return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;

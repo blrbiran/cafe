@@ -118,7 +118,7 @@ your conversations
 more: cafe inbox --before 1734600000000:01MA…
 ```
 
-- `--as <name>` filters both parts by the asker label (display only).
+- `--as <name>` filters both parts by the customer name (the question's parent), on the daemon.
 - `--limit`, `--before <cursor>` page the conversations.
 - `--json` prints the endpoint's object (the old shape was a bare array; nothing in the repo reads
   it, and the guides only name the command).
@@ -151,14 +151,14 @@ more: cafe inbox --before 1734600000000:01MA…
 1. Store: `ownedBy` returns only Threads whose current Order's owner digest matches, newest first,
    keyset pages without gaps or repeats at equal `created_at`; agent-started and other-owner rows
    are skipped; `EXPLAIN QUERY PLAN` uses `threads_human_created`.
-2. Old home: a store created without the columns (drop them by rebuilding the table from a
-   pre-change fixture or by opening a DB made with the old DDL) gains the columns and indexes on
-   open; a row with invalid JSON in `meta` does not break the open or a later insert.
+2. Old home: a store without the column gains it and the index on first use of the inbox (not on
+   open; see the review record, M5); a row with invalid JSON in `meta` does not break the index build
+   or a later insert.
 3. Daemon: a clarification escalated to the person whose parent is older than 300 other Threads is
    listed first with the exact `cafe answer` pair; after `cafe answer` it leaves the list; a question
    whose parent another owner key created is not listed; a cancelled parent's question is not listed.
-4. CLI: `cafe inbox` text and `--json` on a Home with 250 agent Threads and 3 of the caller's; `--as`
-   filters; an older daemon (404) falls back with the stderr note.
+4. CLI: `cafe inbox` text and `--json` on a Home with 250 newer agent Threads; `--as` filters on the
+   daemon (pages and counts stay true); an older daemon (404) gets "restart it", no fallback (M6).
 5. Reverse check: with `questionFor`'s owner part removed, test 3's other-owner case fails.
 
 ## Review record (rev.1 → rev.2)

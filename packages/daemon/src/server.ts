@@ -929,8 +929,10 @@ const ROUTES: Route[] = [
       if (!m) throw new RpcError("bad_request", "cursor must be the previous page's nextCursor");
       cursor = { createdAt: Number(m[1]), threadId: m[2]! };
     }
+    const asName = url.searchParams.get("as");
+    if (asName !== null && !/^[a-zA-Z0-9_.-]{1,64}$/.test(asName)) throw new RpcError("bad_request", "as must be a customer name (letters, digits, . _ -)");
     const owner = req.headers["x-cafe-order-owner"];
-    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}) }));
+    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
   } },
   { method: "GET", path: "/api/threads", handler: async ({ daemon, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);

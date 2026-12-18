@@ -343,15 +343,14 @@ program
     await ensureDaemon();
     const q = new URLSearchParams({ limit: String(o.limit) });
     if (o.cursor) q.set("cursor", o.cursor);
+    if (o.as) q.set("as", o.as);
     // #397: "mine" is this client's owner credential (what `cafe cancel`/`stop`/`answer` prove),
     // selected by the daemon; --as only narrows by the customer name shown to others.
     const res = await api<InboxView>(`/api/inbox?${q}`, { headers: { "x-cafe-order-owner": orderOwnerKey() } }).catch((err: unknown) => {
       if ((err as { code?: string }).code === "not_found") throw new Error("the running daemon is older than this cafe and has no inbox; run cafe daemon restart");
       throw err;
     });
-    const named = (t: ThreadMeta) => !o.as || t.from.address.startsWith(`${o.as}@`);
-    const questions = res.questions.filter((x) => named(x.parent));
-    const threads = res.threads.filter(named);
+    const { questions, threads } = res;
     const agents = new Map((await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[])).map((a) => [a.agentId, a]));
     const asked = questions.map(({ parent, question }) =>
       `  ${time(question.createdAt)}  ${question.from.address} asks: ${question.clarification?.question ?? question.summary}\n    about: ${parent.summary} (${parent.threadId})\n    answer: ${clarificationAnswerHint(question) ?? `cafe answer ${parent.threadId} ${question.threadId} '<answer>'`}`);
@@ -365,7 +364,7 @@ program
         "your conversations",
         printThreads(threads, agents) + more,
       ].join("\n"),
-      { ...res, questions, threads },
+      res,
     );
   });
 

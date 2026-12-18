@@ -115,6 +115,9 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   await expect(redeem()).rejects.toMatchObject({ code: "host_revoked" });
   // A plain invitation for the name points at --replace.
   expect(() => priv(root.daemon).createHostInvite({ name: "pc1" })).toThrow(/--replace/);
+  // Pointing the machine at another hub drops the old hub's refusal: the new hub answers for itself.
+  again.daemon.setRoot("127.0.0.1:9");
+  expect(again.daemon.rootRefusal).toBeUndefined();
   await again.stop();
   // The hub lists it, and mints the way back (loopback, as the Web's join command).
   const removedList = await (await fetch(`http://${root.addr}/api/hosts/removed`)).json();

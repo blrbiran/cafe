@@ -30,7 +30,7 @@ Commands:
   search [options] <text...>                           find past questions and answers containing some text
   prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
   threads [options]                                    list recent threads
-  inbox [options]                                      threads started from the CLI and their status
+  inbox [options]                                      questions waiting for your answer, then the conversations this client started
   thread [options] <threadId>                          show a page of a thread's event log, download an attachment, or delete a finished Thread
   connect [options] <host:port>                        join another machine's Root: saves mode, root and token
   host                                                 this Host's display name and aliases (internal ids and Addresses stay stable)
@@ -575,11 +575,13 @@ Options:
 === cafe inbox
 Usage: cafe inbox [options]
 
-threads started from the CLI and their status
+questions waiting for your answer, then the conversations this client started
 
 Options:
-  --as <name>  customer name (default: "cli")
-  -h, --help   display help for command
+  --as <name>        only conversations asked under this customer name
+  --limit <n>        conversations per page (default: 30)
+  --cursor <cursor>  continue from the previous page's nextCursor
+  -h, --help         display help for command
 
 === cafe thread
 Usage: cafe thread [options] <threadId>
