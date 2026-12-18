@@ -1096,6 +1096,22 @@ const ROUTES: Route[] = [
       throw error;
     }
   } },
+  // #410: stop the whole task this Order belongs to (its root, linked work and later wakes).
+  { method: "POST", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, req, res }, match) => {
+    const loopback = isLoopback(req);
+    if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "stopping a task remotely requires HTTPS");
+    const input = await readJson(req) as { operationId?: unknown } | undefined;
+    const ownerKey = req.headers["x-cafe-order-owner"];
+    const operatorKey = req.headers["x-cafe-operator-key"];
+    const connectorKey = req.headers["x-cafe-connector-key"];
+    if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
+    return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, typeof input?.operationId === "string" ? input.operationId : undefined, {
+      loopback,
+      ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
+      connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
+      operatorKey: typeof operatorKey === "string" ? operatorKey : undefined,
+    }));
+  } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, operator: "operator replies require the local operator credential on the Order-owning Host", handler: async ({ daemon, req, res }, match) => {
     const p = await readJson(req);
     const orderId = match[2] ?? p?.orderId;

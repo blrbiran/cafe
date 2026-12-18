@@ -59,6 +59,7 @@ export function newThreadMeta(env: ThreadEnvelope, file: string, summarize: (bod
     ...(order.channel ? { channel: order.channel } : {}),
     ...(order.parentThreadId ? { parentThreadId: order.parentThreadId } : {}),
     ...(order.parentOrderId ? { parentOrderId: order.parentOrderId } : {}),
+    ...(order.task ? { task: order.task } : {}),
     ...(order.parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
     ...(order.needsHuman ? { clarification: { orderId: order.orderId, question: order.body } } : {}),
     from: order.from,
@@ -114,6 +115,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.origin = ev.order.origin;
       meta.via = ev.order.via;
       meta.provenanceVerified = ev.order.provenanceVerified;
+      if (ev.order.task) meta.task = ev.order.task; else delete meta.task;
       meta.reason = undefined;
       meta.router = undefined;
       meta.routingDowngraded = undefined;

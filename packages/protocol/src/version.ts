@@ -8,7 +8,7 @@ export const PROTOCOL_UPGRADE_GUIDE = "docs/guides/operations.md#upgrading-acros
  * Feature flags a Daemon advertises (v4-11 §7 named the idea; v4-12 adds the wire fields and the
  * mixed-release behaviour). An old peer omits the list; absent means none.
  */
-export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "local-collection-v1", "explicit-defer-v1"] as const;
+export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "local-collection-v1", "explicit-defer-v1", "order-start"] as const;
 export type Feature = (typeof FEATURES)[number];
 /**
  * Daemon capabilities shipped in this build. Local collection awaits the installed-package gate.
