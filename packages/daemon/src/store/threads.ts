@@ -20,6 +20,18 @@ type DependencyRow = { rowKey: string; at: number; id: string };
  * (`Store.putThread`, `rebuildChannelStats`, `deleteThreads`).
  */
 
+/** A keyset position in a newest-first Thread list. */
+export type ThreadCursor = { createdAt: number; threadId: string };
+
+/**
+ * #397: an Order's owner credential digest (JSON text, as `setKv` stores it): the key that may
+ * cancel it, else the human owner key. One definition for `cafe cancel`/`stop` (through
+ * `Store.orderOwnerDigest`) and the inbox walk; `orderId` is an SQL expression.
+ */
+export function orderOwnerSql(orderId: string): string {
+  return `COALESCE((SELECT value FROM kv WHERE key = 'cancel-owner:' || ${orderId}), (SELECT value FROM kv WHERE key = 'human-owner:' || ${orderId}))`;
+}
+
 export class ThreadRows {
   private readonly db: SqliteDb;
 
@@ -27,7 +39,57 @@ export class ThreadRows {
     this.db = db;
   }
 
-  /** Published clarifications whose metadata has not yet recorded an answer. */  /** Published clarifications whose metadata has not yet recorded an answer. */
+  private humanIndexed = false;
+
+  /**
+   * #397: the `human` column (`from.id` is a person's surface, `cli:…`) and its partial index, added
+   * on first use and idempotently, like the `STATE_MAPS` tables: an index only reads need is not a
+   * ladder step, which would raise the writer floor and refuse a rollback. The column is VIRTUAL
+   * (no storage) and computed from `meta`, which only `putThread` writes, so it cannot drift; an
+   * older release keeps the index current without knowing it (every write names its columns).
+   * `json_valid` keeps a damaged row from failing the index build or a later write.
+   */
+  private ensureHumanIndex(): void {
+    if (this.humanIndexed) return;
+    const cols = new Set((this.db.prepare("PRAGMA table_xinfo(threads)").all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has("human")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN human INTEGER GENERATED ALWAYS AS (CASE WHEN json_valid(meta) AND substr(json_extract(meta, '$.from.id'), 1, 4) = 'cli:' THEN 1 ELSE 0 END) VIRTUAL");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_human_created ON threads(created_at DESC, thread_id DESC) WHERE human = 1");
+    this.humanIndexed = true;
+  }
+
+  /**
+   * #397: the caller's Threads, newest first: human-started Threads whose current Order this owner
+   * credential owns (`orderOwnerSql`, the rule `cafe cancel` and `stop` authorize with). The walk
+   * reads the human-only index and one or two `kv` keys per row, and stops at `limit` matches or
+   * after `scan` rows: a Root holds every Host's human rows, and a caller with few matches must not
+   * read them all. `partial` then says the walk stopped early and `next` continues it.
+   */
+  ownedBy(digest: string, limit = 50, before?: ThreadCursor, scan = 5_000): { threads: ThreadMeta[]; next?: ThreadCursor; partial?: true } {
+    this.ensureHumanIndex();
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
+    const page = before ? "AND (created_at, thread_id) < (?, ?)" : "";
+    const cursor = before ? [before.createdAt, before.threadId] : [];
+    // The walked window is a co-routine: the outer LIMIT stops it at the n-th match.
+    const rows = this.db.prepare(`SELECT meta, created_at, thread_id FROM (
+        SELECT meta, created_at, thread_id FROM threads INDEXED BY threads_human_created
+        WHERE human = 1 ${page} ORDER BY created_at DESC, thread_id DESC LIMIT ?)
+      WHERE ${orderOwnerSql("json_extract(meta, '$.orderId')")} = ?
+      ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
+      .all(...cursor, scan, JSON.stringify(digest), n + 1) as Array<{ meta: string; created_at: number; thread_id: string }>;
+    const threads = rows.slice(0, n).map((r) => threadMeta(r.meta));
+    const last = rows[n - 1];
+    if (rows.length > n && last) return { threads, next: { createdAt: last.created_at, threadId: last.thread_id } };
+    // Fewer matches than asked: either the end, or the walk reached its bound first.
+    const edge = this.db.prepare(`SELECT created_at, thread_id FROM threads INDEXED BY threads_human_created
+      WHERE human = 1 ${page} ORDER BY created_at DESC, thread_id DESC LIMIT 1 OFFSET ?`).get(...cursor, scan - 1) as { created_at: number; thread_id: string } | undefined;
+    const more = edge && this.db.prepare(`SELECT 1 FROM threads INDEXED BY threads_human_created
+      WHERE human = 1 AND (created_at, thread_id) < (?, ?) LIMIT 1`).get(edge.created_at, edge.thread_id);
+    return more && edge ? { threads, next: { createdAt: edge.created_at, threadId: edge.thread_id }, partial: true } : { threads };
+  }
+
+  /** Published clarifications whose metadata has not yet recorded an answer. */
   unansweredClarifications(): ThreadMeta[] {
     const rows = this.db.prepare(`SELECT meta FROM threads
       WHERE json_extract(meta, '$.clarification.orderId') IS NOT NULL

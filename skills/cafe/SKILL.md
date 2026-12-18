@@ -115,7 +115,7 @@ cafe thread <threadId> --order <orderId>   # one Order's whole replies and resul
 cafe thread <threadId> --abandon-copy      # a copy of an offline Host's open Order: set it aside here (never cancels it there)
 cafe threads --owned-by <host> --abandon-copies [--yes]   # the same for every copy that Host owns (dry run without --yes)
 cafe tail                 # every event across the network (add --json, --host, --type, --thread; heartbeats hidden)
-cafe inbox                # threads started from the CLI
+cafe inbox                # questions waiting for your answer, then the conversations you started
 cafe barista list         # headless Baristas supervised by this daemon
 ```
 

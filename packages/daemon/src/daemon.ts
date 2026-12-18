@@ -13,7 +13,7 @@ import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation }
 import { StorageConflict } from "./store/errors.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
-import type { SnapshotView } from "@cafe/protocol/views";
+import type { InboxView, SnapshotView } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -135,6 +135,7 @@ import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
+import type { ThreadCursor } from "./store/threads.ts";
 import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
 import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
@@ -151,6 +152,8 @@ import { LogReceiver, type ApplyContext } from "./links/receiver.ts";
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
+/** #397: the most questions one inbox response carries (far above any real backlog; the rest are counted). */
+const INBOX_QUESTIONS = 50;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
 /** The route of an Order that a person must answer (an escalation back to the human). */
@@ -815,8 +818,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
-        openQuestion: (child) => this.taskAdmits(child) &&
-          this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
+        openQuestion: (child) => this.answerableQuestion(child),
         taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task ?? { threadId: view.threadId, orderId: view.orderId, host: view.from.host }),
         fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
@@ -4245,14 +4247,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       throw notOwner();
     }
-    const parent = this.linkedParent(meta);
-    const digest = parent && this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    // #244: the owner credential is the authorization; delivery is only the link back to the asker.
-    // A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
-    // reachability, so accept either form. Without this, every clarification from an older journal
-    // failed `not_owner` even on the Host that asked the question.
-    const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
-    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) throw notOwner();
+    const owner = this.clarificationOwner(meta);
+    if (!owner || !key.success || ownershipDigest(key.data) !== owner.digest) throw notOwner();
+    const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".
     this.assertTaskAdmits(this.affiliate(parent));
     if (this.parentCancelled(parent)) {
@@ -4313,7 +4310,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const task = this.affiliate(parent);
     this.assertTaskAdmits(task);
-    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
+    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: owner.digest, principalId: ulid() }) };
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(task ? { task } : {}),
@@ -7515,8 +7512,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private ownsCancellation(order: Order, ownerKey?: string): boolean {
     const parsed = OwnershipKey.safeParse(ownerKey);
     if (!parsed.success) return false;
-    const digest = this.store.getKv<string>(`cancel-owner:${order.orderId}`) ?? this.store.getKv<string>(`human-owner:${order.orderId}`);
-    return digest === ownershipDigest(parsed.data);
+    return this.store.orderOwnerDigest(order.orderId) === ownershipDigest(parsed.data);
   }
 
   private canLinkAsHuman(order: Order, peer: Peer | undefined, principal: CallerPrincipal | undefined, ownerKey?: string): boolean {
@@ -7531,6 +7527,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private parentLinks = new Map<string, Order>();
+
+  /**
+   * #397: who may answer this clarification: the human Order on this Host it asks about, and that
+   * Order's owner credential digest. One rule for `cafe answer` (authorization) and `cafe inbox`
+   * (selection), so the inbox never lists a question its reader would be refused.
+   * #244: the owner credential is the authorization; delivery is only the link back to the asker.
+   * A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
+   * reachability, so either form is accepted.
+   */
+  private clarificationOwner(meta: ThreadMeta): { parent: Order; digest: string } | undefined {
+    const parent = this.linkedParent(meta);
+    if (parent?.from.host !== this.host) return undefined;
+    const digest = this.store.getKv<string>(`human-owner:${parent.orderId}`);
+    if (!digest) return undefined;
+    const delivered = this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host);
+    return delivered ? { parent, digest } : undefined;
+  }
+
+  /**
+   * #397: a clarification someone here can answer now (`digest`: that person). The checks
+   * `answerClarification` makes, as one predicate, so a list never offers a question its reader is
+   * refused: a local human parent with an owner, the asker reached, the task not stopped, and the
+   * question still awaiting (not answered, expired, or under a deleted or cancelled parent).
+   */
+  private answerableQuestion(meta: ThreadMeta, digest?: string): boolean {
+    const owner = this.clarificationOwner(meta);
+    if (!owner || (digest !== undefined && owner.digest !== digest)) return false;
+    const task = this.affiliate(owner.parent);
+    if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) return false;
+    return this.clarificationState(meta).state === "awaiting";
+  }
 
   private linkedParent(meta: ThreadMeta): Order | undefined {
     if (!meta.parentOrderId || !meta.parentThreadId) return undefined;
@@ -8923,6 +8950,39 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!includeRemote) return projected;
     const display = await this.childView(meta.threadId, 200);
     return display.partial ? { ...projected, childrenPartial: true } : projected;
+  }
+
+  /**
+   * #397 (spec 2026-12-19 inbox): what the person holding `ownerKey` must act on, then what they
+   * started. Questions come from the in-memory unanswered set (small by design) filtered by the same
+   * predicate `cafe answer` authorizes with; Threads by the owner walk. A question that has not
+   * reached this Home yet is fetched by the parent's projection (the Root's `questionIds`).
+   */
+  async inbox(ownerKey: string | undefined, opts: { limit?: number; cursor?: ThreadCursor } = {}): Promise<InboxView> {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this client's owner credential to read its inbox");
+    const digest = ownershipDigest(key.data);
+    const page = this.store.threads.ownedBy(digest, opts.limit ?? 50, opts.cursor);
+    const threads = await this.projectTaskMetas(page.threads);
+    const more = page.next ? { nextCursor: `${page.next.createdAt}:${page.next.threadId}` } : {};
+    const base = { threads, hasMore: !!page.next, ...more, ...(page.partial ? { partial: true as const } : {}) };
+    // Questions block work, so they lead the first page and are not paged.
+    if (opts.cursor) return { questions: [], ...base };
+    const asked: Array<{ parent: ThreadMeta; question: ThreadMeta }> = [];
+    for (const id of this.store.pendingQuestionIds()) {
+      const question = this.metaOf(id);
+      if (!question?.parentThreadId || !this.answerableQuestion(question, digest)) continue;
+      const parent = this.metaOf(question.parentThreadId);
+      if (parent) asked.push({ parent, question });
+    }
+    asked.sort((a, b) => b.question.createdAt - a.question.createdAt || (a.question.threadId < b.question.threadId ? 1 : -1));
+    const shown = asked.slice(0, INBOX_QUESTIONS);
+    const [parents, questions] = await Promise.all([this.projectTaskMetas(shown.map((q) => q.parent)), this.projectTaskMetas(shown.map((q) => q.question))]);
+    return {
+      questions: shown.map((_, i) => ({ parent: parents[i]!, question: questions[i]! })),
+      ...(asked.length > shown.length ? { questionsOmitted: asked.length - shown.length } : {}),
+      ...base,
+    };
   }
 
   async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {

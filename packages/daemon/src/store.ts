@@ -16,7 +16,7 @@ import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
-import { ThreadRows } from "./store/threads.ts";
+import { orderOwnerSql, ThreadRows } from "./store/threads.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
@@ -3442,6 +3442,18 @@ export class Store {
     if (!row) return undefined;
     try {
       return JSON.parse(row.value) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** #397: an Order's owner credential digest (see `orderOwnerSql`): who may cancel or stop it. */
+  orderOwnerDigest(orderId: string): string | undefined {
+    const row = this.db.prepare(`SELECT ${orderOwnerSql("?1")} AS value`).get(orderId) as { value: string | null } | undefined;
+    if (!row?.value) return undefined;
+    try {
+      const digest = JSON.parse(row.value) as unknown;
+      return typeof digest === "string" ? digest : undefined;
     } catch {
       return undefined;
     }

@@ -34,6 +34,21 @@ export interface SnapshotView {
   webEntry?: string;
 }
 
+/**
+ * #397: `/api/inbox` — the caller's (owner credential's) view: the questions they can answer now,
+ * then the Threads they started, newest first. `nextCursor` continues `threads`; `partial` means the
+ * walk stopped at its bound before filling the page (continue with `nextCursor`).
+ */
+export interface InboxView {
+  questions: Array<{ parent: ThreadMeta; question: ThreadMeta }>;
+  /** More answerable questions than the response carries. */
+  questionsOmitted?: number;
+  threads: ThreadMeta[];
+  hasMore: boolean;
+  nextCursor?: string;
+  partial?: true;
+}
+
 /** `/api/threads/:id` (and the SSE page it mirrors). */
 export interface ThreadDetailView {
   meta: ThreadMeta;

@@ -919,6 +919,19 @@ const ROUTES: Route[] = [
     await pipeline(Readable.fromWeb(r.body as import("node:stream/web").ReadableStream), res);
     return;
   } },
+  // #397: the caller's inbox. It carries an owner credential, so it travels only over loopback or HTTPS.
+  { method: "GET", path: "/api/inbox", handler: async ({ daemon, req, res, url }) => {
+    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "reading an inbox remotely requires HTTPS");
+    const cursorArg = url.searchParams.get("cursor");
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    if (cursorArg !== null) {
+      const m = /^(\d{1,16}):([a-zA-Z0-9_.-]{1,128})$/.exec(cursorArg);
+      if (!m) throw new RpcError("bad_request", "cursor must be the previous page's nextCursor");
+      cursor = { createdAt: Number(m[1]), threadId: m[2]! };
+    }
+    const owner = req.headers["x-cafe-order-owner"];
+    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}) }));
+  } },
   { method: "GET", path: "/api/threads", handler: async ({ daemon, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);
     const status = parseStatus(url.searchParams.get("status"));
