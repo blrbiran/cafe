@@ -97,10 +97,15 @@ export function usePiExtensionFixture(setDir: (cwd: string) => void) {
     }
   });
 
-  async function setup(digestIntervalMs?: number, timing: Record<string, number> = {}) {
+  /** `legacyDaemon`: the daemon does not advertise start grants (#410), as an older release. */
+  async function setup(digestIntervalMs?: number, timing: Record<string, number> = {}, opts: { legacyDaemon?: boolean } = {}) {
     const custom = Object.keys(timing).length ? { ...FAST, ...timing } : undefined;
     const root = await startDaemon("root", { mode: "root", ...(digestIntervalMs ? { timing: { digestIntervalMs } } : custom ? { timing: custom } : {}) });
     cleanup.push(root.stop);
+    if (opts.legacyDaemon) {
+      const features = root.daemon.features().filter((f) => f !== "order-start");
+      (root.daemon as unknown as { features(): readonly string[] }).features = () => features;
+    }
     process.env.CAFE_DAEMON = root.addr;
     const pi = fakePi();
     cafe(pi.api as any);

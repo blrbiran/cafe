@@ -4,6 +4,7 @@ import { isOpenStatus } from "@cafe/protocol/status";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -511,7 +512,7 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
  * daemon's playbook only names capabilities this process really has. Update this list whenever a new
  * cafe_ask option is added (a stale list is detected by the playbook-consistency test).
  */
-export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result"];
+export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result", "order-start"];
 
 /**
  * cafe pi extension: registers this session with the local Daemon as a Barista
@@ -551,6 +552,43 @@ export default function cafe(pi: ExtensionAPI) {
   let dialogTimer: ReturnType<typeof setTimeout> | undefined;
   const pendingDialogDeclines = new Map<string, { reason: string; sending: boolean; replay?: OrderHandle }>();
   let draining = false;
+  /**
+   * #410: with a daemon that grants starts, every Order injection and every Cafe wake asks first.
+   * A grant is held from the message until the run that consumed it settles; the daemon re-learns
+   * them after a reconnect. `run` is the run the grant's message started.
+   */
+  const grants = new Map<string, { threadId: string; orderId: string; run?: number }>();
+  const stoppedGrants = new Set<string>();
+  let runSeq = 0;
+  let activeRun: number | undefined;
+  /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
+  const wakes: Array<{ message: Parameters<typeof pi.sendMessage>[0]; pair: { threadId: string; orderId: string }; notice: string }> = [];
+  /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
+  let starting: { orderId: string; cancelled: boolean } | undefined;
+  const managedStarts = () => !!client?.usesTaskGrants;
+  async function askGrant(threadId: string, orderId: string): Promise<{ grantId: string; granted: boolean } | undefined> {
+    const grantId = randomUUID();
+    try {
+      const answer = await client!.orderStart({ grantId, threadId, orderId });
+      if (answer.granted) grants.set(grantId, { threadId, orderId });
+      return { grantId, granted: answer.granted };
+    } catch {
+      return undefined; // no answer: start nothing
+    }
+  }
+  function settleGrants(ids: string[]): void {
+    for (const id of ids) { grants.delete(id); stoppedGrants.delete(id); }
+    if (ids.length) void client?.orderSettled(ids).catch(() => {});
+  }
+  /** Every Cafe wake goes through here; a managed session asks first and wakes only when idle. */
+  function sendWake(message: Parameters<typeof pi.sendMessage>[0], pair: { threadId: string; orderId: string } | undefined, notice: string): void {
+    if (!pair || !managedStarts()) {
+      pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
+      return;
+    }
+    wakes.push({ message, pair, notice });
+    void drain();
+  }
   /**
    * #120/#197 rev.4: the parent binding of every linked child this session delegated. It lets the
    * session continue a multi-step job after the parent Order has closed: the child's `order.closed`
@@ -674,7 +712,7 @@ export default function cafe(pi: ExtensionAPI) {
     const waits = [...waitingMembers.entries()];
     const lines = failures.map(([orderId, t]) => `- Order ${orderId} in Thread ${t.threadId}: ${t.summary.slice(0, 120)}`);
     const waitLines = waits.map(([, w]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`);
-    pi.sendMessage({
+    sendWake({
       customType: "cafe-observation",
       content: [
         ...(failures.length ? [`Review these failed Cafe Orders. Summarize what needs attention. Open a Thread for more context before drawing conclusions.`, ...lines] : []),
@@ -683,7 +721,7 @@ export default function cafe(pi: ExtensionAPI) {
       ].join("\n"),
       display: true,
       details: { orders: failures.map(([orderId]) => orderId), waiting: waits.map(([key]) => key), wake: true },
-    }, { triggerTurn: true, deliverAs: "followUp" });
+    }, undefined, "");
     lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
@@ -735,10 +773,9 @@ export default function cafe(pi: ExtensionAPI) {
     // A delegated child's answer reached this session here; its close wake must not inject it again.
     const del = delegations.get(threadId);
     if (del && parts.some((p) => p.kind === "final")) del.replyShown = true;
-    pi.sendMessage(
-      { customType: "cafe-reply", content, display: true, details: { threadId, orderId, event, tier, ...(content !== full ? { fullText: full } : {}), ...(triggerTurn ? { wake: true } : {}) } },
-      { triggerTurn, deliverAs: "followUp" },
-    );
+    const reply = { customType: "cafe-reply", content, display: true, details: { threadId, orderId, event, tier, ...(content !== full ? { fullText: full } : {}), ...(triggerTurn ? { wake: true } : {}) } };
+    if (triggerTurn) sendWake(reply, { threadId, orderId }, `☕ cafe: a reply in Thread ${threadId} belongs to a stopped task; nothing new was started`);
+    else pi.sendMessage(reply, { triggerTurn, deliverAs: "followUp" });
   }
 
   /** v4-22: show a report on an Order this session asked; true when the event was handled. */
@@ -751,10 +788,9 @@ export default function cafe(pi: ExtensionAPI) {
     const full = describeThreadEvent(env, addrOf);
     if (!full) return true;
     const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
-    pi.sendMessage(
-      { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}), ...(!entry.woke ? { wake: true } : {}) } },
-      { triggerTurn: !entry.woke, deliverAs: "followUp" },
-    );
+    const report = { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}), ...(!entry.woke ? { wake: true } : {}) } };
+    if (!entry.woke) sendWake(report, { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: a result for Thread ${env.threadId} belongs to a stopped task; nothing new was started`);
+    else pi.sendMessage(report, { triggerTurn: false, deliverAs: "followUp" });
     entry.woke = true;
     return true;
   }
@@ -818,7 +854,7 @@ export default function cafe(pi: ExtensionAPI) {
           const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
           const content = lines.join("\n\n");
           const fullText = fullBody && fullBody !== body ? lines.map((l) => (l === body ? fullBody : l)).join("\n\n") : undefined;
-          pi.sendMessage({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}), wake: true } }, { triggerTurn: true, deliverAs: "followUp" });
+          sendWake({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}), wake: true } }, { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: Thread ${env.threadId} finished, but its task was stopped; nothing new was started`);
         }
         // #260: the regular path below must not wake a second time for this same close.
         const suppressed = asked.get(env.threadId);
@@ -858,9 +894,9 @@ export default function cafe(pi: ExtensionAPI) {
       // v4-21: one wake for every collected answer, capped as a whole (items keep their own clip).
       const pointer = resultPointer(env.threadId, env.orderId);
       const content = clipForContext(joined, CONTEXT_BUDGET.collectedTotal, pointer);
-      pi.sendMessage(
+      sendWake(
         { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: env.event.type, tier: "answer", ...(content !== joined ? { fullText: joined } : {}) } },
-        { triggerTurn: true, deliverAs: "followUp" },
+        { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: answers in Thread ${env.threadId} belong to a stopped task; nothing new was started`,
       );
       asked.delete(env.threadId);
       return;
@@ -876,9 +912,9 @@ export default function cafe(pi: ExtensionAPI) {
       asked.delete(env.threadId);
       // r56: a handed-back ask was promised more; say plainly that nothing more is coming.
       if (entry.handedBack && !entry.concluded) {
-        pi.sendMessage(
+        sendWake(
           { customType: "cafe-reply", content: `☕ Order ${env.orderId} (threadId ${env.threadId}) was cancelled by ${env.event.by}; no answer will come.`, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.cancelled", tier: "other", wake: true } },
-          { triggerTurn: true, deliverAs: "followUp" },
+          { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: Order ${env.orderId} was cancelled because its task was stopped`,
         );
       }
       return;
@@ -947,25 +983,83 @@ export default function cafe(pi: ExtensionAPI) {
     }
     const next = queue.shift();
     if (!next) {
+      if (wakes.length) return injectWake();
       setUiStatus(undefined);
       void client.setStatus("idle").catch(() => {});
       observeFailures();
       return;
     }
     draining = true;
+    let again = false;
     try {
+      let grantId: string | undefined;
+      if (managedStarts()) {
+        // #410: ask before injecting; hold `draining` across the request and look again after it.
+        starting = { orderId: next.handle.order.orderId, cancelled: false };
+        const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
+        const cancelled = starting.cancelled;
+        starting = undefined;
+        if (cancelled || !grant?.granted) {
+          if (grant?.granted) settleGrants([grant.grantId]);
+          next.stopHeartbeat();
+          // A refusal means the task was stopped (the daemon already cancelled the Order). With no
+          // answer nothing started, which is true; the daemon can deliver it again later.
+          if (!cancelled && !grant) void persist(() => next.handle.decline("could not confirm with Cafe that this task may start; nothing was started", { unavailable: true, started: false }), 3).catch(() => {});
+          again = true;
+          return;
+        }
+        if (current || !isIdle()) {
+          settleGrants([grant.grantId]);
+          queue.unshift(next);
+          return;
+        }
+        grantId = grant.grantId;
+      }
       current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
       const prompt = orderPrompt(next.handle.order, client.record, next.handle.attachments);
       pi.sendMessage(
-        { customType: "cafe-order", content: untold.length ? `${cancelledNote(untold)}\n\n${prompt}` : prompt, display: true, details: { order: next.handle.order } },
+        { customType: "cafe-order", content: untold.length ? `${cancelledNote(untold)}\n\n${prompt}` : prompt, display: true, details: { order: next.handle.order, ...(grantId ? { grantId } : {}) } },
         { triggerTurn: true, deliverAs: "followUp" },
       );
     } finally {
       draining = false;
     }
+    if (again) void drain();
+  }
+
+  /** #410: wake for one queued Cafe event, asking first; a refused wake is only shown to the person. */
+  async function injectWake(): Promise<void> {
+    const wake = wakes.shift();
+    if (!wake || !client) return;
+    draining = true;
+    let retry = false;
+    try {
+      const grant = await askGrant(wake.pair.threadId, wake.pair.orderId);
+      if (!grant) {
+        // The daemon did not answer: keep the wake and try again shortly (never wake unchecked).
+        wakes.unshift(wake);
+        setTimeout(() => void drain(), 2_000);
+        return;
+      }
+      if (!grant.granted) {
+        if (ctxRef?.hasUI && wake.notice) ctxRef.ui.notify(wake.notice, "info");
+        retry = true;
+        return;
+      }
+      if (current || !isIdle()) {
+        settleGrants([grant.grantId]);
+        wakes.unshift(wake);
+        return;
+      }
+      pi.sendMessage(wake.message, { triggerTurn: true, deliverAs: "followUp" });
+      retry = wakes.length > 0;
+    } finally {
+      draining = false;
+    }
+    if (retry) void drain();
   }
 
   /** r53: Orders injected but withdrawn before the runtime reached them, newest last (bounded). */
@@ -1098,6 +1192,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
     pendingDialogDeclines.delete(x.orderId);
+    if (starting?.orderId === x.orderId) starting.cancelled = true;
     const i = queue.findIndex((q) => q.handle.order.orderId === x.orderId);
     if (i >= 0) {
       // Still queued: the daemon already closed it; drop silently.
@@ -1256,6 +1351,18 @@ export default function cafe(pi: ExtensionAPI) {
         queue.push({ handle: h, stopHeartbeat: keepAlive(h, heartbeatMs()), arrivedAt: Date.now() });
         if (dialog) checkDialog();
         void drain();
+      });
+      // #410: the daemon re-learns our unsettled grants after every (re)registration, and tells us
+      // when their task was stopped: end the run holding one, start nothing more of it.
+      c.manageTaskGrants(() => [...grants].map(([grantId, g]) => ({ grantId, threadId: g.threadId, orderId: g.orderId })));
+      c.onTaskStopped(({ grantIds }) => {
+        let abortRun = false;
+        for (const id of grantIds) {
+          stoppedGrants.add(id);
+          const g = grants.get(id);
+          if (g && g.run !== undefined && g.run === activeRun) abortRun = true;
+        }
+        if (abortRun) try { ctxRef?.abort(); } catch { /* stale ctx */ }
       });
       c.onThreadEvent((env) => {
         if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
@@ -1447,6 +1554,11 @@ export default function cafe(pi: ExtensionAPI) {
   pi.on("agent_start", async (_event, ctx) => {
     ctxRef = ctx;
     firstOmpContext = isOmp();
+    // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
+    activeRun = ++runSeq;
+    let stopped = false;
+    for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
+    if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
     if (client) void client.setStatus("busy").catch(() => {});
   });
 
@@ -1502,6 +1614,9 @@ export default function cafe(pi: ExtensionAPI) {
   async function onRunEnd(aborted: boolean, ctx: ExtensionContext, messages?: readonly unknown[]): Promise<void> {
     ctxRef = ctx;
     firstOmpContext = false;
+    const run = activeRun;
+    activeRun = undefined;
+    if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id));
     if (current?.seen) {
       // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not
       // record an ending, so the runtime's failure evidence is not lost.
@@ -1511,7 +1626,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       await finish(aborted);
     }
-    if (queue.length) await drain();
+    if (queue.length || wakes.length) await drain();
     else if (client && !current && !dialog) {
       void client.setStatus("idle").catch(() => {});
       observeFailures();

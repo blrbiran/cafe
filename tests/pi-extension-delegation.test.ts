@@ -216,6 +216,8 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     release();
     await untilClosed(c, child);
     expect(root.daemon.thread(child)?.meta.status).toBe("done");
+    // #410: a managed session wakes for the child only once its current run is over.
+    await runTurn(pi, "slow step delegated");
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
     await new Promise((r) => setTimeout(r, 300));
     const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
@@ -285,6 +287,8 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
       expect(root.daemon.thread(child)?.meta.status).toBe("working");
       release();
       await untilClosed(c, child);
+      // #410: a managed session wakes for the child only once its current run is over.
+      await runTurn(pi, "slow step delegated");
       await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
       await new Promise((r) => setTimeout(r, 300));
       const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
@@ -537,8 +541,9 @@ describe("finalResult on an Agent's Order (v4-22)", () => {
     expect(events.some((e) => e.type === "order.reported")).toBe(false);
   });
 
+  // An older daemon has no start grants, so a wake can still land inside another Order's run.
   it("refuses when a delegated task of another Order woke this session after the active Order arrived", async () => {
-    const { pi, c, root } = await setup();
+    const { pi, c, root } = await setup(undefined, {}, { legacyDaemon: true });
     let finishChild!: () => Promise<void>;
     const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
       await h.ack();

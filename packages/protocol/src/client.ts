@@ -4,6 +4,9 @@ import { daemonWsUrl } from "./urls.ts";
 import {
   CURRENT_FEATURES,
   DEFAULT_PORT,
+  ORDER_START_FEATURE,
+  type TaskGrant,
+  type TaskStopView,
   HEARTBEAT_INTERVAL_MS,
   Methods,
   PROTOCOL_VERSION,
@@ -146,6 +149,10 @@ export class CafeClient {
   private readonly acceptingAssignments = new Map<string, Peer>();
   private orderListeners = new Set<Listener<OrderHandle>>();
   private cancelListeners = new Set<Listener<{ orderId: string; threadId: string; by: string }>>();
+  /** #410: the daemon stopped the task these grants belong to. */
+  private taskStoppedListeners = new Set<Listener<{ grantIds: string[]; threadId?: string; orderId?: string }>>();
+  /** #410: this session's unsettled grants, re-announced after every (re)registration. */
+  private grantSource?: () => TaskGrant[];
   private eventListeners = new Set<Listener<ThreadEnvelope>>();
   private digestListeners = new Set<Listener<ChannelDigest>>();
   /** Digest ids already dispatched on this connection (reconnect/replay protection). */
@@ -222,6 +229,43 @@ export class CafeClient {
     if (state === true) return;
     const claim = state === false ? "does not support" : "does not advertise";
     this.warn(this.upgradeHint(`${this.who()} ${claim} ${feature}; ${effect}`));
+  }
+
+  /**
+   * #410: this session asks before every start and wake (`orderStart`) and keeps its unsettled
+   * grants; `source` is read after each (re)registration so the daemon learns them again.
+   */
+  manageTaskGrants(source: () => TaskGrant[]): void {
+    this.grantSource = source;
+  }
+
+  /** #410: the daemon stopped a task; abort runs holding these grants and start nothing more of it. */
+  onTaskStopped(fn: Listener<{ grantIds: string[]; threadId?: string; orderId?: string }>): () => void {
+    this.taskStoppedListeners.add(fn);
+    return () => this.taskStoppedListeners.delete(fn);
+  }
+
+  /** #410: whether this connection uses start grants (the daemon advertises them). */
+  get usesTaskGrants(): boolean {
+    return !!this.grantSource && this.supports(ORDER_START_FEATURE) === true;
+  }
+
+  /** #410: ask before a start or wake. Throws when the daemon cannot answer (do not start then). */
+  async orderStart(grant: TaskGrant): Promise<{ granted: boolean; reason?: string }> {
+    if (!this.peer) throw new Error("not connected to cafe daemon");
+    return this.peer.request(Methods.orderStart, grant, 10_000);
+  }
+
+  /** #410: these grants' runs settled, or never started. */
+  async orderSettled(grantIds: string[]): Promise<void> {
+    if (!this.peer || !grantIds.length) return;
+    await this.peer.request(Methods.orderSettled, { grantIds });
+  }
+
+  /** #410: stop the whole task an Order belongs to (as its registered creator). */
+  async stopTask(threadId: string, orderId: string, operationId?: string): Promise<TaskStopView> {
+    if (!this.peer) throw new Error("not connected to cafe daemon");
+    return this.peer.request(Methods.taskStop, { threadId, orderId, ...(operationId ? { operationId } : {}) });
   }
 
   /** An Order delivered to this Agent was cancelled by its Customer; stop working on it. */
@@ -395,6 +439,10 @@ export class CafeClient {
         this.forgetQueuedOrder(x.orderId, x.threadId);
         for (const fn of this.cancelListeners) fn(x);
       });
+      peer.on(Methods.taskStopped, (x: { grantIds?: string[]; threadId?: string; orderId?: string }) => {
+        const grantIds = Array.isArray(x?.grantIds) ? x.grantIds : [];
+        for (const fn of this.taskStoppedListeners) fn({ ...x, grantIds });
+      });
       peer.on(Methods.orderDeliver, ({ order, attachmentPaths, assignmentId }: { order: Order; attachmentPaths?: Record<string, string>; assignmentId?: string }) => {
         const queue = this.opts.resumeStore?.queue;
         // Round 102 (#319): an Order can arrive in the same socket read as the registration answer, before
@@ -541,6 +589,12 @@ export class CafeClient {
               }
             }
             this.setTeamContext(registered.teamContext);
+            // #410: tell the daemon which runs of ours may still be going (it forgets on restart).
+            if (this.grantSource && this.supports(ORDER_START_FEATURE) === true) {
+              void peer.request<{ stopped?: string[] }>(Methods.taskGrants, { grants: this.grantSource() }).then((r) => {
+                if (r?.stopped?.length) for (const fn of this.taskStoppedListeners) fn({ grantIds: r.stopped });
+              }).catch((err: unknown) => this.warn(`could not report running Cafe work: ${(err as Error).message}`));
+            }
             // #293 (r76): a reconnect (or a daemon restart) registers this process as idle; a session
             // still working must say so again, or the Agent looks free while it holds an Order.
             if ((this.lastStatus && this.lastStatus !== registered.status) || this.lastWaitingFor) {

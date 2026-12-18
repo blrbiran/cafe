@@ -1,0 +1,59 @@
+import { describe, expect, it } from "vitest";
+import { asCustom, orders, usePiExtensionFixture } from "./harness/pi-extension.ts";
+import { waitFor } from "./helpers.ts";
+
+/** #410: a managed Pi session asks before it starts or wakes for Cafe work, and obeys a task stop. */
+let dir = "";
+const { setup } = usePiExtensionFixture((d) => { dir = d; });
+const OWNER = "c".repeat(64);
+
+async function ask(addr: string, body: string) {
+  const res = await fetch(`http://${addr}/api/orders`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": OWNER }, body: JSON.stringify({ body, to: "widgets" }) });
+  expect(res.status).toBe(200);
+  return await res.json() as { threadId: string; orderId: string };
+}
+async function stop(addr: string, root: { threadId: string; orderId: string }) {
+  const res = await fetch(`http://${addr}/api/threads/${root.threadId}/orders/${root.orderId}/stop`, { method: "POST", headers: { "x-cafe-order-owner": OWNER } });
+  expect(res.status).toBe(200);
+  return await res.json() as { state: string; reasons: string[] };
+}
+
+describe("managed Pi session and task stop (#410)", () => {
+  it("aborts the run working on a stopped task and then reads Stopped", async () => {
+    const { pi, root } = await setup();
+    const task = await ask(root.addr, "build it");
+    await waitFor(() => orders(pi).length === 1);
+    expect(orders(pi)[0]!.message.details.grantId).toBeTypeOf("string");
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const before = pi.aborts();
+    expect((await stop(root.addr, task)).state).not.toBe("stopped");
+    await waitFor(() => pi.aborts() > before);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    await waitFor(() => root.daemon.taskStopOf(task.threadId, task.orderId)?.state === "stopped", 5000);
+  }, 30_000);
+
+  it("never injects a queued Order of a task stopped before its turn", async () => {
+    const { pi, root } = await setup();
+    pi.setIdle(false);
+    const task = await ask(root.addr, "queued work");
+    await waitFor(() => root.daemon.thread(task.threadId)?.meta.status === "working" || root.daemon.thread(task.threadId)?.meta.status === "delivering");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(orders(pi)).toHaveLength(0);
+    await stop(root.addr, task);
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(orders(pi)).toHaveLength(0);
+    await waitFor(() => root.daemon.taskStopOf(task.threadId, task.orderId)?.state === "stopped", 5000);
+  }, 30_000);
+
+  it("starts nothing when the daemon cannot answer the start request", async () => {
+    const { pi, root } = await setup();
+    const control = (root.daemon as unknown as { taskControl: { start: (...a: unknown[]) => unknown } }).taskControl;
+    control.start = () => { throw new Error("no answer"); };
+    const task = await ask(root.addr, "build it");
+    await waitFor(() => root.daemon.thread(task.threadId)?.meta.status === "failed", 8000);
+    expect(orders(pi)).toHaveLength(0);
+  }, 30_000);
+});
