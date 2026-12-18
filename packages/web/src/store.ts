@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { clarificationProgress, type AgentRecord, type DaemonRecord, type RegistryDelta, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
+import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link";
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
 import { loadedEntryScript, pageIsStale } from "./webBuild.ts";
@@ -25,6 +26,8 @@ export interface State {
   rootOnline: boolean;
   /** Only an explicit false means local-only. A legacy snapshot without Hub evidence is unknown. */
   rootExpected?: boolean;
+  /** #428: the hub refused this machine; render with `hubLinkOf(state)`, never on its own. */
+  rootRefusal?: RootRefusal;
   router: string;
   registryVersion: number;
   agents: Record<string, AgentRecord>;
@@ -118,6 +121,11 @@ export function useStore<T>(select: (s: State) => T): T {
   return useSyncExternalStore(subscribe, () => select(state));
 }
 
+/** Where this machine stands with its hub: the shared classification the CLI and doctors use too. */
+export function hubLinkOf(s: Pick<State, "isRoot" | "rootOnline" | "rootRefusal" | "rootExpected">): HubLink {
+  return hubLink(s);
+}
+
 export function getState(): State {
   return state;
 }
@@ -150,6 +158,7 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     isRoot: s.isRoot,
     rootOnline,
     rootExpected,
+    rootRefusal: rootOnline ? undefined : s.rootRefusal,
     router: s.router,
     registryVersion: s.registryVersion,
     features: s.features,
@@ -504,6 +513,9 @@ function onNotification(method: string, params: any): void {
     }
     case "registry/delta":
       applyDelta(params as RegistryDelta);
+      break;
+    case "root/refusal":
+      set({ rootRefusal: (params as { refusal?: RootRefusal } | undefined)?.refusal });
       break;
     case "root/expected":
       rootExpectedSeq++;

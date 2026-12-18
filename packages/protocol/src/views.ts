@@ -1,4 +1,5 @@
 import type { AgentRecord, DaemonRecord, ThreadEnvelope, ThreadMeta } from "./index.ts";
+import type { RootRefusal } from "./hub-link.ts";
 
 /**
  * #319 v18 §3.B.6: the shapes of the HTTP views the Web consumes. They used to be hand-written in
@@ -18,6 +19,8 @@ export interface SnapshotView {
   rootOnline: boolean;
   /** This non-Root has a configured, enrolled or previously connected Root. Absent on older builds. */
   rootExpected?: boolean;
+  /** #428: the hub answered this machine and refused it (see `hubLink`); absent when not refused. */
+  rootRefusal?: RootRefusal;
   router: string;
   registryVersion: number;
   agents: AgentRecord[];
@@ -29,6 +32,21 @@ export interface SnapshotView {
   webStale?: boolean;
   /** #266: the entry script of the web build this daemon serves (`/index-<hash>.js`). */
   webEntry?: string;
+}
+
+/**
+ * #397: `/api/inbox` — the caller's (owner credential's) view: the questions they can answer now,
+ * then the Threads they started, newest first. `nextCursor` continues `threads`; `partial` means the
+ * walk stopped at its bound before filling the page (continue with `nextCursor`).
+ */
+export interface InboxView {
+  questions: Array<{ parent: ThreadMeta; question: ThreadMeta }>;
+  /** More answerable questions than the response carries. */
+  questionsOmitted?: number;
+  threads: ThreadMeta[];
+  hasMore: boolean;
+  nextCursor?: string;
+  partial?: true;
 }
 
 /** `/api/threads/:id` (and the SSE page it mirrors). */

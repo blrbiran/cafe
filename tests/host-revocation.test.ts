@@ -98,6 +98,9 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   const doctor = await (await fetch(`http://${again.addr}/api/doctor`, { headers: { authorization: "Bearer t0k" } })).json() as { checks: Array<{ name: string; level: string; next?: string }> };
   expect(doctor.checks.find((c) => c.name === "root")).toMatchObject({ level: "fail", next: expect.stringContaining("--replace pc1") });
   expect(doctor.checks.some((c) => c.name === "host-auth")).toBe(false);
+  // The Web reads the same fact from its snapshot (the header and Network page say "refused").
+  const snap = await (await fetch(`http://${again.addr}/api/snapshot`, { headers: { authorization: "Bearer t0k" } })).json() as Record<string, any>;
+  expect(snap.rootRefusal).toMatchObject({ code: "host_revoked", next: expect.stringContaining("--replace pc1") });
   // Asynchronously: this daemon runs in the test process and must keep answering.
   const rootTest = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "root", "test"], {
     env: { ...process.env, CAFE_HOME: pc1Home, CAFE_DAEMON: `http://${again.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
@@ -112,6 +115,9 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   await expect(redeem()).rejects.toMatchObject({ code: "host_revoked" });
   // A plain invitation for the name points at --replace.
   expect(() => priv(root.daemon).createHostInvite({ name: "pc1" })).toThrow(/--replace/);
+  // Pointing the machine at another hub drops the old hub's refusal: the new hub answers for itself.
+  again.daemon.setRoot("127.0.0.1:9");
+  expect(again.daemon.rootRefusal).toBeUndefined();
   await again.stop();
   // The hub lists it, and mints the way back (loopback, as the Web's join command).
   const removedList = await (await fetch(`http://${root.addr}/api/hosts/removed`)).json();
@@ -211,3 +217,32 @@ it("keeps refusing the removed machine after a Root restart", async () => {
   await waitFor(() => lines.some((line) => /removed from the network/.test(line)), 10_000);
   expect(again.daemon.daemons().some((d) => d.host === "pc1")).toBe(false);
 }, 60_000);
+
+it("#430: the removed list says when it does not apply (a child, a plaintext Root) instead of an empty success", async () => {
+  const cli = (addr: string, ...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+    env: { ...process.env, CAFE_DAEMON: `http://${addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  }).then((r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }), (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: String(e.stdout), stderr: String(e.stderr) }));
+  const { root, home } = await hub("removed-scope");
+  const pc2 = await startEnrolledChild(root, "pc2", { home: home("pc2"), timing });
+  cleanup.push(pc2.stop);
+  // A TLS Root with nothing removed: an empty list, and the CLI says so.
+  expect(await (await fetch(`http://${root.addr}/api/hosts/removed`)).json()).toEqual([]);
+  expect(await cli(root.addr, "host", "removed")).toMatchObject({ code: 0, stdout: expect.stringContaining("no removed machines") });
+  // A child cannot see the Root's list: the same refusal as `host forget` there.
+  const child = await fetch(`http://${pc2.addr}/api/hosts/removed`);
+  expect(child.status).toBe(400);
+  expect(await child.json()).toMatchObject({ error: "not_root" });
+  const onChild = await cli(pc2.addr, "host", "removed");
+  expect(onChild.code).toBe(1);
+  expect(onChild.stderr).toMatch(/Root|hub/);
+  expect(onChild.stdout).not.toContain("no removed machines");
+  // A plaintext Root never revokes, so "removed" does not exist there.
+  const plain = await startDaemon("removed-plain", { mode: "root" });
+  cleanup.push(plain.stop);
+  const res = await fetch(`http://${plain.addr}/api/hosts/removed`);
+  expect(res.status).toBe(403);
+  expect(await res.json()).toMatchObject({ error: "tls_required", message: expect.stringMatching(/TLS/) });
+  const onPlain = await cli(plain.addr, "host", "removed");
+  expect(onPlain.code).toBe(1);
+  expect(onPlain.stderr).toMatch(/TLS/);
+});

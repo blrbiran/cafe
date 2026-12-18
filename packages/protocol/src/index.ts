@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
 export { linkedChildOutcome } from "./status.ts";
+export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
 export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
 
@@ -1924,7 +1925,7 @@ export const Methods = {
   orderSettled: "order/settled",
   /** #410: A→D after (re)registering, the session's unsettled grants. `{grants}` → `{stopped}` grant IDs. */
   taskGrants: "task/grants",
-  /** #410: stop a whole task. `{threadId, orderId, operationId?}` → TaskStopView. */
+  /** #410: stop a whole task. `{threadId, orderId}` → TaskStopView (one stop per task; a repeat reads it back). */
   taskStop: "task/stop",
   /** #410: D→A, abort runs holding these grants and start nothing more of this task. */
   taskStopped: "task/stopped",
@@ -1971,6 +1972,8 @@ export const Methods = {
   rootMoved: "root/moved",
   /** Daemon → Web: a previously local-only daemon now has a Root address. */
   rootExpected: "root/expected",
+  /** Daemon → Web: the hub refused this machine, or stopped refusing it (`{ refusal? }`). */
+  rootRefusal: "root/refusal",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */
   teamUpsert: "team/upsert",

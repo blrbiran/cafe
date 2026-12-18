@@ -13,7 +13,7 @@ import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation }
 import { StorageConflict } from "./store/errors.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
-import type { SnapshotView } from "@cafe/protocol/views";
+import type { InboxView, SnapshotView } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -135,6 +135,7 @@ import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
+import type { ThreadCursor } from "./store/threads.ts";
 import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
 import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
@@ -151,6 +152,8 @@ import { LogReceiver, type ApplyContext } from "./links/receiver.ts";
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
+/** #397: the most questions one inbox response carries (far above any real backlog; the rest are counted). */
+const INBOX_QUESTIONS = 50;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
 /** The route of an Order that a person must answer (an escalation back to the human). */
@@ -815,8 +818,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
-        openQuestion: (child) => this.taskAdmits(child) &&
-          this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
+        openQuestion: (child) => this.answerableQuestion(child),
         taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task ?? { threadId: view.threadId, orderId: view.orderId, host: view.from.host }),
         fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
@@ -1473,6 +1475,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   rootRefusal?: { code: string; message: string; at: number; next?: string };
 
+  /**
+   * #428: record (or clear) the hub's refusal. A refusal repeats on every retry: a new reason is
+   * logged once and pushed to the Web once; the same reason again only refreshes its time.
+   */
+  private setRootRefusal(refusal: { code: string; message: string; at: number; next?: string } | undefined): void {
+    const changed = refusal?.code !== this.rootRefusal?.code || refusal?.message !== this.rootRefusal?.message;
+    if (refusal && changed) this.log(`root refused this machine (${refusal.code}): ${refusal.message}`);
+    this.rootRefusal = refusal;
+    if (changed) for (const ui of this.uis) ui.notify(Methods.rootRefusal, refusal ? { refusal } : {});
+  }
+
   get rootOnline(): boolean {
     return this.isRoot || (this.uplink !== undefined && !this.uplink.isClosed);
   }
@@ -1889,8 +1902,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const { agentId, address } = managed();
       return { stopped: this.taskControl.announce(agentId, address, peer, grants.data) };
     });
-    peer.on(Methods.taskStop, (p: { threadId: string; orderId: string; operationId?: string }) =>
-      this.stopTask(p?.threadId, p?.orderId, typeof p?.operationId === "string" ? p.operationId : undefined, { peer }));
+    peer.on(Methods.taskStop, (p: { threadId: string; orderId: string }) => this.stopTask(p?.threadId, p?.orderId, { peer }));
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
     const sessionKey = (p: { threadId?: unknown; kind?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId as string) : undefined;
@@ -3380,7 +3392,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * again and invite it back with `--replace` (spec 2026-12-18 host revocation, user decision Round 155).
    */
   removedHosts(): Array<{ host: string; hostId: string }> {
-    if (!this.isRoot || !this.tlsContext?.network) return [];
+    // #430: "not here" and "plaintext" are not "none removed"; an empty list only means the latter.
+    if (!this.isRoot) throw new RpcError("not_root", "only the hub lists removed machines; run this on the hub");
+    if (!this.tlsContext?.network) {
+      throw new RpcError("tls_required", "machines are removed (certificate revoked) only on a TLS network; on this plaintext network a forgotten machine can reconnect with the network token");
+    }
     return this.store.hosts.listHostIdentities().filter((b) => b.state === "revoked").map((b) => ({ host: b.host, hostId: b.hostId }));
   }
 
@@ -4231,14 +4247,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       throw notOwner();
     }
-    const parent = this.linkedParent(meta);
-    const digest = parent && this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    // #244: the owner credential is the authorization; delivery is only the link back to the asker.
-    // A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
-    // reachability, so accept either form. Without this, every clarification from an older journal
-    // failed `not_owner` even on the Host that asked the question.
-    const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
-    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) throw notOwner();
+    const owner = this.clarificationOwner(meta);
+    if (!owner || !key.success || ownershipDigest(key.data) !== owner.digest) throw notOwner();
+    const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".
     this.assertTaskAdmits(this.affiliate(parent));
     if (this.parentCancelled(parent)) {
@@ -4299,7 +4310,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const task = this.affiliate(parent);
     this.assertTaskAdmits(task);
-    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
+    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: owner.digest, principalId: ulid() }) };
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(task ? { task } : {}),
@@ -6004,12 +6015,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * credential, the registered Agent that created the root, its Connector, or the local operator.
    * Idempotent: a repeated stop returns the recorded one.
    */
-  async stopTask(threadId: string, orderId: string, operationId: string | undefined, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<TaskStopView> {
+  async stopTask(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<TaskStopView> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
     }
-    // The ID travels to other Homes with the stop; a bounded one is always deliverable.
-    if (operationId !== undefined && operationId.length > 200) throw new RpcError("bad_request", "operationId is at most 200 characters");
     const named = this.findParentOrder(orderId, threadId);
     if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
     const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
@@ -6043,7 +6052,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const key = taskKey(rootRef);
     const record = this.store.recordTaskStop(key, {
-      threadId: root.threadId, orderId: root.orderId, requestedAt: Date.now(), requestedBy, operationId: operationId || ulid(),
+      // #410: a stop is identified by its task (one per task, the first wins), so a repeated stop
+      // reads back the first one. The operation ID is chosen here, never by the caller, and only
+      // travels with `task/stop-forward` because protocol-7 Homes require the field.
+      threadId: root.threadId, orderId: root.orderId, requestedAt: Date.now(), requestedBy, operationId: ulid(),
     });
     this.taskStops.set(key, record);
     if (!record.applied) {
@@ -7500,8 +7512,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private ownsCancellation(order: Order, ownerKey?: string): boolean {
     const parsed = OwnershipKey.safeParse(ownerKey);
     if (!parsed.success) return false;
-    const digest = this.store.getKv<string>(`cancel-owner:${order.orderId}`) ?? this.store.getKv<string>(`human-owner:${order.orderId}`);
-    return digest === ownershipDigest(parsed.data);
+    return this.store.orderOwnerDigest(order.orderId) === ownershipDigest(parsed.data);
   }
 
   private canLinkAsHuman(order: Order, peer: Peer | undefined, principal: CallerPrincipal | undefined, ownerKey?: string): boolean {
@@ -7516,6 +7527,38 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private parentLinks = new Map<string, Order>();
+
+  /**
+   * #397: who may answer this clarification: the human Order on this Host it asks about, and that
+   * Order's owner credential digest. One rule for `cafe answer` (authorization) and `cafe inbox`
+   * (selection), so the inbox never lists a question its reader would be refused.
+   * #244: the owner credential is the authorization; delivery is only the link back to the asker.
+   * A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
+   * reachability, so either form is accepted.
+   */
+  private clarificationOwner(meta: ThreadMeta, only?: string): { parent: Order; digest: string } | undefined {
+    const parent = this.linkedParent(meta);
+    if (parent?.from.host !== this.host) return undefined;
+    const digest = this.store.getKv<string>(`human-owner:${parent.orderId}`);
+    // `only`: someone else's question costs no journal read (the inbox scans every unanswered one).
+    if (!digest || (only !== undefined && digest !== only)) return undefined;
+    const delivered = this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host);
+    return delivered ? { parent, digest } : undefined;
+  }
+
+  /**
+   * #397: a clarification someone here can answer now (`digest`: that person). The checks
+   * `answerClarification` makes, as one predicate, so a list never offers a question its reader is
+   * refused: a local human parent with an owner, the asker reached, the task not stopped, and the
+   * question still awaiting (not answered, expired, or under a deleted or cancelled parent).
+   */
+  private answerableQuestion(meta: ThreadMeta, digest?: string): boolean {
+    const owner = this.clarificationOwner(meta, digest);
+    if (!owner) return false;
+    const task = this.affiliate(owner.parent);
+    if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) return false;
+    return this.clarificationState(meta).state === "awaiting";
+  }
 
   private linkedParent(meta: ThreadMeta): Order | undefined {
     if (!meta.parentOrderId || !meta.parentThreadId) return undefined;
@@ -8265,7 +8308,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootLastSeenAt = Date.now();
         if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
         this.rootAddresses.rememberReachable(target);
-        this.rootRefusal = undefined;
+        this.setRootRefusal(undefined);
         this.setRootOnline(true);
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
@@ -8285,9 +8328,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
         if (code) {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
-          if (this.rootRefusal?.code !== code || this.rootRefusal.message !== message) this.log(`root refused this machine (${code}): ${message}`);
           const next = refusalNext(code, this.host);
-          this.rootRefusal = { code, message, at: Date.now(), ...(next ? { next } : {}) };
+          this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
         } else {
           this.log(`root handshake failed: ${message}`);
         }
@@ -8438,6 +8480,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     saveRuntimeConfig({ ...this.config, root: clean }, this.store.home);
     this.config.root = clean;
     if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
+    // The old hub's refusal says nothing about the new one; the new hub answers for itself.
+    this.setRootRefusal(undefined);
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
@@ -8911,6 +8955,41 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return display.partial ? { ...projected, childrenPartial: true } : projected;
   }
 
+  /**
+   * #397 (spec 2026-12-19 inbox): what the person holding `ownerKey` must act on, then what they
+   * started. Questions come from the in-memory unanswered set (small by design) filtered by the same
+   * predicate `cafe answer` authorizes with; Threads by the owner walk. A question that has not
+   * reached this Home yet is fetched by the parent's projection (the Root's `questionIds`).
+   */
+  async inbox(ownerKey: string | undefined, opts: { limit?: number; cursor?: ThreadCursor; asName?: string } = {}): Promise<InboxView> {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this client's owner credential to read its inbox");
+    const digest = ownershipDigest(key.data);
+    // `asName` narrows by the customer name shown to others (display only; ownership decides).
+    const page = this.store.threads.ownedBy(digest, opts.limit ?? 50, opts.cursor, undefined, opts.asName);
+    const named = (t: ThreadMeta) => !opts.asName || t.from.address.startsWith(`${opts.asName}@`);
+    const threads = await this.projectTaskMetas(page.threads);
+    const more = page.next ? { nextCursor: `${page.next.createdAt}:${page.next.threadId}` } : {};
+    const base = { threads, hasMore: !!page.next, ...more, ...(page.partial ? { partial: true as const } : {}) };
+    // Questions block work, so they lead the first page and are not paged.
+    if (opts.cursor) return { questions: [], ...base };
+    const asked: Array<{ parent: ThreadMeta; question: ThreadMeta }> = [];
+    for (const id of this.store.pendingQuestionIds()) {
+      const question = this.metaOf(id);
+      if (!question?.parentThreadId || !this.answerableQuestion(question, digest)) continue;
+      const parent = this.metaOf(question.parentThreadId);
+      if (parent && named(parent)) asked.push({ parent, question });
+    }
+    asked.sort((a, b) => b.question.createdAt - a.question.createdAt || (a.question.threadId < b.question.threadId ? 1 : -1));
+    const shown = asked.slice(0, INBOX_QUESTIONS);
+    const [parents, questions] = await Promise.all([this.projectTaskMetas(shown.map((q) => q.parent)), this.projectTaskMetas(shown.map((q) => q.question))]);
+    return {
+      questions: shown.map((_, i) => ({ parent: parents[i]!, question: questions[i]! })),
+      ...(asked.length > shown.length ? { questionsOmitted: asked.length - shown.length } : {}),
+      ...base,
+    };
+  }
+
   async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
     return this.views.projectTaskMetas(metas, clip);
   }
@@ -9034,6 +9113,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       aliases: this.hostAliases,
       isRoot: this.isRoot,
       rootOnline: this.rootOnline,
+      ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       router: this.router.name,
       ...(this.routerModel ? { routerModel: this.routerModel } : {}),
       ...(this.lastRouterError ? { routerError: this.lastRouterError } : {}),

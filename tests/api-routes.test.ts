@@ -42,6 +42,7 @@ const BEFORE: string[] = [
   "GET /api/artifacts/orphans",
   "DELETE /api/artifacts/orphans",
   "GET ^\\/api\\/artifacts\\/([^/]+)$",
+  "GET /api/inbox",
   "GET /api/threads",
   "GET /api/search",
   "POST /api/prune",

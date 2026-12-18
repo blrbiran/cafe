@@ -5,10 +5,10 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
-import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
+import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
-import { refusedRootCheck } from "../../daemon/src/health.ts";
+import { rootCheck } from "../../daemon/src/health.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
@@ -221,23 +221,10 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const verifiedLocal = !!opts.verifyHome && isLoopbackAddr(opts.base);
     // #384: use the same explicit expectation as the Web. The absence of a configured address
     // cannot tell a standalone daemon from one that has lost a previously discovered hub.
-    const hub = daemonInfo.root ?? daemonInfo.rootConnected;
-    if (daemonInfo.isRoot === true) {
-      checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
-    } else if (daemonInfo.rootOnline === true) {
-      checks.push({ name: "root", level: "ok", detail: `hub ${hub ?? "discovered"} online` });
-    } else if (daemonInfo.rootRefusal) {
-      checks.push(refusedRootCheck(daemonInfo.rootRefusal, hub));
-    } else if (daemonInfo.rootExpected === false) {
-      const next = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
-        ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
-        : undefined;
-      checks.push({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub", ...(next ? { next } : {}) });
-    } else if (daemonInfo.rootExpected === true || (daemonInfo.rootOnline === false && (hub || daemonInfo.rootHostId))) {
-      checks.push({ name: "root", level: "warn", detail: `hub unreachable${hub ? ` (${hub})` : ""}; local agents can still talk`, ...(verifiedLocal && cfg.root ? { next: "cafe root test" } : {}) });
-    } else {
-      checks.push({ name: "root", level: "warn", detail: "hub status unknown; this daemon does not report whether it expects a hub" });
-    }
+    const local = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
+      ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
+      : undefined;
+    checks.push(rootCheck(hubLink(daemonInfo), { ...(local ? { local } : {}), ...(verifiedLocal && cfg.root ? { offline: "cafe root test" } : {}) }));
   } else if (cfg.mode === "root") {
     checks.push({ name: "root", level: "ok", detail: "configured as the hub; daemon not running" });
   } else if (!cfg.root) {

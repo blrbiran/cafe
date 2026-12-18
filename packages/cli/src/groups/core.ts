@@ -9,6 +9,7 @@ import { basename, join, resolve } from "node:path";
 import { Command } from "commander";
 import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
+import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
@@ -22,7 +23,7 @@ import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
-import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
+import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, time } from "../context.ts";
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 function stamped(line: string, at: number): string {
@@ -334,13 +335,37 @@ program
 
 program
   .command("inbox")
-  .description("threads started from the CLI and their status")
-  .option("--as <name>", "customer name", "cli")
-  .action(async (o) => {
+  .description("questions waiting for your answer, then the conversations this client started")
+  .option("--as <name>", "only conversations asked under this customer name")
+  .option("--limit <n>", "conversations per page", integerOption(1), 30)
+  .option("--cursor <cursor>", "continue from the previous page's nextCursor")
+  .action(async (o: { as?: string; limit: number; cursor?: string }) => {
     await ensureDaemon();
-    const list = (await api<ThreadMeta[]>("/api/threads?limit=200")).filter((t) => t.from.address.startsWith(`${o.as}@`));
-    const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
-    out(printThreads(list, agents), list);
+    const q = new URLSearchParams({ limit: String(o.limit) });
+    if (o.cursor) q.set("cursor", o.cursor);
+    if (o.as) q.set("as", o.as);
+    // #397: "mine" is this client's owner credential (what `cafe cancel`/`stop`/`answer` prove),
+    // selected by the daemon; --as only narrows by the customer name shown to others.
+    const res = await api<InboxView>(`/api/inbox?${q}`, { headers: { "x-cafe-order-owner": orderOwnerKey() } }).catch((err: unknown) => {
+      if ((err as { code?: string }).code === "not_found") throw new Error("the running daemon is older than this cafe and has no inbox; run cafe daemon restart");
+      throw err;
+    });
+    const { questions, threads } = res;
+    const agents = new Map((await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[])).map((a) => [a.agentId, a]));
+    const asked = questions.map(({ parent, question }) =>
+      `  ${time(question.createdAt)}  ${question.from.address} asks: ${question.clarification?.question ?? question.summary}\n    about: ${parent.summary} (${parent.threadId})\n    answer: ${clarificationAnswerHint(question) ?? `cafe answer ${parent.threadId} ${question.threadId} '<answer>'`}`);
+    const omitted = res.questionsOmitted ? `\n  … ${res.questionsOmitted} more` : "";
+    const more = res.nextCursor
+      ? `\n${res.partial ? "searched the newest part of the history; " : ""}more: cafe inbox --cursor ${res.nextCursor}${o.as ? ` --as ${o.as}` : ""}`
+      : "";
+    out(
+      [
+        ...(questions.length ? [`needs your answer (${questions.length + (res.questionsOmitted ?? 0)})`, ...asked, ...(omitted ? [omitted.slice(1)] : []), ""] : []),
+        "your conversations",
+        printThreads(threads, agents) + more,
+      ].join("\n"),
+      res,
+    );
   });
 
 program
@@ -453,10 +478,12 @@ program
     const targets = t.meta.targetStates?.length
       ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
+    // #414: the children are what was asked for, so a refusal (an unknown cursor) is an error,
+    // never an empty page. Only decorations (names, health) may fall back quietly.
     const childPage = o.children || o.childrenCursor
       ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
         `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
-      ).catch(() => [] as ThreadMeta[])
+      )
       : undefined;
     // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
     const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];

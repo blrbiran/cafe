@@ -293,4 +293,26 @@ describe("child Thread paging (#134)", () => {
       await d.stop();
     }
   });
+
+  it("#414: the CLI reports a refused children cursor instead of printing an empty page", async () => {
+    const d = await startDaemon("child-cursor-cli", { mode: "root" });
+    try {
+      const parent = await d.daemon.createOrder({ kind: "order", body: "Parent" });
+      seedChild(d.daemon.store, parent.threadId, "kid-0", Date.now());
+      const run = (...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+        env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+      }).then((r) => ({ code: 0, stderr: r.stderr, stdout: r.stdout }), (e: { code?: number; stderr?: string; stdout?: string }) => ({ code: e.code, stderr: String(e.stderr), stdout: String(e.stdout) }));
+      const text = await run("thread", parent.threadId, "--children", "--children-cursor", "bogus");
+      expect(text.code).toBe(1);
+      expect(text.stderr).toMatch(/unknown children cursor/);
+      const json = await run("--json", "thread", parent.threadId, "--children-cursor", "bogus");
+      expect(json.code).toBe(1);
+      expect(JSON.parse(json.stdout || json.stderr)).toMatchObject({ error: "bad_request", message: expect.stringMatching(/unknown children cursor/) });
+      // A good cursor still pages: the only child is the end.
+      const end = await run("--json", "thread", parent.threadId, "--children-cursor", "kid-0");
+      expect(end.code).toBe(0);
+    } finally {
+      await d.stop();
+    }
+  });
 });

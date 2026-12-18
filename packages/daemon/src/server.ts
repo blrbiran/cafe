@@ -919,6 +919,21 @@ const ROUTES: Route[] = [
     await pipeline(Readable.fromWeb(r.body as import("node:stream/web").ReadableStream), res);
     return;
   } },
+  // #397: the caller's inbox. It carries an owner credential, so it travels only over loopback or HTTPS.
+  { method: "GET", path: "/api/inbox", handler: async ({ daemon, req, res, url }) => {
+    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "reading an inbox remotely requires HTTPS");
+    const cursorArg = url.searchParams.get("cursor");
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    if (cursorArg !== null) {
+      const m = /^(\d{1,16}):([a-zA-Z0-9_.-]{1,128})$/.exec(cursorArg);
+      if (!m) throw new RpcError("bad_request", "cursor must be the previous page's nextCursor");
+      cursor = { createdAt: Number(m[1]), threadId: m[2]! };
+    }
+    const asName = url.searchParams.get("as");
+    if (asName !== null && !/^[a-zA-Z0-9_.-]{1,64}$/.test(asName)) throw new RpcError("bad_request", "as must be a customer name (letters, digits, . _ -)");
+    const owner = req.headers["x-cafe-order-owner"];
+    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
+  } },
   { method: "GET", path: "/api/threads", handler: async ({ daemon, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);
     const status = parseStatus(url.searchParams.get("status"));
@@ -1142,12 +1157,11 @@ const ROUTES: Route[] = [
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, req, res }, match) => {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "stopping a task remotely requires HTTPS");
-    const input = await readJson(req) as { operationId?: unknown } | undefined;
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
-    return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, typeof input?.operationId === "string" ? input.operationId : undefined, {
+    return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, {
       loopback,
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
