@@ -264,6 +264,55 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 154 — 移除即吊销（TLS 网络）、CI 加 Node 24
+
+**用户决定（本轮）。** CI 加一列 Node 24；下一大项选「双向 TLS」。核实后发现双向 TLS 在 11-27 那批已经实现：Host 链接互验证书，并核对 Host ID、Root 绑定和 SPKI 指纹。真正缺的是吊销，用户选「移除即吊销」，不另设开关。[规格 rev.3](../superpowers/specs/2026-12-18-cafe-host-revocation-design.md)（§6 规格评审，§7 代码评审）· [计划](../superpowers/plans/2026-12-18-cafe-host-revocation.md)。
+
+**做了什么。**
+- **Root 上「移除机器」（`forgetHost`）在 TLS 网络里同时吊销这台机器的证书绑定。**
+  - 吊销最先写（随后才清理其他记录），并把 revision 加 1，这样移除前发出的、或正在兑现的 `--replace` 邀请都会失效。
+  - 写完后关闭到它的链接，把绑定表推给所有子机器，子机器各自断开到它的链接。
+  - 旧版本移除过、只剩绑定的机器，按名字再移除一次即可吊销。
+- **被吊销的机器在这些地方都被拒绝，错误码 `host_revoked`（HTTP 403），提示里写明回来的命令：**
+  - 连接 Root；
+  - 与其他机器直连；
+  - 证书续签，包括签名过程中被移除的情况；
+  - 重放原邀请；
+  - 用同名普通邀请时，提示改用 `--replace`。
+- **回来的路：** 在中心机器上运行 `cafe host invite --replace <host>`，再在那台机器上用新邀请连接。
+- **界面。** Root 只在给人看的列表里（API、snapshot、Web 推送，经 `daemonsForPeople()`）标出有证书的机器；路由和发给子机器的列表不带这个标记。Web 的移除确认（中英文）和 `cafe host forget` 的输出按是否吊销给出对应说明。明文网络行为不变。
+- **CI 加 Node 24。** verify 改成 Node 22.23.4 和 24.22.3 两列并行。
+- **规格评审里一条没采纳。** 评审说 `declaredParentHost` 把名字当 Host ID 查。核实后发现：TLS 网络里 `parentHost` 存的就是 Host ID（`eventHostId ?? host`），查法正确，不是 bug。
+
+**范围说明（代码评审 IMPORTANT，已如实写进界面文案）。** 吊销挡住的是这台机器的 cafe 接入网络：链接、中继、续签、邀请。它仍知道共享的网络 token，用 token 仍能打开中心机器的网页和 API。要连这个也挡住，需要更换 token，或者给远程访问改用逐设备凭据（见「需要你判断」）。
+
+**验证。**
+- 新增 `tests/host-revocation.test.ts`，4 个用例：
+  - 吊销后，其他机器得知吊销，那台机器重启后被拒绝且提示正确，续签和原邀请都被拒，`--replace` 后能重新加入；
+  - 移除前发出的邀请失效；
+  - 只剩绑定的旧记录可以吊销；
+  - Root 重启后仍然拒绝。
+- 反向验证：去掉吊销写入后，4 个用例全部失败。
+- 相关套件（forget-host、tls-*、host-*、web-host-reason、CLI 快照）通过。
+- 完整回归：401 个文件（1 个默认跳过），2,818 通过，3 跳过，没有未处理错误。上一版有一条文档注释被插在中间、还有一个关停后读库的未处理错误，都已修复。
+- 写页门和压测没有跑：改动不涉及事件写入和复制，只多一张小表的读取与一次写入。
+
+**给台账维护者的建议。**
+
+```text
+#335｜不变（仍等真机重启验证）。
+新增能力（无对应台账条目）：TLS 网络里「移除机器」即吊销其证书；被移除的机器需 cafe host invite --replace 才能回来。可选复测：两台机器组网，停掉一台后在中心机器移除它，再启动它，应看到「removed from the network」提示且连不上；按提示 --replace 后恢复。
+其他条目维持 Round 153 的建议。
+```
+
+**需要你判断（下一轮）。**
+1. **远程网页和 API 的访问是否改用逐设备凭据。**
+   - 现状：知道共享 token 就能用。
+   - 改用逐设备凭据后，被移除的机器连网页和 API 也打不开，但手机和浏览器的接入方式要变，比如首次扫码或配对。
+   - 不改：被移除的机器若要彻底挡住，仍需更换 token。
+2. 被移除的机器在界面上不可见。可以考虑在 Network 页加「已移除的机器」列表，并提供「邀请回来」按钮。小项，没做。
+3. 外部条件不变：#409、#335、#376、#386。剩余大项：Web 列表虚拟化、Discord 真机端到端（需要 token）。
+
 ### Round 153 — CI 修复：Node 22 键截断、Linux 目录身份
 
 **发现。** GitHub Actions 的 `ci` 从 Round 125 前后起在 `main` 上连续失败约 30 次，一直没人注意到。CI 跑在 Linux 上，用 Node 22.23.4（`engines` 允许的最低版本）；本机是 macOS + Node 24，所以本地全绿。CI 的测试步骤里有 6 个真实失败，因为这一步失败，后面的 routing eval、web check、web build 和打包冒烟这些年一直没有跑过。
