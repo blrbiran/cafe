@@ -127,3 +127,24 @@ it("§3.3: accepts subthread.closed from the recorded owner of its Order over a 
   const other = { meta: { kind: "peer", host: created.host }, hostIdentity: { hostId: "01JTTTTTTTTTTTTTTTTTTTTTTT" }, isClosed: false } as unknown as Peer;
   expect(() => hub.daemon.recordEvent(closedChild("01JSUBTHREADCL0SED0000000B", "01JTTTTTTTTTTTTTTTTTTTTTTT"), { from: other })).toThrow(/parent Thread's own Host/);
 });
+
+it("§3.5: a child reads the Root's log from its start once after the upgrade, never again", async () => {
+  const { tempDir } = await import("./helpers.ts");
+  const { openStore } = await import("./harness/store.ts");
+  const home = tempDir(cleanup, "cafe-legacy-replay-");
+  const row = { peer: ROOT_ID, logId: "root-log", mode: "fromRoot" as const, epochN: null, epochRun: null, pos: 4453, priorCursor: null, ownOrigin: false };
+  // A home from before this release: a position past rows it refused, no replay mark.
+  const before = openStore(home);
+  before.transaction(() => before.logReceived.put(row));
+  before.close();
+  const first = await startDaemon("legacy-replay", { home });
+  expect(first.daemon.store.logReceived.all().filter((r) => r.mode === "fromRoot")).toEqual([]);
+  await first.stop();
+  // Positions read after the replay are kept on later starts.
+  const later = openStore(home);
+  later.transaction(() => later.logReceived.put({ ...row, pos: 12 }));
+  later.close();
+  const second = await startDaemon("legacy-replay", { home });
+  cleanup.push(second.stop);
+  expect(second.daemon.store.logReceived.all().filter((r) => r.mode === "fromRoot")).toMatchObject([{ pos: 12 }]);
+});

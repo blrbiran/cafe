@@ -337,6 +337,9 @@ function revokedMessage(host: string): string {
   return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
 }
 
+/** #376 §3.5: the kv mark of the one replay of the Root's log after the legacy-history fix. */
+const LEGACY_REPLAY_MARK = "legacyHistoryReplay376";
+
 /** #414: the answer to a children cursor that is not a linked task of that Thread here. */
 function unknownChildCursor(threadId: string, beforeId: string): RpcError {
   return new RpcError("bad_request", `unknown children cursor ${beforeId}: it is not a linked task of Thread ${threadId} (deleted, or from another Thread); start again without a cursor`);
@@ -709,6 +712,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // §4.4 (rev.7 M10): a peer read rows this Host lost — ask every peer for this Host's own rows.
         onLostRows: () => { this.logReceiver.armOwnOrigin(); },
       });
+      // #376 §3.5: rows this child refused from the Root's legacy history before this release are behind
+      // its position for good. Read the Root's log once more from its start (held rows cost one key
+      // read each); a kv mark keeps it to one time.
+      if (!this.isRoot && !this.store.getKv<boolean>(LEGACY_REPLAY_MARK)) {
+        this.store.transaction(() => {
+          const dropped = this.store.logReceived.forgetMode("fromRoot");
+          this.store.setKv(LEGACY_REPLAY_MARK, true);
+          if (dropped) this.log(`replaying the Root's log from its start once, so history refused by an older release is read again (#376)`);
+        });
+      }
       (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
         store: this.store,
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
