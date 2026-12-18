@@ -297,6 +297,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 #335｜维持「已修复，待真机复测」。#376 维持 P0 未决等授权样本。#386、#401 维持。
 ```
 
+**部署事故（已修复）。** 合并后重启真实 daemon 时，它启动约 10 秒就退出，被 launchd 反复拉起，报错 `no such table: state_task_stops`。原因：state 表只在一次性的 schema 步骤里创建，已有的 Home 不会再跑这一步；而所有测试都用全新的数据库。修复方式：第一次停止时，在同一事务里建表；没有这张表时，读取停止记录返回空。新增了「旧 Home 没有此表」的测试，并做了反向验证。修复后 daemon 稳定运行，团队成员（含 TUI 会话）都已重连。教训：新增 `STATE_MAPS` 表，或任何要在已有 Home 上读的表，必须用旧库测试一遍。
+
 **下一步 / 等人。**
 - #335 的真机 APFS 重启。
 - #376 的授权样本。
