@@ -67,7 +67,10 @@ whose directory is its own (dev1 and t1 above) **can run commands and change
 files**: pi/omp start with their normal built-in tools as you — not confined to `dir` —
 but load only the Cafe extension, never the extensions installed on this machine
 (pi also connects no MCP server; omp has no switch for that, so its configured MCP
-servers still connect). Codex uses its `workspace-write` sandbox, and Claude Code enables `Edit` and `Write`. The
+servers still connect). A model from a provider that an extension adds (including
+pi's built-in llama.cpp) is not available to headless members: give them a default
+model from a provider in `models.json`. This applies when the executable is named
+`pi` or `omp`. Codex uses its `workspace-write` sandbox, and Claude Code enables `Edit` and `Write`. The
 front door and observers are read-only by default, and so is a working member
 whose directory is the same as, or inside, another member's (a terminal's, a
 writer's, or another working member's) — give it a directory of its own, for
