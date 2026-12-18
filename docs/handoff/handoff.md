@@ -264,6 +264,47 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 150 — 整任务停止落地（#410）、改名运行时识别、保留期更正
+
+**#410 整任务停止（已实现）。** [规格 rev.3](../superpowers/specs/2026-12-18-cafe-task-stop-design.md) · [计划](../superpowers/plans/2026-12-18-cafe-task-stop.md)，按计划 Task 1–5 完成，并经过一次独立代码评审。评审提出 2 个 CRITICAL、5 个 IMPORTANT，均已修复，并做了反向验证。
+- **任务归属。** 关联的 Order 带不可变的 `task`（根 Order 加创建它的 Home）。只有以下几种经过认证的链接才会写入：委派、上报、澄清答复，以及带交付证明的 `taskProvenance`。最后一种是成员正在处理某个任务时发起的独立提问，交付证明指这张 Order 交给过它或由它创建。只有 provenance 的 `parentOrderId`、旧版本留下的关联父单、复制过来的 `task` 都不会被算进任务。
+- **停止记录。** 停止只写一行 `task_stops`。第一次停止时在同一事务里把 schema 下限抬到 14，旧版本（上限 13）从此拒绝打开这个 Home。停止的效果执行完会标记 applied，启动时只补做没标记的那几条。
+- **准入规则。** 以下各处统一用 `taskAdmits`：创建、替换在路由 await 之后、澄清答复及其重试、每次 dispatch。
+- **受管会话。** 扩展声明 `order-start` 后，每次注入 Order、每次被 Cafe 事件唤醒前都要先申请许可，许可只存在内存里。拿不到答复就什么都不启动：Order 和唤醒都留在队列里稍后重试。唤醒只在空闲时注入，被拒绝的唤醒只提示人，不进入模型上下文。Pi/OMP 的续跑仍算同一次运行，运行结束时结清许可，重连后重新申报。daemon 推送 `task/stopped` 时，会中断持有该任务许可的运行。
+- **状态。** 每个停止有一份内存状态，在停止时（或重启后第一次读取时）建好，之后靠关闭事件保持最新，读取时不再回扫日志。结果分三种：Stopped / Stopping… / 无法确认。原因是结构化代码，CLI 和 Web（中英文）各自措辞：旧扩展或其他类型的 Agent、另一台机器、Cafe 重启后尚未重连（10 分钟观察窗）、断开时还持有许可。
+- **入口。** `cafe stop <thread> [--order]`；Web 在委派工作仍在跑时提供「停止整个任务」；`GET/POST /api/threads/:t/orders/:o/stop`。原有的 `cafe cancel` 不变。
+
+**真跑（无付费模型）。** `node scripts/task-stop-e2e.ts`：已安装的 Pi 1.7.0 加本地脚本化模型，前门委派给 dev，dev 执行 `sleep`，然后由人停止任务。8 项检查全部通过：dev 的命令被中断，状态为 Stopped，停止后新的关联工作被拒绝，前门停止后的模型调用次数为 0。反向验证：关掉扩展的许可检查后，前门在停止后又被唤醒了 1 次，正是 #410 报告的问题。实现中已知的限制写在规格的 Status 里。
+
+**#344 补充。** 运行时除了看文件名，也看可执行文件所属的安装包（`runtimeOf`）。改名或带版本号的路径同样会套上隔离参数；只有识别不了的包装脚本仍沿用旧启动方式。已做反向验证。
+
+**#397 更正。** Round 149 夸大了「保留期答不了」：已有待答问题或仍在进行的子单时，Root 清理会保留父单，答案可以核验并完成（新增端到端测试）。真正剩下的只有一种情况：配置了 `retention.days`（默认关闭），且对一张早已关闭、超过保留天数、没有任何依赖的 Order 新提问。
+
+**验证。**
+- 合并前完整回归：398 个文件，2,806 通过，2 跳过。
+- 类型检查和 Web 构建通过。
+- 写页门（120 单 / 3 Host / 10,000 条历史）：pagesPerOrder 从 182.667 到 182.675（+0.00%），普通 Order 没有多写。
+- 多 Host 压测对 main 交错跑 3 轮：两边都是 0 失败。
+- 本轮没有调用付费模型。
+
+**给台账维护者的建议。**
+
+```text
+#410｜建议改为「已修复，待复测」。cafe stop <thread>（Web「停止整个任务」）停止整个任务：委派出去的工作被中断，任务不再启动任何新工作（包括子任务完成后不再唤醒前门），状态如实显示 已停止 / 正在停止 / 无法确认 及原因。已用已安装 Pi 1.7.0 + 本地脚本模型真跑通过；关掉许可检查时前门会在停止后被唤醒（即原问题）。复测：团队前门委派后在 Web 点「停止整个任务」，工作者正在跑的命令应停下，前门不再开始新一轮，状态变为「任务已停止」。限制：另一台机器上的工作、旧扩展或非 Pi/OMP 的 Agent 只会显示「无法确认」；成员需重启后才用上新扩展。
+#409｜建议改为「可以开始」：#410 已具备，等使用者指定一个有人照看的真实仓库再做目标试跑。
+#344｜维持「已修复」；补充：改名或带版本号路径的 pi/omp 也会被识别并隔离。
+#397｜维持「已修复，待复测」；更正 Round 149 的限制说明：有待答问题时 Root 会保留父单，答案可完成；只剩「配置了保留期且对早已关闭的旧 Order 新提问」这一种情况。
+#335｜维持「已修复，待真机复测」。#376 维持 P0 未决等授权样本。#386、#401 维持。
+```
+
+**下一步 / 等人。**
+- #335 的真机 APFS 重启。
+- #376 的授权样本。
+- #386 的原生作业。
+- #409：现在可以在指定的、有人照看的仓库上用 #410 做真实目标试跑（需要用户指定仓库）。
+- 跨 Home 的任务控制（规格「交接」部分）仍未做；另一台机器上的工作会如实显示「无法确认」。
+- 合并后运行中的 Pi/OMP 成员要重启，才会加载新扩展和 `order-start`。
+
 ### Round 149 — 澄清按父单 Home 路由、目录身份跨重启、写 worker 隔离、整任务停止规格
 
 **#397 路由与父单提示。** [规格](../superpowers/specs/2026-12-18-cafe-linked-routing-and-open-questions-design.md)（独立评审后定稿，取代 Round 148 的「来源补发义务 + 目的回执」路线）· [计划](../superpowers/plans/2026-12-18-cafe-linked-routing-and-open-questions.md)。根因：Root 在追加时用自己手里的父单副本算该把子 Thread 送给谁，Root 还没收到父单（或已裁剪）时就漏送，之后不再重算。修复：创建关联子单的 Host 在 Order 上写 `parentHost`（父单创建者 Home），Root 先自己推导，推导不出且该键是已知 Host 时才用提示；它只是路由提示，不授予权限。父 Thread 新增派生字段 `openQuestions`（本 Home 能回答、仍待回答的首轮澄清数，与 answerClarification 用同一证据），CLI 显示「needs your answer」并给出 `cafe thread <id> --children`，Web 归入进行中并提示等你回答。Root 的 `thread/task-statuses` 额外给出 `questionIds`，本 Home 缺的会在后台按已知 ID 补抓（每次至多 8 个、60 s 重试窗）。负对照：关掉回退或计数/补抓或 `linkedParent` 守卫，对应测试都会红。**保留期（Round 150 更正）**：已有待答问题或仍在进行的子单时，Root 保留期清理会保留父单，答案能核验并完成（`tests/linked-routing.test.ts` 端到端覆盖）。剩下的只有：配置了 `retention.days`（默认关闭），且成员对一张早已关闭、超过保留天数、无任何依赖的 Order 新提问，此时问题能送到但答案无法核验；不值得为此放开墓碑。离线保存答案仍未做。
