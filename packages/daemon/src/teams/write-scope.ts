@@ -5,8 +5,9 @@ import { ancestorKey, birthOf, sameDir, scopeIdentity } from "./dir-identity.ts"
 /**
  * Round 92 (#319 v9): the geometry of team members' write scopes — capture, overlap, separate git trees
  * and the fix to suggest. Pure; moved unchanged from `supervisor.ts`.
+ *
+ * `ancestors` are `dev:ino` strings (older releases read them); `births` runs parallel (#335).
  */
-/** `ancestors` are `dev:ino` strings (older releases read them); `births` runs parallel (#335). */
 export type WriteScope = { path: string; ancestors: string[]; births?: string[] };
 
 export function captureWriteScope(path: string): WriteScope {
