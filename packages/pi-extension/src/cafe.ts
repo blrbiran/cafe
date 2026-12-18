@@ -16,6 +16,7 @@ import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFil
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
 import { textRows } from "./rows.ts";
+import { ownGroups, reapRunGroups } from "./reap.ts";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -91,6 +92,7 @@ export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000, signal
   // Under oh-my-pi (Bun) process.execPath is the omp binary itself: start the daemon with Node.
   const node = process.versions.bun ? (process.env.CAFE_NODE ?? "node") : process.execPath;
   const child = spawn(node, [cli, "daemon", "start"], { detached: true, stdio: "ignore", env: process.env });
+  if (child.pid) ownGroups.add(child.pid);
   child.on("error", () => {});
   child.unref();
   const start = Date.now();
@@ -563,6 +565,9 @@ export default function cafe(pi: ExtensionAPI) {
   const stoppedGrants = new Set<string>();
   let runSeq = 0;
   let activeRun: number | undefined;
+  /** #425: when the active run started, and whether a task stop ended it (its commands are reaped). */
+  let runStartedAt = 0;
+  let reapAfterRun = false;
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   type Pair = { threadId: string; orderId: string };
@@ -1416,7 +1421,10 @@ export default function cafe(pi: ExtensionAPI) {
           const g = grants.get(id);
           if (g && g.run !== undefined && g.run === activeRun) abortRun = true;
         }
-        if (abortRun) try { ctxRef?.abort(); } catch { /* stale ctx */ }
+        if (abortRun) {
+          reapAfterRun = true;
+          try { ctxRef?.abort(); } catch { /* stale ctx */ }
+        }
       });
       c.onThreadEvent((env) => {
         if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
@@ -1611,7 +1619,7 @@ export default function cafe(pi: ExtensionAPI) {
     // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
     // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
     // the run is one until it settles.
-    if (activeRun === undefined) activeRun = ++runSeq;
+    if (activeRun === undefined) { activeRun = ++runSeq; runStartedAt = Date.now(); }
     let stopped = false;
     for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
     if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
@@ -1673,6 +1681,11 @@ export default function cafe(pi: ExtensionAPI) {
     const run = activeRun;
     activeRun = undefined;
     wokenBy = undefined;
+    if (reapAfterRun) {
+      // #425: a stopped task's run settles only once the commands it started have ended.
+      reapAfterRun = false;
+      await reapRunGroups(runStartedAt).catch(() => []);
+    }
     if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id));
     if (current?.seen) {
       // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not
