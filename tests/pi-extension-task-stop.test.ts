@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { asCustom, orders, usePiExtensionFixture } from "./harness/pi-extension.ts";
-import { waitFor } from "./helpers.ts";
+import { barista, identity, waitFor } from "./helpers.ts";
 
 /** #410: a managed Pi session asks before it starts or wakes for Cafe work, and obeys a task stop. */
 let dir = "";
@@ -48,12 +48,45 @@ describe("managed Pi session and task stop (#410)", () => {
     await waitFor(() => root.daemon.taskStopOf(task.threadId, task.orderId)?.state === "stopped", 5000);
   }, 30_000);
 
+  it("treats a continued run as one run: a stop during the continuation aborts it, and settling clears the grant", async () => {
+    const { pi, root } = await setup();
+    const task = await ask(root.addr, "build it");
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    // Pi continues the run (a queued follow-up): another agent_start before it settles.
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    const before = pi.aborts();
+    await stop(root.addr, task);
+    await waitFor(() => pi.aborts() > before);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    await waitFor(() => root.daemon.taskStopOf(task.threadId, task.orderId)?.state === "stopped", 5000);
+  }, 30_000);
+
+  it("joins an independent ask made while working on a task to that task", async () => {
+    const { pi, root } = await setup();
+    const task = await ask(root.addr, "build it");
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const tester = await barista(root.addr, identity("tester"), async (h) => { await h.ack(); });
+    const out = await pi.tools.get("cafe_ask").execute("a1", { body: "is the spec final?", to: "tester" });
+    tester.client.close();
+    const threadId = /threadId "?([0-9A-Z]{26})/.exec(JSON.stringify(out.content))![1]!;
+    await waitFor(() => !!root.daemon.metaOf(threadId));
+    expect(root.daemon.metaOf(threadId)?.task).toEqual({ threadId: task.threadId, orderId: task.orderId, host: root.daemon.host });
+  }, 30_000);
+
   it("starts nothing when the daemon cannot answer the start request", async () => {
     const { pi, root } = await setup();
     const control = (root.daemon as unknown as { taskControl: { start: (...a: unknown[]) => unknown } }).taskControl;
     control.start = () => { throw new Error("no answer"); };
     const task = await ask(root.addr, "build it");
-    await waitFor(() => root.daemon.thread(task.threadId)?.meta.status === "failed", 8000);
+    await waitFor(() => root.daemon.thread(task.threadId)?.meta.status === "working");
+    await new Promise((r) => setTimeout(r, 2_500));
     expect(orders(pi)).toHaveLength(0);
+    // Once the daemon answers again, the same Order starts.
+    delete (control as { start?: unknown }).start;
+    await waitFor(() => orders(pi).length === 1, 8000);
   }, 30_000);
 });

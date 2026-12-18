@@ -59,6 +59,18 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
   expect(again.body.reasons).toEqual(expect.arrayContaining([{ code: "outside", who: expect.stringMatching(/^dev/) }, { code: "outside", who: expect.stringMatching(/^front/) }]));
 }, 30_000);
 
+it("keeps naming who cannot confirm after they disconnect, and records that the effects ran", async () => {
+  const { d, root, post, front, dev } = await team("stop-stable");
+  const first = await post(`/api/threads/${root.threadId}/orders/${root.orderId}/stop`, {});
+  front.client.close();
+  dev.client.close();
+  await waitFor(() => !d.daemon.registry.all().some((r) => r.name === "dev" || r.name === "front"));
+  const later = d.daemon.taskStopOf(root.threadId, root.orderId)!;
+  expect(later.reasons).toEqual(first.body.reasons);
+  expect(later.reasons.every((r) => !r.who || /@/.test(r.who))).toBe(true);
+  expect(Object.values(d.daemon.store.taskStops())[0]).toMatchObject({ applied: true });
+}, 30_000);
+
 it("keeps the stop across a restart, with the writer floor raised", async () => {
   const home = tempDir(cleanup, "cafe-stop-restart-");
   const { d, root, delegation, post, front, dev } = await team("stop-restart", home);
@@ -70,7 +82,7 @@ it("keeps the stop across a restart, with the writer floor raised", async () => 
   try { expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 14 }); } finally { db.close(); }
   const again = await startDaemon("stop-restart", { home });
   cleanup.push(again.stop);
-  expect(again.daemon.taskStopOf(delegation.threadId, delegation.orderId)).toMatchObject({ threadId: root.threadId, orderId: root.orderId });
+  expect(again.daemon.taskStopOf(delegation.threadId, delegation.orderId, undefined, true)).toMatchObject({ threadId: root.threadId, orderId: root.orderId });
 }, 30_000);
 
 it("joins an independent ask to the task only with delivery proof", async () => {

@@ -327,6 +327,8 @@ describe("pi extension", () => {
     expect(pi.sent.filter((s) => s.options.triggerTurn)).toHaveLength(0);
     pi.setIdle(true);
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    // #410: a managed observer asks for each failed Order before it wakes.
+    await waitFor(() => pi.sent.some((s) => s.options.triggerTurn));
     const wakes = pi.sent.filter((s) => s.options.triggerTurn);
     expect(wakes).toHaveLength(1);
     for (const failure of failures) expect(wakes[0]?.message.content).toContain(failure.orderId);
@@ -395,6 +397,7 @@ describe("pi extension", () => {
     expect(pi.sent.filter((s) => s.options.triggerTurn)).toHaveLength(0);
     pi.setIdle(true);
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await waitFor(() => pi.sent.some((s) => s.options.triggerTurn));
     const wake = pi.sent.find((s) => s.options.triggerTurn)!;
     expect(wake.message.details.orders).toHaveLength(64);
     for (const entry of digest.threads) expect(wake.message.content).toContain(entry.orderId);

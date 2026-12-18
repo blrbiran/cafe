@@ -375,6 +375,8 @@ function finalReplyWasRejected(error: unknown): boolean {
 
 interface Working {
   handle: OrderHandle;
+  /** #410: the start grant this injection holds (managed sessions). */
+  grantId?: string;
   stopHeartbeat: () => void;
   declined: boolean;
   /** pi has processed the injected cafe-order message (seen in message_end). */
@@ -562,10 +564,13 @@ export default function cafe(pi: ExtensionAPI) {
   let runSeq = 0;
   let activeRun: number | undefined;
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
-  const wakes: Array<{ message: Parameters<typeof pi.sendMessage>[0]; pair: { threadId: string; orderId: string }; notice: string }> = [];
+  const wakes: Array<{ message: Parameters<typeof pi.sendMessage>[0]; pairs: Array<{ threadId: string; orderId: string }>; notice: string }> = [];
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
   let starting: { orderId: string; cancelled: boolean } | undefined;
   const managedStarts = () => !!client?.usesTaskGrants;
+  /** #410: the Cafe event that woke the current run, for provenance of asks made in it. */
+  let wokenBy: { threadId: string; orderId: string } | undefined;
+  const workingOn = () => current?.seen ? { threadId: current.handle.order.threadId, orderId: current.handle.order.orderId } : activeRun !== undefined ? wokenBy : undefined;
   async function askGrant(threadId: string, orderId: string): Promise<{ grantId: string; granted: boolean } | undefined> {
     const grantId = randomUUID();
     try {
@@ -573,7 +578,9 @@ export default function cafe(pi: ExtensionAPI) {
       if (answer.granted) grants.set(grantId, { threadId, orderId });
       return { grantId, granted: answer.granted };
     } catch {
-      return undefined; // no answer: start nothing
+      // No answer: start nothing. The daemon may still have recorded it; release it.
+      void client?.orderSettled([grantId]).catch(() => {});
+      return undefined;
     }
   }
   function settleGrants(ids: string[]): void {
@@ -581,12 +588,13 @@ export default function cafe(pi: ExtensionAPI) {
     if (ids.length) void client?.orderSettled(ids).catch(() => {});
   }
   /** Every Cafe wake goes through here; a managed session asks first and wakes only when idle. */
-  function sendWake(message: Parameters<typeof pi.sendMessage>[0], pair: { threadId: string; orderId: string } | undefined, notice: string): void {
-    if (!pair || !managedStarts()) {
+  function sendWake(message: Parameters<typeof pi.sendMessage>[0], pair: { threadId: string; orderId: string } | Array<{ threadId: string; orderId: string }> | undefined, notice: string): void {
+    const pairs = pair === undefined ? [] : Array.isArray(pair) ? pair : [pair];
+    if (!pairs.length || !managedStarts()) {
       pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
       return;
     }
-    wakes.push({ message, pair, notice });
+    wakes.push({ message, pairs, notice });
     void drain();
   }
   /**
@@ -721,7 +729,7 @@ export default function cafe(pi: ExtensionAPI) {
       ].join("\n"),
       display: true,
       details: { orders: failures.map(([orderId]) => orderId), waiting: waits.map(([key]) => key), wake: true },
-    }, undefined, "");
+    }, waits.length ? undefined : failures.map(([orderId, f]) => ({ threadId: f.threadId, orderId })), "");
     lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
@@ -999,12 +1007,16 @@ export default function cafe(pi: ExtensionAPI) {
         const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
         const cancelled = starting.cancelled;
         starting = undefined;
+        if (!cancelled && !grant) {
+          // No answer (a brief disconnect): keep the Order queued, still heartbeating, and ask again.
+          queue.unshift(next);
+          setTimeout(() => void drain(), 2_000);
+          return;
+        }
         if (cancelled || !grant?.granted) {
           if (grant?.granted) settleGrants([grant.grantId]);
+          // A refusal means the task was stopped (the daemon already cancelled the Order).
           next.stopHeartbeat();
-          // A refusal means the task was stopped (the daemon already cancelled the Order). With no
-          // answer nothing started, which is true; the daemon can deliver it again later.
-          if (!cancelled && !grant) void persist(() => next.handle.decline("could not confirm with Cafe that this task may start; nothing was started", { unavailable: true, started: false }), 3).catch(() => {});
           again = true;
           return;
         }
@@ -1015,7 +1027,7 @@ export default function cafe(pi: ExtensionAPI) {
         }
         grantId = grant.grantId;
       }
-      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
+      current = { ...(grantId ? { grantId } : {}), handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
@@ -1030,36 +1042,47 @@ export default function cafe(pi: ExtensionAPI) {
     if (again) void drain();
   }
 
-  /** #410: wake for one queued Cafe event, asking first; a refused wake is only shown to the person. */
+  /**
+   * #410: wake for one queued Cafe event, asking first for each Order it is about; a wake every one of
+   * whose Orders belongs to a stopped task is only shown to the person, never added to the context.
+   */
   async function injectWake(): Promise<void> {
     const wake = wakes.shift();
     if (!wake || !client) return;
+    if (!managedStarts()) {
+      // The daemon no longer grants starts (reconnected to an older release): wake as it expects.
+      pi.sendMessage(wake.message, { triggerTurn: true, deliverAs: "followUp" });
+      if (wakes.length) void drain();
+      return;
+    }
     draining = true;
-    let retry = false;
+    let again = false;
     try {
-      const grant = await askGrant(wake.pair.threadId, wake.pair.orderId);
-      if (!grant) {
+      const answers = await Promise.all(wake.pairs.map((p) => askGrant(p.threadId, p.orderId)));
+      const granted = answers.filter((a): a is { grantId: string; granted: true } => !!a?.granted);
+      if (answers.some((a) => a === undefined) && !granted.length) {
         // The daemon did not answer: keep the wake and try again shortly (never wake unchecked).
         wakes.unshift(wake);
         setTimeout(() => void drain(), 2_000);
         return;
       }
-      if (!grant.granted) {
+      if (!granted.length) {
         if (ctxRef?.hasUI && wake.notice) ctxRef.ui.notify(wake.notice, "info");
-        retry = true;
+        again = true;
         return;
       }
       if (current || !isIdle()) {
-        settleGrants([grant.grantId]);
+        settleGrants(granted.map((g) => g.grantId));
         wakes.unshift(wake);
         return;
       }
+      wokenBy = wake.pairs[answers.findIndex((a) => a?.granted)];
       pi.sendMessage(wake.message, { triggerTurn: true, deliverAs: "followUp" });
-      retry = wakes.length > 0;
+      again = wakes.length > 0;
     } finally {
       draining = false;
     }
-    if (retry) void drain();
+    if (again) void drain();
   }
 
   /** r53: Orders injected but withdrawn before the runtime reached them, newest last (bounded). */
@@ -1077,6 +1100,8 @@ export default function cafe(pi: ExtensionAPI) {
   };
   function withdraw(w: Working, reason: string): void {
     if (w.seen) return;
+    // #410: a withdrawn message is rewritten before the model sees it; its grant has nothing to hold.
+    if (w.grantId) settleGrants([w.grantId]);
     withdrawn.set(w.handle.order.orderId, reason);
     while (withdrawn.size > 256) withdrawn.delete(withdrawn.keys().next().value!);
   }
@@ -1555,7 +1580,9 @@ export default function cafe(pi: ExtensionAPI) {
     ctxRef = ctx;
     firstOmpContext = isOmp();
     // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
-    activeRun = ++runSeq;
+    // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
+    // the run is one until it settles.
+    if (activeRun === undefined) activeRun = ++runSeq;
     let stopped = false;
     for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
     if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
@@ -1616,6 +1643,7 @@ export default function cafe(pi: ExtensionAPI) {
     firstOmpContext = false;
     const run = activeRun;
     activeRun = undefined;
+    wokenBy = undefined;
     if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id));
     if (current?.seen) {
       // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not
@@ -1943,6 +1971,9 @@ export default function cafe(pi: ExtensionAPI) {
             broadcast: params.broadcast,
             channel: params.channel,
             collect: params.collect,
+            // #410: an independent ask joins the task this session is working on (the active Order,
+            // or the Cafe event that woke this run), so stopping that task reaches it too.
+            ...(!parentThreadId && !params.escalate && managedStarts() && workingOn() ? { taskProvenance: workingOn() } : {}),
           });
           const failure = orderDeliveryFailure(res);
           if (failure) throw Object.assign(new Error(failure.message), failure);

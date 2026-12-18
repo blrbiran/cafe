@@ -151,6 +151,14 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // #410: the Stop task confirmation and its error.
   const [stopTaskConfirm, setStopTaskConfirm] = useState(false);
   const [stopTaskError, setStopTaskError] = useState<string>();
+  // A stop reads "Stopping…" for a bounded time, then "not confirmed" if it still is; nothing pushes
+  // that change, so look again once it is due.
+  const pendingStop = detail?.meta.taskStop?.state === "stopping" ? detail.meta.taskStop : undefined;
+  useEffect(() => {
+    if (!pendingStop) return;
+    const timer = setTimeout(() => void openThread(detail!.meta.threadId), Math.max(1_000, pendingStop.requestedAt + 31_000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [pendingStop?.requestedAt, detail?.meta.threadId]);
   const [copied, setCopied] = useState(false);
 
   const events = detail?.events ?? [];

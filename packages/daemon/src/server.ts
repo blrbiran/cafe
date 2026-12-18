@@ -1098,7 +1098,7 @@ const ROUTES: Route[] = [
   } },
   // #410: how far a stop of this Order's task got (404 when the task was not stopped).
   { method: "GET", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/stop$/, handler: async ({ daemon, res }, match) => {
-    const view = daemon.taskStopOf(match[1]!, match[2]!);
+    const view = daemon.taskStopOf(match[1]!, match[2]!, undefined, true);
     if (!view) throw new RpcError("not_found", "this task was not stopped");
     return send(res, 200, view);
   } },

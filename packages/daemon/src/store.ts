@@ -39,7 +39,7 @@ const LOCAL_COLLECTION_SCHEMA = 13;
  */
 export const TASK_STOP_SCHEMA = 14;
 /** #410: one stopped task (never pruned; one small row per stopped task). */
-export type TaskStopRecord = { threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string };
+export type TaskStopRecord = { threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true };
 /** The highest schema this release can open (`PRAGMA user_version` ceiling). */
 export const SCHEMA_VERSION = TASK_STOP_SCHEMA;
 /** The schema reached by daemon startup before any local-collection policy commits. */
@@ -3096,6 +3096,12 @@ export class Store {
       if (version < TASK_STOP_SCHEMA) this.db.exec(`PRAGMA user_version = ${TASK_STOP_SCHEMA}`);
     });
     return stored;
+  }
+
+  /** #410: the stop's effects ran once; recovery need not walk this task again. */
+  markTaskStopApplied(key: string): void {
+    const record = this.state.get<TaskStopRecord>("task_stops", key);
+    if (record && !record.applied) this.durably(() => this.state.put("task_stops", key, { ...record, applied: true }));
   }
 
   taskStops(): Record<string, TaskStopRecord> {
