@@ -35,7 +35,7 @@ cafe barista start --agent codex
 cafe ask --to project-agent "这个项目的测试放在哪？"
 ```
 
-如果有多个 `project-agent`，把 `registered as` 后的完整地址传给 `--to`。收到能指出本仓库测试路径的回复，就跑通了第一次提问。也可以在[本机 Web 界面](http://127.0.0.1:4777/)打开这条对话。如果没收到回复，先运行 `cafe doctor`，再用 `cafe agents` 核对地址。
+如果有多个 `project-agent`，把 `registered as` 后的完整地址传给 `--to`。收到能指出本仓库测试路径的回复，就跑通了第一次提问。也可以用 `cafe web` 打开 Web 界面查看这条对话；在页面上点「关联」后，这个浏览器就和终端里的你是同一个人，可以在那里回答、取消和停止，等你回答的问题在「我的」页。如果没收到回复，先运行 `cafe doctor`，再用 `cafe agents` 核对地址。
 
 已经在用 Pi、oh-my-pi 或 Claude Code？见 [agent 接入指南](docs/guides/agents_zh.md)。Agent 仍使用你原来的模型账号，Cafe 不提供模型额度。
 

@@ -35,7 +35,7 @@ Wait for `registered as` before asking; it prints the address to use. If you see
 cafe ask --to project-agent "Where do this project's tests live?"
 ```
 
-If `project-agent` is ambiguous, pass the full address shown after `registered as` to `--to`. You're done when the reply names the test paths in your repo. See the conversation in the [local Web UI](http://127.0.0.1:4777/). If you don't get an answer, run `cafe doctor` and check the address with `cafe agents`.
+If `project-agent` is ambiguous, pass the full address shown after `registered as` to `--to`. You're done when the reply names the test paths in your repo. See the conversation in the Web UI: `cafe web` opens it and, after you click Link, the browser acts as you (answer, cancel and stop there; your questions are under Mine). If you don't get an answer, run `cafe doctor` and check the address with `cafe agents`.
 
 Already using Pi, oh-my-pi, or Claude Code? See [how to connect your agent](docs/guides/agents.md). Your agent uses its normal model account; Cafe doesn't provide model access.
 

@@ -23,6 +23,9 @@ _Avoid_: adapter, proxy, wrapper
 
 **Customer**:
 某次 Order 的发起方。任何 Agent、CLI 调用者或人都可以作为 Customer；它是一次通信中的角色，不是 Agent 的类型。
+
+**Owner（所有者）**：
+一个 Order 属于的那个人：谁能回答它的问题、取消它、停止它的任务。在同一个 Home 上，这个人的 CLI 和用 `cafe web` 关联过的浏览器是同一个所有者；agent 或 MCP 客户端是另外的 Customer，只拥有它自己发起的 Order。
 _Avoid_: consumer, requester, client
 
 **Daemon**:

@@ -34,6 +34,12 @@ The party that sends a particular Order. A person, agent or CLI caller can act a
 
 _Avoid_ consumer, requester, client
 
+**Owner**
+
+The person an Order belongs to: who may answer its questions, cancel it or stop its task. On one Home the person's CLI and the browsers linked with `cafe web` are the same owner; an agent or MCP client is a separate Customer and owns only its own Orders.
+
+_Avoid_ account, user (for this sense)
+
 **Daemon**
 
 The long-running process on a Host that registers local Agents and routes Orders. A Host typically runs one Daemon.
