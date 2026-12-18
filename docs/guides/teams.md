@@ -64,8 +64,10 @@ access. Cafe blocks read-only Pi/OMP launches until it can verify isolation.
 
 **What a headless member may do.** Without `access:`, a working member
 whose directory is its own (dev1 and t1 above) **can run commands and change
-files**: pi/omp start with their normal tools as you — not confined to `dir` —
-Codex uses its `workspace-write` sandbox, and Claude Code enables `Edit` and `Write`. The
+files**: pi/omp start with their normal built-in tools as you — not confined to `dir` —
+but load only the Cafe extension, never the extensions installed on this machine
+(pi also connects no MCP server; omp has no switch for that, so its configured MCP
+servers still connect). Codex uses its `workspace-write` sandbox, and Claude Code enables `Edit` and `Write`. The
 front door and observers are read-only by default, and so is a working member
 whose directory is the same as, or inside, another member's (a terminal's, a
 writer's, or another working member's) — give it a directory of its own, for

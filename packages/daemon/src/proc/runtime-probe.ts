@@ -29,8 +29,17 @@ export const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: 
   omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.4" },
 };
 
+/**
+ * #344: every headless Pi/OMP worker loads Cafe and the runtime's built-in tools, never the machine's
+ * ambient extensions; Pi also connects no MCP server. Installed Pi 1.7 and OMP 19.4 were probed with
+ * canaries: OMP has no flag that stops MCP while keeping an explicit extension, so its MCP remains.
+ */
+export function isolationArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
+  return [...(agent === "pi" ? ["--no-mcp"] : []), "--no-extensions", "-e", cafeExtension];
+}
+
 export function readonlyToolArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
-  return ["--tools", READONLY_RUNTIMES[agent].tools, ...(agent === "pi" ? ["--no-mcp"] : []), "--no-extensions", "-e", cafeExtension];
+  return ["--tools", READONLY_RUNTIMES[agent].tools, ...isolationArgs(agent, cafeExtension)];
 }
 
 export function expectedReadonlyTools(agent: ReadonlyAgent): string[] {

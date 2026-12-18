@@ -17,7 +17,7 @@ import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.t
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
-import { type ProbeCode, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
+import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
 import { observeRuntimeLaunch, runtimeChange, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
 export interface BaristaSpec {
@@ -1686,7 +1686,8 @@ export class Supervisor {
       ];
     }
     const kind = agentKind(this.workerBin(w));
-    const tools = w.spec.access === "workspace-write" || !kind ? ["-e", this.extension] : readonlyToolArgs(kind, this.extension);
+    const tools = !kind ? ["-e", this.extension]
+      : w.spec.access === "workspace-write" ? isolationArgs(kind, this.extension) : readonlyToolArgs(kind, this.extension);
     return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
   }
 
