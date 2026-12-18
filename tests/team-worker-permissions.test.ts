@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { defaultProbeScript } from "../packages/daemon/src/paths.ts";
+import { runtimeOf } from "../packages/daemon/src/proc/runtime-freshness.ts";
 import { probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/proc/runtime-probe.ts";
 
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
@@ -144,6 +145,30 @@ describe("read-only worker launch", () => {
     expect(writes).toHaveLength(2);
     expect(writes.every((a) => a.includes("--no-extensions") && a.includes("-e") && a.includes(extension))).toBe(true);
     expect(writes.filter((a) => a.includes("--no-mcp"))).toHaveLength(1);
+  });
+
+  it("isolates a write worker whose Pi executable is renamed, identified by its package (#344)", async () => {
+    mkdirSync(join(root, "pkg-pi"));
+    const real = compliantRuntime("pkg-pi/dist", "pi");
+    writeFileSync(join(root, "pkg-pi", "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "dist/pi" } }));
+    mkdirSync(join(root, "renamed"));
+    const renamed = join(root, "renamed", "my-pi");
+    symlinkSync(real, renamed);
+    expect(runtimeOf(renamed, root, undefined)).toBe("pi");
+    expect(runtimeOf(join(root, "renamed-missing"), root, undefined)).toBeUndefined();
+
+    const argsFile = join(root, "renamed-args.jsonl");
+    process.env.FAKE_ARGS_FILE = argsFile;
+    const extension = join(root, "renamed-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const dir = join(root, "renamed-write"); mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: renamed-write\n");
+    const sup = new Supervisor({ home: join(root, "renamed-home"), daemonAddr: "127.0.0.1:1", piBin: renamed, extension, graceMs: 100, backoffBaseMs: 5000, probeScript: PROBE });
+    sup.start({ dir, access: "workspace-write" });
+    await waitForWorker(sup, dir, "running");
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await sup.shutdown();
+    const argvs = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    expect(argvs.some((a) => a.includes("--no-extensions") && a.includes("--no-mcp") && a.includes(extension))).toBe(true);
   });
 
   it("runs an isolated no-model probe, blocks a fake namespaced write tool, and caches only by binary hash", async () => {

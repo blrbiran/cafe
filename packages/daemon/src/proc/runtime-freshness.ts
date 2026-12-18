@@ -118,6 +118,17 @@ export function observeRuntimeLaunch(agent: Runtime, bin: string, cwd: string, p
   if (observed) return { ...observed, pkg: packageMarks(agent, observed.binary.path) };
 }
 
+/**
+ * #344: which runtime an executable is when its name does not say (a renamed copy, a versioned path):
+ * the one whose installed package manifest owns the resolved binary. A wrapper script is not
+ * identified; callers keep their fallback for it.
+ */
+export function runtimeOf(bin: string, cwd: string, path: string | undefined): Runtime | undefined {
+  for (const agent of Object.keys(PACKAGE_NAMES) as Runtime[]) {
+    if (observeRuntimeLaunch(agent, bin, cwd, path)?.pkg.length) return agent;
+  }
+}
+
 /** Look for positive differences only. Matching marks don't prove every loaded module is current. */
 export function runtimeChange(launch: RuntimeLaunch): RuntimeChange | undefined {
   const changed = (file: FileMark) => {
