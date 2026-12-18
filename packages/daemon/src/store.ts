@@ -410,7 +410,7 @@ export class Store {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
     }
-    this.ownerLinks = new OwnerLinks(this.db, this.state, (fn) => this.durably(fn));
+    this.ownerLinks = new OwnerLinks(this.db, this.state, (fn) => this.durably(fn), this.hasTable("owner_links"));
     this.mirror = new JournalMirror(this.mirrorSource(), this.getKv<number>("journalMirrorRowid") ?? this.eventsEnd(), {
       log: (m) => this.logMessage?.(m),
       onCursor: () => { this.mirrorCursorDirty = true; },

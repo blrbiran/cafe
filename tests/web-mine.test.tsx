@@ -42,6 +42,9 @@ it("lists the questions first, then the conversations, with paging and the parti
   expect(await screen.findByText("older work")).toBeTruthy();
   expect(screen.queryByRole("button", { name: t.mineLoadMore })).toBeNull();
   expect(api.calls.at(-1)?.url.searchParams.get("cursor")).toBe("5:p1");
+  // A refresh of the head keeps the loaded page.
+  await act(async () => { await refreshInbox(); });
+  expect(screen.getByText("older work")).toBeTruthy();
 });
 
 it("points the Feed at the questions waiting for this viewer", async () => {

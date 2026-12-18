@@ -24,11 +24,12 @@ export class OwnerLinks {
   private readonly state: DaemonState;
   private readonly durably: <T>(fn: () => T) => T;
 
-  constructor(db: SqliteDb, state: DaemonState, durably: <T>(fn: () => T) => T) {
+  /** `exists`: the table is there (an existing Home has none until its first link). */
+  constructor(db: SqliteDb, state: DaemonState, durably: <T>(fn: () => T) => T, exists: boolean) {
     this.db = db;
     this.state = state;
     this.durably = durably;
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_owner_links'").get()) return;
+    if (!exists) return;
     for (const [device, link] of Object.entries(this.state.map<OwnerLink>("owner_links"))) this.links.set(device, link);
   }
 
@@ -54,6 +55,8 @@ export class OwnerLinks {
    */
   link(device: string, person: string, now = Date.now()): "linked" | "same" | "conflict" {
     if (device === person) return "same";
+    // One level, enforced: a device is never anyone's person.
+    if (this.links.has(person)) return "conflict";
     const current = this.links.get(device);
     if (current) return current.person === person ? "linked" : "conflict";
     if (this.digestsOf(device).length > 1) return "conflict";

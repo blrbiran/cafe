@@ -74,7 +74,8 @@ export interface State {
   search: { q: string; loading: boolean; results?: SearchResult[]; error?: string };
 }
 
-export type InboxState = (InboxView & { loadingMore?: boolean; keyless?: undefined }) | { keyless: true };
+/** `more`: the person loaded later pages; a refresh of the head keeps them. */
+export type InboxState = (InboxView & { loadingMore?: boolean; more?: true; keyless?: undefined }) | { keyless: true };
 
 export interface SearchResult {
   meta: ThreadMeta;
@@ -524,7 +525,10 @@ function onNotification(method: string, params: any): void {
       if (meta?.parentThreadId && env.event.type !== "order.heartbeat") scheduleTaskStatusRefresh(meta.parentThreadId); else if (env.event.type === "order.reported" || (env.event.type === "order.closed" && state.threads.some((thread) => thread.parentThreadId === env.threadId))) {
         scheduleTaskStatusRefresh(env.threadId);
       }
-      if (env.event.type === "order.created" || env.event.type === "order.closed" || (meta?.parentThreadId && env.event.type !== "order.heartbeat")) scheduleInboxRefresh();
+      // A question appears, is answered or ends on a child Thread; a conversation of a person on this
+      // Home starts or ends on a top-level one. Other channels' agent traffic does not re-read it.
+      const personal = !!meta && meta.from.host === state.host && meta.from.id.startsWith("cli:");
+      if ((meta?.parentThreadId && env.event.type !== "order.heartbeat") || ((env.event.type === "order.created" || env.event.type === "order.closed") && personal)) scheduleInboxRefresh();
       if (state.search.q.trim() && (env.event.type === "order.reported" || (meta?.parentThreadId && env.event.type !== "order.heartbeat"))) setSearch(state.search.q);
       appendEvent(env);
       break;
@@ -565,6 +569,7 @@ async function refresh(): Promise<void> {
     applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
     set({ channels, teams: teamProbe.list });
     void refreshInbox();
+    void refreshOwnerStatus();
     const open = state.detail?.meta.threadId;
     if (open) await openThread(open);
   } catch (err) {
@@ -708,10 +713,35 @@ export async function refreshInbox(): Promise<void> {
   const key = viewerKey();
   if (!key) return set({ inbox: { keyless: true } });
   const seq = ++inboxSeq;
-  const [view, status] = await Promise.all([api.inbox(key).catch(() => undefined), api.ownerStatus(key).catch(() => undefined)]);
-  // An older daemon has neither; the page keeps whatever it last showed.
-  if (seq !== inboxSeq) return;
-  set({ ...(view ? { inbox: view } : {}), ...(status ? { ownerLinked: status.linked } : {}) });
+  // An older daemon has no inbox; the page keeps whatever it last showed.
+  const view = await api.inbox(key).catch(() => undefined);
+  if (seq !== inboxSeq || !view) return;
+  set((s) => {
+    const cur = s.inbox;
+    if (!cur || cur.keyless || !cur.more) return { inbox: view };
+    // Later pages stay: the fresh head goes first, the older rows and their cursor are kept.
+    const head = new Set(view.threads.map((t) => t.threadId));
+    return { inbox: { ...cur, questions: view.questions, ...(view.questionsOmitted ? { questionsOmitted: view.questionsOmitted } : { questionsOmitted: undefined }),
+      threads: [...view.threads, ...cur.threads.filter((t) => !head.has(t.threadId))] } };
+  });
+}
+
+/** §4.2: whether this browser is linked; it changes only by linking or unlinking, so read it at start and after those. */
+export async function refreshOwnerStatus(): Promise<void> {
+  const key = viewerKey();
+  if (!key) return;
+  const status = await api.ownerStatus(key).catch(() => undefined);
+  if (status) set({ ownerLinked: status.linked });
+}
+
+/** After linking or unlinking, what this browser may do changed: re-read the open conversation and its questions. */
+function rereadViewer(): void {
+  void refreshInbox();
+  const open = state.detail?.meta.threadId;
+  if (open) {
+    void openThread(open);
+    set({ linkedActivity: `owner-${Date.now()}` });
+  }
 }
 
 /**
@@ -726,9 +756,7 @@ export async function confirmPair(accept: boolean): Promise<void> {
   try {
     await api.pair(code);
     set({ ownerLinked: true, pairNotice: { tone: "ok", text: "linked" } });
-    void refreshInbox();
-    const open = state.detail?.meta.threadId;
-    if (open) void openThread(open);
+    rereadViewer();
   } catch (err) {
     set({ pairNotice: { tone: "warn", text: (err as Error).message } });
   }
@@ -739,7 +767,7 @@ export async function unlinkBrowser(): Promise<void> {
   try {
     await api.unpair();
     set({ ownerLinked: false, pairNotice: { tone: "ok", text: "unlinked" } });
-    void refreshInbox();
+    rereadViewer();
   } catch (err) {
     set({ pairNotice: { tone: "warn", text: (err as Error).message } });
   }
@@ -755,15 +783,15 @@ export async function loadMoreInbox(): Promise<void> {
   const key = viewerKey();
   if (!key || !current || current.keyless || !current.nextCursor || current.loadingMore) return;
   set({ inbox: { ...current, loadingMore: true } });
-  const seq = inboxSeq;
+  // A refresh of the head does not void this page (refreshInbox keeps loaded pages).
   try {
     const page = await api.inbox(key, current.nextCursor);
     set((s) => {
       const now = s.inbox;
-      if (seq !== inboxSeq || !now || now.keyless) return {};
+      if (!now || now.keyless) return {};
       const known = new Set(now.threads.map((t) => t.threadId));
       const { nextCursor: _old, partial: _partial, ...rest } = now;
-      return { inbox: { ...rest, threads: [...now.threads, ...page.threads.filter((t) => !known.has(t.threadId))], hasMore: page.hasMore, loadingMore: false,
+      return { inbox: { ...rest, threads: [...now.threads, ...page.threads.filter((t) => !known.has(t.threadId))], hasMore: page.hasMore, loadingMore: false, more: true,
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}), ...(page.partial ? { partial: page.partial } : {}) } };
     });
   } catch {
@@ -781,11 +809,14 @@ function scheduleInboxRefresh(): void {
   }, 1000);
 }
 
-/** The Threads this viewer's "your answer" wording is true for: its questions and their parents. */
+/** The Threads this viewer's "your answer" wording is true for: its questions and their parents (one Set per inbox). */
 export function mineOf(inbox: InboxState | undefined): ReadonlySet<string> {
   if (!inbox || inbox.keyless) return EMPTY;
-  return new Set(inbox.questions.flatMap((q) => [q.question.threadId, q.parent.threadId]));
+  let mine = MINE.get(inbox);
+  if (!mine) MINE.set(inbox, mine = new Set(inbox.questions.flatMap((q) => [q.question.threadId, q.parent.threadId])));
+  return mine;
 }
+const MINE = new WeakMap<object, ReadonlySet<string>>();
 const EMPTY: ReadonlySet<string> = new Set();
 
 export async function refreshStore(): Promise<void> {

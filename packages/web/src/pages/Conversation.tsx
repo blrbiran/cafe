@@ -1,7 +1,7 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useState } from "react";
 import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
-import { api, ApiError, token } from "../api.ts";
+import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
 import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
@@ -147,7 +147,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const agents = useStore((s) => s.agents);
   const host = useStore((s) => s.host);
   const daemons = useStore((s) => s.daemons);
-  const keyless = useStore((s) => s.inbox?.keyless === true);
+  // No key on this page at all (remote plain HTTP), known before the inbox loads.
+  const keyless = viewerKey() === undefined;
   const linked = useStore((s) => s.ownerLinked);
   const mineThread = useStore((s) => !!detail && mineOf(s.inbox).has(detail.meta.threadId));
   const threadStatus = detail?.meta.status ?? "";
@@ -186,7 +187,10 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         setChildView((previous) => {
           if (previous?.threadId !== threadId) return { ...view, threadId };
           const known = new Map(previous.children.map((child) => [child.threadId, child]));
-          if (!view.partial) return { ...view, threadId, children: view.children.map((child) => mergeProjectedMeta(known.get(child.threadId), child, "projected")) };
+          // Keep what later loaded pages said this viewer may answer; this page answers for its own rows.
+          const onPage = new Set(view.children.map((child) => child.threadId));
+          const answerable = view.answerable || previous.answerable ? [...new Set([...(view.answerable ?? []), ...(previous.answerable ?? []).filter((id) => !onPage.has(id))])] : undefined;
+          if (!view.partial) return { ...view, threadId, children: view.children.map((child) => mergeProjectedMeta(known.get(child.threadId), child, "projected")), ...(answerable ? { answerable } : {}) };
           for (const child of view.children) {
             const seen = known.get(child.threadId);
             if (!seen || (child.lastActivityAt ?? 0) >= (seen.lastActivityAt ?? 0)) {
@@ -194,7 +198,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             }
           }
           // A newer page replaces the older cursor; keep paging available while either says `hasMore`.
-          return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}), ...(view.answerable ? { answerable: view.answerable } : {}) };
+          return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}), ...(answerable ? { answerable } : {}) };
         });
       }).catch(() => {
         if (alive) setChildView((previous) => previous?.threadId === threadId
@@ -303,8 +307,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const answerable = new Set(childView?.threadId === threadId ? childView.answerable ?? [] : []);
   const unanswerable = clarificationThreads.some((child) => clarificationProgress(child) === "awaiting" && !answerable.has(child.threadId));
   const reason = (stopWanted && !viewer?.stop) || (cancelWanted && !viewer?.cancel) || unanswerable
-    ? viewerReason(meta, host, { keyless, linked })
+    ? viewerReason(meta, host, { keyless, linked, ...(stopWanted && viewer?.stopHost ? { taskHost: viewer.stopHost } : {}) })
     : undefined;
+  const reasonHost = reason === "elsewhere" ? (stopWanted && viewer?.stopHost) || meta.from.host : undefined;
   const stopWholeTask = async () => {
     setStopTaskError(undefined);
     try {
@@ -405,7 +410,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         <div><button type="button" className="btn-sm btn-danger" onClick={() => setStopTaskConfirm(true)}>{t.stopTask}</button></div>
       ))}
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
-      {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(meta.from.host, daemons)) : t.viewerReason[reason]}</p>}
+      {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
       {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
       {turns.map((turn, i) => {
         const active = threadActive && turn === last;

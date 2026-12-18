@@ -10,6 +10,8 @@ it("names why an action is not offered, with the next step", () => {
   expect(viewerReason(here, "other-host", { keyless: false })).toBe("elsewhere");
   expect(viewerReason(here, "solo", { keyless: false })).toBe("link");
   expect(viewerReason(here, "solo", { keyless: false, linked: true })).toBe("other");
+  // The task began on another Host: stop it there, whatever this browser's link.
+  expect(viewerReason(here, "solo", { keyless: false, taskHost: "pc1" })).toBe("elsewhere");
   const agent = thread({ from: { id: "agent-1", address: "dev@solo", host: "solo" }, origin: "agent" });
   expect(viewerReason(agent, "solo", { keyless: false })).toBe("other");
   for (const lang of ["en", "zh"] as const) {

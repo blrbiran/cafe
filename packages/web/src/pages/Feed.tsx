@@ -303,7 +303,8 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const historical = followupAnswer(meta);
   // "3 min ago" only; an in-progress card's elapsed time ticks in <ElapsedText>.
   const now = useNow(30_000);
-  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel });
+  // The row's own channel: the Mine page lists conversations from every channel.
+  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel: meta.channel ?? channel });
 
   // In-progress cards show "why this agent", which needs the routing decision: fetch it lazily.
   useEffect(() => {

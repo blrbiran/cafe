@@ -25,7 +25,7 @@ export function registerWeb(program: Command): void {
       let address = base().replace(/\/$/, "");
       let token: string | undefined;
       if (o.link) {
-        const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });
+        const settings = await api<{ web?: { https: string[] } }>("/api/settings");
         const https = settings.web?.https?.[0];
         if (!https) {
           throw new Error("no encrypted address: a link for another device needs this machine on a TLS network (see docs/guides/network.md); owner credentials never travel over plain HTTP");

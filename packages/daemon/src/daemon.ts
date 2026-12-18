@@ -6045,11 +6045,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Spec 2026-12-19 one person §4.3: what this owner credential may do on a conversation, by the
    * predicates `cancel` and `stopTask` authorize with, so the Web never offers a refused action.
    */
-  viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean } {
+  viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean; stopHost?: string } {
     const current = meta.orderId ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
     const cancel = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
-    const root = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId)?.root : undefined;
-    return { cancel, stop: !!root && this.ownsCancellation(root, ownerKey) };
+    const resolved = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId) : undefined;
+    // The task began on another Host: say where it can be stopped.
+    if (resolved && !resolved.root) return { cancel, stop: false, stopHost: resolved.rootRef.host };
+    return { cancel, stop: !!resolved?.root && this.ownsCancellation(resolved.root, ownerKey) };
   }
 
   /** Spec 2026-12-19 one person §4.2: live pair codes, by digest; in memory (a restart means `cafe web` again). */
@@ -6102,6 +6104,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const person = this.ownerPerson(ownerKey);
     if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential");
     const removed = this.store.ownerLinks.unlinkAll(person);
+    // A link still sitting in a chat or on the lost device must not work after this either.
+    for (const [digest, entry] of this.pairCodes) if (entry.person === person) this.pairCodes.delete(digest);
     if (removed) this.log(`unlinked ${removed} device(s) from this Home's person`);
     return { removed };
   }

@@ -282,9 +282,10 @@ export function declineStep(t: Dict, d: UnavailableDecline & { skipped?: boolean
  * to the person on this Home (then the owner is someone else, such as an agent or MCP client).
  */
 export type ViewerReason = "https" | "elsewhere" | "link" | "other";
-export function viewerReason(meta: ThreadMeta, host: string, opts: { keyless: boolean; linked?: boolean }): ViewerReason {
+export function viewerReason(meta: ThreadMeta, host: string, opts: { keyless: boolean; linked?: boolean; taskHost?: string }): ViewerReason {
   if (opts.keyless) return "https";
-  if (meta.from.host !== host) return "elsewhere";
+  // `taskHost`: the task this conversation belongs to began on another Host (stop it there).
+  if (meta.from.host !== host || (opts.taskHost && opts.taskHost !== host)) return "elsewhere";
   if (!meta.from.id.startsWith("cli:") || opts.linked) return "other";
   return "link";
 }

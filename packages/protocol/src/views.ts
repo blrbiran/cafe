@@ -71,6 +71,8 @@ export interface ViewerFacts {
   cancel: boolean;
   /** May stop the whole task (its root began on this Host and is this viewer's). */
   stop: boolean;
+  /** The task began on this other Host, so it is stopped there. */
+  stopHost?: string;
 }
 
 /** `/api/channels`. */

@@ -520,10 +520,6 @@ function gateResponse(res: ServerResponse, gate: OutboundGate): void {
 }
 
 /**
- * The operator precondition (layer 2 of #319 v8 D): a loopback caller presenting this Host's local
- * operator credential. `message` names the operation, so each refusal stays specific.
- */
-/**
  * The caller's owner credential on a read, only over loopback or HTTPS (the transports an owner key
  * may use); elsewhere it is ignored, so a plain-HTTP page still reads the view without it.
  */
@@ -539,6 +535,10 @@ function ownerOverSafeTransport(req: IncomingMessage, message: string): string |
   return typeof key === "string" ? key : undefined;
 }
 
+/**
+ * The operator precondition (layer 2 of #319 v8 D): a loopback caller presenting this Host's local
+ * operator credential. `message` names the operation, so each refusal stays specific.
+ */
 function requireOperator(daemon: Daemon, req: IncomingMessage, message: string): void {
   const operatorKey = req.headers["x-cafe-operator-key"];
   if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
@@ -935,7 +935,6 @@ const ROUTES: Route[] = [
     await pipeline(Readable.fromWeb(r.body as import("node:stream/web").ReadableStream), res);
     return;
   } },
-  // #397: the caller's inbox. It carries an owner credential, so it travels only over loopback or HTTPS.
   // Spec 2026-12-19 one person §4.2: link a browser to the person on this Home. Minting needs the
   // local operator credential and the CLI owner key, on loopback; redeeming needs only the browser's
   // own key (loopback or HTTPS), and the Web asks its user before it redeems.
@@ -960,8 +959,9 @@ const ROUTES: Route[] = [
   { method: "GET", path: "/api/owner", handler: async ({ daemon, req, res }) => {
     return send(res, 200, daemon.ownerStatus(ownerOverSafeTransport(req, "reading this browser's link remotely requires HTTPS")));
   } },
+  // #397: the caller's inbox. It carries an owner credential, so it travels only over loopback or HTTPS.
   { method: "GET", path: "/api/inbox", handler: async ({ daemon, req, res, url }) => {
-    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "reading an inbox remotely requires HTTPS");
+    const owner = ownerOverSafeTransport(req, "reading an inbox remotely requires HTTPS");
     const cursorArg = url.searchParams.get("cursor");
     let cursor: { createdAt: number; threadId: string } | undefined;
     if (cursorArg !== null) {
@@ -971,8 +971,7 @@ const ROUTES: Route[] = [
     }
     const asName = url.searchParams.get("as");
     if (asName !== null && !/^[a-zA-Z0-9_.-]{1,64}$/.test(asName)) throw new RpcError("bad_request", "as must be a customer name (letters, digits, . _ -)");
-    const owner = req.headers["x-cafe-order-owner"];
-    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
+    return send(res, 200, await daemon.inbox(owner, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
   } },
   { method: "GET", path: "/api/threads", handler: async ({ daemon, req, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);

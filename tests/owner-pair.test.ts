@@ -48,7 +48,9 @@ it("mints only with the operator credential and the owner key, and redeems a cod
   expect(again.body.error).toBe("pair_code_invalid");
   expect(String(again.body.message)).toContain("cafe web");
   expect((await redeem("NOPE")).body.error).toBe("pair_code_invalid");
-  expect((await redeem(String(minted.body.code).toLowerCase(), phone)).body.error).toBe("pair_code_invalid");
+  // A code typed in lower case still works (once).
+  expect((await redeem(String((await mint()).body.code).toLowerCase(), phone)).body).toEqual({ linked: true });
+  expect((await call("DELETE", "/api/owner/pair", { "x-cafe-order-owner": phone })).body).toEqual({ linked: false });
 
   // Unlink this browser, then every device of the person.
   expect((await call("DELETE", "/api/owner/pair", { "x-cafe-order-owner": browser })).body).toEqual({ linked: false });
@@ -56,7 +58,10 @@ it("mints only with the operator credential and the owner key, and redeems a cod
   await redeem((await mint()).body.code, browser);
   await redeem((await mint()).body.code, phone);
   expect((await call("POST", "/api/owner/unlink-all", { "x-cafe-order-owner": cli })).status).toBe(403);
+  const pending = await mint();
   expect((await call("POST", "/api/owner/unlink-all", { "x-cafe-order-owner": cli, "x-cafe-operator-key": operator })).body).toEqual({ removed: 2 });
+  // A link still in a chat or on the lost phone stops working too.
+  expect((await redeem(pending.body.code, phone)).body.error).toBe("pair_code_invalid");
 });
 
 it("never re-links a browser that belongs to someone else, and never links a person away", async () => {

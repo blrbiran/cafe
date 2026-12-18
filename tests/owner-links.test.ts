@@ -72,6 +72,8 @@ it("keeps links one level and never re-links a device silently", async () => {
   expect(links.link("person", "person")).toBe("same");
   expect(links.link("person", "someone-else")).toBe("conflict");
   expect(links.digestsOf("person")).toEqual(["person", "dev1"]);
+  // A device is never anyone's person.
+  expect(links.link("dev3", "dev1")).toBe("conflict");
   expect(links.link("dev2", "person")).toBe("linked");
   expect(links.unlinkAll("person")).toBe(2);
   expect(links.person("dev1")).toBe("dev1");
