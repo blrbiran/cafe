@@ -156,6 +156,26 @@ const rosterKey = rosterKeyOf;
 const INBOX_QUESTIONS = 50;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
+/** Spec 2026-12-19 one person §4.2: a pair code lasts 5 minutes; at most 16 are live. */
+const PAIR_CODE_TTL_MS = 5 * 60_000;
+const PAIR_CODES_MAX = 16;
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/** RFC 4648 base32 without padding: 16 bytes → 26 characters, safe in a URL fragment. */
+function base32(bytes: Uint8Array): string {
+  let out = "";
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
+  return out;
+}
 /** The route of an Order that a person must answer (an escalation back to the human). */
 const HUMAN_ROUTE: RoutingDecision = { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true };
 /** A shared assignment is a public reference: no body, and the reference schema's exact shape. */
@@ -6030,6 +6050,67 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cancel = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
     const root = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId)?.root : undefined;
     return { cancel, stop: !!root && this.ownsCancellation(root, ownerKey) };
+  }
+
+  /** Spec 2026-12-19 one person §4.2: live pair codes, by digest; in memory (a restart means `cafe web` again). */
+  private readonly pairCodes = new Map<string, { person: string; expiresAt: number }>();
+
+  /**
+   * §4.2: a one-use code that links a browser to the person holding `ownerKey`. The route requires
+   * the local operator credential too, so only the person at this Home mints one.
+   */
+  mintPairCode(ownerKey: string | undefined, now = Date.now()): { code: string; expiresAt: number } {
+    const person = this.ownerPerson(ownerKey);
+    if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential to link a browser");
+    for (const [digest, entry] of this.pairCodes) if (entry.expiresAt <= now) this.pairCodes.delete(digest);
+    while (this.pairCodes.size >= PAIR_CODES_MAX) this.pairCodes.delete(this.pairCodes.keys().next().value!);
+    const code = base32(randomBytes(16));
+    const expiresAt = now + PAIR_CODE_TTL_MS;
+    this.pairCodes.set(ownershipDigest(code), { person, expiresAt });
+    return { code, expiresAt };
+  }
+
+  /** §4.2: link the browser holding `ownerKey` to the person who minted `code` (one use). */
+  redeemPairCode(code: unknown, ownerKey: string | undefined, now = Date.now()): { linked: true } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential to link it");
+    const digest = typeof code === "string" && code ? ownershipDigest(code.trim().toUpperCase()) : "";
+    const entry = this.pairCodes.get(digest);
+    if (!entry || entry.expiresAt <= now) {
+      if (entry) this.pairCodes.delete(digest);
+      throw new RpcError("pair_code_invalid", "this link has expired or was already used; run `cafe web` again");
+    }
+    const outcome = this.store.ownerLinks.link(ownershipDigest(key.data), entry.person, now);
+    if (outcome === "conflict") {
+      throw new RpcError("conflict", "this browser is already linked to someone else here, or others are linked to it; unlink it in Settings first");
+    }
+    this.pairCodes.delete(digest);
+    this.log(`linked a browser to this Home's person (${outcome})`);
+    return { linked: true };
+  }
+
+  /** §4.2: unlink the browser holding `ownerKey`. */
+  unlinkDevice(ownerKey: string | undefined): { linked: false } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential to unlink it");
+    if (this.store.ownerLinks.unlink(ownershipDigest(key.data))) this.log("unlinked a browser from this Home's person");
+    return { linked: false };
+  }
+
+  /** §4.2: unlink every device of the person holding `ownerKey` (a lost phone). */
+  unlinkAllDevices(ownerKey: string | undefined): { removed: number } {
+    const person = this.ownerPerson(ownerKey);
+    if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential");
+    const removed = this.store.ownerLinks.unlinkAll(person);
+    if (removed) this.log(`unlinked ${removed} device(s) from this Home's person`);
+    return { removed };
+  }
+
+  /** §4.2: whether the browser holding `ownerKey` is linked to a person here. */
+  ownerStatus(ownerKey: string | undefined): { linked: boolean } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential");
+    return { linked: this.store.ownerLinks.linked(ownershipDigest(key.data)) };
   }
 
   /** §4.3: the children on this page whose question this owner credential can answer now. */
