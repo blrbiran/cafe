@@ -331,12 +331,12 @@ const REGISTRY_CACHE_MS = 2_000;
 const WITHDRAWAL_CHUNK = 256;
 const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
-/** A refusal retrying cannot change: an older release or a link without enrolment. */
 /** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
 function revokedMessage(host: string): string {
   return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub, then \`cafe connect <hub> --invite <code>\` on this machine`;
 }
 
+/** A refusal retrying cannot change: an older release or a link without enrolment. */
 function refusesForwards(error: unknown): boolean {
   const code = (error as { code?: unknown })?.code;
   return code === "unknown_method" || code === "unauthorized" || code === "not_task_owner" || code === "bad_request";
@@ -1079,6 +1079,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostChallenges.delete(input.hostId);
     const leaf = await this.tlsContext.issueHost(sans, input.hostId, input.publicKey);
     const binding = this.store.hosts.getHostIdentity(input.hostId);
+    // Removed while the leaf was being signed: say so, not "re-key".
+    if (binding?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(binding.host));
     if (binding?.state !== "enrolled" || binding.keyFingerprint !== identity.keyFingerprint || binding.revision !== identity.revision) {
       throw new RpcError("credential_superseded", "Host key changed during certificate renewal");
     }
@@ -3292,7 +3294,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // No await from here on: a child that reconnected during the check is a new peer and stays (§3.2).
     if (this.children.get(host) !== pinged) throw online();
     // Written first, so a failed write leaves the forget undone rather than half-done (review §6.3).
-    const identity = this.store.hosts.getHostIdentityByHost(host);
+    // Only a TLS network checks bindings; a Root switched to plaintext would revoke nothing that matters.
+    const identity = this.tlsContext?.network ? this.store.hosts.getHostIdentityByHost(host) : undefined;
     if (identity?.state === "enrolled") {
       // The revision moves on: an invitation issued against the enrolled binding, or one being
       // redeemed right now, no longer matches it (review §6.1); `--replace` reads the new one.
@@ -8541,16 +8544,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rec.online && this.verifiedAddress(host) !== pin) continue;
       rec.url = pin;
     }
-    if (!this.isRoot) return [...this.daemonRecords.values()];
-    // The Root marks the machines a certificate admits: removing one of them revokes it.
+    return [...this.daemonRecords.values()];
+  }
+
+  /**
+   * What people see (the API, the Web): on a TLS Root, the machines a certificate admits are marked,
+   * since removing one of them revokes it. Routing keeps `daemons()`, which reads no bindings.
+   */
+  daemonsForPeople(list = this.daemons()): DaemonRecord[] {
+    // A late address report during shutdown still emits; the store may be closed by then.
+    if (!this.isRoot || !this.tlsContext?.network || this.stopped) return list;
     const enrolled = new Set(this.store.hosts.listHostIdentities().filter((b) => b.state === "enrolled").map((b) => b.host));
-    return [...this.daemonRecords.values()].map((d) => (enrolled.has(d.host) && d.host !== this.host ? { ...d, enrolled: true } : d));
+    return enrolled.size ? list.map((d) => (enrolled.has(d.host) && d.host !== this.host ? { ...d, enrolled: true } : d)) : list;
   }
 
   private emitDaemons(): void {
     const list = this.daemons();
-    this.emit("daemons", list);
-    for (const ui of this.uis) ui.notify(Methods.daemonsChanged, list);
+    const shown = this.daemonsForPeople(list);
+    this.emit("daemons", shown);
+    for (const ui of this.uis) ui.notify(Methods.daemonsChanged, shown);
     // Children keep every Daemon's address so they can go direct while the Root is offline (ADR-0004).
     // Only addresses proven reachable from the Root are shared: a child behind Docker reports an
     // address nobody else can use, and broadcasting it broke every direct link once the Root was down (#75).
@@ -8916,7 +8928,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       registryVersion: this.registry.version,
       features: [...this.features()],
       agents: this.registry.all(),
-      daemons: this.daemons(),
+      daemons: this.daemonsForPeople(),
       // The stored rows. `snapshotView()` projects them once; projecting here too was a second
       // clarification/mirror derivation per row that the projection immediately redid (#319 v9 B1).
       threads: channel ? this.store.threads.listIn(channel, 200) : this.store.threads.list(200),

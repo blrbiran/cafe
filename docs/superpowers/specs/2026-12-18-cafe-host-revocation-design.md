@@ -1,6 +1,6 @@
 # Removing a machine revokes it (TLS networks)
 
-Status: rev.2 (independent review folded in, §6), Round 154. User decision (2026-12-18): "移除即吊销" — on a TLS network, removing a
+Status: rev.3 (spec review §6, code review §7), Round 154; implemented. User decision (2026-12-18): "移除即吊销" — on a TLS network, removing a
 machine also revokes its certificate binding; no separate switch.
 
 ## 1. Why
@@ -141,3 +141,27 @@ Independent review: no CRITICAL; four IMPORTANT, all adopted; two MINOR adopted,
 8. Not adopted: the review reported `declaredParentHost` looking a slug up as a Host ID. Checked:
    `parentHost` is written from `orderCreatorHost` (`eventHostId ?? host`), so on TLS it is a Host
    ID and `getHostIdentity` is the right lookup; on plaintext `daemonRecords.has` matches the name.
+
+## 7. Code review corrections (rev.3)
+
+No CRITICAL. One IMPORTANT, a correction of scope rather than code:
+
+1. **Revocation stops the daemon, not the token.** The TLS listener admits Web, API and Agent clients
+   without a certificate, on the shared network token (`rejectUnauthorized: false`; `accept` checks
+   bindings only for Host links). A removed machine that keeps `config.token` can still use the
+   hub's Web and API. Goal 2 is met for what the binding governs (links, relaying, renewal, invites);
+   the CLI and Web texts now say exactly that and keep the "change the token" advice for the rest.
+   Closing it needs a per-device credential for remote API access, which changes how browsers and
+   phones get in: left to the user (handoff).
+
+MINOR, all fixed:
+2. `enrolled` no longer travels to children: `daemons()` is unchanged, and `daemonsForPeople()`
+   (API, snapshot, Web push) adds the flag.
+3. Routing calls `daemons()` per address; it reads no bindings now (only `daemonsForPeople`, and only
+   on a TLS Root).
+4. A removal during `renewHostLeaf`'s signing reports `host_revoked`, not `credential_superseded`.
+5. Revocation and `revoked: true` only on a TLS network (`tlsContext.network`).
+6. Tests: the stale-invitation refusal asserts its reason; every daemon is in `cleanup`; the Root
+   restart test also restarts the removed machine and sees it refused. A test for a live direct
+   link closing is not added: forgetting requires the machine to be offline, and the closing on a
+   binding change (`installRootBindings`) is existing, separately exercised code.

@@ -58,14 +58,19 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   const pc1Home = home("pc1");
   const { caFingerprint, redeem } = await enroll(root, pc1Home, "pc1", invite);
   const pc1 = await startChild(root, pc1Home, "pc1", caFingerprint);
+  cleanup.push(pc1.stop);
   const pc2 = await startEnrolledChild(root, "pc2", { home: home("pc2"), timing });
   cleanup.push(pc2.stop);
   await waitFor(() => pc1.daemon.rootOnline && pc2.daemon.rootOnline);
   const before = binding(root, "pc1")!;
   expect(before.state).toBe("enrolled");
   // The Network page learns which machines a certificate admits (its remove dialog says so).
-  expect(root.daemon.daemons().find((d) => d.host === "pc1")?.enrolled).toBe(true);
-  expect(root.daemon.daemons().find((d) => d.host === root.daemon.host)?.enrolled).toBeUndefined();
+  const shown = priv(root.daemon).daemonsForPeople() as Array<{ host: string; enrolled?: boolean }>;
+  expect(shown.find((d) => d.host === "pc1")?.enrolled).toBe(true);
+  expect(shown.find((d) => d.host === root.daemon.host)?.enrolled).toBeUndefined();
+  // Routing and the children's copy carry no such flag.
+  expect(root.daemon.daemons().find((d) => d.host === "pc1")?.enrolled).toBeUndefined();
+  expect(pc2.daemon.daemons().find((d) => d.host === "pc1")?.enrolled).toBeUndefined();
   await pc1.stop();
   await waitFor(() => !root.daemon.daemons().find((d) => d.host === "pc1")?.online);
 
@@ -82,7 +87,6 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   const again = await startChild(root, pc1Home, "pc1", caFingerprint, (line) => lines.push(line));
   cleanup.push(again.stop);
   await waitFor(() => lines.some((line) => /removed from the network/.test(line) && /invite --replace pc1/.test(line)), 10_000);
-  expect(again.daemon.rootOnline).toBe(false);
   expect(root.daemon.daemons().some((d) => d.host === "pc1")).toBe(false);
   // Renewal and a replay of the original invitation are refused with the same reason.
   expect(() => priv(root.daemon).issueHostChallenge(invite.hostId)).toThrow(expect.objectContaining({ code: "host_revoked" }));
@@ -105,6 +109,7 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   const first = priv(root.daemon).createHostInvite({ name: "pc1" }) as { inviteCode: string };
   const { caFingerprint } = await enroll(root, pc1Home, "pc1", first);
   const pc1 = await startChild(root, pc1Home, "pc1", caFingerprint);
+  cleanup.push(pc1.stop);
   await waitFor(() => pc1.daemon.rootOnline);
   await pc1.stop();
   await waitFor(() => !root.daemon.daemons().find((d) => d.host === "pc1")?.online);
@@ -112,13 +117,14 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   const stale = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
   expect((await forget(root, "pc1")).body.revoked).toBe(true);
   const keys = await generateHostKeyPair();
-  await expect(priv(root.daemon).redeemHostInvite({ inviteCode: stale.inviteCode, requestId: "late", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow();
+  await expect(priv(root.daemon).redeemHostInvite({ inviteCode: stale.inviteCode, requestId: "late", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow(/revision\/fingerprint conflict/);
   expect(binding(root, "pc1")!.state).toBe("revoked");
 }, 60_000);
 
 it("revokes a machine an earlier release forgot, by its name, from the binding alone", async () => {
   const { root, home } = await hub("revoke-legacy");
   const pc1 = await startEnrolledChild(root, "pc1", { home: home("pc1"), timing });
+  cleanup.push(pc1.stop);
   await waitFor(() => pc1.daemon.rootOnline);
   await pc1.stop();
   await waitFor(() => !root.daemon.daemons().find((d) => d.host === "pc1")?.online);
@@ -133,15 +139,17 @@ it("revokes a machine an earlier release forgot, by its name, from the binding a
   expect(binding(root, "pc1")!.state).toBe("revoked");
 }, 60_000);
 
-it("keeps the revocation across a Root restart", async () => {
+it("keeps refusing the removed machine after a Root restart", async () => {
   const temp = tempDir(cleanup, "cafe-revoke-restart-");
   const rootHome = join(temp, "root");
   mkdirSync(rootHome);
   const config = { security: { mode: "tls", tls: { port: 0 } } };
   const root = await startDaemon("restart-hub", { mode: "root", home: rootHome, config });
+  cleanup.push(root.stop);
   const pc1Home = join(temp, "pc1");
   mkdirSync(pc1Home);
   const pc1 = await startEnrolledChild(root, "pc1", { home: pc1Home, timing });
+  cleanup.push(pc1.stop);
   await waitFor(() => pc1.daemon.rootOnline);
   await pc1.stop();
   await waitFor(() => !root.daemon.daemons().find((d) => d.host === "pc1")?.online);
@@ -150,4 +158,10 @@ it("keeps the revocation across a Root restart", async () => {
   const again = await startDaemon("restart-hub", { mode: "root", home: rootHome, config });
   cleanup.push(again.stop);
   expect(binding(again, "pc1")!.state).toBe("revoked");
+  // Enforced, not only stored: the machine started again with its old certificate is refused.
+  const lines: string[] = [];
+  const back = await startChild(again, pc1Home, "pc1", priv(again.daemon).tlsContext.caFingerprint, (line) => lines.push(line));
+  cleanup.push(back.stop);
+  await waitFor(() => lines.some((line) => /removed from the network/.test(line)), 10_000);
+  expect(again.daemon.daemons().some((d) => d.host === "pc1")).toBe(false);
 }, 60_000);

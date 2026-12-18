@@ -781,7 +781,7 @@ const ROUTES: Route[] = [
     return send(res, 200, daemon.routingStats(parseLimit(url.searchParams.get("limit"), 200)));
   } },
   { method: "GET", path: "/api/daemons", handler: async ({ daemon, res }) => {
-    return send(res, 200, daemon.daemons());
+    return send(res, 200, daemon.daemonsForPeople());
   } },
   { method: "GET", path: "/api/connectors", handler: async ({ daemon, res }) => {
     res.setHeader("cache-control", "no-store");
