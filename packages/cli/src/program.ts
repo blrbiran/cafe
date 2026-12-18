@@ -11,6 +11,7 @@ import { registerUpdate } from "./groups/update.ts";
 import { registerDaemon } from "./groups/daemon.ts";
 import { registerOrders } from "./groups/orders.ts";
 import { registerCore } from "./groups/core.ts";
+import { registerWeb } from "./groups/web.ts";
 import { registerNames } from "./groups/names.ts";
 import { registerRoot } from "./groups/root.ts";
 import { registerConfig } from "./groups/config.ts";
@@ -42,7 +43,7 @@ Quick start:
   cafe mcp install                           let Claude Code / Codex ask questions as a Customer
   cafe barista start --dir <dir>             a pi/omp Barista for that directory
   cafe config set router.model <provider/model>   optional: LLM routing
-  open http://127.0.0.1:4777/                the web UI
+  cafe web                                   open the web UI, linked to you
 `,
   );
 
@@ -51,6 +52,7 @@ Quick start:
   registerDaemon(program);
   registerOrders(program);
   registerCore(program);
+  registerWeb(program);
   registerNames(program);
   registerRoot(program);
   registerConfig(program);

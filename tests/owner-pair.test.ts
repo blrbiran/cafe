@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
@@ -46,7 +48,7 @@ it("mints only with the operator credential and the owner key, and redeems a cod
   expect(again.body.error).toBe("pair_code_invalid");
   expect(String(again.body.message)).toContain("cafe web");
   expect((await redeem("NOPE")).body.error).toBe("pair_code_invalid");
-  expect((await redeem(minted.body.code.toString().toLowerCase(), phone)).body.error).toBe("pair_code_invalid");
+  expect((await redeem(String(minted.body.code).toLowerCase(), phone)).body.error).toBe("pair_code_invalid");
 
   // Unlink this browser, then every device of the person.
   expect((await call("DELETE", "/api/owner/pair", { "x-cafe-order-owner": browser })).body).toEqual({ linked: false });
@@ -83,4 +85,20 @@ it("expires codes after 5 minutes and keeps at most 16 live", async () => {
   const first = d.daemon.mintPairCode(cli, t0);
   for (let i = 0; i < 16; i++) d.daemon.mintPairCode(cli, t0);
   expect(() => d.daemon.redeemPairCode(first.code, browser, t0 + 1)).toThrow(/expired/);
+});
+
+it("cafe web prints a pair link, refuses --link without an encrypted address, and unlinks every device", async () => {
+  const { d, redeem } = await home();
+  const cliRun = (...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+    env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  });
+  const printed = JSON.parse((await cliRun("--json", "web", "--print")).stdout) as { url: string; expiresAt: number };
+  expect(printed.url).toMatch(new RegExp(`^http://${d.addr.replace(/\./g, "\\.")}/#pair=[A-Z2-7]{26}$`));
+  const cliKey = readFileSync(join(d.home, "order-owner.key"), "utf8");
+  expect((await redeem(printed.url.split("pair=")[1])).body).toEqual({ linked: true });
+  expect(d.daemon.store.ownerLinks.person(digest(browser))).toBe(digest(cliKey));
+  expect((await cliRun("web", "--print")).stdout).toContain("it asks before linking");
+  await expect(cliRun("web", "--link")).rejects.toMatchObject({ stderr: expect.stringContaining("no encrypted address") });
+  expect((await cliRun("web", "--unlink-all")).stdout).toContain("unlinked 1 browser/device");
+  expect(d.daemon.store.ownerLinks.person(digest(browser))).toBe(digest(browser));
 });
