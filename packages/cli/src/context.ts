@@ -644,8 +644,10 @@ export function versionLines(daemons: DaemonRecord[]): string[] {
 }
 
 /** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
-export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number }): string {
+export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number; rootRefusal?: { code: string; message: string; next?: string } }): string {
   if (!h.root) return "mDNS discovery";
+  // #428: a hub that answered and refused is not "offline"; say why and what to do.
+  if (!h.rootOnline && h.rootRefusal) return `${h.root} (refused this machine: ${h.rootRefusal.message})${h.rootRefusal.next ? `\n  next: ${h.rootRefusal.next}` : ""}`;
   if (!h.rootOnline) {
     const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
     return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;

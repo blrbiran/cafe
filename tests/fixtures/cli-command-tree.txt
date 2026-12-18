@@ -780,8 +780,8 @@ Commands:
   discover [options]  look for Root Daemons on the local network (mDNS)
   show                print the Root this Daemon uses and the TLS CA fingerprint
                       to enrol other Hosts
-  test                do a token-authenticated handshake with the configured
-                      Root
+  test                check this machine's connection to its Root (the running
+                      daemon's link, else a token probe)
   help [command]      display help for command
 
 === cafe root set
@@ -812,7 +812,8 @@ Options:
 === cafe root test
 Usage: cafe root test [options]
 
-do a token-authenticated handshake with the configured Root
+check this machine's connection to its Root (the running daemon's link, else a
+token probe)
 
 Options:
   -h, --help  display help for command

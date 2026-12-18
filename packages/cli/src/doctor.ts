@@ -8,6 +8,7 @@ import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
+import { refusedRootCheck } from "../../daemon/src/health.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
@@ -225,6 +226,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
     } else if (daemonInfo.rootOnline === true) {
       checks.push({ name: "root", level: "ok", detail: `hub ${hub ?? "discovered"} online` });
+    } else if (daemonInfo.rootRefusal) {
+      checks.push(refusedRootCheck(daemonInfo.rootRefusal, hub));
     } else if (daemonInfo.rootExpected === false) {
       const next = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
         ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE

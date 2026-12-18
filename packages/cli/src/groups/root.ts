@@ -9,7 +9,7 @@ import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
 import { joinText } from "../join-text.ts";
 
-import { api, assertNotForeign, base, healthy, out } from "../context.ts";
+import { api, assertNotForeign, base, healthy, out, ownDaemonRunning } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `root` commands, registered by main.ts in their original order. */
 export function registerRoot(program: Command): void {
@@ -99,10 +99,16 @@ root
   });
 root
   .command("test")
-  .description("do a token-authenticated handshake with the configured Root")
+  .description("check this machine's connection to its Root (the running daemon's link, else a token probe)")
   .action(async () => {
     const c = loadConfig();
     if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
+    // #428: while this Home's daemon runs, its own link is the answer. A token probe would pass for
+    // a machine the hub has removed (the API takes the shared token), contradicting doctor.
+    const own = await ownDaemonRunning().catch(() => false) ? await api<{ rootOnline?: boolean; rootRefusal?: { code: string; message: string; next?: string } }>("/api/health").catch(() => undefined) : undefined;
+    if (own?.rootRefusal && !own.rootOnline) {
+      throw new Error(`root ${c.root} refused this machine (${own.rootRefusal.code}): ${own.rootRefusal.message}${own.rootRefusal.next ? `\nnext: ${own.rootRefusal.next}` : ""}`);
+    }
     const tls = readTlsConfig(c);
     try {
       // A TLS Root is reached over https; the CA is applied so the probe verifies rather than skips.

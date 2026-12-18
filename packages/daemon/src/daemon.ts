@@ -333,7 +333,15 @@ const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
 /** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
 function revokedMessage(host: string): string {
-  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub, then \`cafe connect <hub> --invite <code>\` on this machine`;
+  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
+}
+
+/** #428: what a person does about a Root's refusal of this Host, by its code. */
+function refusalNext(code: string, host: string): string | undefined {
+  if (code === "host_revoked" || code === "credential_superseded") return `on the hub: cafe host invite --replace ${host}, then run the command it prints on this machine`;
+  if (code === "protocol_mismatch") return "upgrade cafe so this machine and the hub run the same version, then cafe daemon restart";
+  if (code === "unauthorized") return "cafe config get token on the hub, then cafe connect <hub> --token <token> here";
+  return undefined;
 }
 
 /** A refusal retrying cannot change: an older release or a link without enrolment. */
@@ -1439,6 +1447,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!id || hello.hostId !== id || hello.rootHostId !== this.rootHostId) throw new RpcError("bad_identity", "remote Host hello does not match the certificate or pinned Root");
     return id;
   }
+
+  /**
+   * #428: the Root's last refusal of this Host's handshake (its code and reason), cleared by the next
+   * connection. Status, doctor and `cafe root test` read it, so a refused machine is not reported as
+   * one that merely cannot reach the hub.
+   */
+  rootRefusal?: { code: string; message: string; at: number; next?: string };
 
   get rootOnline(): boolean {
     return this.isRoot || (this.uplink !== undefined && !this.uplink.isClosed);
@@ -8183,6 +8198,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootLastSeenAt = Date.now();
         if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
         this.rootAddresses.rememberReachable(target);
+        this.rootRefusal = undefined;
         this.setRootOnline(true);
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
@@ -8198,7 +8214,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         for (const team of this.rosterBook.values()) if (team.host === this.host) this.publishToRoot(team, peer);
         this.log(`connected to root ${target}`);
       } catch (err) {
-        this.log(`root handshake failed: ${(err as Error).message}`);
+        const message = (err as Error).message;
+        const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
+        if (code) {
+          // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
+          if (this.rootRefusal?.code !== code || this.rootRefusal.message !== message) this.log(`root refused this machine (${code}): ${message}`);
+          const next = refusalNext(code, this.host);
+          this.rootRefusal = { code, message, at: Date.now(), ...(next ? { next } : {}) };
+        } else {
+          this.log(`root handshake failed: ${message}`);
+        }
         ws.close();
       }
     });
@@ -8641,7 +8666,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const legacyHosts = this.isRoot && this.tlsContext
       ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
       : undefined;
-    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
+    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline && !this.rootRefusal
       ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
       : undefined;
     let logBytes: number | undefined;
@@ -8658,6 +8683,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       knownMachines: known.length,
       router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
       rootOnline: this.rootOnline,
+      ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       rootExpected: this.expectsRoot(),
       configuredRoot: this.config.root,
       pending: this.runtimeConfig().pending,

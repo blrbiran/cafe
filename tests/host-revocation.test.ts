@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -88,6 +90,23 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   cleanup.push(again.stop);
   await waitFor(() => lines.some((line) => /removed from the network/.test(line) && /invite --replace pc1/.test(line)), 10_000);
   expect(root.daemon.daemons().some((d) => d.host === "pc1")).toBe(false);
+  // #428: the refusal is a fact status, doctor and root test read, not only a log line.
+  const health = await (await fetch(`http://${again.addr}/api/health`, { headers: { authorization: "Bearer t0k" } })).json() as Record<string, any>;
+  expect(health.rootOnline).toBe(false);
+  expect(health.rootRefusal).toMatchObject({ code: "host_revoked", next: expect.stringContaining("cafe host invite --replace pc1") });
+  expect(health.rootRefusal.message).not.toMatch(/<hub>|<code>/);
+  const doctor = await (await fetch(`http://${again.addr}/api/doctor`, { headers: { authorization: "Bearer t0k" } })).json() as { checks: Array<{ name: string; level: string; next?: string }> };
+  expect(doctor.checks.find((c) => c.name === "root")).toMatchObject({ level: "fail", next: expect.stringContaining("--replace pc1") });
+  expect(doctor.checks.some((c) => c.name === "host-auth")).toBe(false);
+  // Asynchronously: this daemon runs in the test process and must keep answering.
+  const rootTest = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "root", "test"], {
+    env: { ...process.env, CAFE_HOME: pc1Home, CAFE_DAEMON: `http://${again.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  }).then(() => ({ failed: false, stderr: "" }), (err: { stderr?: string }) => ({ failed: true, stderr: String(err.stderr) }));
+  expect(rootTest.failed).toBe(true);
+  expect(rootTest.stderr).toMatch(/refused this machine \(host_revoked\)[\s\S]*--replace pc1/);
+  // Retries do not repeat the same refusal in the log.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  expect(lines.filter((line) => /root refused this machine/.test(line))).toHaveLength(1);
   // Renewal and a replay of the original invitation are refused with the same reason.
   expect(() => priv(root.daemon).issueHostChallenge(invite.hostId)).toThrow(expect.objectContaining({ code: "host_revoked" }));
   await expect(redeem()).rejects.toMatchObject({ code: "host_revoked" });
