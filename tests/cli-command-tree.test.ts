@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,8 +17,21 @@ import { expect, it } from "vitest";
  */
 const run = promisify(execFile);
 const BIN = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
-const cwd = realpathSync(mkdtempSync(join(tmpdir(), "cafe-tree-")));
-const home = realpathSync(mkdtempSync(join(tmpdir(), "cafe-tree-home-")));
+/**
+ * Help is wrapped before the placeholders go in, so a path's length moves the line breaks (macOS's
+ * temp directory is three times as long as Linux's `/tmp`). Both paths are padded to one length.
+ */
+const PATH_LENGTH = 96;
+function fixedLength(prefix: string): string {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const pad = PATH_LENGTH - base.length - 1;
+  if (pad < 1) throw new Error(`temp directory too long for this test: ${base}`);
+  const path = join(base, "p".repeat(pad));
+  mkdirSync(path);
+  return path;
+}
+const cwd = fixedLength("cafe-tree-");
+const home = fixedLength("cafe-tree-home-");
 const env = { COLUMNS: "160", CAFE_HOME: join(home, ".cafe"), HOME: home, NO_COLOR: "1" };
 const scrub = (text: string) => text.split(cwd).join("<CWD>").split(home).join("<HOME>");
 

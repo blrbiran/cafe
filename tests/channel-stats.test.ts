@@ -124,3 +124,13 @@ describe("#351: a home that predates the counters is backfilled once", () => {
     expect(store.threads.channelStats()).toEqual(before);
   });
 });
+
+describe("channel outcomes (#190)", () => {
+  it("counts terminal Threads by outcome for a health view", () => {
+    const { store } = fresh();
+    store.putThread(thread("a", { channel: "ops", status: "done" }));
+    store.putThread(thread("b", { channel: "ops", status: "failed" }));
+    store.putThread(thread("c", { channel: "ops", status: "working" }));
+    expect(store.threads.channelOutcomes().get("ops")).toEqual({ done: 1, failed: 1, cancelled: 0, open: 1 });
+  });
+});
