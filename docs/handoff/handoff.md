@@ -284,7 +284,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - CLI 快照的反向验证：用 `TMPDIR=/tmp` 模拟 Linux 的短路径，修复前失败，修复后通过。
 - Node 24 完整回归：400 个文件，2,814 通过，3 跳过。
 - 写页门和压测没有跑：改动只在 state 映射表的读路径，不涉及写入和复制。
-- 推送后看 CI 结果。Linux 上目录身份的修复只能由 CI 证实。
+- 第一次推送后 CI 的测试步骤已全绿，Linux 上目录身份的修复也就得到证实。随后失败的是从没跑过的打包冒烟：CI 机器上没装 Pi/OMP，「真实运行时只读探测」按设计（#273）不允许被跳过。CI 里改为显式设置 `CAFE_RELEASE_SKIP_RUNTIMES=1`，脚本会打印这项被跳过；本机发版门槛仍然要求真跑。没有在 CI 里装最新版 Pi/OMP，因为上游一变 CI 就会红，而且装的也不是用户实际在用的版本。
 
 **流程补充。** 每轮推送后，用 `gh run list -L 3` 看 CI；失败时用 `gh run view <id> --log-failed` 查原因，并在当轮或下一轮修好。
 

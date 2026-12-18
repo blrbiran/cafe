@@ -41,6 +41,11 @@ jobs:
       - name: web build
         run: npm run build:web
       - name: release smoke test (packed tarball)
+        # The runner has no Pi or OMP: the read-only probe against an installed runtime (#232/#273)
+        # is skipped here on purpose, and the script prints that it was. A local release still
+        # requires it to run.
+        env:
+          CAFE_RELEASE_SKIP_RUNTIMES: "1"
         run: npm run test:release
 
   claude-plugin:
