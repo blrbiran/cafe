@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { birthOf, captureDirIdentity, inoOf, sameDir, scopeIdentity } from "../packages/daemon/src/teams/dir-identity.ts";
+import { birthOf, birthTimesRecorded, captureDirIdentity, inoOf, sameDir, scopeIdentity } from "../packages/daemon/src/teams/dir-identity.ts";
 import { ancestorIndex, captureWriteScope, sameWriteDirectory, writeScopesOverlap } from "../packages/daemon/src/teams/write-scope.ts";
 
 // #335: a machine restart changes APFS's boot-time device number; the path and inode stay.
@@ -16,9 +16,14 @@ describe("team directory identity", () => {
 
   it("treats a birth time the platform did not record as unknown", () => {
     const stat = statSync(tmpdir(), { bigint: true });
-    expect(birthOf({ ...stat, birthtimeNs: 0n })).toBe("");
-    expect(birthOf({ ...stat, birthtimeNs: stat.ctimeNs })).toBe("");
-    expect(birthOf({ ...stat, birthtimeNs: stat.ctimeNs - 1n })).toBe(String(stat.ctimeNs - 1n));
+    // macOS and Linux with statx (the CI runner) record them.
+    expect(birthTimesRecorded()).toBe(true);
+    expect(birthOf({ ...stat, birthtimeNs: 0n }, true)).toBe("");
+    // Without statx, libuv reports the ctime as the birth time: never compared.
+    expect(birthOf({ ...stat, birthtimeNs: stat.ctimeNs }, false)).toBe("");
+    // A directory just made has its real birth time equal to its ctime: still known.
+    expect(birthOf({ ...stat, birthtimeNs: stat.ctimeNs }, true)).toBe(String(stat.ctimeNs));
+    expect(birthOf({ ...stat, birthtimeNs: stat.ctimeNs - 1n }, true)).toBe(String(stat.ctimeNs - 1n));
   });
 
   it("matches a legacy scope captured under another device number, and not a recreated directory", () => {

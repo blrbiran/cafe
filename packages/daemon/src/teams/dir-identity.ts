@@ -1,4 +1,5 @@
 import { statSync, type BigIntStats } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 
 /**
  * #335: which directory a team record means, across machine restarts. The boot-time device number
@@ -10,12 +11,33 @@ import { statSync, type BigIntStats } from "node:fs";
  */
 export type DirIdentity = { ino: string; birth: string };
 
+let recorded: boolean | undefined;
+
 /**
- * A birth time Node can report but the platform did not record is zero or the ctime (Linux without
- * statx birth time); a directory's ctime changes with every entry, so treat both as unknown.
+ * Whether this platform records birth times. Without `statx` (old Linux kernels, a sandbox that
+ * blocks it) libuv reports every file's ctime as its birth time, which then moves with every entry
+ * added to a directory, so it must not be compared. That cannot be told from one directory: a
+ * directory just created has its real birth time equal to its ctime (CI found a recreated directory
+ * on Linux taken for the old one because of that). Long-lived paths tell it once per process: where
+ * birth times are recorded, at least one of them has changed since it was made.
  */
-export function birthOf(stat: BigIntStats): string {
-  return stat.birthtimeNs > 0n && stat.birthtimeNs !== stat.ctimeNs ? String(stat.birthtimeNs) : "";
+export function birthTimesRecorded(): boolean {
+  if (recorded === undefined) {
+    recorded = [tmpdir(), homedir(), "/", process.execPath].some((path) => {
+      try {
+        const stat = statSync(path, { bigint: true });
+        return stat.birthtimeNs > 0n && stat.birthtimeNs !== stat.ctimeNs;
+      } catch {
+        return false;
+      }
+    });
+  }
+  return recorded;
+}
+
+/** A birth time the platform did not record (zero, or the ctime standing in for it) is unknown. */
+export function birthOf(stat: BigIntStats, platformRecords = birthTimesRecorded()): string {
+  return platformRecords && stat.birthtimeNs > 0n ? String(stat.birthtimeNs) : "";
 }
 
 export function captureDirIdentity(path: string): DirIdentity {
