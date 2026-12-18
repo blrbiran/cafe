@@ -45,6 +45,8 @@ export type TaskStopRecord = {
   host?: string;
   /** On the task's Home: the other Homes that reported Stopped. */
   confirmed?: string[];
+  /** On the task's Home: every involved Home confirmed, so a restart forwards nothing. */
+  settled?: true;
 };
 /** #401: Orders this Home deleted that other Homes must hear about, by Thread. */
 export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[] };
@@ -3124,7 +3126,7 @@ export class Store {
   }
 
   /** #410: change a recorded stop's progress (`applied`, `confirmed`). */
-  updateTaskStop(key: string, change: Pick<TaskStopRecord, "applied" | "confirmed">): void {
+  updateTaskStop(key: string, change: Pick<TaskStopRecord, "applied" | "confirmed" | "settled">): void {
     if (!this.hasTable("task_stops")) return;
     const record = this.state.get<TaskStopRecord>("task_stops", key);
     if (record && Object.entries(change).some(([k, v]) => JSON.stringify(record[k as keyof TaskStopRecord]) !== JSON.stringify(v))) {

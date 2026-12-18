@@ -181,6 +181,29 @@ describe("task stop schema fence (#410)", () => {
     }
   });
 
+  it("reads and writes withdrawals on a Home created before their tables existed", () => {
+    const { home } = homeWithThread("cafe-fence-withdraw-old-");
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    try { db.exec("DROP TABLE IF EXISTS state_withdrawn_orders; DROP TABLE IF EXISTS state_withdrawal_outbox; PRAGMA user_version = 12"); } finally { db.close(); }
+    const store = openStore(home);
+    try {
+      expect(store.withdrawnOrders()).toEqual({});
+      expect(store.withdrawalOutbox()).toEqual([]);
+      store.withdrawalDelivered("T", "h");
+      // An outbox row alone does not raise the writer floor: an ordinary delete keeps a downgrade possible.
+      store.durably(() => store.queueWithdrawal({ threadId: "T", orderIds: ["o"], hosts: ["h"] }));
+      expect(store.withdrawalOutbox()).toEqual([{ threadId: "T", orderIds: ["o"], hosts: ["h"] }]);
+      expect(version(home)).toBe(12);
+      store.recordWithdrawn([{ key: "h\u0000T\u0000o", record: { host: "h", at: 1 } }]);
+      expect(store.withdrawnOrders()).toEqual({ "h\u0000T\u0000o": { host: "h", at: 1 } });
+      store.withdrawalDelivered("T", "h");
+      expect(store.withdrawalOutbox()).toEqual([]);
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(TASK_STOP_SCHEMA);
+  });
+
   it("keeps the floor when the stop transaction rolls back", () => {
     const { home } = homeWithThread("cafe-fence-stop-rollback-");
     const store = openStore(home);
