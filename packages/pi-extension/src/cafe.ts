@@ -566,8 +566,8 @@ export default function cafe(pi: ExtensionAPI) {
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   type Pair = { threadId: string; orderId: string };
-  /** A wake about several Orders rebuilds its message from the granted ones; `always` wakes even with none. */
-  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string; always?: boolean };
+  /** A wake about several Orders rebuilds its message from the granted ones. */
+  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string };
   const wakes: Wake[] = [];
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
   let starting: { orderId: string; cancelled: boolean } | undefined;
@@ -591,14 +591,22 @@ export default function cafe(pi: ExtensionAPI) {
     for (const id of ids) { grants.delete(id); stoppedGrants.delete(id); }
     if (ids.length) void client?.orderSettled(ids).catch(() => {});
   }
-  /** Every Cafe wake goes through here; a managed session asks first and wakes only when idle. */
-  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string, always = false): void {
+  /**
+   * Every Cafe wake goes through here, under one rule (#410, #423): a managed session starts a model
+   * turn only for an Order whose start the daemon granted, and only when idle. A wake that names no
+   * Order (nothing to grant) is shown to the person, never given to the model.
+   */
+  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string): void {
     const pairs = pair === undefined ? [] : Array.isArray(pair) ? pair : [pair];
-    if (!pairs.length || !managedStarts()) {
+    if (!managedStarts()) {
       pi.sendMessage(typeof message === "function" ? message(pairs) : message, { triggerTurn: true, deliverAs: "followUp" });
       return;
     }
-    wakes.push({ message, pairs, notice, ...(always ? { always } : {}) });
+    if (!pairs.length) {
+      if (ctxRef?.hasUI && notice) ctxRef.ui.notify(notice, "info");
+      return;
+    }
+    wakes.push({ message, pairs, notice });
     void drain();
   }
   /**
@@ -722,25 +730,34 @@ export default function cafe(pi: ExtensionAPI) {
     }
     const failures = [...failedOrders.entries()];
     const waits = [...waitingMembers.entries()];
-    const waitLines = waits.map(([, w]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`);
-    // #410: a managed session lists only the failures whose task may still start work.
+    const waitLine = (w: (typeof waits)[number][1]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`;
+    // #410/#423: the Orders this observation is about — failed ones, and those a waiting member holds.
+    // A managed session is woken only for granted ones, and lists only those (and waits with no Order).
+    const pairs: Pair[] = [
+      ...failures.map(([orderId, f]) => ({ threadId: f.threadId, orderId })),
+      ...waits.flatMap(([, w]) => (w.threadId && w.orderId ? [{ threadId: w.threadId, orderId: w.orderId }] : [])),
+    ];
     const observation = (granted: Pair[]): WakeMessage => {
       const keep = new Set(granted.map((p) => p.orderId));
       const shown = failures.filter(([orderId]) => keep.has(orderId));
+      const waitLines = waits.filter(([, w]) => !w.orderId || keep.has(w.orderId)).map(([, w]) => waitLine(w));
       return {
         customType: "cafe-observation",
         content: [
           ...(shown.length ? [`Review these failed Cafe Orders. Summarize what needs attention. Open a Thread for more context before drawing conclusions.`,
             ...shown.map(([orderId, t]) => `- Order ${orderId} in Thread ${t.threadId}: ${t.summary.slice(0, 120)}`)] : []),
           // v4-25: a member stuck at a dialog only a person at its terminal can answer.
-          ...(waits.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
+          ...(waitLines.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
         ].join("\n"),
         display: true,
         details: { orders: shown.map(([orderId]) => orderId), waiting: waits.map(([key]) => key), wake: true },
       };
     };
-    sendWake(observation, failures.map(([orderId, f]) => ({ threadId: f.threadId, orderId })), "☕ cafe: the failed Orders to review belong to stopped tasks; nothing new was started", waits.length > 0);
-    lastObservation = Date.now();
+    sendWake(observation, pairs, pairs.length
+      ? "☕ cafe: the failed Orders or waiting members to review belong to stopped tasks; nothing new was started"
+      : `☕ cafe: waiting for a person at their terminal:\n${waits.map(([, w]) => waitLine(w)).join("\n")}`);
+    // The interval spaces model wakes; a notice for the person alone does not use it up.
+    if (pairs.length || !managedStarts()) lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
     waitingChannel.clear();
@@ -1076,7 +1093,7 @@ export default function cafe(pi: ExtensionAPI) {
         setTimeout(() => void drain(), 2_000);
         return;
       }
-      if (!granted.length && !wake.always) {
+      if (!granted.length) {
         if (ctxRef?.hasUI && wake.notice) ctxRef.ui.notify(wake.notice, "info");
         again = true;
         return;
