@@ -7,6 +7,23 @@ export function isRecordedOwner(event: HostOrigin, creation: HostOrigin): boolea
   return !!creation.eventHostId && event.eventHostId === creation.eventHostId && event.host === creation.host;
 }
 
+/**
+ * #376 §3.2: whether a creation the Root relays is the creation this Host already holds for that
+ * Order. The original scaffold stored a relayed copy as `<orderId>:created` (no `eventHostId`, no
+ * route, the Order as relayed, which may differ in fields added later): it is recognised by its
+ * shape and matched on the Order's identity. Otherwise the Orders themselves must be equal.
+ */
+export function sameCreation(held: ThreadEnvelope, incoming: ThreadEnvelope): boolean {
+  const a = held.event;
+  const b = incoming.event;
+  if (a.type !== b.type || (a.type !== "order.created" && a.type !== "order.replaced") || (b.type !== "order.created" && b.type !== "order.replaced")) return false;
+  if (held.orderId !== incoming.orderId || held.threadId !== incoming.threadId) return false;
+  if (held.eventId === `${held.orderId}:created` && !held.eventHostId) {
+    return a.order.from.host === b.order.from.host && a.order.createdAt === b.order.createdAt;
+  }
+  return canonicalJson(a.order) === canonicalJson(b.order);
+}
+
 export function isAssignedOrigin(
   event: Pick<ThreadEnvelope, "threadId" | "eventHostId">,
   agentId: string,

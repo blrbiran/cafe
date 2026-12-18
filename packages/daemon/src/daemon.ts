@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
-import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
+import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation } from "./domain/assignment-evidence.ts";
+import { StorageConflict } from "./store/errors.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
 import type { SnapshotView } from "@cafe/protocol/views";
@@ -6794,7 +6795,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (delivered.assignmentId !== proof.parentAssignmentId) throw new RpcError("bad_assignment", "clarification parent assignment does not match");
   }
 
-  private missingOwnerEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
+  /**
+   * `attested` (#376 §3.1): the Root relays this as its own history and it carries no `eventHostId`.
+   * Its provenance (owner, assignment) is not re-derived here; every shape check still runs.
+   */
+  private missingOwnerEvidence(env: ThreadEnvelope, attested = false): MissingEventAuthority | undefined {
     const { event } = env;
     const meta = this.metaOf(env.threadId);
     const canonicalCreation = (orderId: string) => meta && this.facts.creation(meta.file, orderId);
@@ -6803,7 +6808,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "Order creation does not match its owning Host and Thread");
       }
       const previous = canonicalCreation(env.orderId);
-      if (previous && canonicalJson(previous) !== canonicalJson(env)) {
+      // An attested creation of a held Order was judged by `sameCreation` before this point.
+      if (previous && !attested && canonicalJson(previous) !== canonicalJson(env)) {
         throw new RpcError("bad_identity", "Order creation conflicts with the journal");
       }
       // v14 L9: a creation that carries its route commits only the public decision and references.
@@ -6833,8 +6839,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         event.type !== "order.overridden" && event.type !== "order.final-accepted") return;
     const orderId = event.type === "order.replaced" ? event.previousOrderId : env.orderId;
     const creation = canonicalCreation(orderId);
+    // The Root's log comes in its row order: an attested transition without its creation means the
+    // creation itself was refused. Staged, it would lose the exemption (the pending table does not
+    // remember the link), so it is refused by name.
+    if (!creation && attested) throw new RpcError("bad_identity", "no creation of this Order here (its creation was refused or is missing)");
     if (!creation) return { kind: "order", id: orderId };
-    if (!isRecordedOwner(env, creation)) {
+    if (!attested && !isRecordedOwner(env, creation)) {
       // Older Host Auth peers use order.failed for a recipient-side dispatch
       // failure. Accept it only for an exact, public assignment to that Host.
       if (creation.eventHostId && meta && event.type === "order.failed" && event.agentId && env.eventHostId) {
@@ -6860,8 +6870,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private missingAssignmentEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
-    const missingOwner = this.missingOwnerEvidence(env);
+  private missingAssignmentEvidence(env: ThreadEnvelope, attested = false): MissingEventAuthority | undefined {
+    const missingOwner = this.missingOwnerEvidence(env, attested);
     if (missingOwner) return missingOwner;
     const event = env.event;
     if (event.type === "order.final-accepted") {
@@ -6871,14 +6881,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!matchesAcceptedReply(env, source)) {
         throw new RpcError("bad_assignment", "owner decision does not match its source reply");
       }
-      return this.missingAssignmentEvidence(source);
+      return this.missingAssignmentEvidence(source, attested && !source.eventHostId);
     }
     if (event.type === "order.declined" && event.skipped) return;
     if (event.type === "subthread.closed") {
-      // System event, written only by the Daemon that owns the parent Thread (#194). It is never
-      // accepted from a peer: otherwise a linked Host could append arbitrary "finished" text to a
-      // Thread it does not own.
-      throw new RpcError("bad_identity", "subthread.closed is written by the parent Thread's own Host");
+      // System event, written only by the Daemon that owns the parent Thread (#194). #376 §3.3: from a
+      // peer it is accepted only from the recorded owner of the Order it is written under, so a linked
+      // Host still cannot append "finished" text to a Thread it does not own.
+      if (attested) return;
+      const meta = this.metaOf(env.threadId);
+      const creation = meta && this.facts.creation(meta.file, env.orderId);
+      if (!creation) return { kind: "order", id: env.orderId };
+      if (!isRecordedOwner(env, creation)) throw new RpcError("bad_identity", "subthread.closed is written by the parent Thread's own Host");
+      return;
     }
     if (event.type === "order.reported" && event.source === "operator") {
       // A human owner or the local operator wrote this on the Order-owning Host (#197). It is not an
@@ -6892,6 +6907,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         event.type !== "order.declined" && event.type !== "order.reported" && event.type !== "order.delivered" &&
         event.type !== "order.dispatch-failed") return;
     if (!event.agentId) throw new RpcError("bad_identity", "Agent event requires a nonempty Agent ID");
+    // #376 §3.1: the Root already accepted this legacy Agent event; it has no assignment to look up.
+    if (attested) return;
     const meta = this.metaOf(env.threadId);
     let assignmentId = event.assignmentId;
     if (!assignmentId) {
@@ -6986,12 +7003,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.from && typeof env?.eventId === "string") this.store.receiving = { eventId: env.eventId, via: opts.from };
     try {
       const outcome = this.recordEvent(env, { ...opts, received: true });
-      if (outcome.kind === "rejected") this.countSkipped(outcome.code);
+      if (outcome.kind === "rejected") {
+        this.countSkipped(outcome.code);
+        this.noteRejection(env, outcome.code, outcome.code, peerName);
+      }
       return outcome;
     } catch (error) {
       const failure = classifyRecordFailure(error, this.isRoot);
       if (failure.kind === "rejected") {
         this.countSkipped(failure.code);
+        this.noteRejection(env, failure.code, (error as Error).message, peerName);
         this.log(`event ${env?.eventId ?? "?"} from ${peerName ?? "a Host"} rejected (${failure.code}): ${(error as Error).message}`);
         return failure;
       }
@@ -7043,6 +7064,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return env.at < Date.now() - days * 24 * 3600_000 && !this.metaOf(env.threadId);
   }
 
+  /** #376 §3.4: the last refusals of received events, by Thread and event (expected codes left out). */
+  private recentRejections: Array<{ threadId?: string; eventId?: string; type?: string; code: string; message: string; from?: string; at: number }> = [];
+
+  private noteRejection(env: ThreadEnvelope | undefined, code: string, message: string, from?: string): void {
+    if (code === "tombstoned" || code === "orphan" || code === "orphan_expired") return;
+    this.recentRejections.push({
+      ...(typeof env?.threadId === "string" ? { threadId: env.threadId } : {}),
+      ...(typeof env?.eventId === "string" ? { eventId: env.eventId } : {}),
+      ...(typeof env?.event?.type === "string" ? { type: env.event.type } : {}),
+      code, message: message.slice(0, 300), ...(from ? { from } : {}), at: Date.now(),
+    });
+    if (this.recentRejections.length > 20) this.recentRejections.shift();
+  }
+
   private countSkipped(code: string): void {
     this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
   }
@@ -7069,6 +7104,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       },
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
+      recentRejections: [...this.recentRejections],
     };
   }
 
@@ -7127,7 +7163,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       env = { ...env, event };
     }
     if (opts.from?.hostIdentity) {
-      const missing = this.missingAssignmentEvidence(env);
+      // #376 §3.1: history the authenticated Root relays in its log, written without `eventHostId`
+      // (older releases, plaintext operation, the one-time import), is the Root's own history.
+      const attested = !this.isRoot && opts.log?.mode === "fromRoot" && !env.eventHostId &&
+        !!this.rootHostId && opts.from.hostIdentity.hostId === this.rootHostId;
+      if (attested && (event.type === "order.created" || event.type === "order.replaced")) {
+        const meta = this.metaOf(env.threadId);
+        const held = meta && this.facts.creation(meta.file, env.orderId);
+        if (held) {
+          // §3.2: one creation per Order. Never a second row: the newest creation would become this one.
+          if (sameCreation(held, env)) { this.rememberEvent(env.eventId); return { kind: "consumed" }; }
+          throw new StorageConflict("event_conflict", `another creation of Order ${env.orderId} is held here (${held.eventId})`);
+        }
+      }
+      const missing = this.missingAssignmentEvidence(env, attested);
       if (missing) {
         if (event.type === "order.heartbeat") return { kind: "consumed" };
         this.store.stagePendingEvent(env, missing);
