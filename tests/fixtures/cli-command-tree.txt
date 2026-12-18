@@ -645,7 +645,9 @@ Commands:
                                   host:port other Hosts use to reach <host>
   forget <host>                   Root only: remove an offline machine and its
                                   agents from the network (conversations are
-                                  kept; it reappears if it connects again)
+                                  kept). On a TLS network its certificate is
+                                  revoked; elsewhere it reappears if it connects
+                                  again
   help [command]                  display help for command
 
 === cafe host rename
@@ -705,7 +707,8 @@ Options:
 Usage: cafe host forget [options] <host>
 
 Root only: remove an offline machine and its agents from the network
-(conversations are kept; it reappears if it connects again)
+(conversations are kept). On a TLS network its certificate is revoked; elsewhere
+it reappears if it connects again
 
 Options:
   -h, --help  display help for command

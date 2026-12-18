@@ -96,14 +96,18 @@ host
 host
   .command("forget")
   .argument("<host>")
-  .description("Root only: remove an offline machine and its agents from the network (conversations are kept; it reappears if it connects again)")
+  .description("Root only: remove an offline machine and its agents from the network (conversations are kept). On a TLS network its certificate is revoked; elsewhere it reappears if it connects again")
   .action(async (hostName: string) => {
     if (!(await healthy())) throw new Error("cafe daemon is not running");
-    const r = await api<{ host: string; agents: number; config: string[]; openCopies?: number }>("/api/hosts/forget", { method: "POST", body: JSON.stringify({ host: hostName }) });
+    const r = await api<{ host: string; agents: number; config: string[]; openCopies?: number; revoked?: boolean }>("/api/hosts/forget", { method: "POST", body: JSON.stringify({ host: hostName }) });
     out(
-      `removed ${r.host} (${r.agents} agent${r.agents === 1 ? "" : "s"}); conversations are kept, and it reappears if it connects again.\n` +
+      `removed ${r.host} (${r.agents} agent${r.agents === 1 ? "" : "s"}); conversations are kept` +
+        (r.revoked ? `, and its certificate is revoked: its daemon cannot join the network again.\n` : ", and it reappears if it connects again.\n") +
         (r.openCopies ? `${r.openCopies} open Order${r.openCopies === 1 ? "" : "s"} ${r.host} started still show as open here; set them aside with: cafe threads --owned-by ${r.host} --abandon-copies --yes\n` : "") +
-        "to keep it out for good, change the network token (cafe config set token <new>); every machine then reconnects with it",
+        (r.revoked
+          ? `to let it back in later: cafe host invite --replace ${r.host}, then cafe connect <hub> --invite <code> on that machine.\n` +
+            "it still knows the network token, which opens the hub's Web and API; to cut that too, change the token (cafe config set token <new>)"
+          : "to keep it out for good, change the network token (cafe config set token <new>); every machine then reconnects with it"),
       r,
     );
   });

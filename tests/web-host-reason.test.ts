@@ -103,6 +103,12 @@ describe("Network page: remove an offline machine (v4-8)", () => {
     expect(zh.hostForgetExplain).toContain("对话记录保留");
     expect(zh.hostForgetExplain).toContain("cafe config set token");
     expect(en.hostForgetExplain).toContain("conversations are kept");
+    // TLS: removing revokes the certificate; the way back names the machine (spec 2026-12-18).
+    expect(zh.hostForgetExplainTls("ssh9")).toContain("cafe host invite --replace ssh9");
+    // Honest about the shared token: revocation stops the daemon link, not Web/API access.
+    expect(zh.hostForgetExplainTls("ssh9")).toContain("cafe config set token");
+    expect(en.hostForgetExplainTls("ssh9")).toContain("cafe config set token");
+    expect(en.hostForgetExplainTls("ssh9")).toContain("cafe host invite --replace ssh9");
     expect(forgetNote(zh, { host: "ssh9", agents: 2 })).toEqual({ text: "已移除 ssh9（2 个 Agent）", ok: true });
     expect(forgetNote(en, { host: "ssh9", agents: 1 })).toEqual({ text: "Removed ssh9 (1 agent)", ok: true });
   });

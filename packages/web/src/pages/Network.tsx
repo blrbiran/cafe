@@ -196,7 +196,7 @@ export function NetworkPage() {
                 </div>
                 {confirmForget === d.host && (
                   <div role="alertdialog" aria-label={t.hostForgetConfirm(name)} className="well flex flex-col gap-2 text-xs" data-tone="warn">
-                    <span className="leading-relaxed text-fg">{t.hostForgetExplain}</span>
+                    <span className="leading-relaxed text-fg">{d.enrolled ? t.hostForgetExplainTls(d.host) : t.hostForgetExplain}</span>
                     <div className="flex items-center gap-1.5">
                       <button type="button" className="btn-sm" data-tone="danger" aria-busy={busy === `forget:${d.host}`} onClick={() => forgetHost(d.host)}>
                         {t.hostForgetConfirm(name)}
