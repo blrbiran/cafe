@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -146,6 +148,27 @@ describe("thread stream", () => {
     const res = await fetch(`http://${d.addr}/api/threads/nosuch/stream`);
     expect(res.status).toBe(404);
     expect(((await res.json()) as { error: string }).error).toBe("not_found");
+  });
+
+  it("#419: says which Thread is missing, and whether it was deleted here, on every Thread route and the CLI", async () => {
+    const d = await startDaemon("pc1-missing", { mode: "root" });
+    cleanup.push(d.stop);
+    const body = async (path: string) => { const res = await fetch(`http://${d.addr}${path}`); return { status: res.status, ...(await res.json() as { error: string; message?: string }) }; };
+    for (const path of ["/api/threads/nosuch", "/api/threads/nosuch/result?orderId=x", "/api/threads/nosuch/stream"]) {
+      expect(await body(path), path).toMatchObject({ status: 404, error: "not_found", message: expect.stringContaining("no Thread nosuch here") });
+    }
+    const order = await d.daemon.createOrder({ kind: "order", body: "One question" });
+    expect((await fetch(`http://${d.addr}/api/threads/${order.threadId}`, { method: "DELETE" })).status).toBe(200);
+    expect(await body(`/api/threads/${order.threadId}`)).toMatchObject({ status: 404, message: expect.stringContaining(`Thread ${order.threadId} was deleted here`) });
+    expect(await body("/api/no-such-route")).toMatchObject({ status: 404, message: expect.stringContaining("no such API route") });
+    const run = (...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+      env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+    }).then(() => ({ code: 0, stderr: "", stdout: "" }), (e: { code?: number; stderr?: string; stdout?: string }) => ({ code: e.code, stderr: String(e.stderr), stdout: String(e.stdout) }));
+    const text = await run("thread", "nosuch");
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain("no Thread nosuch here");
+    const json = await run("--json", "thread", "nosuch");
+    expect(JSON.parse(json.stdout || json.stderr)).toMatchObject({ error: "not_found", message: expect.stringContaining("no Thread nosuch") });
   });
 });
 

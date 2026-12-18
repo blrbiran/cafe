@@ -585,6 +585,12 @@ function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
   };
 }
 
+/** #419: one answer for a Thread this Home does not hold: its ID, and whether it was deleted here. */
+function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found"; message: string } {
+  const deletedAt = daemon.store.tombstoneAt(threadId);
+  return { error: "not_found", message: deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)` };
+}
+
 /**
  * #415: the one reading of a channel a caller names (query or path), for every client: an optional
  * leading `#` (as lists print it), then a valid channel name. A malformed name is an error, never
@@ -1009,7 +1015,7 @@ const ROUTES: Route[] = [
     if (before === "") throw new RpcError("bad_request", "empty history cursor; omit before to start at the latest page");
     const heartbeats = url.searchParams.get("heartbeat") === "1";
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
-    if (!t) return send(res, 404, { error: "not_found" });
+    if (!t) return send(res, 404, threadNotFound(daemon, match[1]!));
     const { cursorStatus, ...detail } = t;
     if (cursorStatus === "missing") throw new RpcError("bad_request", "history cursor not found in this Thread here; omit before to start at the latest page");
     if (cursorStatus === "unverified") throw new RpcError("unavailable", "history cursor could not be verified here; check on the Thread's Host or omit before");
@@ -1039,7 +1045,7 @@ const ROUTES: Route[] = [
     if (result) return send(res, 200, result);
     const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
     if (wrong) return send(res, 400, wrong);
-    return send(res, 404, { error: "not_found" });
+    return send(res, 404, daemon.metaOf(match[1]!) ? { error: "not_found", message: `Order ${orderId} in Thread ${match[1]} has no result yet` } : threadNotFound(daemon, match[1]!));
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)\/stream$/, handler: async ({ daemon, req, res, url }, match) => {
     return stream(daemon, match[1]!, url.searchParams.get("orderId") ?? undefined, req, res);
@@ -1510,7 +1516,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   if (route) await route.handler(c, match ?? ([path] as unknown as RegExpExecArray));
   // A handler that declines a method it does not serve (`/api/baristas` takes `*`) writes nothing; the
   // if-chain then fell through to its final 404, and so does this.
-  if (!res.headersSent && !res.writableEnded) send(res, 404, { error: "not_found" });
+  if (!res.headersSent && !res.writableEnded) send(res, 404, { error: "not_found", message: `no such API route: ${m} ${path}` });
 }
 
 /** The most events an SSE `after=` resume replays; beyond that the client is told about a gap (#31). */
@@ -1574,7 +1580,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const meta = waitEvidence ? daemon.metaOf(threadId) : legacy?.meta;
   if (!meta) {
     // Without this, SSE opens a 200 stream that never closes: `cafe wait <typo>` hangs forever.
-    send(res, 404, { error: "not_found", message: `no thread '${threadId}'` });
+    send(res, 404, threadNotFound(daemon, threadId));
     return;
   }
   const until = orderId ?? meta.orderId;
