@@ -1,6 +1,6 @@
 # Cross-Home task stop and parent withdrawal (#410 remainder, #401 remote)
 
-Status: rev.2, 2026-12-18 (Round 151), after one independent review (approve with changes: 1 critical, 5 important, 7 minor; all folded in, see §6). Decisions by the user: stop forwarding with a remote admission fence (no transfer of control); the remote part of #401 by forwarding the owner's deletion fact. Extends the [task stop design](2026-12-18-cafe-task-stop-design.md) (rev.3, implemented in Round 150); its §5 stays normative except where §2 below lifts the cohort boundary.
+Status: rev.2, implemented in Round 151 (plan Tasks 1–6; tests `tests/cross-home-stop.test.ts`). Written 2026-12-18 after one independent review (approve with changes: 1 critical, 5 important, 7 minor; all folded in, see §6). Decisions by the user: stop forwarding with a remote admission fence (no transfer of control); the remote part of #401 by forwarding the owner's deletion fact. Extends the [task stop design](2026-12-18-cafe-task-stop-design.md) (rev.3, implemented in Round 150); its §5 stays normative except where §2 below lifts the cohort boundary.
 
 ## What the person needs
 
