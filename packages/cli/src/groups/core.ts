@@ -453,10 +453,12 @@ program
     const targets = t.meta.targetStates?.length
       ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
+    // #414: the children are what was asked for, so a refusal (an unknown cursor) is an error,
+    // never an empty page. Only decorations (names, health) may fall back quietly.
     const childPage = o.children || o.childrenCursor
       ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
         `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
-      ).catch(() => [] as ThreadMeta[])
+      )
       : undefined;
     // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
     const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];
