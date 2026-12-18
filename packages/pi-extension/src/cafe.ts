@@ -1061,7 +1061,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!wake || !client) return;
     if (!managedStarts()) {
       // The daemon no longer grants starts (reconnected to an older release): wake as it expects.
-      pi.sendMessage(wake.message, { triggerTurn: true, deliverAs: "followUp" });
+      pi.sendMessage(typeof wake.message === "function" ? wake.message(wake.pairs) : wake.message, { triggerTurn: true, deliverAs: "followUp" });
       if (wakes.length) void drain();
       return;
     }
