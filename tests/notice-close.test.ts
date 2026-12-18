@@ -50,7 +50,8 @@ it("offers a separate linked Notice only for an owned busy Order with an availab
       `cafe ask --notice --parent='${first.orderId}' --parent-thread='${first.threadId}' --channel='--ops' --to='${worker.rec.address}' -- '<notice text>'`,
     ) });
     expect(denied.message).toContain("original requester credential");
-    expect(denied.message).toContain("original client");
+    expect(denied.message).toContain("original one");
+    expect(denied.message).toContain("cafe web");
     expect(denied.message).not.toContain(attempt.body);
     for (const response of [await post(attempt, randomBytes(32).toString("hex")), await post({ ...attempt, to: "other" }),
       await post({ ...attempt, broadcast: true }), await post({ ...attempt, attachments: [{ id: "fixture-upload", name: "note.txt", size: 0, sha256: "0".repeat(64) }] })]) {
