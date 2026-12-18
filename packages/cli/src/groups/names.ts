@@ -111,6 +111,19 @@ host
       r,
     );
   });
+host
+  .command("removed")
+  .description("Root only: machines removed from a TLS network (certificate revoked), and how to invite one back")
+  .action(async () => {
+    if (!(await healthy())) throw new Error("cafe daemon is not running");
+    const rows = await api<Array<{ host: string; hostId: string }>>("/api/hosts/removed");
+    out(
+      rows.length
+        ? rows.map((r) => `${r.host}  (invite back: cafe host invite --replace ${r.host})`).join("\n")
+        : "no removed machines",
+      rows,
+    );
+  });
 
 const agent = program.command("agent").description("display names and aliases for Agents (agentId and Address stay stable)");
 agent

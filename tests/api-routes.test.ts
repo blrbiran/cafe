@@ -24,6 +24,7 @@ const BEFORE: string[] = [
   "POST /api/hosts/rename",
   "POST /api/hosts/address",
   "POST /api/hosts/forget",
+  "GET /api/hosts/removed",
   "POST /api/hosts/test",
   "POST /api/hosts/reconnect",
   "POST /api/agents/rename",

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { canForget, forgetNote, hostFailure, hostStatus, savedAddressNote, testNote } from "../hostReason.ts";
 import { onlineVersions } from "@cafe/protocol/version";
 import { ago, useT } from "../i18n.ts";
@@ -29,6 +29,8 @@ export function NetworkPage() {
   const [confirmForget, setConfirmForget] = useState<string>();
   // The note of a removed machine has no card left to sit on; it shows above the grid.
   const [removed, setRemoved] = useState<string>();
+  // Bumped by a removal, so the list of removed machines below reloads.
+  const [removals, setRemovals] = useState(0);
 
   const run = async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
@@ -77,6 +79,7 @@ export function NetworkPage() {
       const r = await api.forgetHost(h);
       await refreshStore();
       setRemoved(forgetNote(t, r).text);
+      setRemovals((n) => n + 1);
     });
   const copyCli = (h: string, self: boolean) => {
     const cmd = self ? "cafe daemon status" : `cafe root test ${h}`;
@@ -252,6 +255,7 @@ export function NetworkPage() {
           })}
         </div>
       )}
+      {isRoot && <RemovedHosts reload={removals} />}
       <Disclosure show={t.dbgShow} hide={t.dbgHide} open={debug} onToggle={() => setDebug((v) => !v)}>
         <div className="grid grid-cols-[160px_1fr] gap-x-3 gap-y-1.5 text-xs">
           <span className="text-muted">{t.dbgRole}</span>
@@ -267,5 +271,73 @@ export function NetworkPage() {
         </div>
       </Disclosure>
     </>
+  );
+}
+
+/**
+ * Machines removed from a TLS network (their certificate revoked), each with a way back: a one-use
+ * `--replace` invitation and the command to run on that machine. Minting one needs this machine
+ * (loopback, as the join command in Settings); another device is told the CLI step instead.
+ */
+function RemovedHosts({ reload }: { reload: number }) {
+  const t = useT();
+  const now = useNow();
+  // A machine that rejoins (or anything else about the roster) refreshes the list.
+  const roster = useStore((s) => s.daemons.map((d) => `${d.host}:${d.online ? 1 : 0}`).join(","));
+  const [list, setList] = useState<Array<{ host: string; hostId: string }>>([]);
+  const [invites, setInvites] = useState<Record<string, { command?: string; expiresAt?: number; error?: string }>>({});
+  const [copied, setCopied] = useState<string>();
+  useEffect(() => {
+    let live = true;
+    api.removedHosts().then((rows) => live && setList(rows), () => live && setList([]));
+    return () => {
+      live = false;
+    };
+  }, [reload, roster]);
+  if (!list.length) return null;
+  const inviteBack = async (host: string) => {
+    setCopied(undefined);
+    try {
+      const r = await api.joinCommand({ replaceHost: host });
+      const command = r.commands.find((c) => c.includes("--invite"));
+      setInvites((x) => ({ ...x, [host]: command ? { command, ...(r.inviteExpiresAt ? { expiresAt: r.inviteExpiresAt } : {}) } : { error: t.hostInviteBackElsewhere(host) } }));
+    } catch (err) {
+      // Only another device is refused for being elsewhere; anything else is the hub's own answer.
+      const elsewhere = (err as { code?: string }).code === "forbidden";
+      setInvites((x) => ({ ...x, [host]: { error: elsewhere ? t.hostInviteBackElsewhere(host) : (err as Error).message } }));
+    }
+  };
+  return (
+    <section className="well flex flex-col gap-2 text-sm" aria-label={t.hostsRemovedTitle}>
+      <b>{t.hostsRemovedTitle}</b>
+      <span className="text-xs text-muted">{t.hostsRemovedExplain}</span>
+      {list.map(({ host }) => {
+        const issued = invites[host];
+        // A one-use invitation lasts 30 minutes; an expired one is not shown as runnable.
+        const invite = issued?.expiresAt && issued.expiresAt <= now ? { error: t.hostInviteBackExpired } : issued;
+        return (
+          <div key={host} className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="mono">{host}</span>
+              <button type="button" className="btn-sm" onClick={() => void inviteBack(host)}>
+                {t.hostInviteBack}
+              </button>
+            </div>
+            {invite?.command && (
+              <div className="flex flex-col gap-1.5 text-xs">
+                <span className="text-muted">{t.hostInviteBackRun(host, invite.expiresAt ? new Date(invite.expiresAt).toLocaleTimeString() : "")}</span>
+                <code className="mono break-all text-fg-strong">{invite.command}</code>
+                <div className="flex justify-end">
+                  <button type="button" className="btn-sm" onClick={() => void navigator.clipboard?.writeText(invite.command!).then(() => setCopied(host), () => {})}>
+                    {copied === host ? t.copied : t.settingsJoinCopy}
+                  </button>
+                </div>
+              </div>
+            )}
+            {invite?.error && <span className="text-xs text-warn">{invite.error}</span>}
+          </div>
+        );
+      })}
+    </section>
   );
 }
