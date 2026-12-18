@@ -301,7 +301,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **验证。**
 - 相关套件：host-revocation、web-removed-hosts、web-hub-status、CLI 快照（新增 `host removed`）。
-- 完整回归：见下。
+- 完整回归：402 个文件（1 个默认跳过），2,823 通过，3 跳过。前一次运行查出路由表用例漏了新路由，已补上。
 
 **给台账维护者的建议。**
 
