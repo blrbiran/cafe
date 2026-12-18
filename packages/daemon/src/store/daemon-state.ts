@@ -29,6 +29,17 @@ export function stateSchema(): string {
 /** The state files a home may still hold, migrated once by `state-files.ts`. */
 export type StateFile = "baristas.json" | "baristas.runtime.json" | "team-write-scopes.json" | "team-sync.json" | "team-sync.dropped.json" | "team-relocations.json" | "teams.json" | "team-path-grants.json";
 
+const utf8 = new TextDecoder();
+
+/**
+ * A map key read back whole. Keys may hold NUL (`task_stops` is keyed `threadId\0orderId`), and
+ * Node 22's `node:sqlite` returns a TEXT column as a C string, cut at the first NUL (Node 24 does
+ * not). The stored bytes are always whole, so reading the key as a BLOB is enough on every version.
+ */
+function textOf(key: Uint8Array): string {
+  return utf8.decode(key);
+}
+
 export class DaemonState {
   private readonly db: SqliteDb;
   /**
@@ -92,7 +103,7 @@ export class DaemonState {
 
   map<T>(table: StateMap): Record<string, T> {
     const out: Record<string, T> = {};
-    for (const row of this.db.prepare(`SELECT key, value FROM state_${table} ORDER BY rowid`).all() as { key: string; value: string }[]) out[row.key] = JSON.parse(row.value) as T;
+    for (const row of this.db.prepare(`SELECT CAST(key AS BLOB) AS key, value FROM state_${table} ORDER BY rowid`).all() as { key: Uint8Array; value: string }[]) out[textOf(row.key)] = JSON.parse(row.value) as T;
     return out;
   }
 
@@ -113,7 +124,7 @@ export class DaemonState {
 
   /** Make the map equal `next`: rewrite the values that changed, delete the keys that went. */
   replaceMap(table: StateMap, next: Readonly<Record<string, unknown>>): void {
-    const current = new Map((this.db.prepare(`SELECT key, value FROM state_${table}`).all() as { key: string; value: string }[]).map((r) => [r.key, r.value]));
+    const current = new Map((this.db.prepare(`SELECT CAST(key AS BLOB) AS key, value FROM state_${table}`).all() as { key: Uint8Array; value: string }[]).map((r) => [textOf(r.key), r.value]));
     for (const [key, value] of Object.entries(next)) {
       const json = JSON.stringify(value);
       if (current.get(key) !== json) this.put(table, key, value);
