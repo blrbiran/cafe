@@ -669,7 +669,8 @@ in 30 minutes)
 
 Options:
   --name <name>     the joining Host's routing name
-  --replace <host>  re-enroll this offline Host after a key change
+  --replace <host>  re-enroll this Host: to let a removed machine back in, or
+                    after a key change (it must be offline)
   -h, --help        display help for command
 
 === cafe host identity

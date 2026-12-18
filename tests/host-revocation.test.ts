@@ -135,6 +135,17 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   const keys = await generateHostKeyPair();
   await expect(priv(root.daemon).redeemHostInvite({ inviteCode: stale.inviteCode, requestId: "late", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow(/revision\/fingerprint conflict/);
   expect(binding(root, "pc1")!.state).toBe("revoked");
+
+  // #429: removing it again cancels a way back issued after the first removal; a newer one works.
+  const pending = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
+  const revision = binding(root, "pc1")!.revision;
+  expect((await forget(root, "pc1")).body.revoked).toBe(true);
+  expect(binding(root, "pc1")).toMatchObject({ state: "revoked", revision: revision + 1 });
+  await expect(priv(root.daemon).redeemHostInvite({ inviteCode: pending.inviteCode, requestId: "after-second", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow(/revision\/fingerprint conflict/);
+  const fresh = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
+  await priv(root.daemon).redeemHostInvite({ inviteCode: fresh.inviteCode, requestId: "fresh", publicKey: keys.publicKey, sans: ["pc1"] });
+  expect(binding(root, "pc1")).toMatchObject({ state: "enrolled" });
+  expect(binding(root, "pc1")!.revision).toBeGreaterThan(revision + 1);
 }, 60_000);
 
 it("revokes a machine an earlier release forgot, by its name, from the binding alone", async () => {

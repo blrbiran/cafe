@@ -535,9 +535,6 @@ program
     let enrolledHostId: string | undefined;
     let enrolledRootId: string | undefined;
     if (o.invite) {
-      // #247: an invitation is one-use. A machine already enrolled with this Root does not need a
-      // second one: re-pasting the Web template (with an expired or placeholder CODE) reuses its
-      // enrollment. This check is local, so it also works while the Root is briefly unreachable.
       const home = cafeHome();
       const config = loadConfig(home);
       const enrolledRoot = config.security.tls.rootHostId;
@@ -549,15 +546,21 @@ program
           throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
         }
       }
-      if (enrolledRoot && config.mode === "daemon" && config.root === clean) {
+      // #247/#427: whether this machine may (re)join is the Root's decision, so a real code is always
+      // redeemed (a replay of the same code is idempotent at the Root). Only a code that cannot be
+      // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
+      // re-pointing an already-enrolled machine.
+      const repoint = (reason: string) => {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);
         setConfigValue("token", o.token);
         if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        out(`already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
-        return;
-      }
-      if (/^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim())) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
+        out(`${reason}; this machine is already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`,
+          { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
+      };
+      const placeholder = /^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim());
+      if (placeholder && enrolledRoot && config.mode === "daemon" && config.root === clean) return repoint("the invitation is still the placeholder (CODE)");
+      if (placeholder) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
       if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
       const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
       if (!discovered.ca || !discovered.rootHostId) throw new Error(`the Root at ${clean} does not expose TLS Host identity; upgrade and restart the Root first`);
@@ -565,14 +568,6 @@ program
       const fingerprint = fingerprintOf(rootCa);
       if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {
         throw new Error("this Host is configured for a different Root Host identity");
-      }
-      if (enrolledRoot === discovered.rootHostId) {
-        setConfigValue("mode", "daemon");
-        setConfigValue("root", clean);
-        setConfigValue("token", o.token);
-        if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        out(`already enrolled with Root ${discovered.rootHostId}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: discovered.rootHostId, ...(pin ? { caFingerprint: pin } : {}) });
-        return;
       }
       const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
       if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
@@ -598,9 +593,17 @@ program
       }
       const saved = readPending();
       if (saved.fingerprint !== fingerprint || saved.rootHostId !== discovered.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
-      const enrolled = await enrollHostFromRoot(rootTls, rootCa, o.token, {
-        rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
-      });
+      let enrolled: Awaited<ReturnType<typeof enrollHostFromRoot>>;
+      try {
+        enrolled = await enrollHostFromRoot(rootTls, rootCa, o.token, {
+          rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === "invite_not_found" && enrolledRoot === discovered.rootHostId && readLeaf(home, config.host)) {
+          return repoint("the Root no longer knows this invitation (used up or expired)");
+        }
+        throw err;
+      }
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(enrolled.host) || !enrolled.cert || !enrolled.hostId ||
           hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
           keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {

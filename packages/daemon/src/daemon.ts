@@ -3296,9 +3296,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Written first, so a failed write leaves the forget undone rather than half-done (review §6.3).
     // Only a TLS network checks bindings; a Root switched to plaintext would revoke nothing that matters.
     const identity = this.tlsContext?.network ? this.store.hosts.getHostIdentityByHost(host) : undefined;
-    if (identity?.state === "enrolled") {
-      // The revision moves on: an invitation issued against the enrolled binding, or one being
-      // redeemed right now, no longer matches it (review §6.1); `--replace` reads the new one.
+    if (identity?.state === "enrolled" || identity?.state === "revoked") {
+      // The revision moves on: an invitation issued against the binding, or one being redeemed right
+      // now, no longer matches it (review §6.1); `--replace` reads the new one. #429: this holds for a
+      // machine already removed too, so every removal cancels the `--replace` invitations before it.
       this.store.transaction(() => this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 }));
     }
     if (pinged) {
