@@ -264,6 +264,56 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 155 — 已移除机器列表与「邀请回来」、Web 列表实测（不做虚拟化）
+
+**用户决定（本轮）。**
+- 远程网页和 API 维持共享 token，暂不改逐设备凭据。
+- 加「已移除的机器」列表。
+- Web 虚拟化先实测再定。
+
+**已移除的机器。**
+- **查看**：Root 列出被吊销的机器，有两个入口：`GET /api/hosts/removed` 和 `cafe host removed`。
+- **Network 页**：中心机器上多一节「已移除的机器」，每台都有「邀请回来」按钮。
+  - 按钮通过只限本机访问的 join command 生成一次性 `--replace` 邀请，并给出在那台机器上要运行的命令。
+  - 邀请过期后，页面不再显示为可运行。
+  - 列表在机器名单变化时自动刷新。
+  - 在其他设备上点击时，会提示到中心机器上运行 CLI。
+- **评审修正（IMPORTANT，安全）**：join command 的 `replaceHost` 只接受已吊销的机器。否则，没有操作员凭据的本机进程可以把一台只是离线、仍在册的机器的 Host ID 和名字交给新密钥。其他情况返回 `operator_required`，并指向 `cafe host invite --replace`。反向验证：去掉这条检查后，对应用例失败。
+- **另两条评审修正**：
+  - 界面只对 `forbidden` 显示「去中心机器上操作」，其他错误显示服务器给的原因；
+  - 用例真正兑现了网页生成的邀请。
+
+**Web 列表实测**（headless Chromium，本机；首页默认加载 200 条，「加载更早」每次加 50 条）：
+
+| 条数 | CPU 降速 | 首屏 | 滚动帧 p50 / p95 | DOM 节点 |
+|---|---|---|---|---|
+| 200 | 无 | 113 ms | 8.3 / 9.5 ms | 2.1k |
+| 200 | 4 倍 | 343 ms | 10.7 / 13.5 ms | 2.1k |
+| 1,000 | 无 | 103 ms | 8.2 / 10.4 ms | 10k |
+| 1,000 | 4 倍 | 306 ms | 34 / 42.9 ms | 10k |
+| 3,000 | 无 | 111 ms | 21.9 / 26.7 ms | 30k |
+
+- 加载到 1,000 条需要连点 16 次「加载更早」，3,000 条要 56 次。3,000 条时，每次追加到最后要 266 ms，切换筛选 55 ms。
+- 试过只加一行 CSS（`content-visibility: auto`）：3,000 条时 p95 降到 20.3 ms，但 1,000 条时出现了一次 62 ms 的卡顿，所以没有采用。
+- **结论**：默认视图即使在 4 倍降速下也流畅。只有主动加载上千条、且设备较慢时才会卡，旧会话通常靠搜索找。按用户定的规则（卡就做，不卡就记录并关掉），这次不做虚拟化，此项关闭。
+- **重新打开的条件**：有人反馈翻看大量旧会话时卡顿，或默认首屏条数调高。
+- **复测方法**：在临时 Home 里用 `Store.putThread` 预填 N 条，`runDaemon` 加载构建好的 Web，用 Playwright 驱动 Chromium，测量首屏、每次「加载更早」、筛选切换、逐帧滚动（rAF 间隔和 longtask）。CPU 降速用 CDP 的 `Emulation.setCPUThrottlingRate`。脚本没有入库，因为它依赖本机 npx 缓存里的 Playwright。
+
+**验证。**
+- 相关套件：host-revocation、web-removed-hosts、web-hub-status、CLI 快照（新增 `host removed`）。
+- 完整回归：见下。
+
+**给台账维护者的建议。**
+
+```text
+本轮无台账条目变化；新增能力可选复测：TLS 网络里移除一台机器后，中心机器 Network 页「已移除的机器」里出现它，点「邀请回来」得到命令，在那台机器上运行后它重新上线并从列表消失。
+其他条目维持 Round 154 的建议。
+```
+
+**下一步 / 等人。**
+- 外部条件不变：#409、#335、#376、#386。
+- 剩余待选：Discord 真机端到端（需要 bot token）。逐设备凭据已决定暂不改。Web 虚拟化已按实测关闭。
+
 ### Round 154 — 移除即吊销（TLS 网络）、CI 加 Node 24
 
 **用户决定（本轮）。** CI 加一列 Node 24；下一大项选「双向 TLS」。核实后发现双向 TLS 在 11-27 那批已经实现：Host 链接互验证书，并核对 Host ID、Root 绑定和 SPKI 指纹。真正缺的是吊销，用户选「移除即吊销」，不另设开关。[规格 rev.3](../superpowers/specs/2026-12-18-cafe-host-revocation-design.md)（§6 规格评审，§7 代码评审）· [计划](../superpowers/plans/2026-12-18-cafe-host-revocation.md)。
