@@ -301,9 +301,12 @@ export function Shell({
   // #119: the channel is workspace-wide; a page without one reads it from the URL prefix.
   const navChannel = channelOfRoute(window.location.hash);
   const channels = useStore((s) => s.channels);
+  const myQuestions = useStore((s) => (s.inbox && !s.inbox.keyless ? s.inbox.questions.length + (s.inbox.questionsOmitted ?? 0) : 0));
   const teamCount = teamsIn(Object.values(agents), rosters).length;
   const nav: { page: Route["page"]; label: string; count: number; live?: boolean; route: Route }[] = [
     { page: "feed", label: t.navFeed, count: active, live: active > 0, route: { page: "feed", filter: "all", channel: navChannel } },
+    // Spec 2026-12-19 one person §4.4: the count is the questions waiting for this viewer.
+    { page: "mine", label: t.navMine, count: myQuestions, route: { page: "mine" } },
     { page: "teams", label: t.navTeams, count: teamCount, route: { page: "teams" } },
     { page: "network", label: t.navNetwork, count: daemons.filter((d) => d.online).length, route: { page: "network" } },
     { page: "live", label: t.navLive, count: 0, route: { page: "live" } },

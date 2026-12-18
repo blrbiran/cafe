@@ -82,3 +82,23 @@ it("does not ask a child for removed machines", async () => {
   await act(async () => {});
   expect(api.count("/api/hosts/removed")).toBe(0);
 });
+
+it("asks a plain-HTTP Root for removed machines once, not on every roster change (spec 2026-12-19 one person §4.5)", async () => {
+  setLang("en");
+  const d = (host: string, online: boolean) => ({ host, online, url: `http://${host}:4777`, agents: 0, since: 1 });
+  let daemons = [d("pc1", true)];
+  const api = stubApi({
+    "/api/snapshot": () => snapshot({ isRoot: true, daemons: daemons as never }),
+    "/api/hosts/removed": () => new Response(JSON.stringify({ error: "tls_required", message: "machines are removed only on a TLS network" }), { status: 403 }),
+  });
+  await act(async () => { await refreshStore(); });
+  render(<NetworkPage />);
+  await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  expect(api.count("/api/hosts/removed")).toBe(1);
+  daemons = [d("pc1", false)];
+  await act(async () => { await refreshStore(); });
+  daemons = [d("pc1", true), d("pc2", true)];
+  await act(async () => { await refreshStore(); });
+  expect(api.count("/api/hosts/removed")).toBe(1);
+  expect(screen.queryByRole("region", { name: "Removed machines" })).toBeNull();
+});
