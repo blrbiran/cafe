@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -586,6 +586,18 @@ function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
 }
 
 /**
+ * #415: the one reading of a channel a caller names (query or path), for every client: an optional
+ * leading `#` (as lists print it), then a valid channel name. A malformed name is an error, never
+ * a silently empty result.
+ */
+export function channelArg(raw: string | null | undefined): string | undefined {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  const name = raw.startsWith("#") ? raw.slice(1) : raw;
+  if (!ChannelName.safeParse(name).success) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
+  return name;
+}
+
+/**
  * Round 92 (#319 v9 D): the route table, in the order the old `api()` if-chain tested them. Exact
  * paths are looked up in a map; patterns are tried in order after them — no exact path is also
  * matched by an earlier pattern, so this is the same first-match result (pinned by
@@ -625,7 +637,7 @@ const ROUTES: Route[] = [
     return eventStream(daemon, url, req, res, recentEvents.get(daemon) ?? []);
   } },
   { method: "GET", path: "/api/snapshot", handler: async ({ daemon, res, url, webStale, webEntry }) => {
-    const snap = await daemon.snapshotView(url.searchParams.get("channel") ?? undefined);
+    const snap = await daemon.snapshotView(channelArg(url.searchParams.get("channel")));
     return send(res, 200, { ...snap, ...(webEntry ? { webEntry } : {}), ...(webStale() ? { webStale: true } : {}) });
   } },
   { method: "POST", path: "/api/tls/renew", handler: async ({ daemon, req, res }) => {
@@ -903,7 +915,7 @@ const ROUTES: Route[] = [
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
     const beforeId = url.searchParams.get("beforeId") ?? undefined;
-    const channel = url.searchParams.get("channel");
+    const channel = channelArg(url.searchParams.get("channel"));
     const parent = url.searchParams.get("parent");
     if (!parent && beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
       // Feed paging pairs the timestamp with the id; a child page uses `beforeId` alone (#134).
@@ -935,7 +947,7 @@ const ROUTES: Route[] = [
     const q = url.searchParams.get("q") ?? "";
     if (!q.trim()) throw new RpcError("bad_request", "q required");
     const limit = parseLimit(url.searchParams.get("limit"), 20, { zeroOk: true });
-    const channel = url.searchParams.get("channel") ?? undefined;
+    const channel = channelArg(url.searchParams.get("channel"));
     // `stats=1` adds scan/elapsed/truncated without changing the default array shape the CLI and Web use.
     if (url.searchParams.get("stats") === "1") {
       const stats = { scanned: 0, elapsedMs: 0, truncated: false };
@@ -962,7 +974,7 @@ const ROUTES: Route[] = [
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "hiding a channel requires loopback access or HTTPS");
     const body = await readJsonObject(req);
     if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
-    return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
+    return send(res, 200, daemon.setChannelHidden(channelArg(decodeURIComponent(match[1]!))!, body.hidden));
   } },
   { method: "GET", path: /^\/api\/channels\/([^/]+)\/threads$/, handler: async ({ daemon, res, url }, match) => {
     const timestamp = (name: "after" | "before"): number | undefined => {
@@ -979,7 +991,8 @@ const ROUTES: Route[] = [
     if (cursorRaw !== null && (!cursorParts || !Number.isSafeInteger(Number(cursorParts[1])))) {
       throw new RpcError("bad_request", "invalid channel page cursor");
     }
-    const page = daemon.channelThreads(decodeURIComponent(match[1]!), {
+    const channel = channelArg(decodeURIComponent(match[1]!))!;
+    const page = daemon.channelThreads(channel, {
       ...(cursorParts ? { cursor: { at: Number(cursorParts[1]), threadId: cursorParts[2]! } } : {}),
       ...(after !== undefined ? { after } : {}),
       ...(before !== undefined ? { before } : {}),
@@ -987,7 +1000,7 @@ const ROUTES: Route[] = [
     });
     // #123/#292: `full=1` carries the latest reply's whole body and the unclipped report (`threadView`).
     page.threads = await daemon.projectTaskMetas(page.threads, url.searchParams.get("full") === "1" ? "full" : "list");
-    return send(res, 200, page);
+    return send(res, 200, { ...page, channel });
   } },
   { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, res, url }, match) => {
     const rawLimit = url.searchParams.get("limit");
@@ -1035,7 +1048,10 @@ const ROUTES: Route[] = [
     if (!isLoopback(req) && (req.socket as { encrypted?: boolean }).encrypted !== true) {
       throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");
     }
-    const parsed = CreateOrderParams.safeParse(await readJson(req));
+    const raw = await readJson(req) as Record<string, unknown> | undefined;
+    // #415: `channel` reads as every other channel argument does (`#name` or `name`).
+    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = channelArg(raw.channel);
+    const parsed = CreateOrderParams.safeParse(raw);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     const ownerKey = req.headers["x-cafe-order-owner"];
     const connectorKey = req.headers["x-cafe-connector-key"];
@@ -1230,7 +1246,7 @@ const ROUTES: Route[] = [
     if (!team) throw new RpcError("bad_request", "team is required");
     const host = url.searchParams.get("host") || daemon.host;
     if (host !== daemon.host) throw new RpcError("bad_request", `team '${team}' is published by ${host}; remove it on that Host`);
-    const channel = url.searchParams.get("channel") || undefined;
+    const channel = channelArg(url.searchParams.get("channel"));
     const all = [...daemon.allTeamRecords()].filter((t) => t.team === team && t.host === host && (!channel || t.channel === channel));
     if (!all.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
     // #264: removing an already removed team is an idempotent success, never not_found.

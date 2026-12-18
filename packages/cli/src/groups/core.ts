@@ -207,7 +207,7 @@ program
       .description("hide a channel from channel lists (its Threads stay; using it again brings it back)")
       .action(async (name: string) => {
         await ensureDaemon();
-        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name)}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
         out(`#${res.name} is hidden from channel lists. Its Threads are kept; new activity or a team using it shows it again. Undo: cafe channel unhide ${res.name}`, res);
       }),
   )
@@ -217,7 +217,7 @@ program
       .description("show a hidden channel in channel lists again")
       .action(async (name: string) => {
         await ensureDaemon();
-        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name)}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
         out(`#${res.name} is listed again.`, res);
       }),
   )
@@ -236,8 +236,9 @@ program
         if (o.after !== undefined) q.set("after", String(o.after));
         if (o.before !== undefined) q.set("before", String(o.before));
         if (o.cursor) q.set("cursor", o.cursor);
-        const res = await api<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean; nextCursor?: string }>(`/api/channels/${encodeURIComponent(name)}/threads?${q}`);
-        if (!res.exists) return out(`channel #${name}: no Threads and no team uses it`, res);
+        const res = await api<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean; nextCursor?: string; channel?: string }>(`/api/channels/${encodeURIComponent(name)}/threads?${q}`);
+        // #415: the daemon reads the name (`#` or not) and says which channel it was.
+        if (!res.exists) return out(`channel #${res.channel ?? name}: no Threads and no team uses it`, res);
         const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
         const more = res.nextCursor ? `\nOlder Threads remain. Keep your filters and add --cursor ${res.nextCursor}.`
           : res.hasMore ? "\nOlder Threads remain. Use --before to narrow the time range." : "";
