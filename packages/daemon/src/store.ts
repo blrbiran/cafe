@@ -49,7 +49,7 @@ export type TaskStopRecord = {
   settled?: true;
 };
 /** #401: Orders this Home deleted that other Homes must hear about, by Thread. */
-export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[] };
+export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[]; queuedAt: number };
 /** #401: an Order its creator Home deleted, as that Home told this one. */
 export type WithdrawnOrder = { host: string; at: number };
 /** The highest schema this release can open (`PRAGMA user_version` ceiling). */
@@ -3172,6 +3172,10 @@ export class Store {
     if (!entry?.hosts.includes(host)) return;
     const hosts = entry.hosts.filter((h) => h !== host);
     this.durably(() => hosts.length ? this.state.put("withdrawal_outbox", threadId, { ...entry, hosts }) : this.state.delete("withdrawal_outbox", threadId));
+  }
+
+  withdrawalEntry(threadId: string): WithdrawalOutbox | undefined {
+    return this.hasTable("withdrawal_outbox") ? this.state.get<WithdrawalOutbox>("withdrawal_outbox", threadId) : undefined;
   }
 
   withdrawalOutbox(): WithdrawalOutbox[] {

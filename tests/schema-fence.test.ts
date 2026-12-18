@@ -191,8 +191,8 @@ describe("task stop schema fence (#410)", () => {
       expect(store.withdrawalOutbox()).toEqual([]);
       store.withdrawalDelivered("T", "h");
       // An outbox row alone does not raise the writer floor: an ordinary delete keeps a downgrade possible.
-      store.durably(() => store.queueWithdrawal({ threadId: "T", orderIds: ["o"], hosts: ["h"] }));
-      expect(store.withdrawalOutbox()).toEqual([{ threadId: "T", orderIds: ["o"], hosts: ["h"] }]);
+      store.durably(() => store.queueWithdrawal({ threadId: "T", orderIds: ["o"], hosts: ["h"], queuedAt: 1 }));
+      expect(store.withdrawalOutbox()).toEqual([{ threadId: "T", orderIds: ["o"], hosts: ["h"], queuedAt: 1 }]);
       expect(version(home)).toBe(12);
       store.recordWithdrawn([{ key: "h\u0000T\u0000o", record: { host: "h", at: 1 } }]);
       expect(store.withdrawnOrders()).toEqual({ "h\u0000T\u0000o": { host: "h", at: 1 } });

@@ -68,6 +68,8 @@ it("a stop on the task's Home cancels work another Home created and refuses new 
   await expect(dev.client.ask({ body: "which format?", escalate: true, parentOrderId: rootOrder.orderId, parentThreadId: rootOrder.threadId }))
     .rejects.toMatchObject({ code: "task_stopped" });
   await waitFor(() => owner.daemon.taskStopOf(rootOrder.threadId, rootOrder.orderId)?.state === "stopped", 15_000);
+  // Forwarding is finished and recorded, so a restart sends nothing again.
+  await waitFor(() => Object.values(owner.daemon.store.taskStops()).some((r) => r.settled && r.confirmed?.includes(worker.daemon.host)));
 }, 60_000);
 
 it("reads not confirmed while the other Home cannot be reached, and delivers the stop on retry", async () => {
@@ -90,7 +92,7 @@ it("reads not confirmed while the other Home cannot be reached, and delivers the
 }, 60_000);
 
 it("a third Home cannot stop the owner's task on the worker Home", async () => {
-  const { owner, worker, third, rootOrder, delegate } = await network("xforge", { third: true });
+  const { owner, worker, third, rootOrder, delegate, stop } = await network("xforge", { third: true });
   await delegate("parse the headers");
   const forge = (third!.daemon as unknown as Internals).forwardFact.bind(third!.daemon);
   const params = (host: string) => ({ task: { threadId: rootOrder.threadId, orderId: rootOrder.orderId, host }, requestedAt: Date.now(), operationId: "forged" });
@@ -101,6 +103,9 @@ it("a third Home cannot stop the owner's task on the worker Home", async () => {
   const next = await delegate("still allowed");
   await waitFor(() => !!worker.daemon.metaOf(next.threadId));
   expect(worker.daemon.closingEvent(next.threadId, next.orderId)).toBeUndefined();
+  // The owner's real stop is not shadowed by the forged row.
+  expect((await stop()).status).toBe(200);
+  await waitFor(() => worker.daemon.closingEvent(next.threadId, next.orderId)?.event.type === "order.closed", 10_000);
 }, 60_000);
 
 it("after the owner deletes a finished Thread, the other Home refuses new linked work under it", async () => {

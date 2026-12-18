@@ -85,11 +85,21 @@ When every involved Home has reported `stopped` and the local part is stopped, A
 - **Trust widening (§2), deliberately.** A child created under C's parent inherits the task C stamped; a legitimate stop of that task then cancels it. The effect is confined to work under C's own Orders; this replaces rev.3's "a replicated `task` is never trusted".
 - **Growth.** Outbox Hosts are dropped when that Host is forgotten. Forwarded rows and withdrawal records are small and kept (like local stops); the page gate includes a Home holding a forwarded stop, since `taskAdmits` loses its empty fast path there.
 
+## 7. Corrections from the code review (implemented)
+
+- **Forwarding ends.** A Home's answer is final when it reports Stopped or "not confirmed" (an Agent there cannot confirm, which retrying cannot change), when it refuses forwards (`unknown_method` from an older release, `unauthorized` without enrolment), when it is forgotten, or a day after the stop. The durable `settled` flag then ends retries and restarts; a task with no other Home involved settles at once. The status keeps naming whatever is unconfirmed.
+- **No startup cost for single-Home users.** Forwarding resumes only on enrolled (TLS) networks, on the Root after recovery and on a child at its first Root connection; settled rows are skipped.
+- **Plaintext networks** queue and forward nothing (the receivers would refuse anyway).
+- **A Home holding nothing of the task** answers Stopped without a durable row, so no writer floor and no slower admission there.
+- **Withdrawals** carry every Order ID in chunks of 256; an outbox row lives at most a day; a refusing Host is dropped from it.
+- **`operationId`** is limited to 200 characters at the stop, so every forward is deliverable.
+
 ## Residuals
 
 - The window before a Home hears the fact: a remote Home that is unreachable at the stop keeps running and admitting until a link returns; the stop status says so. Stops are retried, never assumed.
 - Work created on a Home that A cannot discover (no open copy, no involved Agent, not named by any report) is reached only when that Home is named later. Discovery is transitive through reports.
 - A Root that deletes a mirror copy withdraws nothing; only the creator's delete counts.
+- The Root does not fan a withdrawal out to other children that hold the Thread; a third Home that got a copy without any delivery or event from it is not told.
 
 ## Verification
 

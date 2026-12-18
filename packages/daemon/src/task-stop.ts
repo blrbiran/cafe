@@ -220,6 +220,11 @@ export class TaskStopControl {
     return out;
   }
 
+  /** Drop what `prime` built for a stop that was not recorded. */
+  forget(record: TaskStopRecord): void {
+    this.states.delete(recordKey(record, this.deps.host()));
+  }
+
   /** A Home answered a forward. */
   reported(record: TaskStopRecord, host: string, report: TaskStopReport): void {
     this.stateOf(record).reports.set(host, report);
