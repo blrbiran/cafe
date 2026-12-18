@@ -264,6 +264,39 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 152 — 跨机器真跑、多跳删除缺口核实、推送授权
+
+**用户决定。** 从本轮起，每轮做完、合并进 `main` 并通过完整回归（涉及复制或存储改动时，加写页门和多 Host 压测）后，自动推送到 `origin main`，并在总结里写明。只推 `main`，不强推，不删分支。
+
+**跨机器真跑（真实 Pi）。** `CAFE_REAL_PI=1 npx vitest run tests/real-pi-cross-home.test.ts`（默认跳过；可用 `PI_BIN` 指定 Pi）。
+- 场景：三台 TLS Home。人在 owner Home 上发问；front 和 dev 是 worker Home 上的 headless Pi 成员，由本地回环脚本模型驱动（零费用）。front 在 worker 上委派给 dev，dev 执行长命令。人在 owner Home 上停止任务。
+- 通过的检查：
+  - dev 的单由 worker Home 创建，并带 owner 的任务；
+  - dev 的命令被中断，worker 上的单变为 cancelled；
+  - owner 上的状态为 Stopped；
+  - 停止后前门的模型调用为 0。
+- 反向验证：关掉转发后，dev 的命令一直在跑，用例超时失败。
+- 共用代码：脚本模型和 Pi 成员启动移到 `scripts/pi-loop.ts`，单机脚本 `scripts/task-stop-e2e.ts` 也改用它，重跑 8 项全部通过。
+
+**多跳删除缺口：核实后不需要改。** Round 151 的残留里写过「Root 不把删除通知转给只持有副本的其他机器」。本轮按多跳场景实测：委派链更下游的 Home（收到的是子单的子单）手里没有被删父单的副本，在它那里挂父单下的关联工作本来就会被拒（`unknown_parent`），所以不需要 Root 再转发。曾试写的 Root 转发代码已撤回，避免无用的复杂度；改为新增一条用例固定这个不变量，规格的残留说明已更正。
+
+**验证。**
+- 完整回归：400 个文件（1 个是默认跳过的真跑用例），2,814 通过，3 跳过。
+- 本轮没有改 daemon 代码（只改测试、脚本和文档），按分层策略不跑写页门和压测。
+- 真跑使用已安装的 Pi，没有调用付费模型。
+
+**给台账维护者的建议。**
+
+```text
+#410｜维持「已修复，待复测」；补充证据：已用已安装 Pi 在三台 TLS Home 上真跑跨机器停止（另一台机器上 Pi 成员正在执行的命令被中断，状态为已停止，前门停止后零次模型调用）。
+#401｜维持「已修复，待复测」；补充：多跳情形（委派链更下游的机器）核实无缺口，那里没有父单副本，挂在它下面的关联工作本来就被拒绝。
+其他条目维持 Round 151 的建议。
+```
+
+**下一步 / 等人。**
+- 外部条件不变：#409 指定仓库、#335 真机重启、#376 授权样本、#386 原生作业。
+- 待选的较大事项（需要用户定范围）：CI（GitHub Actions）、Web 列表虚拟化、TLS 第二阶段（双向 TLS）、Discord 真机端到端（需要机器人 token）。
+
 ### Round 151 — 跨机器整任务停止（#410 剩余）、远端删除事实（#401 远端）、观察唤醒收紧
 
 **用户决定（本轮开始时选择）。** 跨机器停止采用「停止转发 + 远端准入围栏」，不转移控制权；#401 远端采用「删除事实转发」，不做逐单在线核验。[规格 rev.2](../superpowers/specs/2026-12-18-cafe-cross-home-stop-and-withdrawal-design.md)（§6 是规格评审的修正，§7 是代码评审的修正）· [计划](../superpowers/plans/2026-12-18-cafe-cross-home-stop-and-withdrawal.md)。
