@@ -13,7 +13,7 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
-import { copyOfSyncedRoot, discoverTeamRoster, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
+import { copyOfSyncedRoot, discoverTeamRoster, rosterDriftNext, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -322,8 +322,8 @@ export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" |
     }
     return [{
       name: "team roster", level: "warn",
-      detail: `${r.team ?? r.rosterDir}: ${file.state === "differs" ? `the .cafe file differs from the running team (${rosterDriftSummary(file)})` : rosterDriftSummary(file)}; a daemon restart keeps the running team`,
-      next: `cafe team sync --dir ${r.rosterDir} to apply the file (it stops members the file no longer names), or restore the file`,
+      detail: `${r.team ?? r.rosterDir}: ${file.state === "differs" ? `the .cafe file differs from the running team (${rosterDriftSummary(file)})` : rosterDriftSummary(file)}${file.dirGone ? ` (${r.rosterDir})` : "; a daemon restart keeps the running team"}`,
+      next: rosterDriftNext(r.rosterDir, file, r.team),
     }, ...restore];
   });
 }

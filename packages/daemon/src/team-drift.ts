@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { memberAccess, sameJson, type RosterDrift, type TeamSpec } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
@@ -33,7 +34,7 @@ export function rosterDrift(rosterDir: string, synced: TeamSpec): RosterDrift {
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === "ENOENT" || /ENOENT|no such file|file not found/i.test(String((error as Error).message));
     return missing
-      ? { state: "missing", onlyInFile: [], onlyRunning: synced.members.map((m) => m.name), changed: [] }
+      ? { state: "missing", ...(existsSync(rosterDir) ? {} : { dirGone: true as const }), onlyInFile: [], onlyRunning: synced.members.map((m) => m.name), changed: [] }
       : { state: "unreadable", error: String((error as Error).message).slice(0, 300), onlyInFile: [], onlyRunning: [], changed: [] };
   }
   if (!file) return { state: "unreadable", error: "the .cafe file has no team block", onlyInFile: [], onlyRunning: [], changed: [] };

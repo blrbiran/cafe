@@ -3,7 +3,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type AgentRecord, type MemberRunState, type RosterDrift, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery } from "@cafe/protocol";
 import { CAFE_FILE_NAME, CafeFileValidationError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { quoteShellArg } from "./shell.ts";
+import { quoteShellArg, shellWord } from "./shell.ts";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
 
@@ -12,6 +12,8 @@ export interface TeamRosterDiscovery {
   team?: LocalTeamRoster;
   ignored: string[];
   skipped: string[];
+  /** #412: the nearest `.cafe` that is an agent identity (no team block), when no roster was found. */
+  identity?: string;
   validationError?: CafeFileValidationError;
 }
 
@@ -19,6 +21,7 @@ export interface TeamRosterDiscovery {
 export function discoverTeamRoster(start: string): TeamRosterDiscovery {
   let dir = resolve(start);
   const skipped: string[] = [];
+  let identity: string | undefined;
   let validationError: CafeFileValidationError | undefined;
   for (;;) {
     const file = join(dir, CAFE_FILE_NAME);
@@ -29,20 +32,23 @@ export function discoverTeamRoster(start: string): TeamRosterDiscovery {
       try {
         const doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
         if (doc.team) return { rosterDir: dir, team: doc.team, ignored, skipped };
-        skipped.push(`${file}: no team block`);
+        // #412: a .cafe without a team block is an agent identity, valid as it is: not a broken
+        // roster to repair. Keep looking upward; a roster above may still own this directory.
+        identity ??= file;
       } catch (err) {
         skipped.push((err as Error).message);
         if (!validationError && err instanceof CafeFileValidationError) validationError = err;
       }
     }
     const parent = dirname(dir);
-    if (parent === dir) return { ignored: [], skipped, ...(validationError ? { validationError } : {}) };
+    if (parent === dir) return { ignored: [], skipped, ...(identity ? { identity } : {}), ...(validationError ? { validationError } : {}) };
     dir = parent;
   }
 }
 
-export function teamRosterNotFound(start: string, skipped: string[], validationError?: CafeFileValidationError): Error {
-  if (!skipped.length) return new Error("no team roster in this directory. Use cafe team status <team> or cafe team status --all.");
+export function teamRosterNotFound(start: string, skipped: string[], validationError?: CafeFileValidationError, identity?: string): Error {
+  const none = `no team roster in this directory${identity ? ` (${identity} is an agent identity, not a team roster)` : ""}. Use cafe team status <team>, cafe team status --all, or --dir <roster directory>.`;
+  if (!skipped.length) return new Error(none);
   const message = [
     `no readable team roster found from ${resolve(start)}; skipped .cafe candidate(s):`,
     ...skipped.map((item) => `  ${item}`),
@@ -266,10 +272,21 @@ export function copyOfSyncedRoot(found: { rosterDir: string; team?: { name?: str
   return undefined;
 }
 
+/**
+ * #411: the one next step for a roster whose file differs from the running team: apply it with
+ * `team sync`, or, when the roster directory is gone, remove the team (nothing can be synced).
+ */
+export function rosterDriftNext(rosterDir: string, drift: RosterDrift, team?: string): string {
+  return drift.dirGone
+    ? `cafe team remove ${shellWord(team ?? rosterDir)} to clear it (other teams are not affected)`
+    : `cafe team sync --dir ${shellWord(rosterDir)} to apply the file (it stops members the file no longer names), or restore the file`;
+}
+
 /** v4-31 (#301): the block `team status` prints when the file and the running team differ. */
-export function rosterDriftBlock(rosterDir: string, drift: RosterDrift): string[] {
+export function rosterDriftBlock(rosterDir: string, drift: RosterDrift, team?: string): string[] {
   const lines = rosterDriftLines(drift);
   if (!lines.length) return [];
+  if (drift.dirGone) return [`the roster directory ${rosterDir} no longer exists, so its file cannot be applied; ${rosterDriftNext(rosterDir, drift, team)}`];
   const head = drift.state === "differs"
     ? "the .cafe file differs from the running team"
     : drift.state === "missing" ? "the running team's .cafe file is missing" : "the running team's .cafe file cannot be read";
