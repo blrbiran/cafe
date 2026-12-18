@@ -166,6 +166,21 @@ describe("task stop schema fence (#410)", () => {
     try { expect(again.taskStops()).toEqual({ "t\u0000o": record }); } finally { again.close(); }
   });
 
+  it("opens and stops a task on a Home created before the stop table existed", () => {
+    const { home } = homeWithThread("cafe-fence-stop-old-");
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    try { db.exec("DROP TABLE IF EXISTS state_task_stops"); } finally { db.close(); }
+    const store = openStore(home);
+    try {
+      expect(store.taskStops()).toEqual({});
+      store.markTaskStopApplied("t\u0000o");
+      expect(store.recordTaskStop("t\u0000o", record)).toEqual(record);
+      expect(store.taskStops()).toEqual({ "t\u0000o": record });
+    } finally {
+      store.close();
+    }
+  });
+
   it("keeps the floor when the stop transaction rolls back", () => {
     const { home } = homeWithThread("cafe-fence-stop-rollback-");
     const store = openStore(home);

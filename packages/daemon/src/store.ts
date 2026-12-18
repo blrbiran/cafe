@@ -3089,6 +3089,9 @@ export class Store {
   recordTaskStop(key: string, record: TaskStopRecord): TaskStopRecord {
     let stored = record;
     this.durably(() => {
+      // An existing Home has no stop table until its first stop (the schema ladder ends at 12; 14 is
+      // a fence, not a step). Created in the same transaction as the row and the floor.
+      this.db.exec("CREATE TABLE IF NOT EXISTS state_task_stops (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       const prior = this.state.get<TaskStopRecord>("task_stops", key);
       if (prior) { stored = prior; return; }
       this.state.put("task_stops", key, record);
@@ -3100,11 +3103,13 @@ export class Store {
 
   /** #410: the stop's effects ran once; recovery need not walk this task again. */
   markTaskStopApplied(key: string): void {
+    if (!Object.hasOwn(this.taskStops(), key)) return;
     const record = this.state.get<TaskStopRecord>("task_stops", key);
     if (record && !record.applied) this.durably(() => this.state.put("task_stops", key, { ...record, applied: true }));
   }
 
   taskStops(): Record<string, TaskStopRecord> {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_task_stops'").get()) return {};
     return this.state.map<TaskStopRecord>("task_stops");
   }
 
