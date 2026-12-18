@@ -133,7 +133,7 @@ import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
-import { TaskStopControl, taskKey } from "./task-stop.ts";
+import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey } from "./task-stop.ts";
 import { z } from "zod";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
@@ -477,9 +477,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private readonly taskControl = new TaskStopControl({
     host: () => this.host,
     stops: this.taskStops,
-    localOrder: (threadId, orderId) => {
+    order: (threadId, orderId) => {
       const order = this.findParentOrder(orderId, threadId);
-      return order?.threadId === threadId && order.from.host === this.host ? order : undefined;
+      return order?.threadId === threadId ? order : undefined;
     },
     openOrders: () => [...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order),
     openThreads: () => this.openThreads(),
@@ -767,9 +767,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         cachedMeta: (id) => this.metas.get(id),
         metaOf: (id) => this.metaOf(id),
         clarificationState: (meta) => this.clarificationState(meta),
-        openQuestion: (child) => this.taskAdmits({ threadId: child.threadId, orderId: child.orderId, ...(child.task ? { task: child.task } : {}) }) &&
+        openQuestion: (child) => this.taskAdmits(child) &&
           this.linkedParent(child)?.from.host === this.host && this.clarificationState(child).state === "awaiting",
-        taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task),
+        taskStop: (view) => this.taskStopOf(view.threadId, view.orderId, view.task ?? { threadId: view.threadId, orderId: view.orderId, host: view.from.host }),
         fetchMissedQuestions: (parentThreadId, ids) => this.fetchMissedQuestions(parentThreadId, ids),
         mirrorOf: (meta) => this.mirrorOf(meta),
         fullLatestReply: (meta) => this.fullLatestReply(meta),
@@ -4237,27 +4237,26 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * #410: the task a new linked Order joins from its authenticated parent. Only Orders this Home
-   * created count: a replicated `task` is never trusted. A parent that is itself linked but carries no
-   * task (an older release, or created before upgrade) gives none, so a legacy middle never becomes a
-   * root; an unlinked parent is the root.
+   * #410: the task a new linked Order joins from its authenticated parent, wherever the parent was
+   * created (cross-Home design §2): its `task`, or the parent itself when it is an unlinked root on its
+   * creator Home. A replicated `task` can only tie work under its creator's own Orders to a task, and
+   * only that task's Home can stop it (stop keys carry the Home). A parent that is itself linked but
+   * carries no task (an older release) gives none, so a legacy middle never becomes a root.
    */
   private affiliate(parent: Order | undefined): TaskRef | undefined {
-    if (!parent || parent.from.host !== this.host) return undefined;
-    if (parent.task) return parent.task.host === this.host ? parent.task : undefined;
+    if (!parent) return undefined;
+    if (parent.task) return parent.task;
     if (parent.parentThreadId || parent.escalate || parent.needsHuman || parent.clarificationRecipient) return undefined;
-    return { threadId: parent.threadId, orderId: parent.orderId, host: this.host };
+    return { threadId: parent.threadId, orderId: parent.orderId, host: parent.from.host };
   }
 
   /** #410: the one admission rule. New work of a stopped task is refused wherever it would start. */
-  private taskAdmits(order: { task?: TaskRef; threadId: string; orderId: string }): boolean {
-    if (!this.taskStops.size) return true;
-    const root = order.task ?? order;
-    return !this.taskStops.has(taskKey(root));
+  private taskAdmits(order: { task?: TaskRef; threadId: string; orderId: string; from: { host: string } }): boolean {
+    return !this.taskStops.size || !this.taskStops.has(orderStopKey(order, this.host));
   }
 
   private assertTaskAdmits(task: TaskRef | undefined): void {
-    if (task && !this.taskAdmits({ ...task, task })) throw new RpcError("task_stopped", "this task was stopped; no new work can start in it");
+    if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) throw new RpcError("task_stopped", "this task was stopped; no new work can start in it");
   }
 
   /** Resume an already committed answer after a transient dispatch failure; never create a new answer. */
@@ -5956,12 +5955,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * cascade also reaches legacy children without a task). Safe to repeat: only open Orders change.
    */
   private applyTaskStop(record: TaskStopRecord, actor: ThreadEnvelope["actor"]): void {
-    const key = taskKey(record);
+    const key = recordKey(record, this.host);
     // Workers are told who stopped the task: the person (or Agent) who started it.
     const by = this.findParentOrder(record.orderId, record.threadId)?.from.address ?? "the task's requester";
     for (const t of [...this.tracking.values()]) {
       if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
-      if (taskKey(t.order.task ?? t.order) !== key) continue;
+      if (orderStopKey(t.order, this.host) !== key) continue;
       this.emitEvent(t.order, { type: "order.cancelled", by, reason: "task_stopped" }, { actor });
       this.orderInput(t, { kind: "command", command: "cancel" });
       this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
@@ -5978,8 +5977,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   taskStopOf(threadId: string, orderId: string, task?: TaskRef, resolve = false): TaskStopView | undefined {
     if (!this.taskStops.size) return undefined;
-    const root = task ?? (resolve ? this.findParentOrder(orderId, threadId)?.task : undefined) ?? { threadId, orderId };
-    const record = this.taskStops.get(taskKey(root));
+    const order = !task && resolve ? this.findParentOrder(orderId, threadId) : undefined;
+    const key = task ? stopKey(task, task.host, this.host) : order ? orderStopKey(order, this.host) : taskKey({ threadId, orderId });
+    const record = this.taskStops.get(key);
     return record ? this.taskStopView(record) : undefined;
   }
 
@@ -7490,7 +7490,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     for (const t of [...this.tracking.values()]) {
       if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
-      const record = this.taskStops.get(taskKey(t.order.task ?? t.order));
+      const record = this.taskStops.get(orderStopKey(t.order, this.host));
       if (!record) continue;
       this.emitEvent(t.order, { type: "order.cancelled", by: "the task's requester", reason: "task_stopped" });
       this.orderInput(t, { kind: "command", command: "cancel" });

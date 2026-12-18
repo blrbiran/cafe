@@ -7,6 +7,25 @@ export function taskKey(root: { threadId: string; orderId: string }): string {
   return `${root.threadId}\u0000${root.orderId}`;
 }
 
+/**
+ * The key a stop of the task rooted at `root` on Home `host` is stored and matched under. This Home's
+ * own tasks keep the plain key; another Home's carry that Home, so a stop forwarded by one Home never
+ * matches work of a task another Home owns (rev.2 §6).
+ */
+export function stopKey(root: { threadId: string; orderId: string }, host: string, self: string): string {
+  return host === self ? taskKey(root) : `${host}\u0000${taskKey(root)}`;
+}
+
+/** The stop key of the task an Order (any copy) belongs to: its `task`, or the Order itself as a root. */
+export function orderStopKey(order: { task?: TaskRef; threadId: string; orderId: string; from: { host: string } }, self: string): string {
+  return order.task ? stopKey(order.task, order.task.host, self) : stopKey(order, order.from.host, self);
+}
+
+/** The key a stop row is stored under. */
+export function recordKey(record: TaskStopRecord, self: string): string {
+  return stopKey(record, record.host ?? self, self);
+}
+
 /** How long a stop may still read "stopping" before it reads "not confirmed". */
 export const STOP_CONFIRM_MS = 30_000;
 /** A session seen this recently before a restart may still be running after it; watched this long. */
@@ -32,8 +51,8 @@ type StopState = {
 export type TaskStopDeps = {
   host(): string;
   stops: ReadonlyMap<string, TaskStopRecord>;
-  /** The Order this Home created, by exact pair (never a replicated copy). */
-  localOrder(threadId: string, orderId: string): Order | undefined;
+  /** The Order by exact pair, any copy (a stop of its task decides whether it may start here). */
+  order(threadId: string, orderId: string): Order | undefined;
   openOrders(): Iterable<Order>;
   openThreads(): Iterable<ThreadMeta>;
   listByParent(threadId: string, limit: number): ThreadMeta[];
@@ -69,12 +88,10 @@ export class TaskStopControl {
     }
   }
 
-  /** The stopped-task key an Order belongs to, if this Home created it. */
+  /** The stop key of the task an Order belongs to, from any copy of it. */
   keyOf(threadId: string, orderId: string): string | undefined {
-    const order = this.deps.localOrder(threadId, orderId);
-    if (!order || order.from.host !== this.deps.host()) return undefined;
-    const root: TaskRef | Order = order.task ?? order;
-    return "host" in root && root.host !== this.deps.host() ? undefined : taskKey(root);
+    const order = this.deps.order(threadId, orderId);
+    return order ? orderStopKey(order, this.deps.host()) : undefined;
   }
 
   private session(agentId: string, address: string, peer: Peer): Session {
@@ -145,19 +162,19 @@ export class TaskStopControl {
    * given or created its work. Done at the stop, or on the first read after a restart.
    */
   prime(record: TaskStopRecord): StopState {
-    const key = taskKey(record);
-    const state: StopState = { open: new Set(), remote: new Map(), involved: new Map(), partial: false };
     const host = this.deps.host();
+    const key = recordKey(record, host);
+    const state: StopState = { open: new Set(), remote: new Map(), involved: new Map(), partial: false };
     const note = (agentId: string) => {
       if (state.involved.has(agentId) || agentId.startsWith("cli:")) return;
       const rec = this.deps.agent(agentId);
       if (rec) state.involved.set(agentId, { address: rec.address, managed: !!rec.toolFeatures?.includes(ORDER_START_FEATURE), local: rec.host === host });
     };
     for (const order of this.deps.openOrders()) {
-      if (taskKey(order.task ?? order) === key && order.from.host === host) state.open.add(taskKey(order));
+      if (order.from.host === host && orderStopKey(order, host) === key) state.open.add(taskKey(order));
     }
     for (const meta of this.deps.openThreads()) {
-      if (meta.task && taskKey(meta.task) === key && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
+      if (meta.task && stopKey(meta.task, meta.task.host, host) === key && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
     }
     let level = [record.threadId];
     const seen = new Set(level);
@@ -187,7 +204,7 @@ export class TaskStopControl {
   }
 
   view(record: TaskStopRecord, now = Date.now()): TaskStopView {
-    const key = taskKey(record);
+    const key = recordKey(record, this.deps.host());
     const state = this.states.get(key) ?? this.prime(record);
     const reasons: TaskStopReason[] = [];
     let pending = false;
