@@ -27,7 +27,10 @@ describe("follow-up Feed and search interpretation", () => {
   it("puts a parent with an open linked question first, as waiting for the person", () => {
     const parent = meta({ status: "done", turns: 1, followupOutcome: undefined, replies: [{ agentId: "a", text: "asked a question", at: 2 }], openQuestions: 1 });
     expect(bucketOf(parent)).toBe("active");
-    expect(outcome(dictFor("en"), parent, {}, undefined, 10)).toEqual({ tone: "warn", text: "Waiting for your answer" });
+    // "your" only when this viewer's inbox lists the question (spec 2026-12-19 one person §4.3).
+    expect(outcome(dictFor("en"), parent, {}, undefined, 10, true)).toEqual({ tone: "warn", text: "Waiting for your answer" });
+    expect(outcome(dictFor("en"), parent, {}, undefined, 10)).toEqual({ tone: "warn", text: "Waiting for a person's answer" });
+    expect(outcome(dictFor("zh"), parent, {}, undefined, 10)).toEqual({ tone: "warn", text: "等人答复" });
   });
 
   it("keeps active task status ahead of the historical answer", () => {

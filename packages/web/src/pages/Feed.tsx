@@ -7,7 +7,7 @@ import { cardTime, useNow } from "../format.ts";
 import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddress, agentLabel, memberLabel } from "../display.ts";
 import { navigate, type Filter } from "../route.ts";
-import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
+import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
 import { ChannelManager } from "../ui/ChannelManager.tsx";
 
@@ -202,6 +202,8 @@ function SearchResults({ filter }: { filter: Filter }) {
   const now = useNow(30_000);
   const agents = useStore((s) => s.agents);
   const search = useStore((s) => s.search);
+  const inbox = useStore((s) => s.inbox);
+  const mine = useMemo(() => mineOf(inbox), [inbox]);
   const q = search.q.trim();
   if (search.error) return <div role="alert" className="well text-sm" data-tone="danger">{search.error}</div>;
   if (!search.results) return <div className="hint">{t.searching}</div>;
@@ -211,7 +213,7 @@ function SearchResults({ filter }: { filter: Filter }) {
     <section className="flex flex-col gap-2.5" aria-busy={search.loading}>
       <h2 className="section-cap">{t.searchFound(rows.length)}</h2>
       {rows.map(({ meta, hits }) => {
-        const o = outcome(t, meta, agents, undefined, now);
+        const o = outcome(t, meta, agents, undefined, now, mine.has(meta.threadId));
         const historical = followupAnswer(meta);
         const showHistorical = followupSearchPreview(meta, hits);
         const ask = askerOf(t, meta, false, agents);
@@ -291,6 +293,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const t = useT();
   const agents = useStore((s) => s.agents);
   const live = useStore((s) => s.live[meta.threadId]);
+  const mine = useStore((s) => mineOf(s.inbox).has(meta.threadId));
   const bucket = bucketOf(meta);
   const historical = followupAnswer(meta);
   // "3 min ago" only; an in-progress card's elapsed time ticks in <ElapsedText>.
@@ -325,11 +328,11 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
     waitingMember
       ? { tone: "warn" as Tone, text: t.waiting }
       : bucket === "waiting_host"
-      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now).text }
+      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now, mine).text }
       : meta.taskStatus === "working"
       ? { tone: "info" as Tone, text: t.taskWorking }
       : meta.taskStatus === "awaiting_report"
-        ? outcome(t, meta, agents, undefined, now)
+        ? outcome(t, meta, agents, undefined, now, mine)
         : meta.taskStatus === "unknown"
           ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
           : bucket === "active"

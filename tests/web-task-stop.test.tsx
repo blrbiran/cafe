@@ -19,7 +19,7 @@ it.each(["en", "zh"] as const)("offers Stop task for delegated work still runnin
   setLang(lang);
   const t = dictFor(lang);
   const api = stubApi({
-    "/api/threads/front": { meta: running, events: [] },
+    "/api/threads/front": { meta: running, events: [], viewer: { cancel: false, stop: true } },
     "/api/threads": [],
     "/api/threads/front/orders/front-order/stop": { threadId: "front", orderId: "front-order", requestedAt: 3, state: "stopping", reasons: [] },
   });
@@ -31,6 +31,18 @@ it.each(["en", "zh"] as const)("offers Stop task for delegated work still runnin
   const call = api.calls.find((c) => c.url.pathname === "/api/threads/front/orders/front-order/stop");
   expect(call?.method).toBe("POST");
   expect(call?.headers.get("x-cafe-order-owner")).toMatch(/^[0-9a-f]{64}$/);
+  // The detail read asked as this browser, so the daemon could say what it may do.
+  expect(api.calls.find((c) => c.url.pathname === "/api/threads/front")?.headers.get("x-cafe-order-owner")).toMatch(/^[0-9a-f]{64}$/);
+});
+
+it("offers no Stop task to a viewer the daemon says may not stop it, and says why (spec 2026-12-19 one person)", async () => {
+  setLang("en");
+  const t = dictFor("en");
+  stubApi({ "/api/threads/front": { meta: running, events: [], viewer: { cancel: false, stop: false } }, "/api/threads": [] });
+  await act(async () => openThread("front"));
+  render(<ConversationPage threadId="front" />);
+  expect(await screen.findByRole("note")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t.stopTask })).toBeNull();
 });
 
 it("shows a stop that could not be confirmed, with its reasons, and no second Stop button", async () => {
