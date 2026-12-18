@@ -10,8 +10,8 @@ export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: stri
  * #319 v18 §3.B.6: the HTTP view types live in @cafe/protocol/views so the Daemon's producers and
  * this consumer share one shape; these names are the historical import surface.
  */
-import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit } from "@cafe/protocol/views";
-export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit };
+import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit, InboxView } from "@cafe/protocol/views";
+export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit, InboxView };
 
 /**
  * The daemon token on another machine (#97): read once from a `#token=` / `?token=` link or the
@@ -20,6 +20,8 @@ export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit };
 const boot = typeof location === "undefined" ? {} : bootToken(location.href, typeof localStorage === "undefined" ? undefined : localStorage);
 if (boot.cleanUrl) history.replaceState(history.state, "", boot.cleanUrl);
 export const token: string | undefined = boot.token;
+/** Spec 2026-12-19 one person §4.2: a one-use pair code this page was opened with (`cafe web`); used only after the person confirms. */
+export const bootPair: string | undefined = "pair" in boot ? boot.pair : undefined;
 
 /** Save a token typed into the prompt and start over with it. */
 export function useToken(value: string): void {
@@ -52,6 +54,15 @@ function orderOwnerKey(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * This browser's owner key for a read that only reports what this viewer may do (spec 2026-12-19 one
+ * person §4.3): sent over loopback or HTTPS, never over remote plain HTTP, where the read goes
+ * without it instead of failing.
+ */
+export function viewerKey(): string | undefined {
+  return callerCredentialTransport(location.origin) === "remote-plaintext" ? undefined : orderOwnerKey();
 }
 
 async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, ownerKey?: string): Promise<T> {
@@ -155,17 +166,28 @@ export const api = {
     const q = qs.toString();
     return call<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean }>("GET", `/api/channels/${encodeURIComponent(name)}/threads${q ? `?${q}` : ""}`);
   },
-  thread: (id: string, opts?: { limit?: number; before?: string }) => {
+  /** §4.2: link this browser to the person who ran `cafe web` (after the person confirms on the page). */
+  pair: (code: string) => call<{ linked: true }>("POST", "/api/owner/pair", { code }, undefined, orderOwnerKey()),
+  /** §4.2: unlink this browser (Settings). */
+  unpair: () => call<{ linked: false }>("DELETE", "/api/owner/pair", undefined, undefined, orderOwnerKey()),
+  /** §4.2: whether this browser (at this address) is linked to a person here. */
+  ownerStatus: (key: string) => call<{ linked: boolean }>("GET", "/api/owner", undefined, undefined, key),
+  /** #397: this browser's inbox (questions it can answer, then the conversations it started). */
+  inbox: (key: string, cursor?: string) =>
+    call<InboxView>("GET", `/api/inbox?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, undefined, undefined, key),
+  /** `asViewer`: also learn what this browser may do here (`viewer`); only for the open conversation. */
+  thread: (id: string, opts?: { limit?: number; before?: string; asViewer?: boolean }) => {
     const qs = new URLSearchParams();
     if (opts?.limit) qs.set("limit", String(opts.limit));
     if (opts?.before) qs.set("before", opts.before);
     const q = qs.toString();
-    return call<ThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${q ? `?${q}` : ""}`);
+    return call<ThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${q ? `?${q}` : ""}`, undefined, undefined, opts?.asViewer ? viewerKey() : undefined);
   },
   /** Clarification/assignment sub-Threads of one Thread (v4-13, #112); #134 pages by cursor. */
   children: async (parentThreadId: string, beforeId?: string) => {
     const cursor = beforeId ? `&beforeId=${encodeURIComponent(beforeId)}` : "";
-    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1${cursor}`);
+    // `answerable`: the questions on this page this browser can answer (spec 2026-12-19 one person §4.3).
+    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string; answerable?: string[] }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1${cursor}`, undefined, undefined, viewerKey());
     return Array.isArray(result) ? { children: result, partial: false } : result;
   },
   /** New question, or a follow-up when `threadId` is set (rejects with `thread_busy` while a turn is open). */

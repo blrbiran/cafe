@@ -39,13 +39,31 @@ it("offers one reply form for an awaiting clarification and none for an accepted
   const accepted = { ...child("q2", "Accepted"), clarification: { orderId: "q2-order", question: "Which release?", state: "accepted" } };
   stubApi({
     "/api/threads/parent": { meta: parent, events: [] },
-    "/api/threads": { children: [pending, accepted], partial: false },
+    // Spec 2026-12-19 one person §4.3: the daemon names the questions this browser can answer.
+    "/api/threads": { children: [pending, accepted], partial: false, answerable: ["q1"] },
   });
   await act(async () => openThread("parent"));
   render(<ConversationPage threadId="parent" />);
   await screen.findByText("Which release?");
   expect(screen.getAllByRole("textbox", { name: t.clarificationReply })).toHaveLength(1);
   expect(screen.getByText((text) => text.startsWith(t.clarificationAccepted))).toBeTruthy();
+  expect(screen.getByText((text) => text.startsWith(t.needsHuman))).toBeTruthy();
+});
+
+it("offers no reply form for a question this browser cannot answer, and says why", async () => {
+  setLang("en");
+  const t = dictFor("en");
+  const pending = { ...child("q1", "Pending"), clarification: { orderId: "q1-order", question: "Which branch?", state: "awaiting" } };
+  stubApi({
+    "/api/threads/parent": { meta: parent, events: [] },
+    "/api/threads": { children: [pending], partial: false, answerable: [] },
+  });
+  await act(async () => openThread("parent"));
+  render(<ConversationPage threadId="parent" />);
+  await screen.findByText("Which branch?");
+  expect(screen.queryByRole("textbox", { name: t.clarificationReply })).toBeNull();
+  expect(screen.getByText((text) => text.startsWith(t.waitingPerson))).toBeTruthy();
+  expect(screen.getByRole("note")).toBeTruthy();
 });
 
 it.each(["accepted", "expired"] as const)("reads an %s clarification accurately in its own conversation (#397)", async (state) => {

@@ -6,7 +6,7 @@ import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
 import { loadedEntryScript, pageIsStale } from "./webBuild.ts";
-import { api, token, wsUrl, type ChannelInfo, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
+import { api, bootPair, token, viewerKey, wsUrl, type ChannelInfo, type InboxView, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
 
 /** #266: the build this page started from; the DOM keeps the original script tag. */
 const LOADED_ENTRY = loadedEntryScript();
@@ -59,9 +59,23 @@ export interface State {
   composer?: { to?: string };
   /** Older threads fetched with "Load older" (beyond the snapshot's newest SNAPSHOT_LIMIT). */
   older: { loading: boolean; loaded: boolean; done: boolean; cursor?: Pick<ThreadMeta, "createdAt" | "threadId"> };
+  /**
+   * Spec 2026-12-19 one person §4.4: this browser's inbox. `keyless`: this page cannot send its owner
+   * key (remote plain HTTP), so it has no inbox here.
+   */
+  inbox?: InboxState;
+  /** Spec 2026-12-19 one person §4.2: this browser (at this address) acts as the person on this Home. */
+  ownerLinked?: boolean;
+  /** §4.2: a pair code from the address this page was opened with, waiting for the person to confirm. */
+  pendingPair?: string;
+  /** §4.2: the outcome of the last link/unlink, shown once. */
+  pairNotice?: { tone: "ok" | "warn"; text: string };
   /** Feed search; results replace the list while `q` is non-empty. */
   search: { q: string; loading: boolean; results?: SearchResult[]; error?: string };
 }
+
+/** `more`: the person loaded later pages; a refresh of the head keeps them. */
+export type InboxState = (InboxView & { loadingMore?: boolean; more?: true; keyless?: undefined }) | { keyless: true };
 
 export interface SearchResult {
   meta: ThreadMeta;
@@ -103,6 +117,7 @@ let state: State = {
   events: [],
   older: { loading: false, loaded: false, done: false },
   search: { q: "", loading: false },
+  ...(bootPair ? { pendingPair: bootPair } : {}),
 };
 
 const listeners = new Set<() => void>();
@@ -361,8 +376,11 @@ function scheduleTaskStatusRefresh(threadId: string): void {
     taskStatusRefreshes.clear();
     void Promise.all(ids.map(async (id) => {
       try {
-        const detail = await api.thread(id, { limit: 1 });
+        // The open conversation's current Order may have changed: re-learn what this viewer may do.
+        const open = state.detail?.meta.threadId === id;
+        const detail = await api.thread(id, { limit: 1, asViewer: open });
         upsertThread(detail.meta, "projected");
+        if (open) set((s) => s.detail?.meta.threadId === id ? { detail: { ...s.detail, ...(detail.viewer ? { viewer: detail.viewer } : {}) } } : {});
       } catch {
         // The last projection remains visible; opening detail reports a partial view if Root is down.
       }
@@ -507,6 +525,10 @@ function onNotification(method: string, params: any): void {
       if (meta?.parentThreadId && env.event.type !== "order.heartbeat") scheduleTaskStatusRefresh(meta.parentThreadId); else if (env.event.type === "order.reported" || (env.event.type === "order.closed" && state.threads.some((thread) => thread.parentThreadId === env.threadId))) {
         scheduleTaskStatusRefresh(env.threadId);
       }
+      // A question appears, is answered or ends on a child Thread; a conversation of a person on this
+      // Home starts or ends on a top-level one. Other channels' agent traffic does not re-read it.
+      const personal = !!meta && meta.from.host === state.host && meta.from.id.startsWith("cli:");
+      if ((meta?.parentThreadId && env.event.type !== "order.heartbeat") || ((env.event.type === "order.created" || env.event.type === "order.closed") && personal)) scheduleInboxRefresh();
       if (state.search.q.trim() && (env.event.type === "order.reported" || (meta?.parentThreadId && env.event.type !== "order.heartbeat"))) setSearch(state.search.q);
       appendEvent(env);
       break;
@@ -546,6 +568,8 @@ async function refresh(): Promise<void> {
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
     applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
     set({ channels, teams: teamProbe.list });
+    void refreshInbox();
+    void refreshOwnerStatus();
     const open = state.detail?.meta.threadId;
     if (open) await openThread(open);
   } catch (err) {
@@ -682,6 +706,119 @@ export function start(): void {
 }
 
 /** Re-fetch the snapshot after a settings write (display names, router). */
+let inboxSeq = 0;
+
+/** Spec 2026-12-19 one person §4.4: re-read the first inbox page (questions and newest conversations). */
+export async function refreshInbox(): Promise<void> {
+  const key = viewerKey();
+  if (!key) return set({ inbox: { keyless: true } });
+  const seq = ++inboxSeq;
+  // An older daemon has no inbox; the page keeps whatever it last showed.
+  const view = await api.inbox(key).catch(() => undefined);
+  if (seq !== inboxSeq || !view) return;
+  set((s) => {
+    const cur = s.inbox;
+    if (!cur || cur.keyless || !cur.more) return { inbox: view };
+    // Later pages stay: the fresh head goes first, the older rows and their cursor are kept.
+    const head = new Set(view.threads.map((t) => t.threadId));
+    return { inbox: { ...cur, questions: view.questions, ...(view.questionsOmitted ? { questionsOmitted: view.questionsOmitted } : { questionsOmitted: undefined }),
+      threads: [...view.threads, ...cur.threads.filter((t) => !head.has(t.threadId))] } };
+  });
+}
+
+/** §4.2: whether this browser is linked; it changes only by linking or unlinking, so read it at start and after those. */
+export async function refreshOwnerStatus(): Promise<void> {
+  const key = viewerKey();
+  if (!key) return;
+  const status = await api.ownerStatus(key).catch(() => undefined);
+  if (status) set({ ownerLinked: status.linked });
+}
+
+/** After linking or unlinking, what this browser may do changed: re-read the open conversation and its questions. */
+function rereadViewer(): void {
+  void refreshInbox();
+  const open = state.detail?.meta.threadId;
+  if (open) {
+    void openThread(open);
+    set({ linkedActivity: `owner-${Date.now()}` });
+  }
+}
+
+/**
+ * §4.2: link this browser after the person confirmed the prompt a `cafe web` link opened. A code is
+ * never redeemed without that click, so a link someone else sent cannot link this browser silently.
+ */
+export async function confirmPair(accept: boolean): Promise<void> {
+  const code = state.pendingPair;
+  if (!code) return;
+  set({ pendingPair: undefined });
+  if (!accept) return;
+  try {
+    await api.pair(code);
+    set({ ownerLinked: true, pairNotice: { tone: "ok", text: "linked" } });
+    rereadViewer();
+  } catch (err) {
+    set({ pairNotice: { tone: "warn", text: (err as Error).message } });
+  }
+}
+
+/** §4.2: Settings → unlink this browser. */
+export async function unlinkBrowser(): Promise<void> {
+  try {
+    await api.unpair();
+    set({ ownerLinked: false, pairNotice: { tone: "ok", text: "unlinked" } });
+    rereadViewer();
+  } catch (err) {
+    set({ pairNotice: { tone: "warn", text: (err as Error).message } });
+  }
+}
+
+export function dismissPairNotice(): void {
+  set({ pairNotice: undefined });
+}
+
+/** The next page of this browser's conversations. */
+export async function loadMoreInbox(): Promise<void> {
+  const current = state.inbox;
+  const key = viewerKey();
+  if (!key || !current || current.keyless || !current.nextCursor || current.loadingMore) return;
+  set({ inbox: { ...current, loadingMore: true } });
+  // A refresh of the head does not void this page (refreshInbox keeps loaded pages).
+  try {
+    const page = await api.inbox(key, current.nextCursor);
+    set((s) => {
+      const now = s.inbox;
+      if (!now || now.keyless) return {};
+      const known = new Set(now.threads.map((t) => t.threadId));
+      const { nextCursor: _old, partial: _partial, ...rest } = now;
+      return { inbox: { ...rest, threads: [...now.threads, ...page.threads.filter((t) => !known.has(t.threadId))], hasMore: page.hasMore, loadingMore: false, more: true,
+        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}), ...(page.partial ? { partial: page.partial } : {}) } };
+    });
+  } catch {
+    set((s) => (s.inbox && !s.inbox.keyless ? { inbox: { ...s.inbox, loadingMore: false } } : {}));
+  }
+}
+
+let inboxTimer: ReturnType<typeof setTimeout> | undefined;
+/** Events that can add, answer or end a question, or start or end a conversation, re-read the inbox once a second at most. */
+function scheduleInboxRefresh(): void {
+  if (inboxTimer) return;
+  inboxTimer = setTimeout(() => {
+    inboxTimer = undefined;
+    void refreshInbox();
+  }, 1000);
+}
+
+/** The Threads this viewer's "your answer" wording is true for: its questions and their parents (one Set per inbox). */
+export function mineOf(inbox: InboxState | undefined): ReadonlySet<string> {
+  if (!inbox || inbox.keyless) return EMPTY;
+  let mine = MINE.get(inbox);
+  if (!mine) MINE.set(inbox, mine = new Set(inbox.questions.flatMap((q) => [q.question.threadId, q.parent.threadId])));
+  return mine;
+}
+const MINE = new WeakMap<object, ReadonlySet<string>>();
+const EMPTY: ReadonlySet<string> = new Set();
+
 export async function refreshStore(): Promise<void> {
   await refresh();
 }
@@ -692,7 +829,7 @@ export async function openThread(threadId: string): Promise<void> {
     set({ detail: meta ? { meta, events: [], loading: true } : undefined });
   }
   try {
-    const d = await api.thread(threadId, { limit: 100 });
+    const d = await api.thread(threadId, { limit: 100, asViewer: true });
     // The detail response is the authoritative projection; propagate it to the Feed row too.
     upsertThread(d.meta, "projected");
     set((s) => {
@@ -704,7 +841,7 @@ export async function openThread(threadId: string): Promise<void> {
         pending.filter((e) => !known.has(e.eventId)),
       );
       const meta = s.threads.find((t) => t.threadId === threadId) ?? s.detail?.meta ?? norm(d.meta);
-      return { detail: { meta, events, hasMore: d.hasMore }, live: liveFromEvents(events, s.live) };
+      return { detail: { meta, events, hasMore: d.hasMore, ...(d.viewer ? { viewer: d.viewer } : {}) }, live: liveFromEvents(events, s.live) };
     });
   } catch (err) {
     set({ error: (err as Error).message, detail: undefined });

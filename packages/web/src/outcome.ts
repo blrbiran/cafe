@@ -134,12 +134,13 @@ export function askerOf(
 
 /**
  * The one-line outcome of a Thread's latest turn, in plain language.
- * `live` supplies the turn start (for follow-ups) and the current targets.
+ * `live` supplies the turn start (for follow-ups) and the current targets. `mine`: a question here
+ * is this viewer's to answer (its inbox lists it), so "your answer" is true.
  */
-export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
-  const question = meta.turns === 1 ? clarificationOutcome(t, meta) : undefined;
+export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number, mine = false): { tone: Tone; text: string } {
+  const question = meta.turns === 1 ? clarificationOutcome(t, meta, mine) : undefined;
   if (question) return question;
-  if (meta.openQuestions) return { tone: "warn", text: t.needsHuman };
+  if (meta.openQuestions) return { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
     if (meta.resultPending) return { tone: "warn", text: t.taskResultPending };
@@ -225,13 +226,16 @@ export function whyText(
   }
 }
 
-/** Use the current answer state even when rendering the original question's historical turn. */
-export function clarificationOutcome(t: Dict, meta: ThreadMeta): { tone: Tone; text: string } | undefined {
+/**
+ * Use the current answer state even when rendering the original question's historical turn.
+ * `mine`: this viewer can answer it (spec 2026-12-19 one person §4.3), so "your answer" is true.
+ */
+export function clarificationOutcome(t: Dict, meta: ThreadMeta, mine = false): { tone: Tone; text: string } | undefined {
   const q = meta.clarification;
   if (!q) return undefined;
   switch (clarificationProgress(meta)) {
     case "expired": return { tone: "warn", text: expiredText(t, q) };
-    case "awaiting": return { tone: "warn", text: t.needsHuman };
+    case "awaiting": return { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
     case "accepted":
       if (q.acknowledged) return { tone: "ok", text: t.clarificationReceived };
       if (meta.status === "failed") return { tone: "warn", text: t.clarificationFailed };
@@ -270,4 +274,18 @@ export function declineStep(t: Dict, d: UnavailableDecline & { skipped?: boolean
   if (d.skipped) return t.stepSkipped(name);
   if (!d.unavailable) return t.stepDeclined(name);
   return d.started === true ? t.stepDeclinedStopped(name) : d.started === false ? t.stepDeclinedNotStarted(name) : t.stepDeclinedUnavailable(name);
+}
+
+/**
+ * Spec 2026-12-19 one person §4.3: why this viewer is not offered Answer/Cancel/Stop here, so the
+ * page says what to do instead of failing after the person acts. `linked`: this browser is linked
+ * to the person on this Home (then the owner is someone else, such as an agent or MCP client).
+ */
+export type ViewerReason = "https" | "elsewhere" | "link" | "other";
+export function viewerReason(meta: ThreadMeta, host: string, opts: { keyless: boolean; linked?: boolean; taskHost?: string }): ViewerReason {
+  if (opts.keyless) return "https";
+  // `taskHost`: the task this conversation belongs to began on another Host (stop it there).
+  if (meta.from.host !== host || (opts.taskHost && opts.taskHost !== host)) return "elsewhere";
+  if (!meta.from.id.startsWith("cli:") || opts.linked) return "other";
+  return "link";
 }

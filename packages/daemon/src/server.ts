@@ -520,6 +520,22 @@ function gateResponse(res: ServerResponse, gate: OutboundGate): void {
 }
 
 /**
+ * The caller's owner credential on a read, only over loopback or HTTPS (the transports an owner key
+ * may use); elsewhere it is ignored, so a plain-HTTP page still reads the view without it.
+ */
+function viewerOwnerKey(req: IncomingMessage): string | undefined {
+  const key = req.headers["x-cafe-order-owner"];
+  return typeof key === "string" && (isLoopback(req) || req.socket instanceof TLSSocket) ? key : undefined;
+}
+
+/** An owner key a write may use: refused (not ignored) on a transport an owner key must not use. */
+function ownerOverSafeTransport(req: IncomingMessage, message: string): string | undefined {
+  if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", message);
+  const key = req.headers["x-cafe-order-owner"];
+  return typeof key === "string" ? key : undefined;
+}
+
+/**
  * The operator precondition (layer 2 of #319 v8 D): a loopback caller presenting this Host's local
  * operator credential. `message` names the operation, so each refusal stays specific.
  */
@@ -919,9 +935,33 @@ const ROUTES: Route[] = [
     await pipeline(Readable.fromWeb(r.body as import("node:stream/web").ReadableStream), res);
     return;
   } },
+  // Spec 2026-12-19 one person §4.2: link a browser to the person on this Home. Minting needs the
+  // local operator credential and the CLI owner key, on loopback; redeeming needs only the browser's
+  // own key (loopback or HTTPS), and the Web asks its user before it redeems.
+  { method: "POST", path: "/api/owner/pair-codes", handler: async ({ daemon, req, res }) => {
+    requireOperator(daemon, req, "linking a browser requires the local operator credential (run `cafe web` on this machine)");
+    const owner = req.headers["x-cafe-order-owner"];
+    return send(res, 200, daemon.mintPairCode(typeof owner === "string" ? owner : undefined));
+  } },
+  { method: "POST", path: "/api/owner/pair", handler: async ({ daemon, req, res }) => {
+    const key = ownerOverSafeTransport(req, "linking a browser remotely requires HTTPS");
+    const { code } = await readJsonObject(req);
+    return send(res, 200, daemon.redeemPairCode(code, key));
+  } },
+  { method: "DELETE", path: "/api/owner/pair", handler: async ({ daemon, req, res }) => {
+    return send(res, 200, daemon.unlinkDevice(ownerOverSafeTransport(req, "unlinking a browser remotely requires HTTPS")));
+  } },
+  { method: "POST", path: "/api/owner/unlink-all", handler: async ({ daemon, req, res }) => {
+    requireOperator(daemon, req, "unlinking devices requires the local operator credential (run `cafe web --unlink-all` on this machine)");
+    const owner = req.headers["x-cafe-order-owner"];
+    return send(res, 200, daemon.unlinkAllDevices(typeof owner === "string" ? owner : undefined));
+  } },
+  { method: "GET", path: "/api/owner", handler: async ({ daemon, req, res }) => {
+    return send(res, 200, daemon.ownerStatus(ownerOverSafeTransport(req, "reading this browser's link remotely requires HTTPS")));
+  } },
   // #397: the caller's inbox. It carries an owner credential, so it travels only over loopback or HTTPS.
   { method: "GET", path: "/api/inbox", handler: async ({ daemon, req, res, url }) => {
-    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "reading an inbox remotely requires HTTPS");
+    const owner = ownerOverSafeTransport(req, "reading an inbox remotely requires HTTPS");
     const cursorArg = url.searchParams.get("cursor");
     let cursor: { createdAt: number; threadId: string } | undefined;
     if (cursorArg !== null) {
@@ -931,10 +971,9 @@ const ROUTES: Route[] = [
     }
     const asName = url.searchParams.get("as");
     if (asName !== null && !/^[a-zA-Z0-9_.-]{1,64}$/.test(asName)) throw new RpcError("bad_request", "as must be a customer name (letters, digits, . _ -)");
-    const owner = req.headers["x-cafe-order-owner"];
-    return send(res, 200, await daemon.inbox(typeof owner === "string" ? owner : undefined, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
+    return send(res, 200, await daemon.inbox(owner, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
   } },
-  { method: "GET", path: "/api/threads", handler: async ({ daemon, res, url }) => {
+  { method: "GET", path: "/api/threads", handler: async ({ daemon, req, res, url }) => {
     const limit = parseLimit(url.searchParams.get("limit"), 200);
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
@@ -953,9 +992,13 @@ const ROUTES: Route[] = [
       if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
       const view = await daemon.childView(parent, limit, childBefore);
       const children = view.children.filter((r) => (!status || r.status === status) && (!channel || (r.channel ?? "default") === channel));
-      return send(res, 200, url.searchParams.get("view") === "1"
-        ? { children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}) }
-        : children);
+      if (url.searchParams.get("view") !== "1") return send(res, 200, children);
+      // Spec 2026-12-19 one person §4.3: which of these questions this viewer can answer.
+      const viewerKey = viewerOwnerKey(req);
+      return send(res, 200, {
+        children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}),
+        ...(viewerKey ? { answerable: daemon.answerableChildren(children, viewerKey) } : {}),
+      });
     }
     // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
     const agent = url.searchParams.get("agent");
@@ -1026,7 +1069,7 @@ const ROUTES: Route[] = [
     page.threads = await daemon.projectTaskMetas(page.threads, url.searchParams.get("full") === "1" ? "full" : "list");
     return send(res, 200, { ...page, channel });
   } },
-  { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, res, url }, match) => {
+  { method: "GET", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, req, res, url }, match) => {
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : parseLimit(rawLimit, 200);
     const before = url.searchParams.get("before") ?? undefined;
@@ -1038,7 +1081,9 @@ const ROUTES: Route[] = [
     if (cursorStatus === "missing") throw new RpcError("bad_request", "history cursor not found in this Thread here; omit before to start at the latest page");
     if (cursorStatus === "unverified") throw new RpcError("unavailable", "history cursor could not be verified here; check on the Thread's Host or omit before");
     // #292: the detail view keeps the whole stored result report; lists get the clipped preview.
-    return send(res, 200, { ...detail, meta: await daemon.projectTaskMeta(t.meta, true, "detail") });
+    // Spec 2026-12-19 one person §4.3: what this viewer may do, computed here and never forwarded.
+    const viewerKey = viewerOwnerKey(req);
+    return send(res, 200, { ...detail, meta: await daemon.projectTaskMeta(t.meta, true, "detail"), ...(viewerKey ? { viewer: daemon.viewerOf(t.meta, viewerKey) } : {}) });
   } },
   // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
   // shared network token is held by every joined Host and is not a person on this machine.

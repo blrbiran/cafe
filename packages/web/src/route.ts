@@ -8,6 +8,7 @@ export type Route =
   | { page: "agents" }
   | { page: "network" }
   | { page: "live" }
+  | { page: "mine" }
   | { page: "teams"; team?: TeamRef };
 
 /** #309: one team's drawer on the Teams page; a team is named by its Host, name and channel. */
@@ -51,7 +52,7 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === "channel" && parts[1] && parts[2]) {
     const page = parts[2];
     if (page === "teams") return teamsRoute(q);
-    if (page === "agents" || page === "network" || page === "live") return { page };
+    if (page === "agents" || page === "network" || page === "live" || page === "mine") return { page };
   }
   switch (parts[0]) {
     case "agents":
@@ -60,6 +61,8 @@ export function parseRoute(hash: string): Route {
       return { page: "network" };
     case "live":
       return { page: "live" };
+    case "mine":
+      return { page: "mine" };
     case "teams":
       return teamsRoute(q);
     case "feed":
@@ -100,6 +103,8 @@ export function hashFor(r: Route): string {
       return "#/network";
     case "live":
       return "#/live";
+    case "mine":
+      return "#/mine";
     case "teams": {
       if (!r.team) return "#/teams";
       const q = new URLSearchParams({ host: r.team.host, team: r.team.team, channel: r.team.channel });

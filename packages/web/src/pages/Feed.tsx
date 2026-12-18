@@ -6,8 +6,8 @@ import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
 import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddress, agentLabel, memberLabel } from "../display.ts";
-import { navigate, type Filter } from "../route.ts";
-import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
+import { hashFor, navigate, type Filter } from "../route.ts";
+import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
 import { ChannelManager } from "../ui/ChannelManager.tsx";
 
@@ -63,6 +63,8 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   };
   const [filterOpen, setFilterOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  // Spec 2026-12-19 one person §4.4: questions waiting for this viewer lead to the Mine page.
+  const myQuestions = useStore((s) => (s.inbox && !s.inbox.keyless ? s.inbox.questions.length + (s.inbox.questionsOmitted ?? 0) : 0));
   const participants = useMemo(() => Object.values(agents).filter((a) => a.role === "barista").sort((a, b) => (memberLabel(a) ?? a.address).localeCompare(memberLabel(b) ?? b.address)), [agents]);
 
   return (
@@ -77,6 +79,9 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
         }
       />
       {composer && <Composer initialTo={composer.to} channel={channel} />}
+      {myQuestions > 0 && (
+        <a className="well px-4 py-2.5 text-sm text-warn" data-tone="warn" href={hashFor({ page: "mine" })}>{t.mineBanner(myQuestions)}</a>
+      )}
       <div className="flex flex-col gap-2">
         <div className="relative flex flex-wrap items-center gap-2">
           {/* The channel is chosen in the rail; a phone has no rail, so it gets the same picker here. */}
@@ -202,6 +207,8 @@ function SearchResults({ filter }: { filter: Filter }) {
   const now = useNow(30_000);
   const agents = useStore((s) => s.agents);
   const search = useStore((s) => s.search);
+  const inbox = useStore((s) => s.inbox);
+  const mine = useMemo(() => mineOf(inbox), [inbox]);
   const q = search.q.trim();
   if (search.error) return <div role="alert" className="well text-sm" data-tone="danger">{search.error}</div>;
   if (!search.results) return <div className="hint">{t.searching}</div>;
@@ -211,7 +218,7 @@ function SearchResults({ filter }: { filter: Filter }) {
     <section className="flex flex-col gap-2.5" aria-busy={search.loading}>
       <h2 className="section-cap">{t.searchFound(rows.length)}</h2>
       {rows.map(({ meta, hits }) => {
-        const o = outcome(t, meta, agents, undefined, now);
+        const o = outcome(t, meta, agents, undefined, now, mine.has(meta.threadId));
         const historical = followupAnswer(meta);
         const showHistorical = followupSearchPreview(meta, hits);
         const ask = askerOf(t, meta, false, agents);
@@ -291,11 +298,13 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const t = useT();
   const agents = useStore((s) => s.agents);
   const live = useStore((s) => s.live[meta.threadId]);
+  const mine = useStore((s) => mineOf(s.inbox).has(meta.threadId));
   const bucket = bucketOf(meta);
   const historical = followupAnswer(meta);
   // "3 min ago" only; an in-progress card's elapsed time ticks in <ElapsedText>.
   const now = useNow(30_000);
-  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel });
+  // The row's own channel: the Mine page lists conversations from every channel.
+  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel: meta.channel ?? channel });
 
   // In-progress cards show "why this agent", which needs the routing decision: fetch it lazily.
   useEffect(() => {
@@ -325,11 +334,11 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
     waitingMember
       ? { tone: "warn" as Tone, text: t.waiting }
       : bucket === "waiting_host"
-      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now).text }
+      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now, mine).text }
       : meta.taskStatus === "working"
       ? { tone: "info" as Tone, text: t.taskWorking }
       : meta.taskStatus === "awaiting_report"
-        ? outcome(t, meta, agents, undefined, now)
+        ? outcome(t, meta, agents, undefined, now, mine)
         : meta.taskStatus === "unknown"
           ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
           : bucket === "active"
@@ -414,7 +423,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   );
 }
 
-const ThreadCard = memo(ThreadCardImpl);
+export const ThreadCard = memo(ThreadCardImpl);
 
 function Composer({ initialTo, channel }: { initialTo?: string; channel: string }) {
   const t = useT();

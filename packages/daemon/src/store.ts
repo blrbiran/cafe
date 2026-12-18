@@ -17,6 +17,7 @@ import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
 import { orderOwnerSql, ThreadRows } from "./store/threads.ts";
+import { OwnerLinks } from "./store/owner-links.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
@@ -256,6 +257,8 @@ export class Store {
   readonly pendingRelays: PendingRelays;
   /** Round 96 (#319 v12 §3): the daemon's own state (Supervisor, rosters, path grants), one table each. */
   readonly state: DaemonState;
+  /** Spec 2026-12-19 one person: which owner credentials are one person on this Home. */
+  ownerLinks!: OwnerLinks;
   /**
    * Round 95 (#319 v11 §3): the one-way JSONL mirror. Only a Store that appends (the daemon's, under
    * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
@@ -407,6 +410,7 @@ export class Store {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
     }
+    this.ownerLinks = new OwnerLinks(this.db, this.state, (fn) => this.durably(fn), this.hasTable("owner_links"));
     this.mirror = new JournalMirror(this.mirrorSource(), this.getKv<number>("journalMirrorRowid") ?? this.eventsEnd(), {
       log: (m) => this.logMessage?.(m),
       onCursor: () => { this.mirrorCursorDirty = true; },

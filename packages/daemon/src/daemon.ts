@@ -156,6 +156,26 @@ const rosterKey = rosterKeyOf;
 const INBOX_QUESTIONS = 50;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
+/** Spec 2026-12-19 one person §4.2: a pair code lasts 5 minutes; at most 16 are live. */
+const PAIR_CODE_TTL_MS = 5 * 60_000;
+const PAIR_CODES_MAX = 16;
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/** RFC 4648 base32 without padding: 16 bytes → 26 characters, safe in a URL fragment. */
+function base32(bytes: Uint8Array): string {
+  let out = "";
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
+  return out;
+}
 /** The route of an Order that a person must answer (an escalation back to the human). */
 const HUMAN_ROUTE: RoutingDecision = { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true };
 /** A shared assignment is a public reference: no body, and the reference schema's exact shape. */
@@ -3766,7 +3786,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const retry = open && !p.to && !p.broadcast && !p.parentOrderId && !p.attachments?.length && this.canLinkAsHuman(open.order, peer, principal, ownerKey)
           ? this.linkedNoticeRetry(open, from)
           : undefined;
-        const next = retry ? `send a separate linked Notice from the same Home with the original requester credential: \`${retry}\`; if the CLI uses a different credential, submit the linked Notice from the original client`
+        const next = retry ? `send a separate linked Notice from the same Home with the original requester credential: \`${retry}\`; if you are using another client, send it from a client of the same person (run \`cafe web\` to link a browser) or from the original one`
           : `check \`cafe thread ${prior.threadId} --order ${prior.orderId}\` and retry after it closes`;
         throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; ${next}`);
       }
@@ -4218,7 +4238,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   async answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: unknown; text: unknown }, ownerKey?: string): Promise<CreatedOrder> {
-    const key = OwnershipKey.safeParse(ownerKey);
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text || text.length > 12_000) throw new RpcError("bad_request", "answer text must be 1–12000 characters");
     const { clarificationOrderId } = input;
@@ -4235,7 +4254,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const notOwner = () => new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
     if (parentOrderId && this.store.manuallyDeletedOrder(parentThreadId, parentOrderId)) {
       const formerOwner = this.store.getKv<string>(`human-owner:${parentOrderId}`);
-      if (formerOwner && key.success && ownershipDigest(key.data) === formerOwner) {
+      if (formerOwner && this.ownerMatches(formerOwner, ownerKey)) {
         // The parent delivery is gone. The local owner key and exact durable question can explain
         // the removal, but do not authorize new work or a historical submit replay.
         const question = this.facts.clarificationQuestion(meta.file, clarificationOrderId)?.event;
@@ -4248,7 +4267,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw notOwner();
     }
     const owner = this.clarificationOwner(meta);
-    if (!owner || !key.success || ownershipDigest(key.data) !== owner.digest) throw notOwner();
+    if (!owner || !this.ownerMatches(owner.digest, ownerKey)) throw notOwner();
     const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".
     this.assertTaskAdmits(this.affiliate(parent));
@@ -6010,6 +6029,102 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
+   * #410: the root Order a stop of `orderId` acts on — one resolution for `stopTask` and the Web's
+   * `viewer.stop` (spec 2026-12-19 one person §4.3). `root` is absent when the task began on another
+   * Host (`rootRef` names it); `named` is absent when the Order is unknown here.
+   */
+  private stopRoot(threadId: string, orderId: string): { named: Order; rootRef: TaskRef; root?: Order } | undefined {
+    const named = this.findParentOrder(orderId, threadId);
+    if (!named || named.threadId !== threadId) return undefined;
+    const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
+    const root = rootRef.orderId === named.orderId ? named : this.findParentOrder(rootRef.orderId, rootRef.threadId);
+    return root && root.from.host === this.host && rootRef.host === this.host ? { named, rootRef, root } : { named, rootRef };
+  }
+
+  /**
+   * Spec 2026-12-19 one person §4.3: what this owner credential may do on a conversation, by the
+   * predicates `cancel` and `stopTask` authorize with, so the Web never offers a refused action.
+   */
+  viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean; stopHost?: string } {
+    const current = meta.orderId ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
+    const cancel = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
+    const resolved = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId) : undefined;
+    // The task began on another Host: say where it can be stopped.
+    if (resolved && !resolved.root) return { cancel, stop: false, stopHost: resolved.rootRef.host };
+    return { cancel, stop: !!resolved?.root && this.ownsCancellation(resolved.root, ownerKey) };
+  }
+
+  /** Spec 2026-12-19 one person §4.2: live pair codes, by digest; in memory (a restart means `cafe web` again). */
+  private readonly pairCodes = new Map<string, { person: string; expiresAt: number }>();
+
+  /**
+   * §4.2: a one-use code that links a browser to the person holding `ownerKey`. The route requires
+   * the local operator credential too, so only the person at this Home mints one.
+   */
+  mintPairCode(ownerKey: string | undefined, now = Date.now()): { code: string; expiresAt: number } {
+    const person = this.ownerPerson(ownerKey);
+    if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential to link a browser");
+    for (const [digest, entry] of this.pairCodes) if (entry.expiresAt <= now) this.pairCodes.delete(digest);
+    while (this.pairCodes.size >= PAIR_CODES_MAX) this.pairCodes.delete(this.pairCodes.keys().next().value!);
+    const code = base32(randomBytes(16));
+    const expiresAt = now + PAIR_CODE_TTL_MS;
+    this.pairCodes.set(ownershipDigest(code), { person, expiresAt });
+    return { code, expiresAt };
+  }
+
+  /** §4.2: link the browser holding `ownerKey` to the person who minted `code` (one use). */
+  redeemPairCode(code: unknown, ownerKey: string | undefined, now = Date.now()): { linked: true } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential to link it");
+    const digest = typeof code === "string" && code ? ownershipDigest(code.trim().toUpperCase()) : "";
+    const entry = this.pairCodes.get(digest);
+    if (!entry || entry.expiresAt <= now) {
+      if (entry) this.pairCodes.delete(digest);
+      throw new RpcError("pair_code_invalid", "this link has expired or was already used; run `cafe web` again");
+    }
+    const outcome = this.store.ownerLinks.link(ownershipDigest(key.data), entry.person, now);
+    if (outcome === "conflict") {
+      throw new RpcError("conflict", "this browser is already linked to someone else here, or others are linked to it; unlink it in Settings first");
+    }
+    this.pairCodes.delete(digest);
+    this.log(`linked a browser to this Home's person (${outcome})`);
+    return { linked: true };
+  }
+
+  /** §4.2: unlink the browser holding `ownerKey`. */
+  unlinkDevice(ownerKey: string | undefined): { linked: false } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential to unlink it");
+    if (this.store.ownerLinks.unlink(ownershipDigest(key.data))) this.log("unlinked a browser from this Home's person");
+    return { linked: false };
+  }
+
+  /** §4.2: unlink every device of the person holding `ownerKey` (a lost phone). */
+  unlinkAllDevices(ownerKey: string | undefined): { removed: number } {
+    const person = this.ownerPerson(ownerKey);
+    if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential");
+    const removed = this.store.ownerLinks.unlinkAll(person);
+    // A link still sitting in a chat or on the lost device must not work after this either.
+    for (const [digest, entry] of this.pairCodes) if (entry.person === person) this.pairCodes.delete(digest);
+    if (removed) this.log(`unlinked ${removed} device(s) from this Home's person`);
+    return { removed };
+  }
+
+  /** §4.2: whether the browser holding `ownerKey` is linked to a person here. */
+  ownerStatus(ownerKey: string | undefined): { linked: boolean } {
+    const key = OwnershipKey.safeParse(ownerKey);
+    if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential");
+    return { linked: this.store.ownerLinks.linked(ownershipDigest(key.data)) };
+  }
+
+  /** §4.3: the children on this page whose question this owner credential can answer now. */
+  answerableChildren(children: ThreadMeta[], ownerKey: string): string[] {
+    const person = this.ownerPerson(ownerKey);
+    if (!person) return [];
+    return children.filter((child) => child.clarification && this.answerableQuestion(child, person)).map((child) => child.threadId);
+  }
+
+  /**
    * #410: stop a whole task. The stop row (and, the first time, the writer floor) commits before any
    * effect; effects are re-run from the row after a restart. Accepted from the root's requester
    * credential, the registered Agent that created the root, its Connector, or the local operator.
@@ -6019,13 +6134,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to stop a task");
     }
-    const named = this.findParentOrder(orderId, threadId);
-    if (!named || named.threadId !== threadId) throw new RpcError("not_found", "no such Order on this Host");
-    const rootRef = named.task ?? { threadId: named.threadId, orderId: named.orderId, host: named.from.host };
-    const root = rootRef.orderId === named.orderId ? named : this.findParentOrder(rootRef.orderId, rootRef.threadId);
-    if (!root || root.from.host !== this.host || rootRef.host !== this.host) {
-      throw new RpcError("owned_elsewhere", `this task was started on Host ${rootRef.host}; stop it there`);
-    }
+    const resolved = this.stopRoot(threadId, orderId);
+    if (!resolved) throw new RpcError("not_found", "no such Order on this Host");
+    const { rootRef, root } = resolved;
+    if (!root) throw new RpcError("owned_elsewhere", `this task was started on Host ${rootRef.host}; stop it there`);
     const peer = auth.peer;
     const agentId = peer?.meta.agentId as string | undefined;
     let requestedBy: string;
@@ -7510,9 +7622,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private ownsCancellation(order: Order, ownerKey?: string): boolean {
+    return this.ownerMatches(this.store.orderOwnerDigest(order.orderId), ownerKey);
+  }
+
+  /**
+   * Spec 2026-12-19 one person §4.1: the one owner rule. A stored owner digest and the caller's owner
+   * key match when they are the same person on this Home: the same credential, or a device linked
+   * to it (`cafe web`). Every "is this yours" decision goes through here or `ownerPerson`.
+   */
+  private ownerMatches(stored: string | undefined, ownerKey?: string): boolean {
+    const caller = this.ownerPerson(ownerKey);
+    return !!stored && !!caller && this.store.ownerLinks.person(stored) === caller;
+  }
+
+  /** The person an owner key acts as, or undefined when it is not a valid key. */
+  private ownerPerson(ownerKey?: string): string | undefined {
     const parsed = OwnershipKey.safeParse(ownerKey);
-    if (!parsed.success) return false;
-    return this.store.orderOwnerDigest(order.orderId) === ownershipDigest(parsed.data);
+    return parsed.success ? this.store.ownerLinks.person(ownershipDigest(parsed.data)) : undefined;
   }
 
   private canLinkAsHuman(order: Order, peer: Peer | undefined, principal: CallerPrincipal | undefined, ownerKey?: string): boolean {
@@ -7521,9 +7647,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private ownsHumanOrder(order: Order, ownerKey?: string): boolean {
     if (!order.from.id.startsWith("cli:") || order.origin === "agent") return false;
-    const digest = this.store.getKv<string>(`human-owner:${order.orderId}`);
-    const parsed = OwnershipKey.safeParse(ownerKey);
-    return !!digest && parsed.success && ownershipDigest(parsed.data) === digest;
+    return this.ownerMatches(this.store.getKv<string>(`human-owner:${order.orderId}`), ownerKey);
   }
 
   private parentLinks = new Map<string, Order>();
@@ -7540,8 +7664,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parent = this.linkedParent(meta);
     if (parent?.from.host !== this.host) return undefined;
     const digest = this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    // `only`: someone else's question costs no journal read (the inbox scans every unanswered one).
-    if (!digest || (only !== undefined && digest !== only)) return undefined;
+    // `only` (a person): someone else's question costs no journal read (the inbox scans every unanswered one).
+    if (!digest || (only !== undefined && this.store.ownerLinks.person(digest) !== only)) return undefined;
     const delivered = this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host);
     return delivered ? { parent, digest } : undefined;
   }
@@ -7552,8 +7676,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * refused: a local human parent with an owner, the asker reached, the task not stopped, and the
    * question still awaiting (not answered, expired, or under a deleted or cancelled parent).
    */
-  private answerableQuestion(meta: ThreadMeta, digest?: string): boolean {
-    const owner = this.clarificationOwner(meta, digest);
+  private answerableQuestion(meta: ThreadMeta, person?: string): boolean {
+    const owner = this.clarificationOwner(meta, person);
     if (!owner) return false;
     const task = this.affiliate(owner.parent);
     if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) return false;
@@ -8962,11 +9086,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * reached this Home yet is fetched by the parent's projection (the Root's `questionIds`).
    */
   async inbox(ownerKey: string | undefined, opts: { limit?: number; cursor?: ThreadCursor; asName?: string } = {}): Promise<InboxView> {
-    const key = OwnershipKey.safeParse(ownerKey);
-    if (!key.success) throw new RpcError("caller_identity_required", "send this client's owner credential to read its inbox");
-    const digest = ownershipDigest(key.data);
+    const person = this.ownerPerson(ownerKey);
+    if (!person) throw new RpcError("caller_identity_required", "send this client's owner credential to read its inbox");
     // `asName` narrows by the customer name shown to others (display only; ownership decides).
-    const page = this.store.threads.ownedBy(digest, opts.limit ?? 50, opts.cursor, undefined, opts.asName);
+    const page = this.store.threads.ownedBy(this.store.ownerLinks.digestsOf(person), opts.limit ?? 50, opts.cursor, undefined, opts.asName);
     const named = (t: ThreadMeta) => !opts.asName || t.from.address.startsWith(`${opts.asName}@`);
     const threads = await this.projectTaskMetas(page.threads);
     const more = page.next ? { nextCursor: `${page.next.createdAt}:${page.next.threadId}` } : {};
@@ -8976,7 +9099,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const asked: Array<{ parent: ThreadMeta; question: ThreadMeta }> = [];
     for (const id of this.store.pendingQuestionIds()) {
       const question = this.metaOf(id);
-      if (!question?.parentThreadId || !this.answerableQuestion(question, digest)) continue;
+      if (!question?.parentThreadId || !this.answerableQuestion(question, person)) continue;
       const parent = this.metaOf(question.parentThreadId);
       if (parent && named(parent)) asked.push({ parent, question });
     }

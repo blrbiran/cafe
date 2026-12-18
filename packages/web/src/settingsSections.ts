@@ -21,6 +21,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ id: SettingsGroupId; label: Label;
 
 export const SETTINGS_SECTIONS = [
   { id: "settings-this-machine", label: "settingsNameTitle", group: "machine" },
+  { id: "settings-this-browser", label: "settingsBrowserTitle", group: "machine" },
   { id: "settings-network", label: "settingsNetwork", group: "machine" },
   { id: "encrypted-access", label: "secTitle", group: "machine" },
   { id: "settings-agents", label: "settingsAgents", group: "agents" },

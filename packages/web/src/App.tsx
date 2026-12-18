@@ -11,6 +11,8 @@ import { ConversationPage } from "./pages/Conversation.tsx";
 import { AgentsPage } from "./pages/Agents.tsx";
 import { NetworkPage } from "./pages/Network.tsx";
 import { LivePage } from "./pages/Live.tsx";
+import { MinePage } from "./pages/Mine.tsx";
+import { PairPrompt } from "./ui/PairPrompt.tsx";
 import { TeamsPage } from "./pages/Teams.tsx";
 
 /** Keep an element mounted while it animates out, then unmount it. */
@@ -153,6 +155,7 @@ export function App() {
           }, 50);
         }}
       />
+      <PairPrompt />
       {error && (
         <div role="alert" className="well text-sm" data-tone="danger">
           {error}
@@ -166,6 +169,8 @@ export function App() {
         <NetworkPage />
       ) : route.page === "live" ? (
         <LivePage />
+      ) : route.page === "mine" ? (
+        <MinePage />
       ) : route.page === "teams" ? (
         <TeamsPage />
       ) : route.page === "thread" ? (

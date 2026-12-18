@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { canForget, forgetNote, hostFailure, hostStatus, savedAddressNote, testNote } from "../hostReason.ts";
 import { onlineVersions } from "@cafe/protocol/version";
 import { ago, useT } from "../i18n.ts";
@@ -294,9 +294,16 @@ function RemovedHosts({ reload }: { reload: number }) {
   const [list, setList] = useState<Array<{ host: string; hostId: string }>>([]);
   const [invites, setInvites] = useState<Record<string, { command?: string; expiresAt?: number; error?: string }>>({});
   const [copied, setCopied] = useState<string>();
+  // A plain-HTTP Root (`tls_required`) or a member machine (`not_root`) has no such list, and will not
+  // have one while this page is open: ask once, not on every roster change.
+  const refused = useRef(false);
   useEffect(() => {
+    if (refused.current) return;
     let live = true;
-    api.removedHosts().then((rows) => live && setList(rows), () => live && setList([]));
+    api.removedHosts().then((rows) => live && setList(rows), (err: { code?: string }) => {
+      if (err.code === "tls_required" || err.code === "not_root") refused.current = true;
+      if (live) setList([]);
+    });
     return () => {
       live = false;
     };

@@ -33,6 +33,7 @@ Commands:
   inbox [options]                                      questions waiting for your answer, then the conversations this client started
   thread [options] <threadId>                          show a page of a thread's event log, download an attachment, or delete a finished Thread
   connect [options] <host:port>                        join another machine's Root: saves mode, root and token
+  web [options]                                        open the web UI linked to you (the same person as this cafe), or print a link for another device
   host                                                 this Host's display name and aliases (internal ids and Addresses stay stable)
   agent                                                display names and aliases for Agents (agentId and Address stay stable)
   root                                                 Root Daemon address
@@ -62,7 +63,7 @@ Quick start:
   cafe mcp install                           let Claude Code / Codex ask questions as a Customer
   cafe barista start --dir <dir>             a pi/omp Barista for that directory
   cafe config set router.model <provider/model>   optional: LLM routing
-  open http://127.0.0.1:4777/                the web UI
+  cafe web                                   open the web UI, linked to you
 
 
 === cafe init
@@ -622,6 +623,19 @@ Options:
   --invite <code>            one-use invitation from `cafe host invite` on the
                              Root
   -h, --help                 display help for command
+
+=== cafe web
+Usage: cafe web [options]
+
+open the web UI linked to you (the same person as this cafe), or print a link
+for another device
+
+Options:
+  --print       print the address instead of opening a browser
+  --link        print a one-use encrypted link for another device (a phone):
+                works once within 5 minutes
+  --unlink-all  unlink every browser and device linked to you (a lost phone)
+  -h, --help    display help for command
 
 === cafe host
 Usage: cafe host [options] [command]

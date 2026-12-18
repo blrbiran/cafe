@@ -1,12 +1,13 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useState } from "react";
 import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
-import { api, ApiError, token } from "../api.ts";
+import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
+import { hostLabel } from "../display.ts";
 import { hashFor } from "../route.ts";
-import { isActive, loadOlderEvents, mergeProjectedMeta, openThread, refreshStore, useStore } from "../store.ts";
+import { isActive, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
 import { isOpenStatus, linkedChildOutcome } from "@cafe/protocol/status";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
@@ -98,11 +99,12 @@ function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: 
   return !!agent && projectWorkState(agent, { threadId, orderId, open: true }).kind === "waiting-input";
 }
 
-function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number): { tone: Tone; text: string } {
+/** `mine`: this viewer can answer the question this Thread asks ("your answer" is then true). */
+function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number, mine = false): { tone: Tone; text: string } {
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
   const finals = turn.replies.filter((r) => r.final && !r.late);
   if (turn.decision?.needsHuman) {
-    return (meta.clarification?.orderId === turn.orderId ? clarificationOutcome(t, meta) : undefined) ?? { tone: "warn", text: t.needsHuman };
+    return (meta.clarification?.orderId === turn.orderId ? clarificationOutcome(t, meta, mine) : undefined) ?? { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
   }
   if (active) {
     const targets = turn.decision?.targets ?? [];
@@ -131,7 +133,8 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
 function OutcomeText({ turn, active, agents, meta }: { turn: Turn; active: boolean; agents: Record<string, AgentRecord>; meta: ThreadMeta }) {
   const t = useT();
   const now = useNow(active ? 1_000 : 30_000);
-  return <>{turnOutcome(t, turn, active, agents, meta, now).text}</>;
+  const mine = useStore((s) => mineOf(s.inbox).has(meta.threadId));
+  return <>{turnOutcome(t, turn, active, agents, meta, now, mine).text}</>;
 }
 
 function clockOf(at: number): string {
@@ -142,6 +145,12 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const t = useT();
   const detail = useStore((s) => s.detail);
   const agents = useStore((s) => s.agents);
+  const host = useStore((s) => s.host);
+  const daemons = useStore((s) => s.daemons);
+  // No key on this page at all (remote plain HTTP), known before the inbox loads.
+  const keyless = viewerKey() === undefined;
+  const linked = useStore((s) => s.ownerLinked);
+  const mineThread = useStore((s) => !!detail && mineOf(s.inbox).has(detail.meta.threadId));
   const threadStatus = detail?.meta.status ?? "";
   const threadActive = isActive(threadStatus);
   // Relative times ("3 min ago") only; live durations tick in <OutcomeText>.
@@ -169,7 +178,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const connected = useStore((s) => s.connected);
   const rootOnline = useStore((s) => s.rootOnline);
   const childActivity = useStore((s) => s.linkedActivity);
-  const [childView, setChildView] = useState<{ threadId: string; children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string; loadingMore?: boolean }>();
+  const [childView, setChildView] = useState<{ threadId: string; children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string; loadingMore?: boolean; answerable?: string[] }>();
   useEffect(() => {
     let alive = true;
     const timer = setTimeout(() => {
@@ -178,7 +187,10 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         setChildView((previous) => {
           if (previous?.threadId !== threadId) return { ...view, threadId };
           const known = new Map(previous.children.map((child) => [child.threadId, child]));
-          if (!view.partial) return { ...view, threadId, children: view.children.map((child) => mergeProjectedMeta(known.get(child.threadId), child, "projected")) };
+          // Keep what later loaded pages said this viewer may answer; this page answers for its own rows.
+          const onPage = new Set(view.children.map((child) => child.threadId));
+          const answerable = view.answerable || previous.answerable ? [...new Set([...(view.answerable ?? []), ...(previous.answerable ?? []).filter((id) => !onPage.has(id))])] : undefined;
+          if (!view.partial) return { ...view, threadId, children: view.children.map((child) => mergeProjectedMeta(known.get(child.threadId), child, "projected")), ...(answerable ? { answerable } : {}) };
           for (const child of view.children) {
             const seen = known.get(child.threadId);
             if (!seen || (child.lastActivityAt ?? 0) >= (seen.lastActivityAt ?? 0)) {
@@ -186,7 +198,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             }
           }
           // A newer page replaces the older cursor; keep paging available while either says `hasMore`.
-          return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}) };
+          return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}), ...(answerable ? { answerable } : {}) };
         });
       }).catch(() => {
         if (alive) setChildView((previous) => previous?.threadId === threadId
@@ -210,7 +222,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         if (previous?.threadId !== threadId) return previous;
         const known = new Map(previous.children.map((child) => [child.threadId, child]));
         for (const child of view.children) known.set(child.threadId, mergeProjectedMeta(known.get(child.threadId), child, "projected"));
-        return { ...previous, children: [...known.values()], partial: view.partial, hasMore: view.hasMore ?? view.partial, nextCursor: view.nextCursor, loadingMore: false };
+        const answerable = previous.answerable || view.answerable ? [...new Set([...(previous.answerable ?? []), ...(view.answerable ?? [])])] : undefined;
+        return { ...previous, children: [...known.values()], partial: view.partial, hasMore: view.hasMore ?? view.partial, nextCursor: view.nextCursor, loadingMore: false, ...(answerable ? { answerable } : {}) };
       });
     }).catch(() => setChildView((previous) => (previous ? { ...previous, loadingMore: false } : previous)));
   };
@@ -257,7 +270,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const first = turns[0];
   const last = turns.at(-1);
   // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
-  const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now).tone : undefined;
+  const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now, mineThread).tone : undefined;
   const lastOutcome = last ? <OutcomeText turn={last} active={threadActive} agents={agents} meta={meta} /> : undefined;
   // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
   const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
@@ -286,7 +299,17 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // #410: a task still running after its first reply (delegated work) gets one Stop task action.
   const taskStop = meta.taskStop;
   const taskStopText = taskStop && (taskStop.state === "stopped" ? t.taskStopped : taskStop.state === "stopping" ? t.taskStopping : t.taskStopUnconfirmed);
-  const canStopTask = !taskStop && !meta.mirror && !isOpenStatus(meta.status) && (taskStatus === "working" || taskStatus === "awaiting_report");
+  // Spec 2026-12-19 one person §4.3: offer an action only when this viewer passes its check.
+  const viewer = detail.viewer;
+  const stopWanted = !taskStop && !meta.mirror && !isOpenStatus(meta.status) && (taskStatus === "working" || taskStatus === "awaiting_report");
+  const canStopTask = stopWanted && !!viewer?.stop;
+  const cancelWanted = threadActive && !meta.mirror && !!last && last.orderId === meta.orderId;
+  const answerable = new Set(childView?.threadId === threadId ? childView.answerable ?? [] : []);
+  const unanswerable = clarificationThreads.some((child) => clarificationProgress(child) === "awaiting" && !answerable.has(child.threadId));
+  const reason = (stopWanted && !viewer?.stop) || (cancelWanted && !viewer?.cancel) || unanswerable
+    ? viewerReason(meta, host, { keyless, linked, ...(stopWanted && viewer?.stopHost ? { taskHost: viewer.stopHost } : {}) })
+    : undefined;
+  const reasonHost = reason === "elsewhere" ? (stopWanted && viewer?.stopHost) || meta.from.host : undefined;
   const stopWholeTask = async () => {
     setStopTaskError(undefined);
     try {
@@ -387,10 +410,11 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         <div><button type="button" className="btn-sm btn-danger" onClick={() => setStopTaskConfirm(true)}>{t.stopTask}</button></div>
       ))}
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
-      {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} />)}
+      {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
+      {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
       {turns.map((turn, i) => {
         const active = threadActive && turn === last;
-        const o = turnOutcome(t, turn, active, agents, meta, now);
+        const o = turnOutcome(t, turn, active, agents, meta, now, mineThread);
         const isFirst = i === 0;
         const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
         const why = whyText(t, turn.decision, agents, meta);
@@ -422,7 +446,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                 <Pill tone={o.tone}>
                   <OutcomeText turn={turn} active={active} agents={agents} meta={meta} />
                 </Pill>
-                {active && turn.orderId === meta.orderId && !meta.mirror && (
+                {active && turn.orderId === meta.orderId && !meta.mirror && viewer?.cancel && (
                   <button type="button" className="btn-sm btn-danger" aria-busy={cancellation?.busy} disabled={cancellation?.busy} onClick={() => void stop(turn.orderId)}>
                     {t.stopWaiting}
                   </button>
@@ -623,7 +647,7 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
   );
 }
 
-function Clarification({ parent, child }: { parent: string; child: ThreadMeta }) {
+function Clarification({ parent, child, answerable }: { parent: string; child: ThreadMeta; answerable: boolean }) {
   const t = useT();
   const agents = useStore((s) => s.agents);
   const [text, setText] = useState("");
@@ -637,13 +661,13 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
   const status = question.acknowledged ? t.clarificationReceived
     : expired ? expiredText(t, question)
     : submitted && child.status === "failed" ? t.clarificationFailed
-    : submitted ? t.clarificationAccepted : t.needsHuman;
+    : submitted ? t.clarificationAccepted : answerable ? t.needsHuman : t.waitingPerson;
   const id = `clarification-${child.threadId}`;
   return (
     <article className="well flex flex-col gap-2 px-3.5 py-2.5">
       <div role="status" className="text-sm font-medium">{status} · {partyLabel(child.from, agents, child)}</div>
       <div className="prose-text">{question.question}</div>
-      {!submitted && !expired && (
+      {!submitted && !expired && answerable && (
         <form className="flex flex-col gap-2" onSubmit={(event) => {
           event.preventDefault();
           if (!text.trim() || sending) return;

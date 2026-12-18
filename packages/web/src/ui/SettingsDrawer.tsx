@@ -4,7 +4,7 @@ import { api, forgetToken, token, type BaristaInfo, type DoctorCheck, type Runti
 import { agentAddress, agentLabel, removableAgentAliases, removableHostAliases } from "../display.ts";
 import { useT } from "../i18n.ts";
 import { joinCommands, joinCopyPlan } from "../join.ts";
-import { refreshStore, useStore } from "../store.ts";
+import { refreshStore, unlinkBrowser, useStore } from "../store.ts";
 import { settingsLayout, type SettingsSectionId } from "../settingsSections.ts";
 import { Pill } from "./bits.tsx";
 
@@ -268,6 +268,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       </>
     ),
     "encrypted-access": <EncryptedAccess />,
+    // Spec 2026-12-19 one person §4.2: whether this browser acts as the person on this Home.
+    "settings-this-browser": <ThisBrowser />,
     "settings-agents": (
       <>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsAgentsDesc}</p>
@@ -696,6 +698,25 @@ function CommandLine({ cmd }: { cmd: string }) {
       <button type="button" className="btn-sm shrink-0 whitespace-nowrap" onClick={() => void navigator.clipboard?.writeText(cmd).then(() => setCopied(true), () => {})}>
         {copied ? t.copied : t.copyCommand}
       </button>
+    </div>
+  );
+}
+
+/** Spec 2026-12-19 one person §4.2: this browser's link to the person on this Home, and how to change it. */
+function ThisBrowser() {
+  const t = useT();
+  const keyless = useStore((s) => s.inbox?.keyless === true);
+  const linked = useStore((s) => s.ownerLinked);
+  if (keyless) return <p className="mt-1 text-xs text-muted">{t.settingsBrowserKeyless}</p>;
+  return linked ? (
+    <div className="mt-1 flex flex-col gap-1.5">
+      <p className="m-0 text-xs text-muted">{t.settingsBrowserLinked}</p>
+      <button type="button" className="btn-sm self-start" onClick={() => void unlinkBrowser()}>{t.settingsBrowserUnlink}</button>
+    </div>
+  ) : (
+    <div className="mt-1 flex flex-col gap-1.5">
+      <p className="m-0 text-xs text-muted">{t.settingsBrowserNotLinked}</p>
+      <CommandLine cmd="cafe web" />
     </div>
   );
 }

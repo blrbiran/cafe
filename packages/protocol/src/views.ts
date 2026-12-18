@@ -61,6 +61,18 @@ export interface ThreadDetailView {
   openingBody?: string;
   /** #319 v18 §3.B.4: the client dropped newer events to keep the buffer bounded. */
   truncated?: boolean;
+  /** Spec 2026-12-19 one person §4.3: what the caller's owner credential may do here (sent with a key only). */
+  viewer?: ViewerFacts;
+}
+
+/** What one viewer may do on a conversation, by the predicates the actions authorize with. */
+export interface ViewerFacts {
+  /** May cancel the conversation's current Order. */
+  cancel: boolean;
+  /** May stop the whole task (its root began on this Host and is this viewer's). */
+  stop: boolean;
+  /** The task began on this other Host, so it is stopped there. */
+  stopHost?: string;
 }
 
 /** `/api/channels`. */
