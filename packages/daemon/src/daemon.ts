@@ -336,6 +336,11 @@ function revokedMessage(host: string): string {
   return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
 }
 
+/** #414: the answer to a children cursor that is not a linked task of that Thread here. */
+function unknownChildCursor(threadId: string, beforeId: string): RpcError {
+  return new RpcError("bad_request", `unknown children cursor ${beforeId}: it is not a linked task of Thread ${threadId} (deleted, or from another Thread); start again without a cursor`);
+}
+
 /** #428: what a person does about a Root's refusal of this Host, by its code. */
 function refusalNext(code: string, host: string): string | undefined {
   if (code === "host_revoked" || code === "credential_superseded") return `on the hub: cafe host invite --replace ${host}, then run the command it prints on this machine`;
@@ -7862,6 +7867,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
       const beforeId = typeof p.beforeId === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(p.beforeId) ? p.beforeId : undefined;
+      if (beforeId !== undefined && this.store.threads.childCreatedAt(p.threadId, beforeId) === undefined) throw unknownChildCursor(p.threadId, beforeId);
       return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)), beforeId)
         .filter((child) => this.linkedParent(child)?.from.host === host);
     });
@@ -8729,7 +8735,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   async childView(threadId: string, limit: number, beforeId?: string): Promise<{ children: ThreadMeta[]; partial: boolean; nextCursor?: string }> {
     const pageLimit = Math.max(1, Math.min(limit, 200));
-    const localPage = this.localChildren(threadId, pageLimit + 1, beforeId);
+    // #414: a cursor this Home cannot place is an error, never a restart at the first page. A child
+    // Home may hold only part of the children; then the Root, which holds them all, decides.
+    const known = beforeId === undefined || this.store.threads.childCreatedAt(threadId, beforeId) !== undefined;
+    const askRoot = !this.isRoot && this.rootOnline && this.metaOf(threadId)?.from.host === this.host;
+    if (!known && !askRoot) throw unknownChildCursor(threadId, beforeId!);
+    const localPage = known ? this.localChildren(threadId, pageLimit + 1, beforeId) : [];
     const localPartial = localPage.length > pageLimit;
     const local = localPage.slice(0, pageLimit);
     // `all` is the probe page (limit + 1) so `hasMore` is truthful; only `pageLimit` rows go out.
@@ -8744,7 +8755,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host || !this.rootOnline) return partialPage();
     try {
       const remote = await this.requestRootView<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
-      if (!remote) return partialPage();
+      if (!remote) {
+        if (!known) throw unknownChildCursor(threadId, beforeId!);
+        return partialPage();
+      }
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
       for (const child of remote) {
         const known = byId.get(child.threadId);
@@ -8761,7 +8775,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
       return pageOf(all, localPartial || all.length > pageLimit);
-    } catch {
+    } catch (err) {
+      if (!known) throw err instanceof RpcError ? err : unknownChildCursor(threadId, beforeId!);
       return partialPage();
     }
   }

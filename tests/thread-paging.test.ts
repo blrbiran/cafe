@@ -246,4 +246,28 @@ describe("child Thread paging (#134)", () => {
       await d.stop();
     }
   });
+
+  it("#414: refuses a cursor that is unknown, another parent's or deleted; the last child still ends the list", async () => {
+    const d = await startDaemon("child-cursor-bad", { mode: "root" });
+    try {
+      for (let i = 0; i < 3; i++) seedChild(d.daemon.store, "parent-y", `y-${i}`, 3000 + i);
+      seedChild(d.daemon.store, "parent-z", "z-0", 3000);
+      const page = async (cursor: string) => {
+        const res = await fetch(`http://${d.addr}/api/threads?parent=parent-y&limit=2&view=1&beforeId=${cursor}`);
+        return { status: res.status, body: await res.json() as { children?: ThreadMeta[]; hasMore?: boolean; message?: string } };
+      };
+      for (const bad of ["not-a-thread", "z-0"]) {
+        const res = await page(bad);
+        expect(res.status, bad).toBe(400);
+        expect(res.body.message).toMatch(/unknown children cursor/);
+      }
+      d.daemon.store.deleteThreads([d.daemon.store.threads.get("y-1")!], "manual");
+      expect(d.daemon.store.threads.childCreatedAt("parent-y", "y-1")).toBeUndefined();
+      expect((await page("y-1")).status).toBe(400);
+      // The oldest child is a real end, not an error.
+      expect((await page("y-0")).body).toMatchObject({ children: [], hasMore: false });
+    } finally {
+      await d.stop();
+    }
+  });
 });
