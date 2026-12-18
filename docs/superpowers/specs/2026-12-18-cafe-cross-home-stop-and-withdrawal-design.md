@@ -1,6 +1,6 @@
 # Cross-Home task stop and parent withdrawal (#410 remainder, #401 remote)
 
-Status: rev.1, 2026-12-18 (Round 151). Decisions by the user: stop forwarding with a remote admission fence (no transfer of control); the remote part of #401 by forwarding the owner's deletion fact. Extends the [task stop design](2026-12-18-cafe-task-stop-design.md) (rev.3, implemented in Round 150); its §5 stays normative except where §2 below lifts the cohort boundary.
+Status: rev.2, 2026-12-18 (Round 151), after one independent review (approve with changes: 1 critical, 5 important, 7 minor; all folded in, see §6). Decisions by the user: stop forwarding with a remote admission fence (no transfer of control); the remote part of #401 by forwarding the owner's deletion fact. Extends the [task stop design](2026-12-18-cafe-task-stop-design.md) (rev.3, implemented in Round 150); its §5 stays normative except where §2 below lifts the cohort boundary.
 
 ## What the person needs
 
@@ -22,7 +22,7 @@ Today both fail in the same way: Home B decides from its replicated copy, and no
 
 - **Task stop.** The authority for task `T` is `T.host`, the Home that created the root Order. A forwarded stop is accepted only when its authenticated origin is `T.host`. `cafe stop` on any other Home keeps answering `owned_elsewhere` with the Home to use.
 - **Withdrawal.** The authority for Order `O` is `O.from.host`. A forwarded withdrawal is accepted only from that Home, and is applied only against a copy whose `from.host` equals the origin (a record arriving before the copy is kept and checked when the copy is used).
-- **Origin.** On a direct Host link the origin is the link's authenticated host (`peer.meta.host`, bound to the certificate under TLS). On the Root↔child link the Root sets `origin` to the sending child's host; a child accepts `origin` only from its uplink, and a missing `origin` there means the Root itself. The Root never forwards an `origin` it received.
+- **Origin.** On a direct Host link the origin is the link's certificate-bound host (see §6: TLS only). On the Root↔child link the Root sets `origin` to the sending child's host; a child accepts `origin` only from its uplink, and a missing `origin` there means the Root itself. The Root never forwards an `origin` it received.
 
 Both facts only remove work: a forged or replayed fact can at worst refuse work under the origin's own Orders, which the origin could cancel anyway.
 
@@ -70,6 +70,20 @@ When every involved Home has reported `stopped` and the local part is stopped, A
 - Two new state maps, `withdrawal_outbox` and `withdrawn_orders`, and two optional fields on `TaskStopRecord` (`remote`, `remoteSettled`). Every new table is created on demand in the transaction that first writes it, and readers treat a missing table as empty (Round 150 incident). Tests open an existing Home without the tables.
 - The first withdrawal record raises the writer floor to 14 like a stop, so an older release cannot silently admit children of a withdrawn parent.
 - Two Host↔Host methods (`task/stop-forward`, `order/withdrawn`); no protocol version bump. A Root of an older release cannot relay them: such a stop reads "not confirmed" for that Home, and the outbox keeps waiting.
+
+## 6. Corrections from the rev.1 review (normative)
+
+- **The Home is part of a stop's identity.** A forwarded row is keyed `host\0threadId\0orderId` with `host` = the authenticated origin; a local row keeps its key (host = this Home). Every match (`taskAdmits`, `keyOf`, `applyTaskStop`, recovery, `taskStopOf`) computes the key from the Order's own task host (`order.task?.host ?? order.from.host`). So a Home C that forwards a stop for A's task IDs records a row nobody's work matches, and A's real stop is never shadowed by "first row wins". Test: C forges a stop of A's task; B keeps admitting A's work, and A's later stop still applies.
+- **Only enrolled Homes.** `task/stop-forward` and `order/withdrawn` are accepted only over links with a certificate identity (`peer.hostIdentity`): a direct link under TLS, the uplink from an enrolled Root, or (on the Root) a child with an enrolled certificate. Without TLS a Host name is self-declared and loopback sockets skip the token, so a plaintext network never accepts forwards; its stop status reads "not confirmed" for other Homes, as before this design. The Root is the trust anchor for `origin` on the Root↔child link, as it already is for `targetHostId` in assignment status.
+- **Recipients of a withdrawal** are computed inside the delete transaction (`beforeDelete`, before the rows go): the distinct origin Hosts of the Thread's events, the target Hosts of its assignments, and the Root when this Home is a child, minus this Home. (`order.delivered` names only an Agent.)
+- **Background retry.** Each pending forward (a stop not yet confirmed by a Home, an outbox Host) retries on its own with backoff from 5 s doubling to 5 min, besides status reads, link-up and restart. No human action is needed for delivery.
+- **Route.** Through the Root while the uplink (or, on the Root, the child link) is up; otherwise open a direct link on demand (`link(host)`, as `deliverDirect`). "Method not found" from the Root means an older Root (retry later), not an older target.
+- **Copies count on the receiving Home.** `TaskStopControl.keyOf` resolves any copy of the Order (not only Orders this Home created), so `order/start` on B refuses A's delegated Order after the forward.
+- **Confirmations are durable.** The task Home stores the Homes that reported Stopped on the row (`confirmed: string[]`); the view ignores lagging copies from those Homes after a restart, and forwarding stops when every involved Home is confirmed.
+- **The Root receiving** a forward whose `to` is itself applies it.
+- **Re-check after the routing wait** covers every linked kind (delegation, linked follow-up, escalation), not only delegation.
+- **Trust widening (§2), deliberately.** A child created under C's parent inherits the task C stamped; a legitimate stop of that task then cancels it. The effect is confined to work under C's own Orders; this replaces rev.3's "a replicated `task` is never trusted".
+- **Growth.** Outbox Hosts are dropped when that Host is forgotten. Forwarded rows and withdrawal records are small and kept (like local stops); the page gate includes a Home holding a forwarded stop, since `taskAdmits` loses its empty fast path there.
 
 ## Residuals
 
