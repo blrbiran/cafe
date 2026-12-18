@@ -23,6 +23,7 @@ Commands:
   operator                                             manage this Host's local operator credential
   tail [options]                                       follow routed / delivered / acked / replied / closed events across the network
   cancel [options] <threadId>                          cancel an active thread you started
+  stop [options] <threadId>                            stop a whole task you started: its delegated work and anything it would start next
   agents                                               list registered agents
   channel                                              channel-scoped views (v4-11)
   stats                                                how each barista did in the last 7 days (used as a weak routing hint)
@@ -453,6 +454,17 @@ cancel an active thread you started
 Options:
   --order <orderId>  cancel this exact Order
   --operator         cancel as the local operator (requires --order)
+  -h, --help         display help for command
+
+=== cafe stop
+Usage: cafe stop [options] <threadId>
+
+stop a whole task you started: its delegated work and anything it would start
+next
+
+Options:
+  --order <orderId>  the task's Order (default: the Thread's current Order)
+  --operator         stop as the local operator
   -h, --help         display help for command
 
 === cafe agents

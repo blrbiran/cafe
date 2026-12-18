@@ -1817,18 +1817,6 @@ export const RegistryDelta = z.object({
 });
 export type RegistryDelta = z.infer<typeof RegistryDelta>;
 
-/**
- * Method catalogue. Direction: A = agent, D = daemon (local), R = root, U = web UI.
- *
- * A→D  initialize, agent/register, agent/status, order/create, order/ack,
- *      order/heartbeat, order/reply, order/decline, order/cancel, agents/list,
- *      agent/session/get, agent/session/set
- * D→A  order/deliver (notification), thread/event (notification, to Customers)
- * D→R  initialize(kind=daemon), registry/upsert, registry/remove, order/relay,
- *      thread/event, route/decide
- * R→D  registry/snapshot, registry/delta, order/relay, thread/event, root/moved
- * D→U  snapshot (HTTP), thread/event, registry/delta, daemons/changed
- */
 /** #410: a managed session that asks before every start and wake (daemon feature and tool feature). */
 export const ORDER_START_FEATURE = "order-start";
 
@@ -1873,6 +1861,18 @@ export function taskStopReasonText(r: TaskStopReason): string {
   }
 }
 
+/**
+ * Method catalogue. Direction: A = agent, D = daemon (local), R = root, U = web UI.
+ *
+ * A→D  initialize, agent/register, agent/status, order/create, order/ack,
+ *      order/heartbeat, order/reply, order/decline, order/cancel, agents/list,
+ *      agent/session/get, agent/session/set
+ * D→A  order/deliver (notification), thread/event (notification, to Customers)
+ * D→R  initialize(kind=daemon), registry/upsert, registry/remove, order/relay,
+ *      thread/event, route/decide
+ * R→D  registry/snapshot, registry/delta, order/relay, thread/event, root/moved
+ * D→U  snapshot (HTTP), thread/event, registry/delta, daemons/changed
+ */
 export const Methods = {
   initialize: "initialize",
   agentRegister: "agent/register",
