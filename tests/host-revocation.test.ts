@@ -211,3 +211,32 @@ it("keeps refusing the removed machine after a Root restart", async () => {
   await waitFor(() => lines.some((line) => /removed from the network/.test(line)), 10_000);
   expect(again.daemon.daemons().some((d) => d.host === "pc1")).toBe(false);
 }, 60_000);
+
+it("#430: the removed list says when it does not apply (a child, a plaintext Root) instead of an empty success", async () => {
+  const cli = (addr: string, ...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {
+    env: { ...process.env, CAFE_DAEMON: `http://${addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  }).then((r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }), (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: String(e.stdout), stderr: String(e.stderr) }));
+  const { root, home } = await hub("removed-scope");
+  const pc2 = await startEnrolledChild(root, "pc2", { home: home("pc2"), timing });
+  cleanup.push(pc2.stop);
+  // A TLS Root with nothing removed: an empty list, and the CLI says so.
+  expect(await (await fetch(`http://${root.addr}/api/hosts/removed`)).json()).toEqual([]);
+  expect(await cli(root.addr, "host", "removed")).toMatchObject({ code: 0, stdout: expect.stringContaining("no removed machines") });
+  // A child cannot see the Root's list: the same refusal as `host forget` there.
+  const child = await fetch(`http://${pc2.addr}/api/hosts/removed`);
+  expect(child.status).toBe(400);
+  expect(await child.json()).toMatchObject({ error: "not_root" });
+  const onChild = await cli(pc2.addr, "host", "removed");
+  expect(onChild.code).toBe(1);
+  expect(onChild.stderr).toMatch(/Root|hub/);
+  expect(onChild.stdout).not.toContain("no removed machines");
+  // A plaintext Root never revokes, so "removed" does not exist there.
+  const plain = await startDaemon("removed-plain", { mode: "root" });
+  cleanup.push(plain.stop);
+  const res = await fetch(`http://${plain.addr}/api/hosts/removed`);
+  expect(res.status).toBe(403);
+  expect(await res.json()).toMatchObject({ error: "tls_required", message: expect.stringMatching(/TLS/) });
+  const onPlain = await cli(plain.addr, "host", "removed");
+  expect(onPlain.code).toBe(1);
+  expect(onPlain.stderr).toMatch(/TLS/);
+});

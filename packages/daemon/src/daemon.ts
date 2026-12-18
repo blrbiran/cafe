@@ -3380,7 +3380,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * again and invite it back with `--replace` (spec 2026-12-18 host revocation, user decision Round 155).
    */
   removedHosts(): Array<{ host: string; hostId: string }> {
-    if (!this.isRoot || !this.tlsContext?.network) return [];
+    // #430: "not here" and "plaintext" are not "none removed"; an empty list only means the latter.
+    if (!this.isRoot) throw new RpcError("not_root", "only the hub lists removed machines; run this on the hub");
+    if (!this.tlsContext?.network) {
+      throw new RpcError("tls_required", "machines are removed (certificate revoked) only on a TLS network; on this plaintext network a forgotten machine can reconnect with the network token");
+    }
     return this.store.hosts.listHostIdentities().filter((b) => b.state === "revoked").map((b) => ({ host: b.host, hostId: b.hostId }));
   }
 
