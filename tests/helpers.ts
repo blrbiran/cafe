@@ -96,6 +96,9 @@ export async function barista(
       .catch(() => {})
       .finally(stopBeat);
   });
+  // As the Pi/OMP extension does: a session that takes start permissions (#410) announces its
+  // unsettled grants on every registration (#422 reads "announced since start" as reconnected).
+  if (id.toolFeatures?.includes("order-start")) c.manageTaskGrants(() => []);
   const rec = await c.connect(id);
   return { client: c, rec: rec! };
 }

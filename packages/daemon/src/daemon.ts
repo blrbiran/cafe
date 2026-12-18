@@ -890,7 +890,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
       // Replica restored from disk; the Root will resync on connect.
       const cached = this.store.agents.loadRegistry();
-      this.taskControl.watchRestart(cached.records);
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
       this.retention.start();

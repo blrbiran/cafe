@@ -28,8 +28,6 @@ export function recordKey(record: TaskStopRecord, self: string): string {
 
 /** How long a stop may still read "stopping" before it reads "not confirmed". */
 export const STOP_CONFIRM_MS = 30_000;
-/** A session seen this recently before a restart may still be running after it; watched this long. */
-const RESTART_WATCH_MS = 10 * 60_000;
 const MAX_CHILDREN = 1_000;
 
 type Grant = { threadId: string; orderId: string; key?: string };
@@ -66,28 +64,19 @@ export type TaskStopDeps = {
 /**
  * #410: the runtime half of a task stop. Managed sessions ask before every start and wake; their
  * grants live here, in memory, per Agent (a dropped connection keeps its grants until the session
- * re-announces). A daemon restart loses them, so sessions alive before it are watched for a while
- * until they re-announce. Only the stop row is durable.
+ * re-announces). A daemon restart loses them, so a managed member of a stopped task that has not
+ * re-announced since this daemon started is "not reconnected" until it does (#422: a fact, not a
+ * timer). Only the stop row is durable.
  */
 export class TaskStopControl {
   private sessions = new Map<string, Session>();
-  private restartWatch = new Map<string, string>();
-  private watchUntil = 0;
+  /** Agent IDs and addresses of sessions that announced their grants since this daemon started. */
+  private announced = new Set<string>();
   private states = new Map<string, StopState>();
   private readonly deps: TaskStopDeps;
 
   constructor(deps: TaskStopDeps) {
     this.deps = deps;
-  }
-
-  /** Sessions alive at the last registry save before this daemon started. */
-  watchRestart(records: readonly AgentRecord[], now = Date.now()): void {
-    this.watchUntil = now + RESTART_WATCH_MS;
-    for (const r of records) {
-      if (r.host === this.deps.host() && r.status !== "offline" && r.lastSeenAt > now - RESTART_WATCH_MS && r.toolFeatures?.includes(ORDER_START_FEATURE)) {
-        this.restartWatch.set(r.agentId, r.address);
-      }
-    }
   }
 
   /** The stop key of the task an Order belongs to, from any copy of it. */
@@ -121,8 +110,7 @@ export class TaskStopControl {
 
   /** `task/grants`: a (re)registered session's unsettled grants. Returns those of stopped tasks. */
   announce(agentId: string, address: string, peer: Peer, grants: readonly TaskGrant[]): string[] {
-    this.restartWatch.delete(agentId);
-    for (const [id, watched] of this.restartWatch) if (watched === address) this.restartWatch.delete(id);
+    this.announced.add(agentId).add(address);
     // The same session under a new Agent ID replaces its old entry, grants included.
     for (const [id, s] of this.sessions) if (id !== agentId && s.address === address) this.sessions.delete(id);
     const s = this.session(agentId, address, peer);
@@ -252,9 +240,10 @@ export class TaskStopControl {
       pending = true;
       reasons.push(s.peer ? { code: "finishing", who: s.address, count: held } : { code: "disconnected", who: s.address });
     }
-    if (now < this.watchUntil) {
-      for (const [agentId, address] of this.restartWatch) {
-        if (state.involved.has(agentId)) { pending = true; reasons.push({ code: "not_reconnected", who: address }); }
+    for (const [agentId, a] of state.involved) {
+      if (a.managed && a.host === host && !this.announced.has(agentId) && !this.announced.has(a.address)) {
+        pending = true;
+        reasons.push({ code: "not_reconnected", who: a.address });
       }
     }
     if (state.open.size) { pending = true; reasons.push({ code: "cancelling", count: state.open.size }); }
