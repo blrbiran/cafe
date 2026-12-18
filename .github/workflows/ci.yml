@@ -19,13 +19,20 @@ permissions:
 
 jobs:
   verify:
+    # The lowest Node the package allows (22: node:sqlite reads TEXT as a C string, which once cut
+    # NUL-joined state keys) and the one development and the daemon run on (24).
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22.23.4, 24.22.3]
+    name: verify (node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.23.4
+          node-version: ${{ matrix.node }}
           cache: npm
       # `npm ci` installs from package-lock.json and, on a fresh runner, the optional `node-forge`
       # (needed by the TLS suites to generate a CA) with it.
