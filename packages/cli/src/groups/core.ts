@@ -515,7 +515,7 @@ program
     if (!token) throw new Error("--token is required (cafe config get token on the Root)");
     // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
     // any write, or the Host records a token that can never authenticate.
-    if (/^<[^>]*>$/.test(o.token.trim()) || /^(TOKEN|CODE)$/i.test(o.token.trim())) {
+    if (/^<[^>]*>$/.test(token.trim()) || /^(TOKEN|CODE)$/i.test(token.trim())) {
       throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
     }
     const clean = assertDaemonAddress(addr);
@@ -596,7 +596,7 @@ program
       if (saved.fingerprint !== fingerprint || saved.rootHostId !== discovered.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
       let enrolled: Awaited<ReturnType<typeof enrollHostFromRoot>>;
       try {
-        enrolled = await enrollHostFromRoot(rootTls, rootCa, o.token, {
+        enrolled = await enrollHostFromRoot(rootTls, rootCa, token, {
           rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
         });
       } catch (err) {
@@ -616,7 +616,7 @@ program
       config.host = enrolled.host;
       config.mode = "daemon";
       config.root = clean;
-      config.token = o.token;
+      config.token = token;
       config.security.mode = "tls";
       config.security.tls.caFingerprint = fingerprint;
       config.security.tls.rootHostId = saved.rootHostId;
@@ -638,7 +638,7 @@ program
       }
       setConfigValue("mode", "daemon");
       setConfigValue("root", clean);
-      setConfigValue("token", o.token);
+      setConfigValue("token", token);
       if (pin) setConfigValue("security.tls.caFingerprint", pin);
     }
     out(
