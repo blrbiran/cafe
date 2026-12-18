@@ -1,4 +1,5 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
+import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
@@ -22,6 +23,12 @@ import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
+
+/** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
+function stamped(line: string, at: number): string {
+  const heading = /^\n## [^\n]*/.exec(line);
+  return heading ? `${heading[0]}  · ${clock(at)}${line.slice(heading[0].length)}` : `${clock(at)}  ${line}`;
+}
 
 function pendingResultNote(threadId: string, orderId: string): string {
   return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
@@ -467,7 +474,7 @@ program
     const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
     const history = t.events.map((event) => {
       const line = describe(event, agents, lateIds.has(event.eventId), recorded);
-      return line && pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line;
+      return line && stamped(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, event.at);
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);
     const answerHint = clarificationAnswerHint(t.meta);

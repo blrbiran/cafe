@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -503,7 +504,7 @@ export function out(human: string, data: unknown): void {
   console.log(JSON_OUT ? JSON.stringify(data, null, 2) : human);
 }
 
-export const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString() : "-");
+export const time = (ms?: number) => (ms ? clock(ms) : "-");
 
 /** #294: the heading suffix for a reply that arrived after its task was cancelled. */
 export const AFTER_CANCEL = " (arrived after the task was cancelled; not used)";
