@@ -250,6 +250,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   A member declared `mode: tui` never gets a background replacement. An online terminal blocks team
   removal; Cafe stops its own background workers and retires local saved state. Prune checks every open
   Thread in the channel, and retirement archives prior sync state before it can be forgotten.
+- **One person per Home (Round 158).** The owner of an Order is a person, not a client credential: the
+  CLI key and every browser linked with `cafe web` act as one person (`owner_links`; `ownerMatches()`
+  in daemon.ts is the only owner comparison). Never trust loopback as the person (a browser is a
+  loopback client); never copy the CLI key into a browser; never rewrite stored owner digests or event
+  actors (the replicated clarification check compares actors). Agents and MCP clients stay separate
+  Customers. Pair codes are minted only with the operator credential plus the CLI key, and the Web
+  redeems only after a click. The Web shows Answer/Cancel/Stop only from the daemon's per-viewer facts.
 - **Runtime dialogs (round 58).** A headless supervisor steer never counts as human takeover. The
   headless RPC handler responds to blocking UI requests, including omp `form`. The owner approved
   omp's built-in `ask` as the sole tool-based waiting signal in a terminal. Pi custom dialog events
