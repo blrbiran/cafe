@@ -60,13 +60,13 @@ export class ThreadRows {
   }
 
   /**
-   * #397: the caller's Threads, newest first: human-started Threads whose current Order this owner
-   * credential owns (`orderOwnerSql`, the rule `cafe cancel` and `stop` authorize with). The walk
+   * #397: the caller's Threads, newest first: human-started Threads whose current Order one of these
+   * owner credentials (one person's: spec 2026-12-19 one person §4.1) owns (`orderOwnerSql`, the rule `cafe cancel` and `stop` authorize with). The walk
    * reads the human-only index and one or two `kv` keys per row, and stops at `limit` matches or
    * after `scan` rows: a Root holds every Host's human rows, and a caller with few matches must not
    * read them all. `partial` then says the walk stopped early and `next` continues it.
    */
-  ownedBy(digest: string, limit = 50, before?: ThreadCursor, scan = 5_000, asName?: string): { threads: ThreadMeta[]; next?: ThreadCursor; partial?: true } {
+  ownedBy(digests: string[], limit = 50, before?: ThreadCursor, scan = 5_000, asName?: string): { threads: ThreadMeta[]; next?: ThreadCursor; partial?: true } {
     this.ensureHumanIndex();
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
     const page = before ? "AND (created_at, thread_id) < (?, ?)" : "";
@@ -75,9 +75,9 @@ export class ThreadRows {
     const rows = this.db.prepare(`SELECT meta, created_at, thread_id FROM (
         SELECT meta, created_at, thread_id FROM threads INDEXED BY threads_human_created
         WHERE human = 1 ${page} ORDER BY created_at DESC, thread_id DESC LIMIT ?)
-      WHERE ${orderOwnerSql("json_extract(meta, '$.orderId')")} = ? ${asName ? "AND substr(json_extract(meta, '$.from.address'), 1, ?) = ?" : ""}
+      WHERE ${orderOwnerSql("json_extract(meta, '$.orderId')")} IN (${digests.map(() => "?").join(", ")}) ${asName ? "AND substr(json_extract(meta, '$.from.address'), 1, ?) = ?" : ""}
       ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
-      .all(...cursor, scan, JSON.stringify(digest), ...(asName ? [asName.length + 1, `${asName}@`] : []), n + 1) as Array<{ meta: string; created_at: number; thread_id: string }>;
+      .all(...cursor, scan, ...digests.map((d) => JSON.stringify(d)), ...(asName ? [asName.length + 1, `${asName}@`] : []), n + 1) as Array<{ meta: string; created_at: number; thread_id: string }>;
     const threads = rows.slice(0, n).map((r) => threadMeta(r.meta));
     const last = rows[n - 1];
     if (rows.length > n && last) return { threads, next: { createdAt: last.created_at, threadId: last.thread_id } };
