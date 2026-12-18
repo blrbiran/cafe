@@ -644,6 +644,14 @@ export function versionLines(daemons: DaemonRecord[]): string[] {
 }
 
 /** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
+/**
+ * #416: how many Threads a daemon holds — its database total when it reports one, otherwise the
+ * size of the snapshot's recent window, said as such.
+ */
+export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent: number): string {
+  return typeof h.metrics?.threadsTotal === "number" ? String(h.metrics.threadsTotal) : `${recent} most recent`;
+}
+
 export function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number; rootRefusal?: { code: string; message: string; next?: string } }): string {
   if (!h.root) return "mDNS discovery";
   // #428: a hub that answered and refused is not "offline"; say why and what to do.

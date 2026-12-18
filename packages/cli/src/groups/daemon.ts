@@ -10,7 +10,7 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, untilHealthy, versionLines } from "../context.ts";
+import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, threadCount, untilHealthy, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
@@ -230,13 +230,14 @@ daemon
         `tls:       ${tlsLine(h.tls)}`,
         `router:    ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}`,
         `agents:    ${s.agents.length} (registry v${s.registryVersion})`,
-        `threads:   ${s.threads.length}`,
+        // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
+        `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length
           ? [`pending:   ${pending.map((p) => `${p.key}: ${fmt(p.running)} -> ${fmt(p.file)} (${p.mode})`).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
       ].join("\n"),
-      { running: true, ...s, threads: s.threads.length, routerModel: h.model, routerError: h.error, pendingConfig: pending },
+      { running: true, ...s, threads: s.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), routerModel: h.model, routerError: h.error, pendingConfig: pending },
     );
   });
 }
