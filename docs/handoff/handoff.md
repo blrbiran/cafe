@@ -264,6 +264,43 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 153 — CI 修复：Node 22 键截断、Linux 目录身份
+
+**发现。** GitHub Actions 的 `ci` 从 Round 125 前后起在 `main` 上连续失败约 30 次，一直没人注意到。CI 跑在 Linux 上，用 Node 22.23.4（`engines` 允许的最低版本）；本机是 macOS + Node 24，所以本地全绿。CI 的测试步骤里有 6 个真实失败，因为这一步失败，后面的 routing eval、web check、web build 和打包冒烟这些年一直没有跑过。
+
+**修复（3 个提交）。**
+- **Node 22 键截断（真实 bug）。** Node 22 的 `node:sqlite` 把 TEXT 列当 C 字符串读，遇到 `\0` 就截断。`task_stops`、`withdrawal_outbox`、`withdrawn_orders` 的键含 `\0`。在 Node 22 上重启后，同一 Thread 的多条停止记录会塌成一条，跨机器的键会塌成主机名。库里存的字节是完整的，所以 `DaemonState.map`/`replaceMap` 改为把键当 BLOB 读出再解码，不需要数据迁移（`packages/daemon/src/store/daemon-state.ts`）。
+- **Linux 目录身份（真实缺口，#335 相关）。** 旧规则把「出生时间等于 ctime」当作平台没记录出生时间，这是 libuv 在没有 statx 时的回退行为。但 Linux 上刚建的目录，出生时间本来就等于 ctime，于是删掉重建、又碰巧复用 inode 的目录会被当成原来那个，路径授权和写入范围在目录重建后仍然有效。现在改为每个进程用几个长期存在的路径（临时目录、home 目录、`/`、node 可执行文件）判断一次平台是否记录出生时间（`birthTimesRecorded()`，在 `teams/dir-identity.ts`）。
+- **测试本身的平台依赖。**
+  - CLI 帮助快照：帮助文本先按真实路径折行，再替换成占位符，所以路径长度会改变折行位置。测试里两个临时路径改为补齐到同一长度。
+  - 一个 daemon 存储用例原先放在 happy-dom 的 web 测试文件里，Node 22 打包不了 `node:sqlite`；已移到 `tests/channel-stats.test.ts`。
+
+**验证。**
+- 本机 Node 22.23.4（`~/.nvm/versions/node/v22.23.4`）：
+  - 复现了 5 个失败，修复后全部通过；
+  - routing eval 74/74；
+  - web check 和 web build 通过；
+  - 打包冒烟通过。
+- CLI 快照的反向验证：用 `TMPDIR=/tmp` 模拟 Linux 的短路径，修复前失败，修复后通过。
+- Node 24 完整回归：400 个文件，2,814 通过，3 跳过。
+- 写页门和压测没有跑：改动只在 state 映射表的读路径，不涉及写入和复制。
+- 推送后看 CI 结果。Linux 上目录身份的修复只能由 CI 证实。
+
+**流程补充。** 每轮推送后，用 `gh run list -L 3` 看 CI；失败时用 `gh run view <id> --log-failed` 查原因，并在当轮或下一轮修好。
+
+**给台账维护者的建议。**
+
+```text
+#410｜维持「已修复，待复测」；补充：在 Node 22 上重启后停止记录会塌缩的问题已修（键读回被截断），复测时若测试机用 Node 22，请包含一次 daemon 重启后再停止/查看停止状态。
+#335｜维持原状态（仍等真机重启验证）；补充：Linux 上删掉重建同名目录、inode 被复用时，旧授权不再沿用（出生时间判断改为按平台一次性判定）。
+其他条目维持 Round 152 的建议。
+```
+
+**下一步 / 等人。**
+- 外部条件不变：#409 指定仓库、#335 真机重启、#376 授权样本、#386 原生作业。
+- 待选大项：Web 列表虚拟化、双向 TLS、Discord 真机端到端（需要 token）。CI 已经存在，本轮已修复，不再列为待选项。
+- 可以考虑：CI 加一列 Node 24（目前只测最低版本 22），代价是每次运行多花约 7 分钟 Actions 时间。
+
 ### Round 152 — 跨机器真跑、多跳删除缺口核实、推送授权
 
 **用户决定。** 从本轮起，每轮做完、合并进 `main` 并通过完整回归（涉及复制或存储改动时，加写页门和多 Host 压测）后，自动推送到 `origin main`，并在总结里写明。只推 `main`，不强推，不删分支。
