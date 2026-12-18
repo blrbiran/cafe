@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -57,6 +59,13 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
   // dev and front are managed only when their extension says so; these scripted clients are not.
   expect(again.body.state).toBe("unconfirmed");
   expect(again.body.reasons).toEqual(expect.arrayContaining([{ code: "outside", who: expect.stringMatching(/^dev/) }, { code: "outside", who: expect.stringMatching(/^front/) }]));
+  // #426: the Thread detail says what the list says (asynchronously: this daemon must keep answering).
+  const { stdout } = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "thread", root.threadId], {
+    env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  });
+  expect(stdout).toContain(`stop requested for the task in ${root.threadId}`);
+  expect(stdout).toMatch(/dev\S* cannot confirm it stopped/);
+  expect(stdout).not.toContain("task status: awaiting_report");
 }, 30_000);
 
 it("keeps naming who cannot confirm after they disconnect, and records that the effects ran", async () => {

@@ -480,7 +480,8 @@ program
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(delegation ? [delegation.replace("<id>", id)] : []),
-      ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
+      // #426: a stopped task reads as the list and the Web read it; its task status would mislead.
+      ...(t.meta.taskStop ? taskStopLines(id, t.meta.taskStop) : taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...orderWaitingLines(agents.values(), id, orderId, status),
       ...att,
       ...history,
