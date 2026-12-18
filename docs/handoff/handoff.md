@@ -264,6 +264,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 149 — 澄清按父单 Home 路由、目录身份跨重启、写 worker 隔离、整任务停止规格
+
+**#397 路由与父单提示。** [规格](../superpowers/specs/2026-12-18-cafe-linked-routing-and-open-questions-design.md)（独立评审后定稿，取代 Round 148 的「来源补发义务 + 目的回执」路线）· [计划](../superpowers/plans/2026-12-18-cafe-linked-routing-and-open-questions.md)。根因：Root 在追加时用自己手里的父单副本算该把子 Thread 送给谁，Root 还没收到父单（或已裁剪）时就漏送，之后不再重算。修复：创建关联子单的 Host 在 Order 上写 `parentHost`（父单创建者 Home），Root 先自己推导，推导不出且该键是已知 Host 时才用提示；它只是路由提示，不授予权限。父 Thread 新增派生字段 `openQuestions`（本 Home 能回答、仍待回答的首轮澄清数，与 answerClarification 用同一证据），CLI 显示「needs your answer」并给出 `cafe thread <id> --children`，Web 归入进行中并提示等你回答。Root 的 `thread/task-statuses` 额外给出 `questionIds`，本 Home 缺的会在后台按已知 ID 补抓（每次至多 8 个、60 s 重试窗）。负对照：关掉回退或计数/补抓或 `linkedParent` 守卫，对应测试都会红。**已知限制（要记住）**：父单早于 Root 保留期被裁剪后，问题仍能送达，但 Root 无法重新接纳父单创建、无法核验答案，所以这种问题答不了；离线保存答案仍未做。
+
+**#335 目录身份跨重启。** [规格](../superpowers/specs/2026-12-18-cafe-reboot-stable-directory-identity-design.md)（取代 12-12 草案）。macOS 重启会改 APFS 的启动期设备号（dev），路径和 inode 不变；以前团队记录比较 dev，所以重启后 team start 撞上自己的终端预留、路径授权变 stale、sync 把所有成员重启。现在身份 = inode + 平台记录的出生时间（0 或等于 ctime 视为未知），dev 仍写给旧版本读但从不比较，所有比较走 `teams/dir-identity.ts`。不再写/读每成员 launch hash（`members: {}`），运行中 worker 的目录由内存里的 `dirIdentity` 核对（启动时冲突、sync 撤销、unsafe 清扫三处）。授权加可选 `birth`，重新 trust 时就地补上。旧代码上 3 个重启用例全红，新代码全绿；同路径重建目录仍判为替换。限制：出生时间未知的平台只比 inode；卷根 inode 2 的假重叠。真机 APFS 重启仍需测试者验一次。
+
+**#344 写 worker 隔离。** 无模型金丝雀探针（临时 HOME，金丝雀全局扩展 + 金丝雀 MCP，只发 `get_state`）：Pi 1.7.0 `--no-extensions --no-mcp -e cafe` 两者都不加载，Cafe 工具和内置 bash/edit/write 仍在；OMP 19.4.1 `--no-extensions` 不加载环境扩展但 MCP 仍启动，`--no-tools` 不能与 `-e` 同用，配置里也没有关 MCP 的开关。决定：所有 headless Pi/OMP worker（含写权限）默认同一组隔离参数，只读再加工具白名单；不加开关（默认即用户要的）。独立评审 approve；补充文档：Pi 的 `--no-extensions` 也去掉扩展注册的模型 provider（含内置 llama.cpp），headless 成员默认模型须来自 `models.json`；只有名为 `pi`/`omp` 的可执行文件被识别，自定义名沿用旧的继承式启动；运行中的 worker 要重启后才换参数。OMP 的 MCP 是已记录的残留。
+
+**#410 整任务停止。** [规格 rev.3](../superpowers/specs/2026-12-18-cafe-task-stop-design.md) · [计划](../superpowers/plans/2026-12-18-cafe-task-stop.md)。本轮只做到规格与计划，未实现。核心：关联 Order 上写不可变的 `task` 归属（取代保留谱系表），停止 = 一行持久 `task_stops` + 同事务抬写者下限，启动/唤醒用每连接内存 grant + 一条只读准入规则（普通 Order 不多一次提交）。两轮独立评审均为 approve with changes，问题已全部写入 §5（重启后须等受管 Agent 重连才可判 Stopped、扩展侧重复拒绝、队外 Agent 判「未确认」、唤醒走空闲注入、单独的 `taskProvenance` 字段、仅认证链接继承）。下一轮按计划 Task 1→5 实现，最后用已安装 Pi + 回环模型真跑。
+
+**验证与集成。** 合并前完整回归 395 文件、2,788 通过、2 跳过（首跑唯一失败是 write-scope 的叠放文档注释，已修）；类型检查与 Web 构建通过。团队/supervisor/名册相关 28 文件 229/229；worker 相关 12 文件 206 通过 2 跳过。写页门：120 单/3 Host/10,000 历史，pagesPerOrder 182.692→182.767（+0.04%，门限 1%）。多 Host 压测对 main 交错 3 轮：两边 33 文件 191/191，均 0 失败。本轮改了 daemon（#344 运行参数、#335 supervisor），合并后需要 `cafe daemon stop/start` 并重启写 worker 才生效。
+
+**等人做的事。** #376 授权的双闭库样本；#335 一次真机 APFS 重启（重启前后 `cafe team start` 不报预留冲突、授权仍 active、sync 不重启成员）；#386 原生 launchd/systemd 作业；#409 等 #410 实现后再做真实仓库目标试跑；#344 若有成员依赖扩展提供的模型或 OMP MCP，需要使用者确认。
+
+**给台账维护者的建议。**
+
+```text
+#397｜建议改为「已修复，待复测」。关联子 Thread 现在按父单 Home 路由（Root 推导不出时用子单携带的 parentHost 提示），父 Thread 显示待回答问题数，缺的问题后台按 ID 补抓。复测：Root 尚未收到父单时由成员发起澄清，问题应到达 owner，回答后完成；父 Thread 显示「needs your answer」。已知不做：父单早于 Root 保留期时答案无法核验；离线保存答案另立。
+#335｜建议改为「已修复，待真机复测」。目录身份不再比较设备号，改为 inode + 出生时间；不再存每成员启动哈希。复测：真机重启 macOS 后 cafe team start 不报自己的终端预留冲突，外部路径授权仍 active，cafe team sync 不重启任何成员；删掉目录再同名重建仍要求重新 trust。
+#344｜建议改为「已修复」。写权限 Pi/OMP worker 也只加载 Cafe 扩展，Pi 同时不连 MCP；OMP 的 MCP 无开关，作为已知残留记录。复测：本机装一个全局扩展后启动写权限成员，扩展不应加载。注意：扩展注册的模型 provider 对 headless 成员不可用。
+#410｜保持未决，状态改为「设计已评审，待实现」。新设计用 Order 上的任务归属 + 一行持久停止记录 + 启动/唤醒许可，两轮独立评审通过（附修改）。验收不变：Stop task 后不再启动新工作、正在跑的被中断、状态如实显示 Stopping/Stopped/未确认。
+#376｜维持 P0 未决，等授权样本。
+#386/#409｜维持状态；#409 依赖 #410 实现。
+#401｜维持，随跨 Home 任务控制一起验。
+```
+
 ### Round 148 — 补抓原子提交与本机停单的运行器前置
 
 **#397。** [独立复审规格](../superpowers/specs/2026-12-18-cafe-clarification-commit-unit-design.md) · [实现与先红后绿记录](../superpowers/plans/2026-12-18-cafe-clarification-commit-unit.md)。已知 ID 补抓走专用持久单元：原始问句、`done` 关闭与最终 Thread 投影一次提交，已有确切问句时只补关闭。TLS 发布者按本机原父单的交付核对，另查来源、原始事件冲突和保留记录。实际 SQLite 对照复现了旧路径在关闭插入失败后遗留创建、延迟外键 COMMIT 失败前已返回。修复后双故障都没有留下新历史、热 Thread 或通知；撤掉故障可用原双 ID 重试，第一个通知回调从独立连接已经读到完整结果。独立代码与 TS 复审所指合法 Notice 问句及非 Error 的通知异常均先红后绿。不改变普通复制协议、schema 或能力公布。

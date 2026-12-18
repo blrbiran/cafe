@@ -139,7 +139,11 @@ describe("read-only worker launch", () => {
     expect(argvs.filter((a) => a.includes("--tools")).every((a) => a.includes("-e") && a.includes(extension))).toBe(true);
     expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result" && a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
     expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result" && !a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
-    expect(argvs.filter((a) => !a.includes("--tools"))).toHaveLength(2);
+    // #344: write workers load only Cafe too: no ambient extensions, and on Pi no MCP servers.
+    const writes = argvs.filter((a) => !a.includes("--tools"));
+    expect(writes).toHaveLength(2);
+    expect(writes.every((a) => a.includes("--no-extensions") && a.includes("-e") && a.includes(extension))).toBe(true);
+    expect(writes.filter((a) => a.includes("--no-mcp"))).toHaveLength(1);
   });
 
   it("runs an isolated no-model probe, blocks a fake namespaced write tool, and caches only by binary hash", async () => {

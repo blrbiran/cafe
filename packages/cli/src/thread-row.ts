@@ -15,6 +15,13 @@ export function clarificationLabel(t: ClarificationRow): string | undefined {
   return q.acknowledged ? "answer received" : t.status === "failed" ? "answer delivery failed" : "answer accepted";
 }
 
+/** #397: the line a parent shows while linked questions wait for this person's answer. */
+export function openQuestionsLine(t: Pick<ThreadMeta, "threadId" | "openQuestions">): string | undefined {
+  const n = t.openQuestions;
+  if (!n) return undefined;
+  return `${n === 1 ? "1 question needs" : `${n} questions need`} your answer: cafe thread ${t.threadId} --children`;
+}
+
 export function clarificationAnswerHint(t: ThreadMeta): string | undefined {
   if (!t.parentThreadId || clarificationProgress(t) !== "awaiting") return undefined;
   return `cafe answer ${t.parentThreadId} ${t.threadId} '<answer>'`;
@@ -29,14 +36,14 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
   const targets = t.targets.map((id) => agents.get(id)?.address ?? id).join(",") || "-";
   const kind = t.kind === "notice" ? "notice " : "";
-  const status = clarificationLabel(t) ?? t.status;
+  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : t.status);
   return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
 }
 

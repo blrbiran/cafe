@@ -23,6 +23,13 @@ describe("follow-up Feed and search interpretation", () => {
     expect(outcome(dictFor(lang), meta(), {}, undefined, 10)).toMatchObject({ text: label, tone: "warn" });
   });
 
+  // #397: a finished parent with a question waiting for this person is not "answered".
+  it("puts a parent with an open linked question first, as waiting for the person", () => {
+    const parent = meta({ status: "done", turns: 1, followupOutcome: undefined, replies: [{ agentId: "a", text: "asked a question", at: 2 }], openQuestions: 1 });
+    expect(bucketOf(parent)).toBe("active");
+    expect(outcome(dictFor("en"), parent, {}, undefined, 10)).toEqual({ tone: "warn", text: "Waiting for your answer" });
+  });
+
   it("keeps active task status ahead of the historical answer", () => {
     const current = meta({ taskStatus: "working" });
     expect(bucketOf(current)).toBe("active");

@@ -8,7 +8,8 @@ export type ThreadPageOptions = { limit?: number; before?: string; heartbeats?: 
 /** Keep a local miss distinct from an empty page until linked-host lookup completes. */
 export type ThreadDetailRead = ThreadDetailView & { cursorStatus?: "found" | "missing" | "unverified" };
 export type TaskParent = Pick<ThreadMeta, "threadId" | "orderId">;
-export type TaskStatusRow = TaskParent & Pick<ThreadMeta, "taskStatus" | "pendingChildren" | "reportedOrderId"> & { childrenPartial: boolean };
+/** `questionIds`: first-turn clarifications the Root holds for this parent, so its Home can fetch missed ones. */
+export type TaskStatusRow = TaskParent & Pick<ThreadMeta, "taskStatus" | "pendingChildren" | "reportedOrderId"> & { childrenPartial: boolean; questionIds?: string[] };
 
 interface ViewDeps {
   host: string;
@@ -19,6 +20,10 @@ interface ViewDeps {
   cachedMeta(threadId: string): ThreadMeta | undefined;
   metaOf(threadId: string): ThreadMeta | undefined;
   clarificationState(meta: ThreadMeta): Pick<NonNullable<ThreadMeta["clarification"]>, "state" | "expiredReason">;
+  /** #397: a first-turn clarification child this Home can answer now (the same evidence `answerClarification` needs). */
+  openQuestion(child: ThreadMeta): boolean;
+  /** #397: fetch clarifications the Root holds for a local parent that this Home never received. */
+  fetchMissedQuestions(parentThreadId: string, threadIds: string[]): void;
   mirrorOf(meta: ThreadMeta): ThreadMeta["mirror"];
   fullLatestReply(meta: ThreadMeta): { reply: ThreadMeta["replies"][number]; eventId?: string } | undefined;
   isFrontDoorOrder(meta: ThreadMeta): boolean;
@@ -142,6 +147,14 @@ export class ThreadViews {
       const localDelegation = localDelegated === undefined ? undefined
         : this.deps.isFrontDoorOrder(meta) ? (localDelegated > 0 ? "delegated" as const : "self" as const) : undefined;
       const projected = remote?.get(`${meta.threadId}:${meta.orderId}`);
+      // #397: only this Home judges whether a question can be answered here; the Root only says which
+      // ones it holds, so a question this Home never received is fetched and counted once it lands.
+      const openQuestions = children.filter((child) => child.clarification && (child.turns ?? 1) === 1 && this.deps.openQuestion(child)).length;
+      if (projected?.questionIds?.length) {
+        const missed = projected.questionIds.filter((id) => !this.deps.cachedMeta(id) && !this.deps.metaOf(id));
+        if (missed.length) this.deps.fetchMissedQuestions(meta.threadId, missed);
+      }
+      const attention = openQuestions ? { openQuestions } : {};
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
         // fills a status Root omitted (work created here that has not synced yet) or a view Root
@@ -153,11 +166,12 @@ export class ThreadViews {
         if (meta.status === "done" && meta.resultPending && !reported && taskStatus === "done") taskStatus = "awaiting_report";
         if (reported && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
         const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
-        return { ...view, ...projected, ...(reported && view.resultPending ? { resultPending: undefined } : {}), ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+        const { questionIds: _ids, ...row } = projected;
+        return { ...view, ...row, ...(reported && view.resultPending ? { resultPending: undefined } : {}), ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}), ...attention };
       }
-      if (localStatus) return { ...view, taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      if (localDelegated !== undefined) return { ...view, delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      return view;
+      if (localStatus) return { ...view, taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}), ...attention };
+      if (localDelegated !== undefined) return { ...view, delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}), ...attention };
+      return { ...view, ...attention };
     });
   }
 

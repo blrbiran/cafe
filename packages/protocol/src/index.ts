@@ -758,6 +758,12 @@ export const Order = z.object({
   parentOrderId: z.string().optional(),
   /** The Thread holding the parent Order (v4-11 sub-Thread link). */
   parentThreadId: z.string().optional(),
+  /**
+   * #397: the Home that created the parent Order (its hostId on TLS, else its name), written by the
+   * Host that creates a new linked Thread. A Root routes the Thread to it when it cannot derive the
+   * parent itself (not received yet, pruned). A routing hint only, never authority.
+   */
+  parentHost: z.string().optional(),
   /** Short excerpt of the parent task, derived by the sending daemon for a known participant. */
   parentContext: z.string().max(640).optional(),
   /**
@@ -1394,6 +1400,11 @@ export const ThreadMeta = z.object({
   repliesOmitted: z.number().int().nonnegative().optional(),
   /** Derived in Thread detail: visible child Orders of this turn that still need work. */
   pendingChildren: z.number().int().nonnegative().optional(),
+  /**
+   * #397: derived on read by the Home that holds this Thread: linked clarifications this Home can
+   * answer now. Attention, not work: it never changes `taskStatus`. A lower bound on a partial view.
+   */
+  openQuestions: z.number().int().positive().optional(),
   /** #176: linked child Threads of this Thread (any turn), from a complete view. Lets a person see
    * whether a front door delegated work or finished it alone. Undefined when the view is partial. */
   delegatedChildren: z.number().int().nonnegative().optional(),
