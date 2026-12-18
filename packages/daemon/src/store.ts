@@ -1776,7 +1776,7 @@ export class Store {
     if (this.threadHosts.enabled) {
       const hosts: Array<string | undefined> = [originHost];
       for (const a of assignments) hosts.push(a.targetHostId);
-      hosts.push(this.threadHosts.parentHostOf?.(threadId));
+      hosts.push(this.threadHosts.parentHostOf?.(threadId, env));
       this.threadHosts.note(threadId, hosts, rowid);
     }
     return rowid;

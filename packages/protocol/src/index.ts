@@ -758,6 +758,12 @@ export const Order = z.object({
   parentOrderId: z.string().optional(),
   /** The Thread holding the parent Order (v4-11 sub-Thread link). */
   parentThreadId: z.string().optional(),
+  /**
+   * #397: the Home that created the parent Order (its hostId on TLS, else its name), written by the
+   * Host that creates a new linked Thread. A Root routes the Thread to it when it cannot derive the
+   * parent itself (not received yet, pruned). A routing hint only, never authority.
+   */
+  parentHost: z.string().optional(),
   /** Short excerpt of the parent task, derived by the sending daemon for a known participant. */
   parentContext: z.string().max(640).optional(),
   /**

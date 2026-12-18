@@ -608,7 +608,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
       // write (a backfill again if the home ran as a child since); a child stops claiming that.
       this.store.threadHosts.setSelf(this.host, this.hostId);
-      this.store.threadHosts.parentHostOf = (threadId) => this.parentOrderHost(threadId);
+      this.store.threadHosts.parentHostOf = (threadId, env) => this.parentOrderHost(threadId, env);
       this.store.prepareThreadHosts(this.isRoot);
       // #351: before the first Thread write, so no channel is left with a zero-based counter row.
       this.store.prepareChannelStats();
@@ -3682,6 +3682,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!preRouted.targets.length) refuse(preRouted);
     }
     const requested = p.attachments?.length ? p.attachments : undefined;
+    // #397: a new linked Thread names its parent's Home, so a Root that cannot derive the parent still
+    // routes it there. Follow-ups and ordinary Orders carry nothing.
+    const linkParentThreadId = p.escalate ? effectiveParentThreadId ?? parent?.threadId : effectiveParentThreadId;
+    const parentHost = !prior && linkParentThreadId && effectiveParentOrderId ? this.orderCreatorHost(linkParentThreadId, effectiveParentOrderId) : undefined;
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
@@ -3704,6 +3708,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(rootContext ? { rootContext } : {}),
       ...(parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
       ...(p.escalate ? { parentThreadId: effectiveParentThreadId ?? parent?.threadId, escalate: true } : effectiveParentThreadId ? { parentThreadId: effectiveParentThreadId } : {}),
+      ...(parentHost ? { parentHost } : {}),
       chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],
       depth,
       deadlineMs: p.deadlineMs,
@@ -6969,18 +6974,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * #319 v16 §3.3 (I6): the Host of a Thread's parent Order (its creation's `eventHostId ?? host`), or
    * undefined for a top-level Thread. Remembered once found; a parent not held yet is asked again.
    */
-  private parentOrderHost(threadId: string): string | undefined {
+  private parentOrderHost(threadId: string, env?: ThreadEnvelope): string | undefined {
     const known = this.parentHosts.get(threadId);
     if (known) return known;
     const meta = this.metaOf(threadId);
-    if (!meta?.parentThreadId || !meta.parentOrderId) return undefined;
-    const parentMeta = this.metaOf(meta.parentThreadId);
-    const creation = parentMeta && this.facts.creation(parentMeta.file, meta.parentOrderId);
-    const host = creation ? creation.eventHostId ?? creation.host : undefined;
-    if (!host) return undefined;
+    const host = meta?.parentThreadId && meta.parentOrderId ? this.orderCreatorHost(meta.parentThreadId, meta.parentOrderId) : undefined;
+    if (!host) return this.declaredParentHost(env);
     if (this.parentHosts.size >= 4096) this.parentHosts.delete(this.parentHosts.keys().next().value!);
     this.parentHosts.set(threadId, host);
     return host;
+  }
+
+  /** The Home that created an Order: its creation's `eventHostId ?? host`, if this Host holds it. */
+  private orderCreatorHost(threadId: string, orderId: string): string | undefined {
+    const meta = this.metaOf(threadId);
+    const creation = meta && this.facts.creation(meta.file, orderId);
+    return creation ? creation.eventHostId ?? creation.host : undefined;
+  }
+
+  /**
+   * #397: the parent's Home as the creating Host declared it, used only when this Root cannot derive
+   * it (the parent has not arrived yet, or was pruned here) and only for a Host this Root knows.
+   */
+  private declaredParentHost(env: ThreadEnvelope | undefined): string | undefined {
+    const declared = env?.event.type === "order.created" ? env.event.order.parentHost : undefined;
+    if (!declared) return undefined;
+    return this.daemonRecords.has(declared) || this.store.hosts.getHostIdentity(declared)?.state === "enrolled" ? declared : undefined;
   }
 
   private async recordRelayProof(proof: OrderAssignmentDelivery, from: Peer): Promise<void> {

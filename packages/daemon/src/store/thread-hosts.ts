@@ -1,3 +1,4 @@
+import type { ThreadEnvelope } from "@cafe/protocol";
 import type { SqliteDb } from "./core.ts";
 
 /**
@@ -42,7 +43,7 @@ export class ThreadHosts {
   /** This Host's keys (its name and hostId): never a row. */
   private readonly self = new Set<string>();
   /** The Host of a Thread's parent Order, when it has one (the daemon resolves it; §3.3 I6). */
-  parentHostOf?: (threadId: string) => string | undefined;
+  parentHostOf?: (threadId: string, env: ThreadEnvelope) => string | undefined;
 
   constructor(db: SqliteDb, journal: RelevanceJournal) {
     this.db = db;
