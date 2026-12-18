@@ -196,7 +196,12 @@ export class TaskStopControl {
         }
         const children = this.deps.listByParent(threadId, MAX_CHILDREN);
         if (children.length >= MAX_CHILDREN) state.partial = true;
-        for (const child of children) if (!seen.has(child.threadId)) { seen.add(child.threadId); next.push(child.threadId); }
+        for (const child of children) {
+          // #421: one rule for membership, the one open Orders use: the child's immutable task. A
+          // child without one (older) belongs when its parent does: below the root, or by the root Order.
+          const member = child.task ? stopKey(child.task, child.task.host, host) === key : depth > 0 || child.parentOrderId === record.orderId;
+          if (member && !seen.has(child.threadId)) { seen.add(child.threadId); next.push(child.threadId); }
+        }
       }
       level = next;
     }
