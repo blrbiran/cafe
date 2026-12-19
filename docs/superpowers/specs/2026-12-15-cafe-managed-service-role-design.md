@@ -1,5 +1,7 @@
 # Managed daemon role contract (#386)
 
+> **Superseded (Round 163).** Not implemented. The role stays in `config.yml` only; `daemon install --root` sets it like `daemon start --root`, after every ownership check, and a failed install never undoes it. The install transaction covers the service definition and job only. See handoff Round 163.
+
 ## Problem and scope
 
 A managed install should select the daemon's role without rewriting an existing `config.yml`. Today `install --root` persists `mode` before the candidate is published; some failures must retain that change because the candidate could already have run. Preview ownership checks and compensation for verified non-execution already ship. This design separates role authority from the interrupted-install transaction in [the parent design](2026-12-14-cafe-interrupted-install-design.md). It adds no Order-path work, wire protocol, business schema, user configuration knob, or automatic recovery of an interrupted native command. It is not authorization to migrate a live job.

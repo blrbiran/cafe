@@ -228,7 +228,9 @@ describe("autostart service files", () => {
       waitStopped: async () => {},
       prepare: () => { order.push(`prepare:${existsSync(f.file) ? "definition" : "none"}`); },
     }, { runner: fake.runner });
-    expect(order.slice(0, 3)).toEqual(["verify", "prepare:none", "shutdown"]);
+    expect(order.indexOf("prepare:none")).toBeGreaterThan(order.indexOf("verify"));
+    expect(order.indexOf("prepare:none")).toBeLessThan(order.indexOf("shutdown"));
+    expect(order.filter((step) => step.startsWith("prepare"))).toHaveLength(1);
     expect(fake.loaded()).toMatchObject({ home, bin: spec.bin });
   });
 

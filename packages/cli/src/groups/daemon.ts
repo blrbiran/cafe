@@ -204,7 +204,6 @@ daemon
     const localBase = `http://127.0.0.1:${localPort}`;
     const runningHere = (expectedPid?: number) => assertNotForeign(f.cafeHome, "local-preview", localPort, expectedPid);
     let roleSaved = false;
-    const roleNote = "this machine is now the Root (mode: root saved in config.yml); cafe daemon start runs it as the Root";
     try {
       await (await import("../service.ts")).installManagedService(f, {
         verifyRunning: runningHere,
@@ -219,11 +218,13 @@ daemon
         prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
       });
     } catch (error) {
-      if (roleSaved && error instanceof Error) error.message += `\nAutostart was not installed, but ${roleNote}.`;
+      if (roleSaved && error instanceof Error) {
+        error.message += "\nAutostart was not installed, but mode: root is saved in config.yml: the daemon runs as the Root from its next start (cafe daemon restart if it is running).";
+      }
       throw error;
     }
     for (let i = 0; i < 50 && !(await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-    const role = roleSaved ? `; ${roleNote}` : "";
+    const role = roleSaved ? "; this machine is now the Root (mode: root saved in config.yml)" : "";
     out(`installed ${f.file}; daemon ${(await runningHere()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}${role}`, { file: f.file, setsRoot: roleSaved });
   });
 daemon
