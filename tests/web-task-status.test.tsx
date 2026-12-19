@@ -163,7 +163,7 @@ describe("projectTaskStatus", () => {
     ["working", "Delegated work is still running", "info", "active"],
     // #237: "needs a report" is not "in progress", so it leaves the active bucket.
     ["awaiting_report", "Work is done; the front door has not reported yet — ask it to report, or close this", "warn", "needs_report"],
-    ["unknown", "Task status is incomplete in this view", "warn", "active"],
+    ["unknown", "Linked tasks are incomplete in this view", "warn", "active"],
   ] as const)("shows parent taskStatus %s on a completed Order", async (taskStatus, text, tone, bucket) => {
     const meta = parent({ threadId: `parent-${taskStatus}`, summary: `human task ${taskStatus}`, taskStatus, pendingChildren: 0 });
     const labels = dictFor("en");
@@ -189,7 +189,7 @@ describe("projectTaskStatus", () => {
     };
     const expected = lang === "zh"
       ? { working: "子任务仍在进行", waiting: "子任务已完成，但前门还没汇报；可让前门补报，或直接关闭", waitingRunning: "子任务已完成，等待前门汇报", unknown: "此视图中的子任务状态不完整" }
-      : { working: "Delegated work is still running", waiting: "Work is done; the front door has not reported yet — ask it to report, or close this", waitingRunning: "Delegated work finished; waiting for the front-door report", unknown: "Task status is incomplete in this view" };
+      : { working: "Delegated work is still running", waiting: "Work is done; the front door has not reported yet — ask it to report, or close this", waitingRunning: "Delegated work finished; waiting for the front-door report", unknown: "Linked tasks are incomplete in this view" };
     for (const key of Object.keys(metas) as (keyof typeof metas)[]) {
       expect(outcome(labels, metas[key], {}, undefined, 10).text, key).toBe(expected[key]);
       const { pill } = await feedCard(metas[key], lang, "all");

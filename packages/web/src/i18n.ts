@@ -966,7 +966,7 @@ const en: Dict = {
   navAgentConversations: (name: string) => `Show conversations ${name} started or answered`,
   subthreadClosed: "Linked task finished",
   subthreadReplyClipped: (length?: number) => `(Only the beginning is shown${length ? `; the full result has ${length} characters` : ""}. Open the linked task for the whole result.)`,
-  taskStatusUnknown: "Task status is incomplete in this view",
+  taskStatusUnknown: "Linked tasks are incomplete in this view",
   taskStatusPrefix: "Task status: ",
   operatorOverride: (name: string) => `Operator override for ${name}`,
   operatorOverrideLabel: "Operator override",

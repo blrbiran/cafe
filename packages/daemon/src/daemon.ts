@@ -9031,7 +9031,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       partial: partial || all.length > pageLimit,
       ...(all.length > pageLimit ? { nextCursor: all[pageLimit - 1]!.threadId } : {}),
     });
-    if (this.isRoot) return pageOf(localPage, localPartial);
+    // A Root holds every child; so does a machine that uses no hub (Round 165: a standalone's view
+    // was called partial, which the Web shows as "in progress, task status incomplete" for good).
+    if (this.isRoot || !this.expectsRoot()) return pageOf(localPage, localPartial);
     const parent = this.metaOf(threadId);
     const partialPage = () => ({ children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) });
     if (parent?.from.host !== this.host || !this.rootOnline) return partialPage();
