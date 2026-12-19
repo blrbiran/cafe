@@ -31,7 +31,7 @@ concurrency: 1       # headless worker 进程数
 
   `cafe skill uninstall` 撤销以上改动。
 - **在 Codex 或 Claude Code 里**，`cafe ask` 会记为由该 agent 转达（`--origin agent`，提问人名为 `codex` 或 `claude-code`）。它最多等 100 秒，到时只停止等待、不取消，免得宿主的 shell 超时把它掐断；输出最后会给出继续等待的 `cafe wait` 命令。显式传入的 `--origin`、`--as`、`--timeout`、`--wait-timeout` 优先。
-- **MCP 已停用（Round 160）。** `cafe mcp` 现在只会提示旧注册运行 `cafe skill install`。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
+- **没有 MCP server。** Round 160 停用，Round 161 删除。旧注册会启动失败，`cafe doctor` 会指出它，`cafe skill install` 会把它移除。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
 
 各宿主的 cafe 入口（都可以再用 CLI 提问）：
 

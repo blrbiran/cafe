@@ -6,7 +6,7 @@ import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { Command, Option } from "commander";
+import { Command } from "commander";
 import { afterCancelEventIds, START_AGENT_NEXT, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
@@ -25,10 +25,6 @@ import { integerOption } from "../numeric-options.ts";
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, time } from "../context.ts";
 
-/** Round 160: a flag that moved to its own command fails and names it (one release; spec §3.3). */
-function moved(command: string): CliError {
-  return new CliError("moved", `moved: use \`${command}\``);
-}
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 function stamped(line: string, at: number): string {
@@ -316,12 +312,7 @@ program
   .option("--status <status>")
   .option("--channel <name>", "only this channel")
   .option("--limit <n>", "", Number, 30)
-  // Round 160: Customer commands only read, so an agent sandbox can allow them by prefix (spec §3.3).
-  .addOption(new Option("--owned-by <host>").hideHelp())
-  .addOption(new Option("--abandon-copies").hideHelp())
-  .addOption(new Option("--yes").hideHelp())
   .action(async (o) => {
-    if (o.abandonCopies || o.ownedBy || o.yes) throw moved("cafe abandon-copy --owned-by <host> [--yes]");
     await ensureDaemon();
     const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
     const list = await api<ThreadMeta[]>(`/api/threads?${q}`);
@@ -376,11 +367,7 @@ program
   .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory; an existing file is never replaced", ".")
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
-  .addOption(new Option("--rm").hideHelp())
-  .addOption(new Option("--abandon-copy").hideHelp())
   .action(async (id: string, o) => {
-    if (o.rm) throw moved(`cafe delete ${id}`);
-    if (o.abandonCopy) throw moved(`cafe abandon-copy ${id}`);
     if (o.order && (o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
       throw new Error("--order cannot be combined with --download, --children, --before, --limit, or --heartbeat");
     }

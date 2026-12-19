@@ -10,35 +10,12 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
 
-import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
+import { api, base, ensureDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `integrations` commands, registered by main.ts in their original order. */
 export function registerIntegrations(program: Command): void {
   const here = entryHere();
-
-// Round 160 (spec 2026-12-19 one Customer entry §3.5): retired. Agents use the CLI through the cafe
-// skill; both commands stay one release so old registrations and old instructions find the way.
-const mcp = program
-  .command("mcp")
-  .description("retired: agents use the cafe CLI through the cafe skill (run cafe skill install)")
-  // An old registration may still pass `--as <name>` / `--operator`; the stub ignores them.
-  .allowUnknownOption()
-  .allowExcessArguments()
-  .action(async () => {
-    await (await import("../mcp-retired.ts")).runRetiredMcp(cafeVersion());
-  });
-mcp
-  .command("install")
-  .description("retired: runs cafe skill install, which also removes the old cafe MCP registration")
-  .allowUnknownOption()
-  .option("--dry-run", "print what would change")
-  .action(async (o) => {
-    const { installSkill } = await import("../agent-hosts.ts");
-    const { hostPaths } = await import("./maintenance.ts");
-    const lines = installSkill(hostPaths(here), { dryRun: !!o.dryRun });
-    out(["`cafe mcp` was removed; installing the cafe skill instead.", ...lines].join("\n"), { results: lines, dryRun: !!o.dryRun });
-  });
 
 const claudeCmd = program.command("claude").description("the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe");
 claudeCmd

@@ -141,13 +141,6 @@ try {
     assert(outText.includes(join("@blrbiran", "cafe", "skills", "cafe")) || outText.includes(join(pkg.name, "skills", "cafe")), outText);
   });
 
-  check("retired cafe mcp points an old registration at cafe skill install", () => {
-    const line = execFileSync(cafeBin, ["mcp"], { env, encoding: "utf8", input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "release-test" } } })}\n` });
-    const r = JSON.parse(line.trim().split("\n")[0]);
-    assert(r.result?.serverInfo?.name === "cafe" && r.result.instructions?.includes("cafe skill install"), line.slice(0, 200));
-    return `version ${r.result.serverInfo.version}`;
-  });
-
   check("claude install --dry-run finds the packaged Claude Code plugin", () => {
     const outText = execFileSync(cafeBin, ["claude", "install", "--dry-run"], { env, encoding: "utf8" });
     assert(outText.includes(join("cafe", "claude-plugin")) && outText.includes("claude plugin install cafe@cafe-local"), outText);

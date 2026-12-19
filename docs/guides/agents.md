@@ -31,7 +31,7 @@ concurrency: 1       # headless worker processes
 
   `cafe skill uninstall` undoes it.
 - **Inside Codex or Claude Code**, `cafe ask` records itself as relayed by that agent (`--origin agent`, customer name `codex` or `claude-code`). It also stops waiting after 100 s without cancelling, so the host's shell timeout never cuts it off. The output ends with the `cafe wait` command that continues. Explicit `--origin`, `--as`, `--timeout` and `--wait-timeout` win.
-- **MCP is retired (Round 160).** `cafe mcp` now only tells an old registration to run `cafe skill install`. Claude Desktop's chat and Cowork modes run shell commands in a VM that cannot reach this machine, so they are not supported.
+- **There is no MCP server.** It was retired in Round 160 and removed in Round 161. An old registration fails to start; `cafe doctor` names it and `cafe skill install` removes it. Claude Desktop's chat and Cowork modes run shell commands in a VM that cannot reach this machine, so they are not supported.
 
 How each host exposes cafe (all of them can also ask through the CLI):
 
