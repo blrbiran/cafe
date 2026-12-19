@@ -158,6 +158,7 @@ program
         ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
         ...(o.timeout > 0 ? { timeoutMs: o.timeout } : {}),
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+        ...(caller.handBackOnQuestion ? { handBackOnQuestion: true } : {}),
         ...(warnings.length ? { warnings } : {}),
         waitReport: o.waitReport !== false,
         reportGraceMs: o.reportWait,
@@ -195,9 +196,11 @@ program
   .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
   .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
   .action(async (id: string, o) => {
-    const waitTimeoutMs = o.waitTimeout ?? callerDefaults().waitTimeoutMs;
+    const caller = callerDefaults();
+    const waitTimeoutMs = o.waitTimeout ?? caller.waitTimeoutMs;
     const status = await follow(id, {
       orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait,
+      ...(caller.handBackOnQuestion ? { handBackOnQuestion: true } : {}),
       ...(waitTimeoutMs !== undefined ? { waitTimeoutMs, resumedWait: true } : {}),
     });
     process.exitCode = status === "done" ? 0 : 1;

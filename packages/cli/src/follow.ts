@@ -57,6 +57,11 @@ export interface FollowOptions {
    * The projection never downgrades awaiting_report; this only bounds how long this command waits.
    */
   reportGraceMs?: number;
+  /**
+   * Round 160: an agent host (no terminal to answer at) hands a member's question back at once
+   * instead of waiting out its budget: the agent relays it to the person. Nothing is cancelled.
+   */
+  handBackOnQuestion?: boolean;
 }
 
 type WaitReply = { from: string; text: string; final: boolean; source?: string };
@@ -79,6 +84,8 @@ interface FollowState {
   shownClarifications?: Set<string>;
   /** The Thread's latest Order when the follow started (scopes questions without --order). */
   currentOrderId?: string;
+  /** Round 160: stop the wait now, with the open questions (`handBackOnQuestion`). */
+  handBack?: () => void;
   observedOrderStatus?: "open" | ThreadMeta["status"];
 }
 
@@ -149,6 +156,8 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
     if (done.signal.aborted) return;
     if (open) {
       state.awaitingAnswer = open;
+      // The stop prints every open question with its `cafe answer` command, once.
+      if (open.length && opts.handBackOnQuestion && state.handBack) return state.handBack();
       for (const child of open) {
         if (shown.has(child.threadId)) continue;
         shown.add(child.threadId);
@@ -201,7 +210,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     }
     settle();
   };
-  const state: FollowState = { currentOrderId: opts.orderId };
+  const state: FollowState = { currentOrderId: opts.orderId, handBack: () => stop("wait_timeout") };
   const onInt = () => stop("intr");
   const removeInt = deps.sigint(onInt);
   const timeoutMs = opts.timeoutMs ?? opts.waitTimeoutMs;

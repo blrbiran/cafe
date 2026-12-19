@@ -13,8 +13,8 @@ const cleanup = useCleanup();
 describe("callerDefaults (Round 160, spec one Customer entry §3.2)", () => {
   it("maps an agent host's markers to origin, label and a wait budget", () => {
     expect(callerDefaults({})).toEqual({ origin: "human", as: "cli" });
-    expect(callerDefaults({ CODEX_THREAD_ID: "01abc" })).toEqual({ origin: "agent", as: "codex", waitTimeoutMs: AGENT_WAIT_MS });
-    expect(callerDefaults({ CLAUDECODE: "1" })).toEqual({ origin: "agent", as: "claude-code", waitTimeoutMs: AGENT_WAIT_MS });
+    expect(callerDefaults({ CODEX_THREAD_ID: "01abc" })).toEqual({ origin: "agent", as: "codex", waitTimeoutMs: AGENT_WAIT_MS, handBackOnQuestion: true });
+    expect(callerDefaults({ CLAUDECODE: "1" })).toEqual({ origin: "agent", as: "claude-code", waitTimeoutMs: AGENT_WAIT_MS, handBackOnQuestion: true });
     expect(callerDefaults({ CLAUDECODE: "0" })).toEqual({ origin: "human", as: "cli" });
     expect(AGENT_WAIT_MS).toBeLessThan(120_000); // under Claude Code's default Bash timeout
   });

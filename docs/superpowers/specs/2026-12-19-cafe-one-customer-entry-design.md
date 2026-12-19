@@ -58,6 +58,7 @@ MCP marked every ask `origin: "agent"`, labelled it with the client's name, and 
 - Explicit `--origin`, `--as`, `--timeout` and `--wait-timeout` always win.
 - The default wait means `ask` and `wait` stop waiting after 100 s. Nothing is cancelled. The output ends with the exact `cafe wait <thread> --order <order>` command.
 - The 100 s limit keeps a host from killing the shell first; the Claude Code Bash default is 120 s. The thread ID is already printed before the wait starts.
+- An agent host also **hands a member's question back at once** (`handBackOnQuestion`). It has no terminal to answer at, so waiting out the 100 s only delays the person. `ask`/`wait` stop as soon as a question for the person is open. They print each question once, with its `cafe answer` command and the `cafe wait` that continues, and cancel nothing (#294 rules). This is the problem MCP had (§1), fixed at the right place.
 - `ensureDaemon()` removes the two marker variables, `CODEX_THREAD_ID` and `CLAUDECODE`, from the environment of a daemon it spawns. Otherwise a daemon started by an agent's first `cafe ask` would pass them on, and its workers' own `cafe` calls would be labelled as that host. Other variables are user configuration and are kept, for example `CODEX_HOME` and provider settings such as `CLAUDE_CODE_USE_BEDROCK`.
 
 ### 3.3 Make the Customer commands safe to allow by prefix

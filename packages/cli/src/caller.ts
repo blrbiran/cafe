@@ -12,6 +12,8 @@ export interface CallerDefaults {
   as: string;
   /** Present only for an agent host: how long `ask` / `wait` follow before handing back. */
   waitTimeoutMs?: number;
+  /** An agent host has no terminal to answer at: hand a member's question back at once. */
+  handBackOnQuestion?: true;
 }
 
 type Env = Record<string, string | undefined>;
@@ -19,9 +21,9 @@ type Env = Record<string, string | undefined>;
 export function callerDefaults(env: Env = process.env): CallerDefaults {
   const waitTimeoutMs = Number(env.CAFE_TEST_AGENT_WAIT_MS) || AGENT_WAIT_MS;
   // Codex sets CODEX_THREAD_ID for every command it runs (CLI, desktop app, IDE; verified on 0.176.1).
-  if (env.CODEX_THREAD_ID) return { origin: "agent", as: "codex", waitTimeoutMs };
+  if (env.CODEX_THREAD_ID) return { origin: "agent", as: "codex", waitTimeoutMs, handBackOnQuestion: true };
   // Claude Code sets CLAUDECODE=1 in its Bash tool.
-  if (env.CLAUDECODE === "1") return { origin: "agent", as: "claude-code", waitTimeoutMs };
+  if (env.CLAUDECODE === "1") return { origin: "agent", as: "claude-code", waitTimeoutMs, handBackOnQuestion: true };
   return { origin: "human", as: "cli" };
 }
 
