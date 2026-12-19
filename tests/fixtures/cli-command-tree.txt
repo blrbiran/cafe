@@ -43,7 +43,6 @@ Commands:
   router                                               LLM routing: pick a model and see what is actually running
   barista                                              headless Baristas supervised by the daemon (pi, omp, codex, claude)
   team                                                 agent teams declared in .cafe (v4-11)
-  mcp                                                  retired: agents use the cafe CLI through the cafe skill (run cafe skill install)
   claude                                               the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe
   serve [options]                                      be a Barista by running a command per question (prompt on stdin, answer on stdout)
   pi-extension-path                                    print the path of the cafe pi extension (for `pi -e` / `omp -e` or the extensions list)
@@ -1178,28 +1177,6 @@ clear removed-team tombstones that nothing still uses (#264)
 
 Options:
   --dry-run   list what would be cleared without changing anything
-  -h, --help  display help for command
-
-=== cafe mcp
-Usage: cafe mcp [options] [command]
-
-retired: agents use the cafe CLI through the cafe skill (run cafe skill install)
-
-Options:
-  -h, --help         display help for command
-
-Commands:
-  install [options]  retired: runs cafe skill install, which also removes the
-                     old cafe MCP registration
-
-=== cafe mcp install
-Usage: cafe mcp install [options]
-
-retired: runs cafe skill install, which also removes the old cafe MCP
-registration
-
-Options:
-  --dry-run   print what would change
   -h, --help  display help for command
 
 === cafe claude
