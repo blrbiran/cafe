@@ -5,7 +5,7 @@ import { Command, CommanderError } from "commander";
 import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, similar } from "./context.ts";
-import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, type AskReceipt } from "./errors.ts";
+import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, splitNext, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -22,10 +22,8 @@ function fail(error: string, message: string, extra: { suggestions?: string[]; h
   const code = extra.exitCode ?? 1;
   if (WANTS_JSON) {
     // Round 166: the next step is its own field, so an agent reads it without parsing the message.
-    const at = message.indexOf("\nnext: ");
-    const next = at < 0 ? undefined : message.slice(at + "\nnext: ".length);
-    if (next !== undefined) message = message.slice(0, at);
-    const data = JSON.stringify({ error, message, ...(next ? { next } : {}), ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
+    const split = splitNext(message);
+    const data = JSON.stringify({ error, message: split.message, ...(split.next ? { next: split.next } : {}), ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
     // A pipe can buffer the whole error, including its receipt, past this turn.
     process.stdout.write(`${data}\n`, () => process.exit(code));
     return;

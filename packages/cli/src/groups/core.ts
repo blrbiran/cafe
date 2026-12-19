@@ -7,6 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { shellWord } from "../shell.ts";
 import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
@@ -199,7 +200,8 @@ function startHereNext(): string | undefined {
     const doc = readCafeFile(file);
     if (doc.role !== "barista" || doc.team) return undefined;
     const dir = dirname(file);
-    return `start ${doc.name}, this directory's agent: cafe barista start${dir === resolve(process.cwd()) ? "" : ` --dir ${dir}`} (add --agent codex or --agent claude to use those)`;
+    // `cafe barista start` alone runs pi; a stopped agent is not remembered, so name the runtime.
+    return `start ${doc.name}, this directory's agent, with the runtime it used: cafe barista start${dir === resolve(process.cwd()) ? "" : ` --dir ${shellWord(dir)}`} --agent codex (or --agent claude, pi, omp)`;
   } catch {
     return undefined;
   }

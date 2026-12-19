@@ -4765,7 +4765,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Round 164: an agent on another Host is visible only through the Root; with the Root unreachable,
     // say that instead of "nobody online" (which sends the person to start an agent here).
     // Only where a Root is expected (the Web's hub link rule): a standalone Home has no Root to blame.
-    const viaOfflineHub = (code: string) => code === "no_online_barista" && !!parsed?.host && parsed.host !== this.host && this.expectsRoot() && !this.rootOnline;
+    const hubDown = this.expectsRoot() && !this.rootOnline;
+    const viaOfflineHub = (code: string) => code === "no_online_barista" && !!parsed?.host && parsed.host !== this.host && hubDown;
     const failure = (code: NonNullable<RoutingDecision["failure"]>, reason: string, refuse = false): RoutingDecision => {
       if (refuseUnresolved && refuse) throw new RpcError(code, reason);
       if (viaOfflineHub(code)) return { targets: [], mode: "unicast", reason: `${reason}: ${parsed!.host} is reached through the Root, which this machine cannot reach now`, router: "explicit", candidates: [], failure: code, hubOffline: true };
@@ -4774,16 +4775,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const routed = (ids: string[], reason: string): RoutingDecision => ({ targets: ids, mode: "unicast", reason, router: "explicit", candidates: [] });
     // Round 166: a name nobody online carries is not always a typo. With the Root unreachable the
     // other machines' agents are invisible; with nobody online at all, a stopped agent is likelier.
+    // A near-miss of a known name is a typo whatever else is down, so it is checked first.
     const unknownTarget = (names: string[]): RoutingDecision => {
       const decision = (failure: "unknown_team" | "no_online_barista", reason: string, hubOffline = false): RoutingDecision =>
         ({ targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure, ...(hubOffline ? { hubOffline: true as const } : {}) });
-      if ((!parsed?.host || parsed.host !== this.host) && this.expectsRoot() && !this.rootOnline) {
+      const likely = didYouMean(parsed!.name, names);
+      if (likely) return decision("unknown_team", `unknown target ${order.to}${likely}`);
+      if ((!parsed?.host || parsed.host !== this.host) && hubDown) {
         return decision("unknown_team", `no agent named ${order.to} on this machine, and the agents on other machines are known through the Root, which this machine cannot reach now`, true);
       }
       if (!this.registry.all().some((r) => r.role === "barista" && r.status !== "offline")) {
         return decision("no_online_barista", `no agent is online, so nobody can take ${order.to}`);
       }
-      return decision("unknown_team", `unknown target ${order.to}${didYouMean(parsed!.name, names)}`);
+      return decision("unknown_team", `unknown target ${order.to}`);
     };
     if (!roster) {
       const ids = this.explicitTargets(order);

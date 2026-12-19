@@ -14,9 +14,10 @@ cafe abandon-copy --owned-by <host> [--yes]   # the same for every copy that Hos
 cafe tail                 # every event across the network (add --json, --host, --type, --thread; heartbeats hidden)
 cafe inbox                # questions waiting for your answer, then the conversations you started
 cafe barista list         # headless Baristas supervised by this daemon
+cafe reply <threadId> --agent <address> "..."  # reply as a target Barista from a script; --attach to send files
 ```
 
-- Web UI: `cafe web` opens it linked to the user; `cafe daemon status` prints its addresses on the `web:` line (`http://127.0.0.1:4777/` with the default port). It has pages for Agents, Threads and Network. From another device, prefer the encrypted `https://<address>:4778/` (the device must trust the cafe CA from `/ca.crt`, fingerprint checked against `cafe root show`); paste the token (`cafe config get token`) when the page asks, or use `…/#token=<token>`; never put the token in `?token=` (the daemon only accepts `Authorization: Bearer`). `cafe daemon status` prints the addresses on its `web:` line.
+- Web UI: `cafe web` opens it linked to the user; `cafe daemon status` prints its addresses on the `web:` line (`http://127.0.0.1:4777/` with the default port). It has pages for Agents, Threads and Network. From another device, prefer the encrypted `https://<address>:4778/` (the device must trust the cafe CA from `/ca.crt`, fingerprint checked against `cafe root show`); paste the token (`cafe config get token`) when the page asks, or use `…/#token=<token>`; never put the token in `?token=` (the daemon only accepts `Authorization: Bearer`).
 - Logs: `daemon.log` and `logs/barista-*.log` in the Cafe Home (`~/.cafe`, or `CAFE_HOME`).
 - Thread files (read-only mirror of the database, safe to grep): `sessions/<date>/<threadId>.jsonl` in the Cafe Home.
 - `claude·bg` in `cafe agents` is a Claude Code session running in the background (no terminal); attach and exit, or `/cafe off` in it, to take it offline.

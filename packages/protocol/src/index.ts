@@ -930,7 +930,7 @@ export function orderDeliveryFailure(result: {
     : code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
     // Round 165: a mistyped name is the commonest first-run miss; the code stays for scripts.
-    : code === "unknown_team" ? "`cafe agents` lists who is online now; an agent you stopped comes back with `cafe barista start` in its directory, then ask again with --to <name>"
+    : code === "unknown_team" ? "`cafe agents` lists who is online now; an agent you stopped comes back with `cafe barista start --agent <the runtime it used>` in its directory, then ask again with --to <name>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }

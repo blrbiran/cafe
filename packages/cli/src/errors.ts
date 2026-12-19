@@ -62,3 +62,16 @@ export async function orderWaitHttpError(res: Response, context: string): Promis
   }
   return Object.assign(new Error(`${context}: ${res.status}`), { status: res.status });
 }
+
+/**
+ * Round 166: under --json the next step is its own field. Only the `next:` line moves; any line after
+ * it (a `warning:` an ask collected) stays in the message.
+ */
+export function splitNext(message: string): { message: string; next?: string } {
+  const at = message.indexOf("\nnext: ");
+  if (at < 0) return { message };
+  const start = at + "\nnext: ".length;
+  const end = message.indexOf("\n", start);
+  const next = (end < 0 ? message.slice(start) : message.slice(start, end)).trim();
+  return { message: message.slice(0, at) + (end < 0 ? "" : message.slice(end)), ...(next ? { next } : {}) };
+}

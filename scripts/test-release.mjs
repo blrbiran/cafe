@@ -66,8 +66,12 @@ const olderVersion = (a, b) => {
 };
 // The release a person upgrades from: the newest published final version older than this one.
 function previousRelease(name, version) {
-  if (upgradeFrom !== "published") return upgradeFrom;
   const mine = versionParts(version);
+  if (upgradeFrom !== "published") {
+    const asked = versionParts(upgradeFrom);
+    if (!asked || !mine || !olderVersion(asked, mine)) throw new Error(`--upgrade-from ${upgradeFrom} is not a release older than ${version}`);
+    return upgradeFrom;
+  }
   const published = JSON.parse(execFileSync("npm", ["view", name, "versions", "--json"], { encoding: "utf8" }));
   const older = [].concat(published).map((v) => [v, versionParts(v)]).filter(([, p]) => p && mine && olderVersion(p, mine));
   older.sort((x, y) => (olderVersion(x[1], y[1]) ? -1 : 1));
@@ -104,6 +108,7 @@ try {
       const customerAnchor = suffix ? "作为-customer" : "as-a-customer";
       assert(text.includes(`${base}/blob/v${pkg.version}/docs/guides/agents${suffix}.md#${customerAnchor})`), `${file} lost its Customer section anchor`);
       assert(text.includes(`${base}/tree/v${pkg.version}/docs/adr/)`), `${file} does not link to tagged architecture decisions`);
+      assert(!text.includes("until-published"), `${file} still carries the until-published note`);
       const relative = [...text.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1]).filter((href) => !/^(?:https?:\/\/|#)/.test(href));
       assert(!relative.length, `${file} has unresolved relative links: ${relative.join(", ")}`);
     }
@@ -150,15 +155,18 @@ try {
       old("daemon", "stop");
       return from;
     });
-    for (let i = 0; i < 100; i++) {
+    let oldGone = false;
+    for (let i = 0; i < 100 && !oldGone; i++) {
       try {
         execFileSync("curl", ["-sf", `http://127.0.0.1:${port}/api/health`], { stdio: "ignore" });
         await sleep(100);
       } catch {
-        break;
+        oldGone = true;
       }
     }
     if (!legacy) throw new Error(`could not prepare a ${from} Home to upgrade`);
+    // The new daemon must not race the old one for the port and the database.
+    if (!oldGone) throw new Error(`the ${from} daemon was still answering 10 s after cafe daemon stop`);
   }
 
   check("cafe --version", () => {

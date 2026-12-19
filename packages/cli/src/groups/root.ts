@@ -104,18 +104,19 @@ root
   .description("check this machine's connection to its Root (the running daemon's link, else a token probe)")
   .action(async () => {
     const c = loadConfig();
-    if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
     // #428: while this Home's daemon runs, its own link is the answer. A token probe would pass for
-    // a machine the hub has removed (the API takes the shared token), contradicting doctor.
+    // a machine the hub has removed (the API takes the shared token), contradicting doctor. Read it
+    // before needing `root`: an encrypted child may know its hub only by the pinned ID (usesHub).
     const own = await ownDaemonRunning().catch(() => false) ? await api<HubLinkInput>("/api/health").catch(() => undefined) : undefined;
     const link = own && hubLink(own);
     if (link?.kind === "refused") {
-      throw new Error(`root ${c.root} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
+      throw new Error(`root ${link.hub ?? c.root ?? "(the hub)"} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }
     if (link?.kind === "online") {
-      const hub = link.hub ?? c.root;
+      const hub = link.hub ?? c.root ?? "(the hub)";
       return out(`root ${hub} online (this machine's daemon is connected to it)`, { root: hub, online: true, via: "daemon" });
     }
+    if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
     const tls = readTlsConfig(c);
     try {
       // A TLS Root is reached over https; the CA is applied so the probe verifies rather than skips.

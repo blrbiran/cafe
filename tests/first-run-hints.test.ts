@@ -61,7 +61,7 @@ describe("first-run hints", () => {
     cleanup.push(() => rmSync(repo, { recursive: true, force: true }));
     writeFileSync(join(repo, ".cafe"), "name: project-agent\ndescription: answers\nrole: barista\n");
     cwd = repo;
-    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start project-agent, this directory's agent: cafe barista start (add --agent codex or --agent claude to use those)\n");
+    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start project-agent, this directory's agent, with the runtime it used: cafe barista start --agent codex (or --agent claude, pi, omp)\n");
     cwd = home;
     // Round 164 review: a Home with no Root is never told the Root is the problem.
     const elsewhere = await cafe("ask", "--to", "helper#1@workstation", "hi");
