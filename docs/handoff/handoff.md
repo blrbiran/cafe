@@ -229,6 +229,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A blocking ask has a limit (round 56, #289, v4-26 rev.4).** `cafe_ask({ wait: true })` blocks at most 10 minutes (`askWaitMs`, `CAFE_ASK_WAIT_MS` for tests), then returns what arrived and hands the Order back to the ordinary reply path. It never cancels. No new parameter (a schema change would hit running members, #200). A plain hand-back is `handedBack`: its close wakes even with no text when no conclusion arrived, and a cancel by someone else wakes with "no answer will come". `collect: "all"` survives. A delegated hand-back keeps an ordinary entry and wakes through the delegation branch; it is told not to report the parent yet.
 - **An operational decline says whether anything was done (round 56, v4-30; Round 161 asymmetric contract).** `order.declined.started` is recorded by the decliner only: `false` = certainly nothing was done (the one strong claim; a wrong `false` invites a double run), `true` = it may have changed something, omitted = unknown. Do not make `true` precise everywhere: acked-only retirement, headless spawns, Codex and stored records set it whenever work could have begun. The Claude Code plugin sets a precise `false` (no main-loop `tool.call` in the Order's turn); Round 162: Codex members too — only passive items (`userMessage`, `hookPrompt`, `agentMessage`, `reasoning`, `plan`, `contextCompaction`) mean nothing was done, any other or unknown item type may have acted (`codexActed`); the TUI path must read the finished turn with `itemsView: "full"` because Codex's default summary view drops commands and file changes. Failure wording lives only in `bridge/failure.ts` `stoppedReason`. Text comes from `declineStartedNote` ("nothing was done" / "it may have made changes"); the Web uses `unavailableText`/`declineKind`/`declineStep` ("没动手" / "可能已动手" / "没能处理" when unknown). Never infer it in the daemon.
 - **The daemon keeps the Claude Code plugin copy current (Round 161).** Claude Code loads the plugin in place from `<CAFE_HOME>/claude-marketplace/cafe`; `cafe daemon run` calls `refreshClaudePlugin` after start (lease held): per-file atomic replace, content-hash version, a working `cafe.json` argv is kept. Never go back to "only `cafe claude install` writes it": fixes then never reach sessions.
+- **The daemon role lives in `config.yml` only (Round 163, #386).** `daemon install --root` sets `mode: root` exactly like `daemon start --root` (`setConfigValue`), through `InstallHooks.prepare` after every ownership/state check and before the old daemon stops; it is never rolled back. The install transaction in `service.ts` covers the service definition and job only and never reads or writes `config.yml`. Do not put the role into the launchd/systemd definition (two truths) or bring back config snapshots/restores.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 - **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
 - **A worktree's copy of `.cafe` is not the roster (round 57, #302).** Without `--dir`, every team command finds the nearest `.cafe` upward; it is a copy when its directory is not a synced root, lies strictly inside one (realpath), names the same team and channel (or is unreadable), and a `.git` entry sits between it and that root. `status`/`context` then use the root with a stderr note; `sync`/`start`/`stop` refuse and print both `--dir` choices. An explicit `--dir` is used as given (`team context`/`stop` no longer default it to cwd).
@@ -280,6 +281,55 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 163 — #386 结构解：角色只在 config.yml 一处，安装事务不再碰它；macOS/Linux 原生实测
+
+**起因。** 台账仍只有 4 条开放项：#376、#409 等外部条件；#431 Round 159 已修（台账里仍为「未决」，测试者是按 Round 158 的代码开的）；#386 在 Round 160 被说成「代码侧判据已满足，只差原生实证」。本轮核实后发现这个说法不准：`daemon install --root` 仍把 `mode: root` 写在安装事务里，`service.ts` 有约 50 行配置快照、回滚和备份代码，候选 daemon 可能已运行时又有意不回滚配置。台账提的修法（launchd/systemd 定义带 `--root`，以定义为准）会让角色有两份真相，还要加不一致检查和旧定义迁移。
+
+**用户决定（本轮）。** 采纳 agent 的方案：`--root` 安装失败后这个 Home 仍是 root，不回退，输出说明自启动没装上；允许改写判据；允许必要的付费实测（本轮没用到）。
+
+**改动（#386）。**
+- 角色只在 `config.yml`。`daemon install --root` 和 `daemon start --root` 用同一个 `setConfigValue("mode", "root")`。
+- `InstallHooks.root` 换成 `InstallHooks.prepare`：`installChecked()` 在所有归属和状态检查（Health 归属、作业读回、systemd 排队/过渡态）通过后、停旧 daemon 和改定义之前调用一次，从不回滚。
+- 安装事务只管服务定义和作业：`restoreInstallFiles` → `restoreInstallDefinition`，`retainInstallPreimages` → `retainInstallPreimage`（只留定义），删掉 `setInstallRoot`、`ConfigChange`、`checkCandidateConfig`、`checkConfig` 和 `bootstrapUnloadedLaunchd` 的 `beforeBootstrap`。失败措辞从「definition and config」改为「definition」。
+- CLI：角色已保存而安装失败时，错误末尾加 `Autostart was not installed, but this machine is now the Root (mode: root saved in config.yml); cafe daemon start runs it as the Root.`；成功时也说明；`--dry-run --root` 先打印 `# first: set mode: root in config.yml (kept even if the install fails)`，JSON 带 `setsRoot`。`docs/guides/operations*.md` 写明这条语义。
+- `service.ts` 533 → 490 行；含测试合计净删约 30 行。
+- 完整回归：423 个文件、2911 个测试通过，3 个跳过，0 失败，0 偶发，日志里没有 Unhandled；typecheck 通过。没跑 Web 构建、`routing:eval`、`test:release`、多 Host 压测和写页闸门：本轮不碰 Web、路由、打包、复制和存储（CI 仍会跑前三项）。
+- 旧规格 `2026-12-15-cafe-managed-service-role-design.md`（角色写进定义）标为作废，没有实现；`2026-12-14-cafe-interrupted-install-design.md` 的角色部分标为作废。
+
+**验证。**
+- 先写测试再改；反向验证：把 `prepare` 挪到停旧 daemon 之后，顺序测试变红。
+- 新不变量：所有安装失败路径下 `config.yml` 逐字不变（服务层从不读写它）；`prepare` 在检查之后、shutdown 之前；归属检查失败时 `prepare` 不运行。
+- macOS 原生（隔离 `CAFE_HOME`、label `dev.cafe.test386`、端口 4799、明文、无 discovery）：launchd 拒绝 bootstrap（坏 plist）→ `service_install_failed`、`The failed installation was removed.`、定义已删、作业未加载、`mode: root` 保留、无备份目录；正常安装 → 作业加载、daemon `isRoot: true`；卸载后作业和定义都没了。
+- Linux 原生（OrbStack 里已有的 `round128-native-check`，Ubuntu 24.04，systemd 255，用户 `cafecheck`）：正常安装 → `LoadState=loaded ActiveState=active UnitFileState=enabled`、`isRoot: true`；卸载干净。人为去掉 `ExecStart`（`bad-setting`）时走原有的保守路径：候选 unit 读不清就当作可能已运行，留下定义并报 `service_install_recovery_required`，`mode: root` 保留。生成的 unit 不会出现这种情况，本轮不改。
+- 顺带补上 Round 162 的 Linux 缺口（#353）：同一台机器上，用测试用的假 Codex app-server 和一个假 Codex 父进程，经 `/bin/sh -c`（dash，不 exec）运行已安装的钩子命令 → 以 `.cafe` 所在目录身份加入（会话开在子目录）；父进程活着时成员撑过一个 30 秒检查周期；杀掉父进程后 15–24 秒成员被移除。
+- 测试用的 unit、隔离目录和代码副本都已删除；OrbStack 本来没运行，测完已停。
+
+**从真实使用找问题（本轮第二件事）。** 本机 `cafe.db` 12-12 以后只有 12-18 一天的使用，两条 `could not answer: error` 就是 Round 161 已修的那两次。`daemon.stdout.log` 里有 3658 次 `another cafe daemon is already running`：这是 launchd 作业在别的进程占着租约时按 10 秒节流反复重启留下的。核对当前代码，`daemon start`、`install`、`restart`、`update` 都先走作业，这种情况只在 #319 B2（Round 111）之前出现过，不再改。`no such table: state_task_stops` 来自主线没有的旧分支 schema。没有新的问题。
+
+**评审。** 独立代码评审：批准，0 CRITICAL / 0 IMPORTANT / 6 MINOR，全部采纳：顺序断言改用 indexOf；Linux 测试加上 `prepare`（失败后保留角色、排队态拒绝时 `prepare` 不运行）；失败提示改为「mode: root 已存，从下次启动起以 Root 运行」，因为恢复出来的旧 daemon 仍按旧角色运行；作废的规格加标注。评审确认运行中的 daemon 不会覆盖磁盘上的角色（`saveRuntimeConfig` 和 `/api/config` 都先读磁盘再写）。评审指出的唯一非配置行为变化：`--root` 安装时 `replaceFileImage` 失败，现在和普通安装走同一个分支（保留旧作业），两个分支都以 `assertFileImage(f.file, prior)` 收尾，安全。
+
+**已知边界（不做）。**
+- `--root` 安装失败后不回退角色，这是有意的语义，和 `daemon start --root` 一致。
+- Linux 上候选 unit 状态读不清（如 `bad-setting`）时保守地当作可能已运行。
+- CLI 层的提示文字（`daemon.ts` 里的错误附注、`setsRoot`、dry-run 的 `# first:` 行）没有单元测试：`daemon install` 用真实的 launchd label，无法在测试里安全运行。
+
+**下一步 / 等人。**
+- 测试者复测 #386（macOS、Linux 各一次）、#431，以及 Round 160–162 的条目。
+- 用户决定：是否在自己的 `~/.codex` 运行 `cafe codex install`；#409 选定受看护仓库和费用上限。
+- #376（ssh1）、#335、Discord：外部条件不变。
+- Linux 实测机：OrbStack 里的 `round128-native-check`（用户 `cafecheck`，systemd --user 已开 linger，node 在 `~/round128-node/bin`，旧依赖在 `~/round128-src/node_modules`；`package-lock.json` 没变时可以直接复制）。用 `git archive HEAD | orb -m round128-native-check -u cafecheck bash -c 'tar -x -C …'` 拷代码。OrbStack 平时不运行，`orb list` 会把它和 `orca-linux-smoke-20261012` 一起启动，测完 `orb stop`。
+
+**给台账维护者的建议。**
+
+```text
+#386｜建议改为「已修」（Round 163）。原判据 2「任何失败路径 config.yml 逐字不变」改写为结构不变量：角色只存在 config.yml 一处；daemon install --root 和 daemon start --root 一样，在所有归属检查通过后、停旧 daemon 和写服务定义之前把 mode: root 存进 config.yml，这一步是用户明确要求的角色变更，安装失败也不回退；安装事务本身只管服务定义和作业，从不读写 config.yml。原先建议的「把 --root 写进 launchd/systemd 定义」不采用：那会让角色有两份真相，还要加不一致检查和旧定义迁移。新判据：1）daemon install --dry-run 在作业属于别的 Home 或读不回时报 service_job_<kind> 并给 next，不打印可执行命令（Round 160 起已满足）；dry-run 加 --root 且当前不是 root 时，第一行是 # first: set mode: root in config.yml；2）安装被 launchd 或 systemd 拒绝时报 service_install_failed，说明 The failed installation was removed（或 previous definition was restored），服务定义和作业恢复原状，config.yml 除了 --root 写入的 mode 以外不变；3）带 --root 失败时，错误末尾说明 Autostart was not installed, but mode: root is saved in config.yml，之后 cafe daemon start 以 Root 运行；4）作业属于别的 Home、端口上是别的 Home 的 daemon、systemd 有排队任务时，命令在改任何东西（包括角色）之前就拒绝。证据：tests/service.test.ts、tests/service-install-linux.test.ts；macOS 原生实测（隔离 CAFE_HOME、独立 label、坏 plist 触发 bootstrap 失败、正常安装后 isRoot true、卸载干净）和 Linux 原生实测（Ubuntu 24.04、systemd 255、用户级 unit，正常安装 LoadState loaded、enabled、isRoot true，卸载干净）都已做。复测：用一个新的 CAFE_HOME（另设端口、security.mode plaintext、discovery false），先 cafe daemon install --dry-run --root，再 cafe daemon install --root，确认 cafe daemon status 显示 root，cafe daemon uninstall 后作业消失；macOS 和 Linux 各一次。注意这会占用本账号的 dev.cafe.daemon 或 cafe.service，测试机上不要同时跑真正的 cafe 服务。
+#353｜Round 162 的建议不变，补充 Linux 实测（Round 163）：Ubuntu 24.04，/bin/sh 是 dash；用测试用的假 Codex app-server 和一个假 Codex 父进程，经 /bin/sh -c 运行 cafe codex install 写入的钩子命令。会话开在子目录，按 .cafe 所在目录的身份加入；父进程活着时成员撑过了一个 30 秒检查周期；父进程退出后 15 到 24 秒成员被移除。真实 Codex TUI 在 Linux 上的试用仍待有 Linux 的测试者。
+#431｜沿用 Round 160 的建议，按「已修」关闭。当前 packages/web/src/outcome.ts 的 viewerReason 只有 https、elsewhere、link 三种，不再有「由 agent 或 MCP 发起」的说法；台账里的现象是按 Round 158 的代码记的。
+#376、#409｜维持「部分解决」，外部条件不变：#376 等测试者在 ssh1 升级复测，#409 等 owner 指定受看护仓库和费用上限。本轮复制、存储、team-goals 零改动。
+复核（不改）｜本机 daemon.stdout.log 里有 3658 次 another cafe daemon is already running，是 launchd 作业在别的进程占着租约时按 10 秒节流反复重启留下的；只在 #319 B2（Round 111）之前出现过，当前 daemon start、install、restart、update 都先走作业，不另开条目。延后和不改的 16 条重看过，没有新的触发条件，维持。
+台账文件｜请录入 Round 160 到 162 小节里还没录入的新条目建议；#353 状态和 #330 标题按 Round 161、162 的建议更新；cafe_dogfooding/issue-20261119.archive.md 仍然缺失，请找回并提交。
+```
 
 ### Round 162 — Codex 成员失败时说清是否动过手；Codex 终端会话自动加入（#353 重开并完成）
 

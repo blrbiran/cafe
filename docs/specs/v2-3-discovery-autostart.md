@@ -13,7 +13,7 @@
 
 ## 开机自启
 
-- `cafe daemon install [--root] [--dry-run]`：macOS 写 `~/Library/LaunchAgents/dev.cafe.daemon.plist` 并 `launchctl bootstrap gui/<uid>`；Linux 写 `~/.config/systemd/user/cafe.service` 并 `systemctl --user enable --now`。其他平台报错并提示用 `cafe daemon start`。
+- `cafe daemon install [--root] [--dry-run]`（Round 163：`--root` 和 `daemon start --root` 一样先把 `mode: root` 存进 `config.yml`，安装失败也保留）：macOS 写 `~/Library/LaunchAgents/dev.cafe.daemon.plist` 并 `launchctl bootstrap gui/<uid>`；Linux 写 `~/.config/systemd/user/cafe.service` 并 `systemctl --user enable --now`。其他平台报错并提示用 `cafe daemon start`。
 - 只在崩溃后重启（launchd `KeepAlive.SuccessfulExit=false`，systemd `Restart=on-failure`），`cafe daemon stop` 是正常退出，不会被拉起。
 - 服务里固定了当前的 `node` 绝对路径、`bin/cafe.js` 路径、`CAFE_HOME` 和安装时的 `PATH`（去重、去掉不存在的目录），这样 headless Barista 能找到 `pi` / `claude` / `codex`。**升级 Node（nvm 换版本）或移动仓库后要重新 `cafe daemon install`。**
 - 安装前若已有手动启动的 daemon，会先让它退出再交给服务。

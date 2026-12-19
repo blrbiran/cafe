@@ -200,7 +200,7 @@ describe("autostart service files", () => {
     expect(written).toContain("<key>PATH</key><string>/opt/node/bin:/usr/bin</string>");
   });
 
-  it("checks ownership before config, shutdown or the service write", async () => {
+  it("checks ownership before the role, shutdown or the service write", async () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
     const file = join(home, "Library", "LaunchAgents", `${LABEL}.plist`);
     const f = serviceFile({ ...spec, home, platform: "darwin" });
@@ -210,23 +210,38 @@ describe("autostart service files", () => {
       verifyRunning: async () => { throw new Error("the daemon belongs to another CAFE_HOME"); },
       shutdown: async () => { touched++; },
       waitStopped: async () => { touched++; },
-      root: true,
+      prepare: () => { touched++; },
     }, { platform: "darwin", accountHome: home, runner: fake.runner })).rejects.toThrow(/another CAFE_HOME/);
     expect(touched).toBe(0);
     expect(existsSync(file)).toBe(false);
   });
 
-  it.each(["unchanged", "edited", "loaded"])("handles a fresh bootstrap failure with %s state", async (state) => {
+  it("prepares the role once every check passed, before the old daemon stops or the definition changes (#386)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-prepare-"));
+    const f = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
+    const fake = fakeLaunchd(f.file, home);
+    const order: string[] = [];
+    let running = true;
+    await installManagedService(f, {
+      verifyRunning: async () => { order.push("verify"); return running; },
+      shutdown: async () => { order.push("shutdown"); running = false; },
+      waitStopped: async () => {},
+      prepare: () => { order.push(`prepare:${existsSync(f.file) ? "definition" : "none"}`); },
+    }, { runner: fake.runner });
+    expect(order.indexOf("prepare:none")).toBeGreaterThan(order.indexOf("verify"));
+    expect(order.indexOf("prepare:none")).toBeLessThan(order.indexOf("shutdown"));
+    expect(order.filter((step) => step.startsWith("prepare"))).toHaveLength(1);
+    expect(fake.loaded()).toMatchObject({ home, bin: spec.bin });
+  });
+
+  it.each(["unchanged", "loaded"])("handles a fresh bootstrap failure with %s state and never undoes the prepared role (#386)", async (state) => {
     const home = mkdtempSync(join(tmpdir(), "cafe-svc-recover-"));
     const f = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
     const cfg = join(home, "config.yml");
-    const prior = "# keep the operator's comment\nmode: daemon\n";
-    writeFileSync(cfg, prior, { mode: 0o640 });
+    writeFileSync(cfg, "# keep the operator's comment\nmode: daemon\n", { mode: 0o640 });
     const fake = fakeLaunchd(f.file, home);
     const runner: ServiceJobRunner = (cmd) => {
       if (cmd[1] !== "bootstrap") return fake.runner(cmd);
-      expect(readFileSync(cfg, "utf8")).toContain("mode: root");
-      if (state === "edited") writeFileSync(cfg, "mode: root\nport: 49677\n");
       if (state === "loaded") fake.runner(cmd);
       return { ok: false, stdout: "", stderr: "bootstrap refused" };
     };
@@ -234,27 +249,17 @@ describe("autostart service files", () => {
       verifyRunning: async () => false,
       shutdown: async () => { throw new Error("unexpected shutdown"); },
       waitStopped: async () => {},
-      root: true,
+      prepare: () => writeFileSync(cfg, "mode: root\n"),
     }, { runner })).rejects.toMatchObject({
       code: state === "unchanged" ? "service_install_failed" : "service_install_recovery_required",
       message: expect.stringContaining("bootstrap refused"),
     });
-    const current = readFileSync(cfg, "utf8");
-    if (state === "unchanged") {
-      expect(current).toBe(prior);
-    } else {
-      expect(current).toContain(state === "edited" ? "port: 49677" : "mode: root");
-    }
+    expect(readFileSync(cfg, "utf8")).toBe("mode: root\n");
     expect(existsSync(f.file)).toBe(state !== "unchanged");
-    if (state === "loaded") {
-      const backup = readdirSync(home).find((entry) => entry.startsWith("install-recovery-"));
-      expect(backup).toBeDefined();
-      expect(readFileSync(join(home, backup!, "config.yml"), "utf8")).toBe(prior);
-      expect(statSync(join(home, backup!, "config.yml")).mode & 0o777).toBe(0o600);
-    }
+    expect(readdirSync(home).some((entry) => entry.startsWith("install-recovery-"))).toBe(false);
   });
 
-  it.each(["active", "starting", "idle", "unloaded", "restart-fails", "unload-fails", "config-edited", "unload-config-edited"] as const)("recovers a rejected launchd replacement from %s", async (state) => {
+  it.each(["active", "starting", "idle", "unloaded", "restart-fails", "unload-fails"] as const)("recovers a rejected launchd replacement from %s", async (state) => {
     const home = mkdtempSync(join(tmpdir(), "cafe-svc-owned-recovery-"));
     const old = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
     const candidate = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin", bin: "/candidate/cafe.js" });
@@ -266,25 +271,14 @@ describe("autostart service files", () => {
     writeFileSync(cfg, priorConfig, { mode: 0o600 });
     const active = state !== "idle" && state !== "unloaded";
     const fake = fakeLaunchd(old.file, home, state === "unloaded" ? undefined : { ...spec, home, active: active && state !== "starting" });
-    let refused = false;
     const pids: number[] = [];
     const runner: ServiceJobRunner = (cmd) => {
-      if (cmd[1] === "print" && state === "config-edited" && refused && readFileSync(old.file, "utf8") === priorDefinition) {
-        writeFileSync(cfg, "mode: root\n# changed outside the installer\n");
-      }
-      if (cmd[1] === "bootout" && state === "unload-config-edited") {
-        writeFileSync(cfg, "mode: root\n# changed outside the installer\n");
-        return { ok: false, stdout: "", stderr: "unload refused" };
-      }
-      if (cmd[1] === "kickstart" && state === "unload-config-edited") fake.loaded()!.active = true;
       if (cmd[1] === "bootout" && state === "unload-fails") return { ok: false, stdout: "", stderr: "unload refused" };
       if (cmd[1] !== "bootstrap") return fake.runner(cmd);
       if (readFileSync(old.file, "utf8") === candidate.content) {
-        expect(readFileSync(cfg, "utf8")).toContain("mode: root");
-        refused = true;
         return { ok: false, stdout: "", stderr: "candidate bootstrap refused" };
       }
-      if (state !== "config-edited") expect(readFileSync(cfg, "utf8")).toBe(priorConfig);
+      expect(readFileSync(cfg, "utf8")).toBe(priorConfig);
       expect(readFileSync(old.file, "utf8")).toBe(priorDefinition);
       if (state === "restart-fails") return { ok: false, stdout: "", stderr: "previous bootstrap refused" };
       const result = fake.runner(cmd);
@@ -299,18 +293,15 @@ describe("autostart service files", () => {
       },
       shutdown: async () => { if (state !== "unload-fails") fake.loaded()!.active = false; },
       waitStopped: async () => {},
-      root: true,
     }, { runner })).rejects.toMatchObject({
-      code: ["restart-fails", "idle", "config-edited", "unload-config-edited"].includes(state) ? "service_install_recovery_required" : "service_install_failed",
+      code: ["restart-fails", "idle"].includes(state) ? "service_install_recovery_required" : "service_install_failed",
       message: expect.stringContaining(state.startsWith("unload-") ? "unload refused" : "candidate bootstrap refused"),
     });
-    expect(readFileSync(cfg, "utf8")).toBe(state.endsWith("config-edited") ? "mode: root\n# changed outside the installer\n" : priorConfig);
+    // #386: the install transaction never reads or writes config.yml.
+    expect(readFileSync(cfg, "utf8")).toBe(priorConfig);
     expect(readFileSync(old.file, "utf8")).toBe(priorDefinition);
     expect(statSync(old.file).mode & 0o777).toBe(0o640);
-    if (state === "unload-config-edited") {
-      expect(fake.loaded()).toMatchObject({ bin: spec.bin, active: false });
-      expect(fake.commands.some((cmd) => cmd[1] === "kickstart")).toBe(false);
-    } else if (state === "active" || state === "starting" || state === "unload-fails") {
+    if (state === "active" || state === "starting" || state === "unload-fails") {
       expect(fake.loaded()).toMatchObject({ bin: spec.bin, active: true });
       expect(pids).toContain(4242);
     } else expect(fake.loaded()).toBeUndefined();
@@ -332,7 +323,6 @@ describe("autostart service files", () => {
     await expect(installManagedService(f, {
       verifyRunning: async () => { afterHealth = 0; return false; },
       shutdown: async () => { throw new Error("unexpected shutdown"); }, waitStopped: async () => {},
-      root: true,
     }, { runner })).rejects.toMatchObject({ code: "service_install_recovery_required" });
     expect(fake.commands.some((cmd) => cmd[1] === "bootout")).toBe(false);
     expect(readFileSync(f.file, "utf8")).toBe(f.content);

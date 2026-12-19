@@ -11,7 +11,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-function fixture(options: { prior?: boolean; fault?: "reload" | "enable-before" | "enable-after" | "start" | "edited" | "enable-ran" | "changed-pid"; queued?: boolean; enablement?: string } = {}) {
+function fixture(options: { prepare?: boolean; prior?: boolean; fault?: "reload" | "enable-before" | "enable-after" | "start" | "edited" | "enable-ran" | "changed-pid"; queued?: boolean; enablement?: string } = {}) {
   const home = mkdtempSync(join(tmpdir(), "cafe-linux-install-"));
   const common = { platform: "linux" as const, node: "/node", cafeHome: home, home, path: "/usr/bin:/bin" };
   const old = serviceFile({ ...common, bin: "/old/cafe.js" });
@@ -74,8 +74,9 @@ function fixture(options: { prior?: boolean; fault?: "reload" | "enable-before" 
     }
     return fail(`unexpected systemd command: ${cmd.join(" ")}`);
   };
+  let prepared = 0;
   const install = () => installManagedService(next, {
-    root: true,
+    prepare: options.prepare ? () => { prepared++; writeFileSync(config, "mode: root\n"); } : undefined,
     verifyRunning: async (expected) => {
       if (expected !== undefined) matchedPids.push(expected);
       const found = pid > 0 && (expected === undefined || expected === pid);
@@ -84,7 +85,7 @@ function fixture(options: { prior?: boolean; fault?: "reload" | "enable-before" 
     },
     shutdown: async () => { pid = 0; }, waitStopped: async () => {},
   }, { runner });
-  return { home, old, next, config, oldConfig, install, commands, matchedPids, file, enabled, pid: () => pid };
+  return { home, old, next, config, oldConfig, install, commands, matchedPids, file, enabled, pid: () => pid, prepared: () => prepared };
 }
 
 it.each(["enable-before", "enable-after"] as const)("restores a first Linux installation when %s fails", async (fault) => {
@@ -123,7 +124,7 @@ it("keeps a candidate that may have written data before the failed start returne
   const f = fixture({ fault: "start" });
   await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required", message: expect.stringContaining("start not confirmed") });
   expect(f.file()).toBe(f.next.content);
-  expect(readFileSync(f.config, "utf8")).toContain("mode: root");
+  expect(readFileSync(f.config, "utf8")).toBe(f.oldConfig);
   expect(readFileSync(join(f.home, "candidate-wrote"), "utf8")).toBe("retained");
   expect(f.commands).not.toContain("disable");
 });
@@ -133,7 +134,7 @@ it("keeps a candidate observed running even when it exits before compensation", 
   await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required" });
   expect(f.pid()).toBe(0);
   expect(f.file()).toBe(f.next.content);
-  expect(readFileSync(f.config, "utf8")).toContain("mode: root");
+  expect(readFileSync(f.config, "utf8")).toBe(f.oldConfig);
   expect(readFileSync(join(f.home, "candidate-wrote"), "utf8")).toBe("retained");
   expect(f.commands).not.toContain("disable");
 });
@@ -146,17 +147,27 @@ it("does not certify a restored unit whose PID changed after Health", async () =
   expect(f.matchedPids).toEqual([17, 42]);
 });
 
-it("does not compensate over an independent config edit", async () => {
+it("neither checks nor undoes a config edit made during the install (#386: config is not part of it)", async () => {
   const f = fixture({ fault: "edited" });
-  await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required", message: expect.stringContaining("current contents were kept") });
+  await expect(f.install()).rejects.toMatchObject({ code: "service_install_failed", message: expect.stringContaining("enable refused") });
   expect(readFileSync(f.config, "utf8")).toContain("# concurrent edit");
-  expect(f.file()).toBe(f.next.content);
-  expect(f.commands).not.toContain("disable");
+  expect(f.file()).toBeUndefined();
+  expect(f.enabled()).toBe("not-found");
+});
+
+it("keeps the prepared role while a failed first install is removed (#386)", async () => {
+  const f = fixture({ prepare: true, fault: "enable-before" });
+  await expect(f.install()).rejects.toMatchObject({ code: "service_install_failed", message: expect.stringContaining("enable refused") });
+  expect(f.prepared()).toBe(1);
+  expect(readFileSync(f.config, "utf8")).toBe("mode: root\n");
+  expect(f.file()).toBeUndefined();
+  expect(f.enabled()).toBe("not-found");
 });
 
 it("does not change the Home when an inactive unit already has a queued job", async () => {
-  const f = fixture({ queued: true });
+  const f = fixture({ queued: true, prepare: true });
   await expect(f.install()).rejects.toThrow(/queued|transitional/i);
+  expect(f.prepared()).toBe(0);
   expect(f.commands).toEqual([]);
   expect(readFileSync(f.config, "utf8")).toBe(f.oldConfig);
   expect(f.file()).toBeUndefined();

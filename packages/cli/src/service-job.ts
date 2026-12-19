@@ -513,7 +513,7 @@ export interface LockedServiceJob {
   install(cafeHome: string, definition: { file: string; content: string }): void;
   unloadLaunchdForInstall(cafeHome: string, expected: FileImage | undefined): void;
   requireUnloadedLaunchd(expected: FileImage | undefined): void;
-  bootstrapUnloadedLaunchd(expected: FileImage, beforeBootstrap?: () => void): void;
+  bootstrapUnloadedLaunchd(expected: FileImage): void;
   uninstall(cafeHome: string): boolean;
   start(cafeHome: string): "started" | "absent";
   /** For an unchanged Cafe-generated definition only. Never kicks a transitioning or active job. */
@@ -621,9 +621,8 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       requireUnloadedLaunchd(expected);
     },
     requireUnloadedLaunchd,
-    bootstrapUnloadedLaunchd(expected, beforeBootstrap) {
+    bootstrapUnloadedLaunchd(expected) {
       requireUnloadedLaunchd(expected);
-      beforeBootstrap?.();
       run(["launchctl", "bootstrap", job.domain, job.file]);
     },
     uninstall(cafeHome) {

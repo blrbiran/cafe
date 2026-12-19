@@ -26,7 +26,7 @@ retention:
 
 `cafe root set <addr>` and `cafe config set <k> <v>` both update the file; `cafe root set` also updates the live connection. A Daemon in a container or behind NAT must set `advertise` to an address the Root can reach, otherwise the Root will not record an unreachable dial-back address.
 
-On the same LAN, a Daemon without `root` finds the Root over mDNS (auto-connects only when exactly one is found); `cafe root discover` lists them manually. The token still has to be set by hand. `cafe daemon install` makes the Daemon start at login and restart on crash (macOS launchd / Linux systemd --user); `cafe daemon uninstall` removes it. See [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md).
+On the same LAN, a Daemon without `root` finds the Root over mDNS (auto-connects only when exactly one is found); `cafe root discover` lists them manually. The token still has to be set by hand. `cafe daemon install` makes the Daemon start at login and restart on crash (macOS launchd / Linux systemd --user); `cafe daemon uninstall` removes it. `cafe daemon install --root` also makes this machine the Root, the same way `cafe daemon start --root` does: the role is saved in `config.yml` first and stays even if autostart fails to install; a failed install only removes its own service definition. See [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md).
 
 ### Back up the database
 

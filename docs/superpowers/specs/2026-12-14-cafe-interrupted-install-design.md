@@ -1,5 +1,7 @@
 # Interrupted managed service installation (#386)
 
+> **Round 163:** the role parts here are superseded. `daemon install --root` now writes `mode: root` to `config.yml` (once every ownership check passed) and never rolls it back; the install transaction no longer reads or writes `config.yml`.
+
 ## Goal and boundaries
 
 Recover a cooperating `cafe daemon install` interrupted by process death without asking the operator to interpret a unit, a role config, or an empty PID. The existing synchronous installer already compensates for verified command failures. A native systemd run proved that killing the installer after `enable` can leave a loaded, enabled, inactive candidate and a changed config. Keep the ownership checks, running-disabled behavior, native launchd throttling contract, and distinction between a manager action and healthy Cafe. Do not roll back a business database. No changes to Order hot paths, wire protocol, or business schema. Scope is application/process interruption with cooperating releases and local clocks/storage; no claimed proof against arbitrary same-UID edits or an old binary that ignores a new fence, and no power-loss claim.

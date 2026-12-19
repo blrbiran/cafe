@@ -276,7 +276,8 @@ start the daemon at login and restart it if it crashes (launchd on macOS,
 systemd --user on Linux)
 
 Options:
-  --root      run as the Root Daemon (persisted to config)
+  --root      make this machine the Root (saved to config.yml, kept even if
+              autostart does not install)
   --dry-run   print the service file and commands without installing
   -h, --help  display help for command
 
