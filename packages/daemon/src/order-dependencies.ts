@@ -95,8 +95,8 @@ export function retainDependencyThreads(store: Store, candidates: ThreadMeta[], 
   return candidates.filter(({ threadId }) => !retained.has(threadId));
 }
 
-/** Only retained, exact local evidence, observed inside the caller's delete transaction. */
 /**
+ * Only retained, exact local evidence, observed inside the caller's delete transaction.
  * `answerable` (Round 160): a question nobody can answer any more (its asker is gone) does not keep
  * the person from deleting; it used to block the delete with no way forward (cancel says stale,
  * answering is refused). Deleting the parent then makes it `parent_deleted`, which is final.
