@@ -31,7 +31,7 @@ concurrency: 1       # headless worker 进程数
 
   `cafe skill uninstall` 撤销以上改动。
 - **在 Codex 或 Claude Code 里**，`cafe ask` 会记为由该 agent 转达（`--origin agent`，提问人名为 `codex` 或 `claude-code`）。它最多等 100 秒，到时只停止等待、不取消，免得宿主的 shell 超时把它掐断；输出最后会给出继续等待的 `cafe wait` 命令。显式传入的 `--origin`、`--as`、`--timeout`、`--wait-timeout` 优先。
-- **MCP 已停用（Round 160）。** `cafe mcp` 现在只会提示旧注册运行 `cafe skill install`。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
+- **没有 MCP server。** Round 160 停用，Round 161 删除。旧注册会启动失败，`cafe doctor` 会指出它，`cafe skill install` 会把它移除。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
 
 各宿主的 cafe 入口（都可以再用 CLI 提问）：
 
@@ -89,7 +89,8 @@ cafe barista start --dir ~/code/billing --agent claude   # claude -p，每题一
 cafe claude install            # 装 cafe 的 Claude Code 插件（--dry-run 先看）
                                # 之后在有 .cafe 的目录里开的 Claude Code 会话自动接问题
                                # 会话里：/cafe-barista 看地址、暂停或恢复
-                               # （旧插件的暂停/恢复占用 /cafe；重跑 `cafe claude install` 即可切换）
+                               # 装过一次后，daemon 每次启动都会把插件更新到当前 cafe 的版本；
+                               # 新开的 Claude Code 会话就会用上
 cafe barista start --dir ~/code/billing --agent codex --tui   # 接入该目录里的 Codex 会话
                                                              # （只有一个是直接用它并报出 id；多个要 --thread <id>）
 ```

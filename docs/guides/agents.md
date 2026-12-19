@@ -31,7 +31,7 @@ concurrency: 1       # headless worker processes
 
   `cafe skill uninstall` undoes it.
 - **Inside Codex or Claude Code**, `cafe ask` records itself as relayed by that agent (`--origin agent`, customer name `codex` or `claude-code`). It also stops waiting after 100 s without cancelling, so the host's shell timeout never cuts it off. The output ends with the `cafe wait` command that continues. Explicit `--origin`, `--as`, `--timeout` and `--wait-timeout` win.
-- **MCP is retired (Round 160).** `cafe mcp` now only tells an old registration to run `cafe skill install`. Claude Desktop's chat and Cowork modes run shell commands in a VM that cannot reach this machine, so they are not supported.
+- **There is no MCP server.** It was retired in Round 160 and removed in Round 161. An old registration fails to start; `cafe doctor` names it and `cafe skill install` removes it. Claude Desktop's chat and Cowork modes run shell commands in a VM that cannot reach this machine, so they are not supported.
 
 How each host exposes cafe (all of them can also ask through the CLI):
 
@@ -89,7 +89,8 @@ Both start read-only. Codex uses its read-only sandbox. Claude Code runs with `R
 cafe claude install            # install cafe's Claude Code plugin (--dry-run first)
                                # Claude Code sessions opened in a dir with .cafe then answer questions
                                # in the session: /cafe-barista shows the address and pauses/resumes
-                               # (older plugin installs used /cafe for pause/resume; rerun `cafe claude install`)
+                               # once installed, each daemon start brings the plugin up to date with
+                               # this cafe; new Claude Code sessions load it
 cafe barista start --dir ~/code/billing --agent codex --tui   # attach to the Codex session in that dir
                                                              # (one session: used and named; several: pass --thread <id>)
 ```

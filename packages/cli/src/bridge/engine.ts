@@ -21,8 +21,8 @@ export interface TurnResult {
   sessionId?: string;
   error?: string;
   /**
-   * v4-30: whether the agent began the turn (so it may have changed files). `false` only when the
-   * engine knows nothing ran; omitted when it cannot tell. Carried onto an operational decline.
+   * v4-30, Round 161: `false` only when the engine knows no action ran (safe to send again); `true` when
+   * one may have (the turn began, a tool ran); omitted when it cannot tell. Carried onto an operational decline.
    */
   started?: boolean;
 }

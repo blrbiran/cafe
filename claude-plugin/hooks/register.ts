@@ -14,7 +14,9 @@ type HostMessage =
   | { type: 'cancel'; orderId: string }
   | { type: 'digest'; text: string }
 
-type Current = { orderId: string; marker: string; turnId?: string; cancelled: boolean }
+// Round 161: `acted` — a main-loop tool call ran in the Order's turn, so it may have changed something;
+// `failure` — the API error that ended it, as Claude Code classified it (`model_not_found`, `overloaded`, …).
+type Current = { orderId: string; marker: string; turnId?: string; cancelled: boolean; acted?: boolean; failure?: { kind: string; details?: string } }
 
 // Module state: a reload starts over and spawns a new session-host (the old child dies with the old module).
 let socket: string | undefined
@@ -176,12 +178,27 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Observe only: a tool the main loop runs during the Order's turn means it may have changed something.
+  // A subagent's tools are covered by the main loop's Agent call; a call the person denies still counts.
+  on('tool.call', ($, e, next) => {
+    if (e.agentId === undefined && current?.turnId) current.acted = true
+    return next(e)
+  })
+
+  // An API error that ends the turn: its kind and text are not in turn.complete's answer.
+  on('classic.StopFailure', ($, e, next) => {
+    if (e.agent_id === undefined && current?.turnId) current.failure = { kind: e.error, details: e.error_details || e.last_assistant_message || undefined }
+    return next(e)
+  })
+
   on('turn.complete', ($, e, next) => {
     if (e.agentId === undefined && current?.turnId === e.turnId) {
       const order = current
       current = undefined
       const error = e.reason === 'error' || e.reason === 'refusal' ? e.reason : undefined
-      void post($, '/done', { orderId: order.orderId, text: e.answer, aborted: e.isAborted, error, started: true })
+      // Round 161: with an error, the text is what the session showed: the API error's own text, or a refusal's.
+      const text = order.failure?.details ?? (e.reason === 'refusal' && !e.answer.trim() ? e.refusal.explanation ?? '' : e.answer)
+      void post($, '/done', { orderId: order.orderId, text, aborted: e.isAborted, error, ...(error && order.failure ? { kind: order.failure.kind } : {}), started: order.acted === true })
     }
     return next(e)
   })

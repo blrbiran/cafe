@@ -26,6 +26,14 @@ daemon
   .action(async (o) => {
     const { runDaemon } = await import("@cafe/daemon");
     const running = await runDaemon({ mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion() });
+    // Round 161: an upgraded cafe reaches the next Claude Code session (spec 2026-12-19 member failure truth
+    // §2.3). After start, so this Home's daemon lease is held; a failure never stops the daemon.
+    try {
+      const plugin = (await import("../claude-plugin.ts")).refreshClaudePlugin(cafeHome(), [process.execPath, join(here, "..", "bin", "cafe.js")]);
+      if (plugin === "updated") running.daemon.log("updated the cafe Claude Code plugin; new Claude Code sessions load it");
+    } catch (err) {
+      running.daemon.log(`could not update the cafe Claude Code plugin: ${(err as Error).message}`);
+    }
     const stop = async () => {
       await running.stop();
       process.exit(0);

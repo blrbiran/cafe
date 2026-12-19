@@ -189,17 +189,19 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
     expect(d.hits.every((hit) => hit === "GET /api/health")).toBe(true);
   });
 
-  it("the moved thread/threads flags fail with the new command and reach no daemon (Round 160)", async () => {
+  it("thread/threads take no delete or manage flags and reach no daemon when given one (Round 160/161)", async () => {
+    // Agent sandboxes allow these commands by prefix (spec 2026-12-19 one Customer entry §3.3): deleting and
+    // abandoning copies live on their own commands, and the old flags are unknown options now.
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
     const home = initHome(d.port);
-    for (const [args, next] of [
-      [["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--rm"], "cafe delete 01ZZZZZZZZZZZZZZZZZZZZZZZZZ"],
-      [["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--abandon-copy"], "cafe abandon-copy 01ZZZZZZZZZZZZZZZZZZZZZZZZZ"],
-      [["threads", "--owned-by", "pc2", "--abandon-copies", "--yes"], "cafe abandon-copy --owned-by"],
+    for (const args of [
+      ["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--rm"],
+      ["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--abandon-copy"],
+      ["threads", "--owned-by", "pc2", "--abandon-copies", "--yes"],
     ] as const) {
       const r = await cafe(home, ...args);
       expect(r.status, args.join(" ")).toBe(1);
-      expect(r.stderr).toContain(`moved: use \`${next}`);
+      expect(r.stderr, args.join(" ")).toMatch(/unknown option/);
     }
     expect(d.hits).toEqual([]);
   });
