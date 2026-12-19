@@ -281,6 +281,93 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 162 — Codex 成员失败时说清是否动过手；Codex 终端会话自动加入（#353 重开并完成）
+
+**起因。** 台账没有可推进的开放问题：#431 已在 Round 159 修好，#376、#386、#409 在等外部条件。本轮按用户的要求，站在用户角度重新审视了被延后的条目，并对 Codex 做了实测，确定了两件事：
+- Round 161 留下的「Codex 精确的 `false`」可以做，但有一个陷阱：Codex 默认的 `thread/turns/list`（summary 视图）不返回命令和文件修改条目，只有 `itemsView: "full"` 才返回。如果直接按 summary 判断，执行过命令的 turn 也会被说成「没动手」。
+- #353 当初延后的理由是「接口稳定后再评估」。现在 Codex 0.176 的 hooks 已经是正式功能，有 `SessionStart` 和 `SessionEnd`，Codex 终端会话可以像 Claude Code 一样自动加入。
+
+**用户决定（本轮）。** 按 agent 的建议和顺序做；允许改写必要的判据；允许必要的付费实测；规格要经过独立评审再写计划和实现。
+
+**第一部分：Codex 成员失败时说清原因、是否动过手。**
+- `bridge/failure.ts` 是唯一的规则来源：
+  - `codexActed`：只有 `userMessage`、`hookPrompt`、`agentMessage`、`reasoning`、`plan`、`contextCompaction` 算「没动手」；其他类型，包括 Codex 以后新增的类型，一律算「可能动过」；
+  - `transientError`：两个运行时各自那张「会自行恢复」的错误分类表；
+  - `stoppedReason`：唯一的措辞。Claude 原来在 `session-host.ts` 里的措辞和分类表也搬了过来。
+- 后台成员（headless）：从 `item/started` 和 `item/completed` 事件累积条目类型。
+- 终端成员（TUI）：轮询照旧用 summary；turn 失败或被中断时，读一次 `itemsView: "full"`（先读 3 个 turn，找不到再读 20 个）；读不到就算「可能动过」。
+- `codexErrorInfo` 会带进拒绝原因，例如：`its session stopped with an error (modelNotFound) that needs someone at its terminal | that needs a person to fix its setup | that may clear on its own; it last showed: …`。分类是 `other` 时不显示分类，保留原来的 `codex failed: …`。
+
+**第二部分：Codex 终端会话自动加入（#353）。** [规格 rev.2](../superpowers/specs/2026-12-19-cafe-codex-session-join-design.md)（独立评审「改后批准」，2 CRITICAL、7 IMPORTANT 全部采纳）· [计划](../superpowers/plans/2026-12-19-cafe-codex-session-join.md)
+- 实测事实（codex-cli 0.176.1，隔离的 `CODEX_HOME`）：
+  - 新钩子要人在 TUI 启动时选一次「Trust all and continue」，信任按命令字符串记录；
+  - `SessionStart` 在第一条消息建好线程时才触发；
+  - 钩子的父进程是 Codex 共享的 app-server 守护进程，不是 TUI；
+  - `SessionEnd` 在 TUI 退出后约 3–60 秒到达，开着的会话不会误发；
+  - `codex exec` 也会触发 `SessionStart`，`source` 同样是 `startup`。`thread/read` 的 `originator` 能区分：TUI 是 `codex-tui`，exec 是 `codex_exec`，cafe 自己的线程是 `cafe`。
+- `cafe codex install|uninstall`：往 `$CODEX_HOME/hooks.json` 合并一条固定命令 `/bin/sh '<CAFE_HOME>/codex/hook.sh'`，同时挂在 `SessionStart` 和 `SessionEnd` 上。其他钩子原样保留；符号链接写到目标文件；JSON 无效时拒绝写入，原文件不动。
+- `hook.sh` 用 `codex/hook.json` 里记录的 node 和入口，运行纯 Node 写的 `bin/codex-hook.mjs`（约 30 ms）。每次 `cafe daemon run` 都会调用 `refreshCodexHook`，规则和 Claude 插件的 `cafe.json` 一样：记录的路径还能用就保留，坏了就换成当前的。因为命令字符串不变，升级 node 后不用重新信任。
+- `codex-hook.mjs` 先过滤，以下情况直接退出、不启动任何进程：
+  - 设置了 `CAFE_HEADLESS`；
+  - 不是这两个事件，或缺少字段；
+  - 当前目录及其上层都没有 `.cafe`；
+  - 父进程是 `codex exec`。
+- 通过过滤后：往上跳过最多 3 层 shell 包装（Linux 上 dash 不会 exec `-c` 的命令），找到 Codex 进程，记下它的 pid 和 lstart，然后启动一个分离的隐藏命令 `cafe codex session`。该命令先用 `tuiSession()`（`thread/read`）确认是 TUI 会话，再 POST `/api/codex-session`。结果和原因写在 `<CAFE_HOME>/codex-hook.log`，超过 256 KiB 时清空。
+- `Supervisor.codexSession` 是唯一的决策点：
+  - 每个线程只认最新的 `at`，乱序到达的旧事件不生效；
+  - 身份用 `loadAgentIdentity`（和 Claude Code 会话同一个函数），成员按 `.cafe` 的真实路径匹配；
+  - 只有会话加入的成员会被换绑或结束；人起的 Barista（包括已经放弃重试的）永远不会被接管；
+  - 人用 `cafe barista stop` 撤下的会话，在 daemon 运行期间不会再加入，开新会话可以；
+  - 加入的成员会持久化，重启后照样恢复；但父进程已经不在时，恢复时会跳过，运行中每 30 秒检查一次，发现不在就移除；
+  - 没有父进程信息的会话不加入。
+- 其他入口：`cafe doctor` 增加 `codex-join` 一行；`cafe barista list` 显示 `(joined from Codex session <id>)`；发布包带上 `bin/codex-hook.mjs`。
+
+**评审。**
+- 规格评审：改后批准，全部采纳（rev.2 末尾有评审记录）。
+- 整支代码评审：0 CRITICAL / 2 IMPORTANT / 9 MINOR，修了 8 条：
+  - IMPORTANT：放弃重试的人起的 Barista 被接管后，其 spec 会丢；`codex exec` 每次都要多起一个 CLI 和一个 app-server；
+  - MINOR：换绑后新的父进程没保存；30 秒检查和换绑之间的竞态；没有父进程的会话；恢复时整表重写；只看 `item/started`；full 视图一次读 20 个 turn；`tuiSession` 失败时日志不说原因。
+- 没改的一条：`refreshCodexHook` 保留仍然可用的旧 argv。这和 Claude 插件的规则一致，下文「已知边界」里有说明。
+
+**验证。**
+- 每项都先写测试、确认变红再实现。做了两次反向验证：去掉条目累积，对应的 bridge 测试变红；去掉事件顺序检查，对应的 join 测试变红。
+- 第一次完整回归在我改代码期间跑，两条「偶发」是被中途改动的代码造成的，已从 `tests/.flaky.jsonl` 撤掉。代码不再变动后重跑：423 个文件、2912 个测试通过，3 个跳过，0 失败，0 偶发，日志里没有 Unhandled。
+- typecheck、Web check 和 build、`routing:eval` 74/74、`test:claude-plugin` 10/10、`test:release` 均通过。
+- 真机实测：真实 Codex 0.176.1，隔离的 `CODEX_HOME`（用本人的登录）加隔离的 cafe daemon（端口 4799、明文、无 discovery），用无效模型，不花 token。
+  - 后台 Codex 成员：拒绝原因为 `its session stopped with an error (modelNotFound) that needs a person to fix its setup; it last showed: The 'no-such-model-162' model is not supported … (nothing was done …)`；
+  - 终端会话：`cafe codex install` → TUI 启动时信任一次 → 发第一条消息后，以 `.cafe` 所在目录的身份加入（会话本身开在子目录里）；
+  - `cafe ask` 得到 `… (modelNotFound) that needs someone at its terminal … (nothing was done …)`；
+  - 在同一目录运行 `codex exec`：没有加入，也没有顶替成员；
+  - 30 秒检查没有误删；cafe daemon 重启后，开着的会话的成员被恢复；
+  - `/quit` 后约 60 秒成员离开。
+- 实测中付费的部分：只有本轮开头一次执行 `echo hi` 的 Codex turn。本机 Codex 周额度只剩约 2%，所以其余实测都用无效模型。
+- 没跑多 Host 压测和写页闸门：本轮不碰复制、存储和 schema。
+
+**已知边界（不做）。**
+- Codex 守护进程和 TUI 用的是同一个 `CODEX_HOME`；钩子看到的是共享 app-server 的环境，不是 TUI 的环境。`/cafe-team` 的 Codex 成员如果开在无关的 Barista `.cafe` 下，会以那个身份加入。
+- 同一个身份同时开两个会话时，最新的会话是成员。
+- 自动信任没做：那会绕过 Codex 要人确认的步骤。
+- `refreshCodexHook` 和 Claude 插件一样，会保留仍然可用的旧路径。换安装位置后，如果旧的 release 还留在磁盘上，钩子会继续用旧的 cafe，直到下次运行 `cafe codex install`。
+- Linux 上「跳过 shell 包装」的逻辑只有单元覆盖，没有在 Linux 上实测。
+
+**下一步 / 等人。**
+- 测试者复测本轮各条（见下方建议），以及 Round 160 和 161 的条目。
+- 真实的 Codex 终端用户试用 `cafe codex install`，最好在 Linux 上也走一遍。
+- #376（ssh1）、#386、#409、#335、Discord：外部条件不变。
+
+**给台账维护者的建议。**
+
+```text
+#353｜建议从「延后」改为「已修」（Round 162），标题改为：Codex 终端会话在 Barista 目录里自动加入 cafe（cafe codex install）。原判据「接口稳定后再评估自动挂接」已满足：Codex 0.176 的 hooks 是正式功能。新判据：1）cafe codex install 往 $CODEX_HOME/hooks.json 加一条固定命令（SessionStart、SessionEnd），其他钩子原样保留，hooks.json 无效时报错且文件不变；2）Codex 下次启动时选一次 Trust all and continue，之后在有 role: barista 的 .cafe 目录（或其子目录）里开的 Codex 会话，发第一条消息后出现在 cafe agents（codex·tui），cafe barista list 显示 joined from Codex session <id>；3）cafe ask --to <它> 能在该会话里回答；4）同一目录运行 codex exec 不会加入，也不会顶替成员；5）/quit 或关掉终端后，一分钟内成员消失；6）有人用 cafe barista start 为该目录起的 Barista 不会被替换；7）cafe barista stop --dir <目录> 撤下后，resume 同一会话不会再加入，开新会话会加入；8）cafe doctor 显示 codex-join。复测建议用无效模型（codex -m no-such-model），不花额度。证据：tests/codex-hook.test.ts、tests/codex-session-join.test.ts、tests/codex-tui.test.ts。
+新条目建议（已修，P2）｜标题：Codex 成员失败时，提问方看不到原因，也不知道它有没有动过手。现象：Codex 成员（后台或终端）的模型不可用或连接断开时，提问方只看到 codex failed: <原文> 和「可能已动手」，即使它什么都没做；终端成员连 Codex 的错误分类都丢了。修复（Round 162）：只有消息、推理、计划类条目算「没动手」，其他条目和未知条目算「可能动过」；终端成员在失败时用 itemsView full 读一次完整条目（Codex 默认视图不含命令）；拒绝原因带上 Codex 的分类和原文，并说明是会自行恢复，还是需要终端前的人或配置的人处理，和 Claude 成员同一套措辞。复测：cafe barista start --dir <有 barista .cafe 的目录> --agent codex --model no-such-model，再 cafe ask --to <它> "reply OK"，应看到 its session stopped with an error (modelNotFound) that needs a person to fix its setup … (nothing was done: send it again or to someone else)。证据：tests/bridge.test.ts、tests/codex-tui.test.ts、tests/member-failure.test.ts。
+#431｜建议按「已修」关闭（Round 159 已修：viewerReason 只剩 https、elsewhere、link 三种，同一 Home 只有一个人，「由 agent 或 MCP 发起」的说法已删除）。复测：未关联的浏览器打开 CLI 发起的会话，显示「运行 cafe web 关联」；关联后能直接回答。证据：packages/web/src/outcome.ts 的 viewerReason，以及 tests/web-viewer-reason.test.tsx。
+#330｜沿用 Round 161 的建议：标题里的「MCP 保留在核心仓，决定不改」已被推翻（Round 160 停用 MCP，Round 161 删除 cafe mcp），状态由维护者决定。
+Round 160 和 Round 161 的新条目建议仍待录入（见 handoff 对应小节）。
+复核（不改）｜#27 全网升级：Network 页已显示各机版本不一致及各机版本，一键编排升级在单机或少量机器上收益不足，维持延后。#39 路由精度：routing:eval 74/74，12-03 以来没有新的误投案例，维持延后。#18、#33、#329、#378、#73、#328、#343、#346：都是大机制，或要等具体用例，没有新的触发条件，维持。#348、#299、#349：Round 160 的复核结论不变。
+#376、#386、#409｜维持原状态，外部条件不变；本轮复制、service 和 team-goals 零改动。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍然缺失（不在 git 历史里），请测试者找回并提交。
+```
+
 ### Round 161 — 成员会话出错时说清原因、是否动过手；插件副本自动更新；删除 MCP 占位
 
 **起因。** 台账没有新的开放问题（#431 已在 Round 159 修好，#376/#386/#409 等外部条件）。本轮改为翻本机的真实使用记录和长期日志，找到三处问题：
@@ -5777,6 +5864,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - **Roster membership follows the file, not the union (v4-12).** An authoritative `.cafe` replaces members (removals take effect), revisions increase strictly, and `forgetHost` drops that host's teams. The reconnect path republishes local rosters when the Root advertises `teams`.
 - **Channel history/digests page by `last_activity` (v4-12).** The column is migrated and backfilled; the creation-ordered window missed replies on old Threads.
 - **`Order.variants` (#39)**: delivery-only. `dispatch()` sends `body = variants[agentId] ?? body` with `variants` stripped; do not write per-variant text into `history()` or `order.created`, and do not attach variants to a unicast. The rules split is deliberately narrow (explicit two-clause punctuation only).
+
+- **Round 162 (Codex).** Codex's `thread/turns/list` defaults to the `summary` view, which drops commands and file changes: anything judging "did it act" must ask `itemsView: "full"`. `SessionStart` fires at a session's first message (not when the TUI opens) and also for `codex exec`; `thread/read` `originator` tells them apart. A hook's parent is Codex's shared app-server daemon, not the TUI. Test real Codex in an isolated `CODEX_HOME` (copy `auth.json`, drop `[hooks.state]`/`[projects]` from `config.toml`) with an invalid model (`-m no-such-model`): no tokens, and the person's Codex config is untouched; stop the isolated Codex daemon afterwards (`CODEX_HOME=… codex app-server daemon stop`, then its `pid-update-loop`). An isolated cafe daemon needs its own `port`, `security.mode plaintext`, `discovery false`, `mode root` in its `config.yml`. Never edit code while the full suite runs: the reruns record fake flakes in `tests/.flaky.jsonl` (restore it).
 
 ## 9. Working with this user
 
