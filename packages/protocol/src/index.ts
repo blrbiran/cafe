@@ -800,6 +800,11 @@ export const Order = z.object({
   }).optional(),
   /** The issuing daemon has a private ownership credential for this human Order. */
   humanClarifications: z.literal(true).optional(),
+  /**
+   * Round 165: sent with the credential of the person of the issuing Home (its CLI key or a device
+   * linked to it), whatever agent ran the command. Any other owner key is only "some client".
+   */
+  personSent: z.literal(true).optional(),
   /** The first turn publishes a question for the owner of its human parent. */
   needsHuman: z.literal(true).optional(),
   /**
@@ -928,6 +933,14 @@ export function orderDeliveryFailure(result: {
     : code === "unknown_team" ? "see the names you can ask with `cafe agents` (`cafe team status --all` for teams), then ask again with --to <name>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
+}
+
+/**
+ * Round 165: the one rule for "an agent says it asks for someone, and nobody accountable vouches for
+ * it". An authenticated Agent or the Home's own person sending it is not a claim to warn about.
+ */
+export function relayUnverified(o: { origin?: string; provenanceVerified?: boolean; personSent?: true }): boolean {
+  return o.origin === "agent" && o.provenanceVerified !== true && !o.personSent;
 }
 
 /** Round 160: how a person gets a first agent that can answer (the README quick start, in one line). */
@@ -1379,11 +1392,7 @@ export const ThreadMeta = z.object({
   via: OrderVia.optional(),
   /** Whether origin/via are authenticated actor provenance rather than display claims. */
   provenanceVerified: z.boolean().optional(),
-  /**
-   * Round 165: the current turn was sent with a person's own credential on its Home (the Order's
-   * `humanClarifications`). That person is accountable for it whatever agent ran the command, so an
-   * unauthenticated `via` is a description, not an unverified claim to warn about.
-   */
+  /** Round 165: the current turn's `Order.personSent` (see `relayUnverified`). */
   personSent: z.literal(true).optional(),
   /**
    * #123: set on a Thread returned by `channel threads --full`; its `replies` carry the latest

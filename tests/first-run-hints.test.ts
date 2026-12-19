@@ -44,7 +44,7 @@ describe("first-run hints", () => {
     const real = d.daemon.supervisor;
     d.daemon.supervisor = { list: () => [{ dir: "/repos/shop", member: undefined, state: "running" }] } as never;
     const starting = await cafe("agents");
-    expect(starting.stdout).toBe("no agent is online yet: shop is still starting\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)\n");
+    expect(starting.stdout).toBe("no agent is online yet: shop is running but not registered yet\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)\n");
     d.daemon.supervisor = { list: () => [{ dir: "/repos/shop", state: "failed", lastError: "x" }] } as never;
     expect((await cafe("agents")).stdout).toContain("no agents: the agent this daemon runs failed to start\nnext: cafe barista list");
     d.daemon.supervisor = real;

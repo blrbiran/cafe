@@ -180,7 +180,7 @@ program
       // Round 165: right after the daemon starts, the agents it runs are still coming up; that is not "no agents".
       const workers = await api<Array<{ member?: string; dir: string; state: string; lastError?: string }>>("/api/baristas").catch(() => []);
       const coming = workers.filter((w) => w.state !== "failed");
-      if (coming.length) return out(`no agent is online yet: ${coming.map((w) => w.member ?? basename(w.dir)).join(", ")} ${coming.length === 1 ? "is" : "are"} still starting\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)`, list);
+      if (coming.length) return out(`no agent is online yet: ${coming.map((w) => w.member ?? basename(w.dir)).join(", ")} ${coming.length === 1 ? "is" : "are"} running but not registered yet\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)`, list);
       if (workers.length) return out(`no agents: the ${workers.length === 1 ? "agent" : `${workers.length} agents`} this daemon runs failed to start\nnext: cafe barista list`, list);
       return out(`no agents yet\nnext: ${START_AGENT_NEXT}`, list);
     }

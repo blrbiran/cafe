@@ -3899,6 +3899,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(p.collect ? { collect: p.collect } : {}),
       from,
       ...(owner?.success ? { humanClarifications: true as const } : {}),
+      ...(owner?.success && this.isHomePerson(this.ownerPerson(ownerKey)) ? { personSent: true as const } : {}),
       ...(needsHuman ? { needsHuman: true as const } : {}),
       // Agent RPC identity is authoritative; HTTP owner-linked children are attributed to their human owner.
       origin: authenticatedAgent ? "agent" : ownerLinkedParent ? "human" : p.origin ?? "human",

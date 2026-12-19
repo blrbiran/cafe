@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, type DaemonRecord } from "@cafe/protocol";
@@ -71,13 +71,19 @@ daemon
   .description("stop the background daemon")
   .action(async () => {
     // Round 165: stopped means stopped until a person starts it (or logs in again with autostart).
-    const markStopped = () => { if (!process.env.CAFE_DAEMON) writeFileSync(stoppedMarker(), `${new Date().toISOString()}\n`); };
+    // Written before the shutdown: a daemon started on the way afterwards deletes it, never the reverse.
+    const marker = process.env.CAFE_DAEMON ? undefined : stoppedMarker();
     if (!(await ownDaemonRunning())) {
-      markStopped();
+      if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
       return out("cafe daemon is not running", { running: false });
     }
-    await api("/api/shutdown", { method: "POST" });
-    markStopped();
+    if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
+    try {
+      await api("/api/shutdown", { method: "POST" });
+    } catch (err) {
+      if (marker) rmSync(marker, { force: true });
+      throw err;
+    }
     out("cafe daemon stopping", { stopping: true });
   });
 daemon

@@ -70,7 +70,7 @@ open http://127.0.0.1:4777/
 
 只有端口上确实没有服务在听时，命令才会自动启动 daemon。如果检查因为别的原因失败（典型是沙箱屏蔽了 localhost，比如 Codex 的只读模式），会直接说明连不上 daemon，而不是再启动一个。
 
-需要 daemon 的命令（`cafe ask`、`cafe agents`、编辑器里的 cafe 扩展）在 daemon 没运行时会顺手启动它，并在 stderr 说明；但在 `cafe daemon stop` 之后不会：它们会说 daemon 已停止，并提示 `cafe daemon start`。停止状态一直保持，直到 `cafe daemon start` / `restart`，或装了自启动时下次登录。`cafe daemon stop` / `restart` 只会操作**当前 `CAFE_HOME`** 的 daemon：daemon 在 `/api/health` 里报告自己 home 的标识，属于别的 home 的 daemon（或没有 `config.yml` 的 `CAFE_HOME`）会被拒绝，而不是被关掉。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","suggestions"?}`），退出码 1。
+需要 daemon 的命令（`cafe ask`、`cafe agents`、编辑器里的 cafe 扩展）在 daemon 没运行时会顺手启动它，并在 stderr 说明；但在 `cafe daemon stop` 之后不会：它们会说 daemon 已停止，并提示 `cafe daemon start`。停止状态一直保持，直到人再次启动 cafe（`cafe daemon start` / `restart`、`cafe barista start`、`cafe web`），或装了自启动时下次登录。`cafe daemon stop` / `restart` 只会操作**当前 `CAFE_HOME`** 的 daemon：daemon 在 `/api/health` 里报告自己 home 的标识，属于别的 home 的 daemon（或没有 `config.yml` 的 `CAFE_HOME`）会被拒绝，而不是被关掉。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","suggestions"?}`），退出码 1。
 
 `GET /api/health` 还返回 `startedAt` 和分清口径的指标（整表的事件权威计数 `eventAuthority` 已移到 `GET /api/metrics`，鉴权为 loopback 或 daemon token，避免 100 ms 存活探测去跑全表）：`*SinceStart` 是本次启动以来的累计，重启归零（`eventsSinceStart`、`appendBytesSinceStart`、`metaWritesSinceStart`、`metaBytesSinceStart`）；`*Total` 是库里的总量（`threadsTotal`、`indexedEventsTotal`）；`last*` 是最近一次操作的耗时（`lastSnapshotMs`、`lastSearchMs`）；`subscribedThreads` 是当前的 thread 订阅数。
 

@@ -34,6 +34,7 @@ export async function restartDaemon(): Promise<void> {
   await ensureDaemon({ root: loadConfig().mode === "root", explicit: true });
 }
 
+/** `inProgress`: conversations working when the daemon was restarted (100 means 100 or more). */
 export type BecameRoot = { becameRoot: boolean; restarted: boolean; inProgress?: number };
 
 /**
@@ -60,13 +61,17 @@ export async function becomeRoot(opts: { implicit: boolean }): Promise<BecameRoo
   }
   // A restart re-delivers what was in progress; say how much, so it is not a surprise.
   const inProgress = (await api<unknown[]>("/api/threads?status=working&limit=100").catch(() => [])).length;
-  await restartDaemon();
+  try {
+    await restartDaemon();
+  } catch (err) {
+    throw new Error(`${(err as Error).message}\nmode: root is saved in config.yml; the daemon becomes the hub when it starts (cafe daemon restart)`);
+  }
   return { becameRoot: true, restarted: true, ...(inProgress ? { inProgress } : {}) };
 }
 
 /** The line that says so, printed before whatever the command does next. */
 export function becameRootLine(r: BecameRoot): string | undefined {
   if (!r.becameRoot) return undefined;
-  const restart = r.restarted ? `; its daemon was restarted${r.inProgress ? `, and ${r.inProgress} conversation${r.inProgress === 1 ? " that was" : "s that were"} in progress continue${r.inProgress === 1 ? "s" : ""}` : ""}` : "";
+  const restart = r.restarted ? `; its daemon was restarted${r.inProgress ? `, and ${r.inProgress >= 100 ? "100+" : r.inProgress} conversation${r.inProgress === 1 ? " that was" : "s that were"} in progress continue${r.inProgress === 1 ? "s" : ""}` : ""}` : "";
   return `this machine is now the hub (the Root) of its network (mode: root in config.yml${restart})\n  wrong machine? before anyone joins: cafe config set mode daemon, then cafe daemon restart`;
 }
