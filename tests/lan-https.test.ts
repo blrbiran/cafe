@@ -62,7 +62,7 @@ describe("encrypted Web for other devices (v4-9)", () => {
     const port = d.server.tlsPort;
     // Round 165: addresses another device cannot dial (link-local, a proxy's 198.18/15 TUN) are left out.
     const { joinAddresses } = await import("../packages/daemon/src/net/addresses.ts");
-    expect(s.web?.https.length).toBe(joinAddresses({ port, lan: localAddresses() }).addresses.length);
+    expect(s.web?.https.length).toBe(joinAddresses({ port: port!, lan: localAddresses() }).addresses.length);
     for (const u of s.web!.https) expect(u).toMatch(new RegExp(`^https://[^/]+:${port}/$`));
   }, 30_000);
 
