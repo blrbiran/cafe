@@ -3,7 +3,7 @@
 // uses (thread/list, thread/queue/add|delete, thread/turns/list). State lives as JSON files in FAKE_CODEX_STATE:
 //   threads.json        [{ id, cwd, updatedAt, ephemeral }]
 //   queue-<thread>.json [{ id, clientUserMessageId, text }]
-//   turns-<thread>.json [{ id, status, completedAt, items }]  (newest first, as Codex lists them)
+//   turns-<thread>.json [{ id, status, completedAt, error?, items }]  (newest first, as Codex lists them)
 // The test plays the TUI: it takes items off the queue and writes turns. Every message is logged to FAKE_CODEX_LOG.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -46,8 +46,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       write(`queue-${p.threadId}.json`, left);
       return ok({ deleted: left.length !== q.length });
     }
-    case "thread/turns/list":
-      return ok({ data: read(`turns-${p.threadId}.json`, []).slice(0, p.limit ?? 20), nextCursor: null });
+    case "thread/turns/list": {
+      // As Codex 0.176: the default `summary` view keeps only the messages; tool items need `itemsView: "full"`.
+      const turns = read(`turns-${p.threadId}.json`, []).slice(0, p.limit ?? 20);
+      const view = p.itemsView ?? "summary";
+      const shown = view === "full" ? turns : turns.map((t) => ({ ...t, items: t.items.filter((i) => i.type === "userMessage" || i.type === "agentMessage") }));
+      return ok({ data: shown.map((t) => ({ ...t, itemsView: view })), nextCursor: null });
+    }
     default:
       if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: `unknown ${m.method}` } });
   }

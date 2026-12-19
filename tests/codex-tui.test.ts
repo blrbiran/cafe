@@ -70,15 +70,17 @@ async function setup(opts: { thread?: string; injectTimeoutMs?: number; threads?
       return first!;
     },
     /** Write the turn for a taken item as another process sees it. */
-    turn: (item: Item, t: { status: string; answer?: string; completedAt?: number | null }, thread = "live") => {
+    turn: (item: Item, t: { status: string; answer?: string; completedAt?: number | null; acted?: boolean; error?: object }, thread = "live") => {
       const turns = readJson<object[]>(`turns-${thread}.json`, []).filter((x: any) => x.id !== `turn-${item.id}`);
       const items: object[] = [{ type: "userMessage", clientId: item.clientUserMessageId, content: [{ type: "text", text: item.text }] }];
+      if (t.acted) items.push({ type: "reasoning" }, { type: "commandExecution", command: "echo hi", status: "completed" });
       if (t.answer) items.push({ type: "agentMessage", text: "looking…", phase: "commentary" }, { type: "agentMessage", text: t.answer, phase: "final_answer" });
-      put(`turns-${thread}.json`, [{ id: `turn-${item.id}`, status: t.status, completedAt: t.completedAt ?? null, items }, ...turns]);
+      put(`turns-${thread}.json`, [{ id: `turn-${item.id}`, status: t.status, completedAt: t.completedAt ?? null, ...(t.error ? { error: t.error } : {}), items }, ...turns]);
     },
   };
   const ask = async (body: string, threadId?: string) => c.ask({ body, to: "coder", threadId });
-  return { root, dir, tui, c, ask, logs };
+  const logged = () => (existsSync(process.env.FAKE_CODEX_LOG!) ? readFileSync(process.env.FAKE_CODEX_LOG!, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  return { root, dir, tui, c, ask, logs, logged };
 }
 
 describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
@@ -146,7 +148,7 @@ describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
     await waitFor(() => tui.queue().length === 1);
     const aItem = tui.take();
     const aDone = untilClosed(c, a.threadId, a.orderId);
-    tui.turn(aItem, { status: "interrupted", completedAt: 5 });
+    tui.turn(aItem, { status: "interrupted", completedAt: 5, acted: true });
     expect(declineOf(await aDone)).toMatchObject({ unavailable: true, started: true });
 
     const b = await ask("billing?");
@@ -155,6 +157,44 @@ describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
     const bDone = untilClosed(c, b.threadId, b.orderId);
     tui.turn(bItem, { status: "completed", answer: "CAFE_DECLINE: billing is not mine", completedAt: 6 });
     expect(declineOf(await bDone)).toMatchObject({ reason: "billing is not mine" });
+  });
+
+  // Round 162: a failed or interrupted turn says whether it ran anything (from the full stored items, read
+  // once at the end), and the failure carries Codex's class and message.
+  it("a turn that failed before acting says nothing was done, with Codex's class and message", async () => {
+    const { tui, c, ask, logged } = await setup();
+    const a = await ask("reply OK");
+    await waitFor(() => tui.queue().length === 1);
+    const item = tui.take();
+    const done = untilClosed(c, a.threadId, a.orderId);
+    tui.turn(item, { status: "failed", completedAt: 7, error: { message: "The 'no-such-model' model is not supported.", codexErrorInfo: "modelNotFound" } });
+    const d = declineOf(await done);
+    expect(d).toMatchObject({ unavailable: true, started: false });
+    expect(d?.reason).toBe("its session stopped with an error (modelNotFound) that needs someone at its terminal; it last showed: The 'no-such-model' model is not supported.");
+    // Polling reads the summary; only the finished failure is read in full, once.
+    expect(logged().filter((m: any) => m.method === "thread/turns/list" && m.params.itemsView === "full")).toHaveLength(1);
+  });
+
+  it("a turn that ran a command before failing may have acted; a passing error says it may clear", async () => {
+    const { tui, c, ask } = await setup();
+    const a = await ask("run it");
+    await waitFor(() => tui.queue().length === 1);
+    const item = tui.take();
+    const done = untilClosed(c, a.threadId, a.orderId);
+    tui.turn(item, { status: "failed", completedAt: 8, acted: true, error: { message: "stream disconnected", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } });
+    const d = declineOf(await done);
+    expect(d).toMatchObject({ unavailable: true, started: true });
+    expect(d?.reason).toContain("an error (responseStreamDisconnected) that may clear on its own; it last showed: stream disconnected");
+  });
+
+  it("Esc before anything ran: nothing was done", async () => {
+    const { tui, c, ask } = await setup();
+    const a = await ask("long");
+    await waitFor(() => tui.queue().length === 1);
+    const item = tui.take();
+    const done = untilClosed(c, a.threadId, a.orderId);
+    tui.turn(item, { status: "interrupted", completedAt: 9 });
+    expect(declineOf(await done)).toMatchObject({ unavailable: true, started: false });
   });
 
   it("--thread pins the session; with no session in the directory it declines as unavailable", async () => {

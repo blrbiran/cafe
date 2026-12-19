@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { AppServer } from "./codex.ts";
+import { codexActed, codexErrorKind } from "./failure.ts";
 import type { Engine, EngineOptions, TurnRequest, TurnResult } from "./engine.ts";
 
 type Json = Record<string, any>;
@@ -200,7 +201,7 @@ export class CodexTuiEngine implements Engine {
       if (turn) {
         startedAt ??= Date.now();
         const done = this.outcome(turn);
-        if (done) return { ...done, sessionId: threadId, started: true };
+        if (done) return { ...done, sessionId: threadId, started: done.status === "completed" || (await this.acted(server, threadId, clientId)) };
         if (Date.now() - startedAt > maxTurnMs) return { status: "failed", text: "", sessionId: threadId, error: "the Codex session did not finish the turn in time", started: true };
       } else if (Date.now() - queuedAt > injectTimeoutMs) {
         // Not started: the session is busy, stopped or closed. Take it back so it never runs later.
@@ -210,16 +211,27 @@ export class CodexTuiEngine implements Engine {
     }
   }
 
-  private async turnOf(server: AppServer, threadId: string, clientId: string): Promise<Json | undefined> {
-    const res = await server.request<Json>("thread/turns/list", { threadId, limit: 20 });
+  private async turnOf(server: AppServer, threadId: string, clientId: string, itemsView?: "full"): Promise<Json | undefined> {
+    const res = await server.request<Json>("thread/turns/list", { threadId, limit: 20, ...(itemsView ? { itemsView } : {}) });
     return ((res.data ?? []) as Json[]).find((t) => ((t.items ?? []) as Json[]).some((it) => it.type === "userMessage" && it.clientId === clientId));
+  }
+
+  /**
+   * Round 162: whether a finished turn may have acted. The poll reads Codex's default `summary` view, which
+   * keeps only the messages; the stored command, file and tool items need `itemsView: "full"`, read once here.
+   * Unreadable means it may have.
+   */
+  private async acted(server: AppServer, threadId: string, clientId: string): Promise<boolean> {
+    const turn = await this.turnOf(server, threadId, clientId, "full").catch(() => undefined);
+    if (turn?.itemsView !== "full") return true;
+    return codexActed(((turn.items ?? []) as Json[]).map((it) => String(it.type)));
   }
 
   private outcome(turn: Json): Omit<TurnResult, "sessionId"> | undefined {
     const msgs = ((turn.items ?? []) as Json[]).filter((it) => it.type === "agentMessage" && typeof it.text === "string");
     const answer = (msgs.find((m) => m.phase === "final_answer") ?? msgs.at(-1))?.text ?? "";
     if (turn.status === "completed") return { status: "completed", text: answer };
-    if (turn.status === "failed") return { status: "failed", text: "", error: turn.error?.message ?? "the Codex turn failed" };
+    if (turn.status === "failed") return { status: "failed", text: "", error: turn.error?.message ?? "the Codex turn failed", errorKind: codexErrorKind(turn.error?.codexErrorInfo) };
     // Another process's running turn reads as interrupted without completedAt.
     if (turn.status === "interrupted" && turn.completedAt) return { status: "failed", text: "", error: "the answer was interrupted in the Codex session" };
     return undefined;

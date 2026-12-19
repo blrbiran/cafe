@@ -20,6 +20,8 @@ export interface TurnResult {
   text: string;
   sessionId?: string;
   error?: string;
+  /** Round 162: the runtime's class of `error` when it gave one (Codex's `codexErrorInfo`). */
+  errorKind?: string;
   /**
    * v4-30, Round 161: `false` only when the engine knows no action ran (safe to send again); `true` when
    * one may have (the turn began, a tool ran); omitted when it cannot tell. Carried onto an operational decline.

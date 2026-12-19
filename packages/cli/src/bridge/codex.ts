@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Engine, EngineOptions, TurnRequest, TurnResult } from "./engine.ts";
+import { codexActed, codexErrorKind } from "./failure.ts";
 
 type Json = Record<string, any>;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
@@ -227,6 +228,8 @@ export class CodexEngine implements Engine {
       let done = false;
       // Review r56: any notification for this thread means the turn began, even before turn/start answers.
       let sawTurn = false;
+      // Round 162: the item types this turn started; only passive ones mean nothing was done.
+      const items = new Set<string>();
       let interruptWanted = req.signal.aborted;
       const finish = (r: TurnResult & { rejected?: boolean }) => {
         if (done) return;
@@ -248,6 +251,7 @@ export class CodexEngine implements Engine {
       const off = server.on((method, p) => {
         if (p.threadId !== tid) return;
         if (method.startsWith("turn/") || method.startsWith("item/")) sawTurn = true;
+        if (method === "item/started" && (!turnId || p.turnId === turnId)) items.add(String(p.item?.type));
         if (method === "item/completed" && p.item?.type === "agentMessage" && (!turnId || p.turnId === turnId)) {
           const text = String(p.item.text ?? "");
           if (p.item.phase === "final_answer") finalAnswer = text;
@@ -255,9 +259,10 @@ export class CodexEngine implements Engine {
         } else if (method === "turn/completed" && (!turnId || p.turn?.id === turnId)) {
           const status = p.turn?.status;
           const text = (finalAnswer ?? lastMessage).trim();
+          const started = codexActed(items);
           if (status === "completed") finish({ status: "completed", text, started: true });
-          else if (status === "interrupted") finish({ status: "interrupted", text, started: true });
-          else finish({ status: "failed", text, error: p.turn?.error?.message ?? `turn ${status ?? "ended"}`, started: true });
+          else if (status === "interrupted") finish({ status: "interrupted", text, started });
+          else finish({ status: "failed", text, error: p.turn?.error?.message ?? `turn ${status ?? "ended"}`, errorKind: codexErrorKind(p.turn?.error?.codexErrorInfo), started });
         }
       });
       // v4-30: a turn the server accepted (turnId) may have run; before that, nothing did.

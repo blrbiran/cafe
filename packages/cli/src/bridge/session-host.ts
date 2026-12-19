@@ -9,6 +9,7 @@ import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { OrderQueue } from "../queue.ts";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { quoteShellArg } from "../shell.ts";
+import { stoppedReason, transientError } from "./failure.ts";
 
 /**
  * The cafe side of a running interactive session that answers Orders (v3-1 phase 2). Used by the Claude Code
@@ -68,20 +69,12 @@ const REPLY_NOTE = "Answer in this conversation; your final message of this turn
 /**
  * Round 161: why a session's turn failed, for the asker. The plugin sends the kind (`error` / `refusal`)
  * with what the session last showed (for an API error, Claude Code's own message, e.g. "Run /model…");
- * any other `error` is already a message (a refused submit). Said as the member's session's state, so an
- * asking agent does not try to fix it itself.
+ * any other `error` is already a message (a refused submit). Round 162: the wording is `stoppedReason`'s.
  */
 function failureReason(error: string, shown: string, kind?: string): string {
   if (error !== "error" && error !== "refusal") return `the session could not answer: ${error}`;
-  const what = kind
-    ? `an API error (${kind}) ${TRANSIENT_API_ERRORS.has(kind) ? "that may clear on its own" : "that needs someone at its terminal"}`
-    : error === "refusal" ? "a refusal" : "an error";
-  if (!shown) return `its session stopped with ${what}${kind ? "" : " (no message; see its terminal)"}`;
-  return `its session stopped with ${what}; it last showed: ${shown.length > 240 ? `${shown.slice(0, 239)}…` : shown}`;
+  return stoppedReason({ kind, transient: !!kind && transientError("claude", kind), api: true, shown, terminal: true, what: error === "refusal" ? "a refusal" : "an error" });
 }
-
-/** The API error classes Claude Code documents as clearing on their own; any other needs the person at the terminal. */
-const TRANSIENT_API_ERRORS = new Set(["rate_limit", "overloaded", "server_error"]);
 
 /** The line that starts every injected Order, so the session's turn can be matched to it. */
 export const orderMarker = (orderId: string) => `[cafe order ${orderId}]`;

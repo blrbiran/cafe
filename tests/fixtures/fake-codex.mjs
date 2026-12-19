@@ -31,10 +31,21 @@ async function runTurn(threadId, turnId, text) {
   t.turns.push(text);
   writeFileSync(threadFile(threadId), JSON.stringify(t));
   send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } } });
-  await ask("item/commandExecution/requestApproval", { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" });
+  send({ method: "item/started", params: { threadId, turnId, item: { type: "userMessage", id: "u1" } } });
   const lines = text.split("\n");
   const followup = text.startsWith("Follow-up from");
   const q = followup ? lines[2] : lines[lines.indexOf("Question:") + 1];
+  // Round 162, as Codex 0.176: BADMODEL fails before anything runs; CMDFAIL runs a command, then the stream drops.
+  const fail = (error) => {
+    send({ method: "error", params: { threadId, turnId, error, willRetry: false } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", items: [], error } } });
+  };
+  if (q.includes("BADMODEL")) return fail({ message: "The 'no-such-model' model is not supported.", codexErrorInfo: "modelNotFound" });
+  if (q.includes("CMDFAIL")) {
+    send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "c1", command: "echo hi" } } });
+    return fail({ message: "stream disconnected before completion", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } });
+  }
+  await ask("item/commandExecution/requestApproval", { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" });
   if (q.includes("SLOW")) {
     // `turn/interrupt` can arrive before this waiter is registered (the bridge aborts the moment the
     // test cancels, and runTurn is not awaited): remember early interrupts so the SLOW turn still ends.
