@@ -33,7 +33,7 @@ describe("cafe serve --exec", () => {
     expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "GOT:echo ping" });
   });
 
-  it("tells shell Baristas to answer through stdout instead of impersonating their Agent via CLI or MCP", async () => {
+  it("tells shell Baristas to answer through stdout instead of impersonating their Agent via the CLI", async () => {
     const { c } = await setup("cat");
     const res = await c.ask({ body: "inspect the prompt", to: "echo" });
     const events = await untilClosed(c, res.threadId, res.orderId);

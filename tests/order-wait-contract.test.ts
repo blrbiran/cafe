@@ -3,7 +3,7 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { awaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
 
 /**
- * Round 97 (#319 v13 §3.6): the contract every waiter (CLI, MCP, Connector) now shares. Each entry
+ * Round 97 (#319 v13 §3.6): the contract every waiter (CLI, Connector) now shares. Each entry
  * point keeps only its wording and exit-code tests; the stream behaviour is pinned once, here.
  */
 type Env = Pick<ThreadEnvelope, "eventId" | "threadId" | "orderId" | "event">;

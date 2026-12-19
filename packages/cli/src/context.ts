@@ -145,21 +145,6 @@ export async function stopTask(threadId: string, orderId: string | undefined, op
   return view;
 }
 
-export function mcpOwnerKey(): string {
-  const path = join(cafeHome(), "mcp-owner.key");
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(path, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
-  const stat = lstatSync(path);
-  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error(`MCP owner key must be a mode-0600 file: ${path}`);
-  const key = readFileSync(path, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid Cafe MCP owner key");
-  return key;
-}
-
 export function localOperatorKey(): string {
   if (!isLoopbackHost(new URL(base()).hostname)) {
     throw new Error("operator actions must run on the Host that owns the Cafe Daemon; refusing to send the local operator key remotely");

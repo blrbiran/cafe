@@ -225,7 +225,7 @@ concurrency: ${id.concurrency}
   const next =
     id.role === "barista"
       ? [`cafe barista start --dir ${dir}`, `pi -e "$(cafe pi-extension-path)"`, `cafe daemon status`]
-      : [`cafe mcp install`, `cafe ask "your first question"`, `cafe daemon status`];
+      : [`cafe skill install`, `cafe ask "your first question"`, `cafe daemon status`];
   const hubAdvice = initHubAdvice();
   if (hubAdvice) next.push(hubAdvice);
   if (gitTracked) {

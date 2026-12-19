@@ -4271,7 +4271,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw notOwner();
     }
     const owner = this.clarificationOwner(meta);
-    // §4.6: the asker's own person, or the person at this Home (an MCP client has no answer path).
+    // §4.6: the asker's own person, or the person at this Home (whoever's client started the work).
     if (!owner || !(this.ownerMatches(owner.digest, ownerKey) || this.isHomePerson(this.ownerPerson(ownerKey)))) throw notOwner();
     const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".

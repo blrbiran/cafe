@@ -4,7 +4,7 @@ import { CafeSseDecoder } from "./sse.ts";
 
 /**
  * Round 97 (#319 v13 §3.6): following one Order over the Thread SSE stream, shared by the CLI
- * (`cafe ask`/`cafe wait`), the MCP server (`cafe_wait`) and the Connector. Each entry point keeps its
+ * (`cafe ask`/`cafe wait`) and the Connector (the MCP server was retired in Round 160). Each entry point keeps its
  * wording, exit codes, wait budget and clarification prompts; what is the same everywhere lives here:
  *
  *   - the read loop, with the #258 stop race (undici may ignore an abort while `next()` is pending);
@@ -175,7 +175,7 @@ export interface LinkedTaskEvidence {
   childrenPartial?: true;
 }
 
-/** Exact-result notes for terminal, MCP and extension readers. */
+/** Exact-result notes for terminal and extension readers. */
 export function linkedTaskEvidenceLines(result?: LinkedTaskEvidence): string[] {
   const lines = (result?.children ?? []).flatMap((child) => child.outcome === "failed" || child.outcome === "silent"
     ? [`Linked task ${child.threadId} / Order ${child.orderId} did not answer (${child.outcome}).`] : []);

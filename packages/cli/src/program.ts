@@ -39,8 +39,7 @@ Quick start:
   cafe daemon start --root                   optional: use a stopped daemon as the hub
   cafe config set mode root                  to promote a running daemon, then run cafe daemon restart
   cafe extension install                     load the cafe extension in new pi / omp sessions
-  cafe skill install                         register the cafe skill for Claude Code / Codex
-  cafe mcp install                           let Claude Code / Codex ask questions as a Customer
+  cafe skill install                         let Claude Code / Codex / pi agents ask through cafe (skill + Codex sandbox rule)
   cafe barista start --dir <dir>             a pi/omp Barista for that directory
   cafe config set router.model <provider/model>   optional: LLM routing
   cafe web                                   open the web UI, linked to you

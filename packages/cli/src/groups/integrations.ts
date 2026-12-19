@@ -10,42 +10,34 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
 
-import { api, base, cafeVersion, daemonRequest, ensureDaemon, localOperatorKey, mcpOwnerKey, orderOwnerKey, out } from "../context.ts";
+import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `integrations` commands, registered by main.ts in their original order. */
 export function registerIntegrations(program: Command): void {
   const here = entryHere();
 
+// Round 160 (spec 2026-12-19 one Customer entry §3.5): retired. Agents use the CLI through the cafe
+// skill; both commands stay one release so old registrations and old instructions find the way.
 const mcp = program
   .command("mcp")
-  .description("run cafe as an MCP server on stdio (tools: cafe_agents, cafe_ask, cafe_wait, cafe_cancel)")
-  .option("--as <name>", "customer name shown to others (default: the MCP client's name)")
-  .option("--operator", "enable local cafe_reply operator overrides")
-  .action(async (o) => {
-    await (await import("../mcp.ts")).runMcp({ base: base(), request: daemonRequest, token: process.env.CAFE_TOKEN, ownerKey: mcpOwnerKey(), orderOwnerKey: orderOwnerKey(), ...(o.operator ? { operatorKey: localOperatorKey() } : {}), ensure: ensureDaemon, as: o.as, version: cafeVersion() });
+  .description("retired: agents use the cafe CLI through the cafe skill (run cafe skill install)")
+  // An old registration may still pass `--as <name>` / `--operator`; the stub ignores them.
+  .allowUnknownOption()
+  .allowExcessArguments()
+  .action(async () => {
+    await (await import("../mcp-retired.ts")).runRetiredMcp(cafeVersion());
   });
 mcp
   .command("install")
-  .description("register `cafe mcp` with Claude Code and/or Codex (user scope)")
-  .option("--client <name>", "claude, codex or all", "all")
-  .option("--dry-run", "print the commands without running them")
+  .description("retired: runs cafe skill install, which also removes the old cafe MCP registration")
+  .allowUnknownOption()
+  .option("--dry-run", "print what would change")
   .action(async (o) => {
-    if (!["claude", "codex", "all"].includes(o.client)) throw new Error("--client must be claude, codex or all");
-    const cmds = (await import("../mcp.ts")).mcpInstallCommands([process.execPath, join(here, "..", "bin", "cafe.js"), "mcp"]);
-    const chosen = (o.client === "all" ? ["claude", "codex"] : [o.client]) as ("claude" | "codex")[];
-    const results: { client: string; command: string; status: string }[] = [];
-    for (const c of chosen) {
-      const cmd = cmds[c];
-      const shown = cmd.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ");
-      if (o.dryRun) {
-        results.push({ client: c, command: shown, status: "dry-run" });
-        continue;
-      }
-      const status = (await import("../mcp.ts")).runMcpInstall(c, cmd, (argv) => spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8" }));
-      results.push({ client: c, command: shown, status });
-    }
-    out(results.map((r) => `${r.client}: ${r.status}\n  ${r.command}`).join("\n"), results);
+    const { installSkill } = await import("../agent-hosts.ts");
+    const { hostPaths } = await import("./maintenance.ts");
+    const lines = installSkill(hostPaths(here), { dryRun: !!o.dryRun });
+    out(["`cafe mcp` was removed; installing the cafe skill instead.", ...lines].join("\n"), { results: lines, dryRun: !!o.dryRun });
   });
 
 const claudeCmd = program.command("claude").description("the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe");
