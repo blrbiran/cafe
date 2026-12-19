@@ -147,6 +147,14 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       );
     }
     tuiThread = probe.threadId;
+  } else if (engine instanceof CodexEngine) {
+    // Do not register an agent that would fail every Order: Codex must be signed in.
+    try {
+      await engine.preflight();
+    } catch (err) {
+      await engine.close().catch(() => {}); // the app-server it started must not outlive the refusal
+      throw err;
+    }
   }
   const rec = await client.connect(
     opts.tui
