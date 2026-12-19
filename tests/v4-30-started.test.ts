@@ -91,12 +91,14 @@ describe("v4-30 started on an operational decline", () => {
       p.on("close", (status) => done({ status, stdout, stderr }));
     });
     expect(out.status, out.stderr).toBe(0);
-    expect(out.stdout).toContain("declined: the run was stopped before an answer was produced (it had started before it stopped: review the thread before sending it again)");
+    expect(out.stdout).toContain("declined: the run was stopped before an answer was produced (it may have made changes before it stopped: review the thread before sending it again)");
   }, 30_000);
 
   it("the note reads the same for people and models", () => {
-    expect(declineStartedNote({ unavailable: true, started: false })).toContain("nothing was changed");
-    expect(declineStartedNote({ unavailable: true, started: true })).toContain("review the thread");
+    // Round 161: false is the one strong claim (nothing was done); true only says it may have acted,
+    // which stays right for every setter and for records stored when true meant "the turn began".
+    expect(declineStartedNote({ unavailable: true, started: false })).toBe(" (nothing was done: send it again or to someone else)");
+    expect(declineStartedNote({ unavailable: true, started: true })).toBe(" (it may have made changes before it stopped: review the thread before sending it again)");
     expect(declineStartedNote({ unavailable: true })).toBe("");
     expect(declineStartedNote({ started: true })).toBe("");
   });
@@ -114,6 +116,8 @@ describe("v4-30 started on an operational decline", () => {
       expect(declineKind(t, { agentId: "dev" })).toBe(t.kDecline);
       expect(declineStep(t, { agentId: "dev", unavailable: true, started: true }, "dev")).toBe(t.stepDeclinedStopped("dev"));
       expect(declineStep(t, { agentId: "dev", skipped: true }, "dev")).toBe(t.stepSkipped("dev"));
+      expect(t.kDeclineNotStarted).toBe(lang === "zh" ? "没动手" : "Nothing done");
+      expect(t.kDeclineStopped).toBe(lang === "zh" ? "可能已动手" : "May have acted");
       const meta = {
         threadId: "t1", orderId: "o1", kind: "order", from: { id: "cli:o", address: "cli@solo", host: "solo" }, origin: "human",
         targets: ["dev"], status: "failed", summary: "q", summaryTurn: 1, createdAt: 1, file: "/s/t1.jsonl", turns: 1, replies: [],

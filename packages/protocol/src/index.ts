@@ -1027,7 +1027,7 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   /** A result added by an original recipient after the human Order closed. */
   z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
-  z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** v4-30: with `unavailable`, whether the work began (recorded by the decliner; absent = unknown). */ started: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
+  z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** v4-30, Round 161: with `unavailable`, `false` = certainly nothing was done; `true` = it may have changed something; absent = unknown. */ started: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
   z.object({ type: z.literal("order.dispatch-failed"), agentId: z.string(), assignmentId: z.string(), reason: z.string() }),
   z.object({ type: z.literal("order.failed"), agentId: z.string().optional(), assignmentId: z.string().optional(), reason: z.string(), /** Operational failure (timeout), not "this topic is not mine". */ unavailable: z.boolean().optional() }),
   z.object({ type: z.literal("order.cancelled"), by: z.string(), /** Derived from an explicit parent cancel, or (#410) a stop of the whole task. */ reason: z.enum(["parent_cancelled", "task_stopped"]).optional() }),
@@ -1547,12 +1547,13 @@ export function rosterDriftSummary(drift: RosterDrift): string {
 
 /**
  * v4-30: what an operational decline means for the next step, for text read by people and models.
- * Empty for a topic decline or when the decliner did not say whether the work began.
+ * Empty for a topic decline or when the decliner did not say. Round 161: `false` is the one strong claim
+ * (nothing was done); `true` only says it may have acted.
  */
 export function declineStartedNote(d: { unavailable?: boolean; started?: boolean }): string {
   if (!d.unavailable) return "";
-  if (d.started === false) return " (not started: nothing was changed; send it again or to someone else)";
-  if (d.started === true) return " (it had started before it stopped: review the thread before sending it again)";
+  if (d.started === false) return " (nothing was done: send it again or to someone else)";
+  if (d.started === true) return " (it may have made changes before it stopped: review the thread before sending it again)";
   return "";
 }
 

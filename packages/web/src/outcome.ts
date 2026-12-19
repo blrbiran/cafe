@@ -256,7 +256,7 @@ export function expiredText(t: Dict, clarification: NonNullable<ThreadMeta["clar
 type UnavailableDecline = { agentId: string; unavailable?: boolean; started?: boolean };
 
 /**
- * v4-30: every decline is operational. "Not started" only when every one says so (safe to resend);
+ * v4-30: every decline is operational. "Nothing done" only when every one says so (safe to resend);
  * "stopped partway" when any began (it may have changed files); otherwise unknown (older members).
  */
 export function unavailableText(t: Dict, declines: UnavailableDecline[], names: (ids: string[]) => string): string {
