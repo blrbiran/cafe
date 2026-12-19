@@ -46,3 +46,18 @@ describe("first-run hints", () => {
     expect(ask.stderr).not.toContain("Not delivered (");
   });
 });
+
+describe("Web: why nobody got it", () => {
+  it("an undelivered question says how to start an agent, never 'broadcast as requested'", async () => {
+    const { whyText } = await import("../packages/web/src/outcome.ts");
+    const { dictFor } = await import("../packages/web/src/i18n.ts");
+    for (const lang of ["zh", "en"] as const) {
+      const t = dictFor(lang);
+      const empty = { router: "rules", mode: "broadcast", reason: "no eligible baristas", targets: [], failure: "no_online_barista" };
+      expect(whyText(t, empty)).toBe(t.whyNoAgent);
+      expect(whyText(t, empty)).toContain("cafe barista start");
+      expect(whyText(t, { ...empty, failure: "ambiguous_team" })).toBeUndefined();
+      expect(whyText(t, { router: "rules", mode: "broadcast", targets: ["a"] })).toBe(t.askEveryone);
+    }
+  });
+});
