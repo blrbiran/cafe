@@ -18,6 +18,7 @@ import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
+import { daemonSpawnEnv } from "./caller.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command
@@ -142,21 +143,6 @@ export async function stopTask(threadId: string, orderId: string | undefined, op
     view = await api<TaskStopView>(path);
   }
   return view;
-}
-
-export function mcpOwnerKey(): string {
-  const path = join(cafeHome(), "mcp-owner.key");
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(path, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
-  const stat = lstatSync(path);
-  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error(`MCP owner key must be a mode-0600 file: ${path}`);
-  const key = readFileSync(path, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid Cafe MCP owner key");
-  return key;
 }
 
 export function localOperatorKey(): string {
@@ -411,7 +397,7 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
     try {
       const from = fstatSync(out).size;
       const args = ["--no-warnings", entryOf().main, "daemon", "run", ...(opts.root ? ["--root"] : [])];
-      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: process.env });
+      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: daemonSpawnEnv(process.env) });
       let exited = false;
       child.once("exit", () => (exited = true));
       child.unref();

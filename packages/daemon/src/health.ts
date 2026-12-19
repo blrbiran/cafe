@@ -177,7 +177,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
     checks.push({
       name: "mirrors", level: "warn",
       detail: `${waiting.length} open cop${waiting.length === 1 ? "y waits" : "ies wait"} on ${hosts.length === 1 ? `${hosts[0]}, which` : `${hosts.length} Hosts; ${oldest.owner}`} has been away for ${hours} h; they are not counted as in progress`,
-      next: `cafe threads --owned-by ${oldest.owner} --abandon-copies   (dry run; add --yes to set them aside here)`,
+      next: `cafe abandon-copy --owned-by ${oldest.owner}   (dry run; add --yes to set them aside here)`,
     });
   }
 
@@ -194,7 +194,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
       checks.push({
         name: "artifacts", level: "warn",
         detail: `${orphans.length} attachment(s) have a record but no file, so they cannot be downloaded (in ${shown.join(", ")}${threads.length > shown.length ? `, +${threads.length - shown.length} more` : ""})`,
-        next: firstThread ? `restore the files from a backup, or remove the Thread: cafe thread ${firstThread} --rm` : "restore the files from a backup; a staged upload is dropped automatically after a day",
+        next: firstThread ? `restore the files from a backup, or remove the Thread: cafe delete ${firstThread}` : "restore the files from a backup; a staged upload is dropped automatically after a day",
       });
     }
     if (snap.artifacts.orphanFiles) checks.push({ name: "artifact-blobs", level: "warn", detail: `${snap.artifacts.orphanFiles} orphan attachment file(s), ${snap.artifacts.orphanBytes} bytes, no record points at them`, next: "cafe artifacts gc" });

@@ -31,7 +31,9 @@ Commands:
   prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
   threads [options]                                    list recent threads
   inbox [options]                                      questions waiting for your answer, then the conversations this client started
-  thread [options] <threadId>                          show a page of a thread's event log, download an attachment, or delete a finished Thread
+  thread [options] <threadId>                          show a page of a thread's event log, or download an attachment
+  delete <threadId>                                    delete a finished Thread, or a copy you set aside (and its search index, sessions, artifacts)
+  abandon-copy [options] [threadId]                    set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)
   connect [options] <host:port>                        join another machine's Root: saves mode, root and token
   web [options]                                        open the web UI linked to you (the same person as this cafe), or print a link for another device
   host                                                 this Host's display name and aliases (internal ids and Addresses stay stable)
@@ -41,7 +43,7 @@ Commands:
   router                                               LLM routing: pick a model and see what is actually running
   barista                                              headless Baristas supervised by the daemon (pi, omp, codex, claude)
   team                                                 agent teams declared in .cafe (v4-11)
-  mcp [options]                                        run cafe as an MCP server on stdio (tools: cafe_agents, cafe_ask, cafe_wait, cafe_cancel)
+  mcp                                                  retired: agents use the cafe CLI through the cafe skill (run cafe skill install)
   claude                                               the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe
   serve [options]                                      be a Barista by running a command per question (prompt on stdin, answer on stdout)
   pi-extension-path                                    print the path of the cafe pi extension (for `pi -e` / `omp -e` or the extensions list)
@@ -49,7 +51,7 @@ Commands:
   commands                                             slash-command entry points for pi / omp / Claude Code / Codex
   artifacts                                            report and collect attachment blobs no Thread points at (#186)
   doctor                                               check daemon, identity, extension, skill and root; print the next command
-  skill                                                manage the cafe skill for Claude Code / Codex / pi
+  skill                                                the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI
   connector                                            out-of-process Customer connectors (v4-3; Discord first)
   help [command]                                       display help for command
 
@@ -59,8 +61,7 @@ Quick start:
   cafe daemon start --root                   optional: use a stopped daemon as the hub
   cafe config set mode root                  to promote a running daemon, then run cafe daemon restart
   cafe extension install                     load the cafe extension in new pi / omp sessions
-  cafe skill install                         register the cafe skill for Claude Code / Codex
-  cafe mcp install                           let Claude Code / Codex ask questions as a Customer
+  cafe skill install                         let Claude Code / Codex / pi agents ask through cafe (skill + Codex sandbox rule)
   cafe barista start --dir <dir>             a pi/omp Barista for that directory
   cafe config set router.model <provider/model>   optional: LLM routing
   cafe web                                   open the web UI, linked to you
@@ -341,9 +342,10 @@ Options:
                               its result report
   --report-wait <s>           after delegated work has finished, how long to
                               wait for the result report (default: 120)
-  --as <name>                 customer name shown to others (default: "cli")
-  --origin <kind>             human (default) or agent: who actually asked
-                              (default: "human")
+  --as <name>                 customer name shown to others (default: cli, or
+                              codex / claude-code inside those agents)
+  --origin <kind>             human or agent: who actually asked (default: agent
+                              inside Codex or Claude Code, else human)
   --via <address>             with --origin agent: the Agent relaying the
                               request
   --attach <file>             attach a file (repeatable; uploaded before the
@@ -567,10 +569,6 @@ Options:
   --status <status>
   --channel <name>   only this channel
   --limit <n>        (default: 30)
-  --owned-by <host>  with --abandon-copies: the Host that owns the open Orders
-  --abandon-copies   set aside this Host's copies of <host>'s open Orders that
-                     wait on it (dry run unless --yes)
-  --yes              with --abandon-copies: apply
   -h, --help         display help for command
 
 === cafe inbox
@@ -587,8 +585,7 @@ Options:
 === cafe thread
 Usage: cafe thread [options] <threadId>
 
-show a page of a thread's event log, download an attachment, or delete a
-finished Thread
+show a page of a thread's event log, or download an attachment
 
 Options:
   --before <eventId>            show events older than this event
@@ -599,16 +596,35 @@ Options:
   --children-cursor <threadId>  with --children: fetch the next page of linked
                                 tasks
   --order <orderId>             show this exact Order's replies and task result
-  --out <dir>                   download directory (default: ".")
-  --rm                          delete this finished Thread, or a copy you set
-                                aside (and its search index, sessions,
-                                artifacts)
-  --abandon-copy                set aside this Host's copy of another Host's
-                                open Order whose owner has been away (local
-                                only; never cancels it there)
+  --out <dir>                   download directory; an existing file is never
+                                replaced (default: ".")
   --heartbeat                   include old persisted heartbeat events (hidden
                                 by default)
   -h, --help                    display help for command
+
+=== cafe delete
+Usage: cafe delete [options] <threadId>
+
+delete a finished Thread, or a copy you set aside (and its search index,
+sessions, artifacts)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe abandon-copy
+Usage: cafe abandon-copy [options] [threadId]
+
+set aside this Host's copy of another Host's open Order whose owner has been
+away (local only; never cancels it there)
+
+Arguments:
+  threadId           one copy
+
+Options:
+  --owned-by <host>  instead: every copy of this Host's open Orders that waits
+                     on it (dry run unless --yes)
+  --yes              with --owned-by: apply
+  -h, --help         display help for command
 
 === cafe connect
 Usage: cafe connect [options] <host:port>
@@ -1167,28 +1183,24 @@ Options:
 === cafe mcp
 Usage: cafe mcp [options] [command]
 
-run cafe as an MCP server on stdio (tools: cafe_agents, cafe_ask, cafe_wait,
-cafe_cancel)
+retired: agents use the cafe CLI through the cafe skill (run cafe skill install)
 
 Options:
-  --as <name>        customer name shown to others (default: the MCP client's
-                     name)
-  --operator         enable local cafe_reply operator overrides
   -h, --help         display help for command
 
 Commands:
-  install [options]  register `cafe mcp` with Claude Code and/or Codex (user
-                     scope)
+  install [options]  retired: runs cafe skill install, which also removes the
+                     old cafe MCP registration
 
 === cafe mcp install
 Usage: cafe mcp install [options]
 
-register `cafe mcp` with Claude Code and/or Codex (user scope)
+retired: runs cafe skill install, which also removes the old cafe MCP
+registration
 
 Options:
-  --client <name>  claude, codex or all (default: "all")
-  --dry-run        print the commands without running them
-  -h, --help       display help for command
+  --dry-run   print what would change
+  -h, --help  display help for command
 
 === cafe claude
 Usage: cafe claude [options] [command]
@@ -1382,24 +1394,39 @@ Options:
 === cafe skill
 Usage: cafe skill [options] [command]
 
-manage the cafe skill for Claude Code / Codex / pi
+the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI
 
 Options:
-  -h, --help         display help for command
+  -h, --help           display help for command
 
 Commands:
-  install [options]  symlink it into ~/.claude/skills/cafe and
-                     ~/.agents/skills/cafe
-  help [command]     display help for command
+  install [options]    link it into ~/.claude/skills/cafe and
+                       ~/.agents/skills/cafe, let Codex run cafe's Customer
+                       commands outside its sandbox, and remove the retired cafe
+                       MCP server
+  uninstall [options]  remove cafe's skill links and its Codex rule
+  help [command]       display help for command
 
 === cafe skill install
 Usage: cafe skill install [options]
 
-symlink it into ~/.claude/skills/cafe and ~/.agents/skills/cafe
+link it into ~/.claude/skills/cafe and ~/.agents/skills/cafe, let Codex run
+cafe's Customer commands outside its sandbox, and remove the retired cafe MCP
+server
 
 Options:
   --dry-run   print what would change
-  --force     replace an existing link or directory cafe did not create
+  --force     replace an existing link, directory or Codex rule file cafe did
+              not create
+  -h, --help  display help for command
+
+=== cafe skill uninstall
+Usage: cafe skill uninstall [options]
+
+remove cafe's skill links and its Codex rule
+
+Options:
+  --dry-run   print what would change
   -h, --help  display help for command
 
 === cafe connector

@@ -178,15 +178,30 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
     expect(d.hits).not.toContain("POST /api/drain");
   });
 
-  it("thread --rm and --abandon-copy do not reach another Home's daemon", async () => {
+  it("delete and abandon-copy do not reach another Home's daemon", async () => {
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
-    for (const flag of ["--rm", "--abandon-copy"]) {
-      const r = await cafe(initHome(d.port), "thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", flag);
-      expect(r.status, flag).toBe(1);
+    for (const command of ["delete", "abandon-copy"]) {
+      const r = await cafe(initHome(d.port), command, "01ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+      expect(r.status, command).toBe(1);
       expect(r.stderr).toMatch(/another CAFE_HOME/);
     }
     expect(d.hits.length).toBeGreaterThan(0);
     expect(d.hits.every((hit) => hit === "GET /api/health")).toBe(true);
+  });
+
+  it("the moved thread/threads flags fail with the new command and reach no daemon (Round 160)", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const home = initHome(d.port);
+    for (const [args, next] of [
+      [["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--rm"], "cafe delete 01ZZZZZZZZZZZZZZZZZZZZZZZZZ"],
+      [["thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", "--abandon-copy"], "cafe abandon-copy 01ZZZZZZZZZZZZZZZZZZZZZZZZZ"],
+      [["threads", "--owned-by", "pc2", "--abandon-copies", "--yes"], "cafe abandon-copy --owned-by"],
+    ] as const) {
+      const r = await cafe(home, ...args);
+      expect(r.status, args.join(" ")).toBe(1);
+      expect(r.stderr).toContain(`moved: use \`${next}`);
+    }
+    expect(d.hits).toEqual([]);
   });
 
   it("config set does not write or reload a home pointed at another daemon", async () => {

@@ -17,15 +17,19 @@ if (process.env.CAFE_TEST_ISOLATED !== "1") {
   process.env.CAFE_TEST_ISOLATED = "1";
 }
 delete process.env.CAFE_TOKEN;
+// Round 160: the CLI reads its caller from these (packages/cli/src/caller.ts). A run from inside
+// Codex or Claude Code must test the plain-terminal defaults; caller tests set them explicitly.
+delete process.env.CODEX_THREAD_ID;
+delete process.env.CLAUDECODE;
 
 // #265: files that spawn real child processes (the CLI, `pi`, TLS tooling, bridges) are the ones
 // whose budgets broke when they shared the machine with ~200 in-process daemon tests. They run as
 // their own group, after the in-process group and with fewer workers, so a full run is
 // reproducible at the default concurrency. A new test that spawns a process belongs here.
 const PROCESS_TESTS = [
-  "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
+  "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-defaults", "cli-follow-timeout", "cli-init", "cli",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
-"lan-https", "maintenance-lock", "mcp", "runtime-probe", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
+"lan-https", "maintenance-lock", "mcp-retired", "runtime-probe", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",
 ].map((name) => `tests/${name}.test.ts`);
 

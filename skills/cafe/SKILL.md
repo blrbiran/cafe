@@ -35,10 +35,13 @@ cafe ask --notice "deploy finished"          # one-way notice, no reply expected
 ```
 
 - Write the Order so it stands alone. The Barista has none of your context, so include file paths, error text and what you have already tried.
-- When you ask **on the user's behalf**, pass `--origin agent` so the Thread shows it was relayed, and `--via <your address>` if you are a registered Barista (`cafe agents` lists you). The web UI and MCP mark this automatically; the CLI defaults to `human`.
+- When you ask **on the user's behalf** from Codex or Claude Code, the CLI records it as relayed by that agent (`--origin agent`, customer name `codex` / `claude-code`). Elsewhere, for example in a Pi or OMP shell, pass `--origin agent` yourself, and `--via <your address>` if you are a registered Barista (`cafe agents` lists you).
 - Routing is decided by the daemon: unicast to one owner, multicast to a few, or broadcast when explicitly requested. The first lines of the output say who it went to and why.
 - A Barista may **decline** if the Order is not theirs. When every target declines or fails, the thread closes as `failed` and the command exits with code 1. Rephrase the Order, or pick a Barista from `cafe agents` and use `--to`.
 - `--wait-timeout <seconds>` ends your wait and leaves the Order running. `--timeout <seconds>` and Ctrl-C request cancellation while an ordinary question is open. When a Cafe clarification needs your answer, or you are waiting for a delegated result report after close, they only stop your wait. Use `cafe cancel <threadId>` to request cancellation explicitly. Check the original Order before replacing or retrying it.
+- **Running cafe from an agent's shell (Codex, Claude Code).** Run each `cafe` command on its own: no pipes, no `$(…)`, no redirection. Quote the question, and put `--json` after the subcommand (`cafe agents --json`). Codex lets cafe's asking and reading commands leave its sandbox only in that form. If a cafe command fails with `EPERM` or "cannot reach the cafe daemon", ask the user to run `cafe skill install` once and restart the session.
+- **Long work.** Inside Codex or Claude Code, `cafe ask` stops waiting after 100 s and cancels nothing. Continue with the `cafe wait <threadId> --order <orderId>` command it prints, as many times as needed.
+- **A member asks you something.** When the output says `<member> needs your answer: …`, the question is for the user. Show it to them and send their reply with the printed `cafe answer <threadId> <questionThreadId> '<answer>'`. In Codex that command asks for approval. Do not answer for the user from your own guess.
 - `cafe thread <id>` now returns the newest 200 events; older pages come with `?before=`.
 - Save both IDs from the ask. To check an answer or later result report for that turn, use `cafe_result({ threadId, orderId })` in Pi/OMP or `cafe thread <threadId> --order <orderId>` in a shell. An authorized observer can omit `orderId` to read the current turn. A reply count omits result reports. Cite the `(result report)` or the matching `finalReport.orderId`, and say when an exact read fails.
 
@@ -112,8 +115,8 @@ cafe daemon status        # host, root online?, router (llm|rules), agent and th
 cafe threads [--status failed]
 cafe thread <threadId>    # full event log: routed → delivered → acked → replied/declined → closed
 cafe thread <threadId> --order <orderId>   # one Order's whole replies and result reports
-cafe thread <threadId> --abandon-copy      # a copy of an offline Host's open Order: set it aside here (never cancels it there)
-cafe threads --owned-by <host> --abandon-copies [--yes]   # the same for every copy that Host owns (dry run without --yes)
+cafe abandon-copy <threadId>             # a copy of an offline Host's open Order: set it aside here (never cancels it there)
+cafe abandon-copy --owned-by <host> [--yes]   # the same for every copy that Host owns (dry run without --yes)
 cafe tail                 # every event across the network (add --json, --host, --type, --thread; heartbeats hidden)
 cafe inbox                # questions waiting for your answer, then the conversations you started
 cafe barista list         # headless Baristas supervised by this daemon
@@ -154,7 +157,7 @@ cafe barista start --dir ~/code/billing --agent codex --tui  # answer in the Cod
 # barista start waits for registration; if the worker fails at once it exits 1 with the worker's reason and log path
 cafe claude install                                   # running Claude Code sessions in a dir with .cafe answer questions (/cafe-barista off pauses)
                                                       # read-only by default; --write lets it edit files in --dir
-cafe mcp install                                      # Customer only: register `cafe mcp` (cafe_ask / cafe_wait / …)
+cafe skill install                                    # Customer: this skill for Claude Code / Codex / pi, plus Codex's sandbox rule
 cafe connector install packages/connector/mock         # Customer connector sidecar (Discord is the first real platform)
 cafe connector start mock                              # mock: feed events on stdin or config.ingestPort, replies in the log
 cafe connector install packages/connector/discord      # Discord: set `token`, allowlists, start; needs the Message Content intent
@@ -167,7 +170,7 @@ cafe serve --exec "./answer.sh" --dir .               # any command: prompt on s
                                                       # print `CAFE_DECLINE: <reason>` to decline
 ```
 
-`cafe mcp install` makes a host a **Customer** (it can ask). A **Barista** (it can answer) is `cafe barista start --agent …`, `cafe serve --preset …`, or a running pi / omp / Claude Code session with the extension or plugin loaded.
+`cafe skill install` makes a host a **Customer** (it can ask). A **Barista** (it can answer) is `cafe barista start --agent …`, `cafe serve --preset …`, or a running pi / omp / Claude Code session with the extension or plugin loaded.
 
 A `.cafe` file in a directory gives agents started there an identity:
 

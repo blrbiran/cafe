@@ -103,7 +103,7 @@ host
     out(
       `removed ${r.host} (${r.agents} agent${r.agents === 1 ? "" : "s"}); conversations are kept` +
         (r.revoked ? `, and its certificate is revoked: its daemon cannot join the network again.\n` : ", and it reappears if it connects again.\n") +
-        (r.openCopies ? `${r.openCopies} open Order${r.openCopies === 1 ? "" : "s"} ${r.host} started still show as open here; set them aside with: cafe threads --owned-by ${r.host} --abandon-copies --yes\n` : "") +
+        (r.openCopies ? `${r.openCopies} open Order${r.openCopies === 1 ? "" : "s"} ${r.host} started still show as open here; set them aside with: cafe abandon-copy --owned-by ${r.host} --yes\n` : "") +
         (r.revoked
           ? `to let it back in later: cafe host invite --replace ${r.host}, then cafe connect <hub> --invite <code> on that machine.\n` +
             "it still knows the network token, which opens the hub's Web and API; to cut that too, change the token (cafe config set token <new>)"

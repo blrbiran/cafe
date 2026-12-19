@@ -92,7 +92,7 @@ one it lists).
 reach the orchestrator. When using a registered team member's Cafe tool,
 use the roster name or duty to reach someone on your team. If they are
 unavailable, Cafe reports it. For a direct request to a member from another
-team, a shell or an MCP Customer, use the current full address from
+team or from a shell, use the current full address from
 `cafe agents` or `cafe team status`. A member can
 list `dutyAliases: ["write unit tests"]` as a hint for the orchestrator when
 it chooses whom to assign. A team broadcast requires `broadcast: true` and

@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { request as httpRequest } from "node:http";
 import { Agent, request } from "node:https";
@@ -111,24 +110,8 @@ describe("encrypted Web for other devices (v4-9)", () => {
     config(hostId);
     const result = await ask();
     expect(result.code, result.stderr).toBe(0);
-    const mcp = spawn(process.execPath, [bin, "mcp"], {
-      env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: `${lan}:${d.server.port}`, CAFE_TOKEN: "t0k" },
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    cleanup.push(() => { mcp.kill(); });
-    const lines = createInterface({ input: mcp.stdout });
-    const answer = new Promise<string>((done, reject) => {
-      mcp.once("error", reject);
-      mcp.once("exit", (code) => reject(new Error(`MCP exited before replying (${code})`)));
-      lines.once("line", (line) => done(line));
-    });
-    mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "cafe_ask", arguments: { question: "check the MCP totals", to: "pinned-worker", wait_seconds: 3 },
-    } })}\n`);
-    const response = JSON.parse(await answer);
-    expect(response.result.content[0].text).toContain("pinned-worker says: check the MCP totals");
     const total = d.daemon.store.threads.list(10).length;
-    expect(total).toBe(2);
+    expect(total).toBe(1);
     config("01J00000000000000000000000");
     const rejected = await ask();
     expect(rejected.code).toBe(1);

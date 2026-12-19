@@ -77,8 +77,8 @@ try {
         ...["agents", "teams", "network", "connectors", "operations"].map((guide) => `docs/guides/${guide}${suffix}.md`)]) {
         assert(text.includes(`${base}/blob/v${pkg.version}/${path})`), `${file} does not link to tagged ${path}`);
       }
-      const mcpAnchor = suffix ? "作为-customer" : "as-a-customer";
-      assert(text.includes(`${base}/blob/v${pkg.version}/docs/guides/agents${suffix}.md#${mcpAnchor})`), `${file} lost its MCP section anchor`);
+      const customerAnchor = suffix ? "作为-customer" : "as-a-customer";
+      assert(text.includes(`${base}/blob/v${pkg.version}/docs/guides/agents${suffix}.md#${customerAnchor})`), `${file} lost its Customer section anchor`);
       assert(text.includes(`${base}/tree/v${pkg.version}/docs/adr/)`), `${file} does not link to tagged architecture decisions`);
       const relative = [...text.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1]).filter((href) => !/^(?:https?:\/\/|#)/.test(href));
       assert(!relative.length, `${file} has unresolved relative links: ${relative.join(", ")}`);
@@ -141,10 +141,10 @@ try {
     assert(outText.includes(join("@blrbiran", "cafe", "skills", "cafe")) || outText.includes(join(pkg.name, "skills", "cafe")), outText);
   });
 
-  check("cafe mcp answers an MCP initialize", () => {
+  check("retired cafe mcp points an old registration at cafe skill install", () => {
     const line = execFileSync(cafeBin, ["mcp"], { env, encoding: "utf8", input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "release-test" } } })}\n` });
     const r = JSON.parse(line.trim().split("\n")[0]);
-    assert(r.result?.serverInfo?.name === "cafe", line.slice(0, 200));
+    assert(r.result?.serverInfo?.name === "cafe" && r.result.instructions?.includes("cafe skill install"), line.slice(0, 200));
     return `version ${r.result.serverInfo.version}`;
   });
 

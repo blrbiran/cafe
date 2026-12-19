@@ -11,6 +11,7 @@ import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
+import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
 import { copyOfSyncedRoot, discoverTeamRoster, rosterDriftNext, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
@@ -27,7 +28,6 @@ export function proxyHint(env: Record<string, string | undefined> = process.env,
   if (!set.length) return undefined;
   return `cafe does not use a system proxy (${set.join(", ")} is set), so it dials the Root directly; if the Root is only reachable through the proxy, cafe cannot connect`;
 }
-
 export interface DoctorCheck {
   name: string;
   level: "ok" | "warn" | "fail";
@@ -45,6 +45,9 @@ export interface DoctorOptions {
   fetchImpl?: typeof fetch;
   /** The Home the daemon at `base` must belong to. Unset for an explicit CAFE_DAEMON target (#382). */
   verifyHome?: string;
+  /** Round 160: how host CLIs (codex) are run for the agent-host checks; defaults to `hostRunner(userHome)`. */
+  run?: Runner;
+  env?: Record<string, string | undefined>;
 }
 
 export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; checks: DoctorCheck[] }> {
@@ -191,6 +194,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       ? { name: "skill", level: "ok", detail: skillLinks.join(", ") }
       : { name: "skill", level: "warn", detail: "the cafe skill is not linked for Claude Code / Codex", next: "cafe skill install" },
   );
+  // Round 160: agents use cafe through the CLI; the retired MCP registration and a missing Codex rule need `cafe skill install`.
+  const env = opts.env ?? process.env;
+  for (const problem of agentHostProblems({ userHome, env, run: opts.run ?? hostRunner(userHome, env) })) {
+    checks.push({ name: problem.name, level: "warn", detail: problem.detail, next: "cafe skill install" });
+  }
 
   const command = claudeCommandState(userHome);
   if (command.state === "ours") checks.push({ name: "command", level: "ok", detail: `/cafe (${command.path})` });

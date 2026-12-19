@@ -276,6 +276,9 @@ private controls(order: Order, ownerKey?: string): boolean
   cancel/stop actors or `by` with the creator (§4.1), and a forwarded stop carries `host:<origin>`.
 - MCP keeps its own key for ask/cancel (review M3); it holds the CLI key only to report (#197).
   Unifying the two would make every MCP client the person.
+- **Superseded in Round 160** ([one Customer entry](2026-12-19-cafe-one-customer-entry-design.md)): `cafe mcp`
+  is retired; agents run the CLI and so ask with the CLI key. The protection this bullet wanted now
+  comes from Codex's rule leaving `answer`/`cancel`/`stop` behind the person's approval.
 - Scope: only work that began on this Home (`from.host === this.host`; for stop, the task root, as
   `stopRoot()` already requires). Work from other Homes still reads "belongs to <host>".
 

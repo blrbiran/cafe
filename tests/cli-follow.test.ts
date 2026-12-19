@@ -408,6 +408,19 @@ describe("follow() shows a member's question while the Order is still running (#
     }
   });
 
+  // Round 160: an agent host has no terminal to answer at; waiting out its budget only delays the
+  // person. The question comes back at once, printed once, and nothing is cancelled.
+  it("an agent host hands a member's question back at once (handBackOnQuestion)", async () => {
+    const d = deps({ stream: stuckStream(), api: asking([question]) });
+    const started = Date.now();
+    expect(await follow("T9", { orderId: "O9", reportPollMs: 10, waitTimeoutMs: 60_000, handBackOnQuestion: true }, d)).toBe("working");
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(d.cancelled).toEqual([]);
+    const all = [...d.lines, ...d.errors].join("\n");
+    expect(all.match(/needs your answer/g)).toHaveLength(1);
+    expect(d.errors.join("\n")).toMatch(/waiting for your answer[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled[\s\S]*cafe wait T9/);
+  });
+
   it("--timeout with a pending question stops without cancelling and says how to answer", async () => {
     const d = deps({ stream: stuckStream(), api: asking([question]) });
     const run = follow("T9", { orderId: "O9", reportPollMs: 10, timeoutMs: 400 }, d);

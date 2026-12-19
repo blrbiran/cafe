@@ -64,7 +64,7 @@ cafe status                     # daemon / router / pending config in one screen
 cafe doctor
 ```
 
-Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
+Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe skill install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
 ## Package layout
 
@@ -72,7 +72,7 @@ Changing the Node version (or moving the repo) invalidates the absolute paths re
 |---|---|
 | `packages/protocol` | Wire types and zod schemas, `Peer` (request/response/notification), `CafeClient` (agent-side client), `.cafe` discovery |
 | `packages/daemon` | Daemon/Root, Registry, Router (rules / LLM), Store, HTTP+WS server, headless Barista supervisor |
-| `packages/cli` | The `cafe` command; `src/bridge/` bridges Codex / Claude Code Baristas, `src/mcp.ts` is `cafe mcp` |
+| `packages/cli` | The `cafe` command; `src/bridge/` bridges Codex / Claude Code Baristas, `src/agent-hosts.ts` is what `cafe skill install` sets up for agent hosts |
 | `packages/pi-extension` | pi extension: makes pi a Barista (TUI or headless) and provides `cafe_ask` and friends |
 | `packages/web` | Web UI (React 19 + Vite + Tailwind v4), served by the Daemon after build |
 | `skills/cafe` | Skill for Claude Code / Codex / pi |

@@ -18,7 +18,7 @@
 回报：候选 SHA、Tester 单的 Thread/Order 双 ID、已跑和未跑项、结果与阻塞。
 ```
 
-用 `cafe --json ask --async --channel "$CHANNEL" --to "$TEAM" --body-file "$BRIEF"` 发单。`CHANNEL`、`TEAM` 用 `cafe team status --dir <名册目录>` 核对，`BRIEF` 指向准备好的 UTF-8 文件；团队同名时可用 `team@host`。保存返回的 `threadId` 和 `orderId`，前者是会话，后者是这一轮。Pi/OMP 前台可以在委派完成后继续下一步，并把结果写回这一轮。前台回复 `done` 可能只是交代已经派工；用 `cafe thread "$THREAD" --order "$ORDER"` 核对实际结果和 tester 的证据。
+用 `cafe ask --json --async --channel "$CHANNEL" --to "$TEAM" --body-file "$BRIEF"` 发单。`CHANNEL`、`TEAM` 用 `cafe team status --dir <名册目录>` 核对，`BRIEF` 指向准备好的 UTF-8 文件；团队同名时可用 `team@host`。保存返回的 `threadId` 和 `orderId`，前者是会话，后者是这一轮。Pi/OMP 前台可以在委派完成后继续下一步，并把结果写回这一轮。前台回复 `done` 可能只是交代已经派工；用 `cafe thread "$THREAD" --order "$ORDER"` 核对实际结果和 tester 的证据。
 
 ## 动手前选好验证
 
@@ -34,7 +34,7 @@
 
 例如 tester 原来要求缓存最后一行，开发改为修好流式迭代器，没有新增缓存。将确切 SHA、原判据或可回读的版本、原复现、双方可复核的证据一次发给**未参与该方案的**复核人。若承诺是「原复现不再漏行」，就核对该复现、边界输入和相关开销；通过后无需坚持添加缓存。若受支持的输入仍漏行，这项承诺仍未达。若只剩没有独立价值的建议，可以提出不做；被承诺的事项要延期或撤回时，需要相应授权，不能记成技术验收通过。
 
-从团队状态中取 reviewer 的实际地址。前台用已注册的 `cafe_ask` 工具点名复核（`wait: false`，不做委派），再用返回的双 ID 调 `cafe_result`。有 shell 的人也可以运行 `cafe --json ask --async --channel "$CHANNEL" --to "$REVIEWER" --body-file "$REVIEW_BRIEF"`，这时该人是复核单的请求人。brief 要带原目标双 ID 和 issue 引用；发单回执丢失时先查有没有送达，不盲目重发。回读时核对作者和终答事件，排除代答；CLI JSON 中看 `replies` 的作者、`eventId` 和 `source`，不是 `reports` 里的成员名。无法确认来源时只记未验证。摘要、代答、只带成员名的人工补报或沉默都不算复核。只读 observer 只能评估别人独立取得的证据，不能假称自己运行了检查。必需复核由前台显式等待：独立发出的复核单不会自动挂进任务树，也不能假定会随父单取消。只有相关代码、反例、判据或授权有实质变化才开下一次复核。
+从团队状态中取 reviewer 的实际地址。前台用已注册的 `cafe_ask` 工具点名复核（`wait: false`，不做委派），再用返回的双 ID 调 `cafe_result`。有 shell 的人也可以运行 `cafe ask --json --async --channel "$CHANNEL" --to "$REVIEWER" --body-file "$REVIEW_BRIEF"`，这时该人是复核单的请求人。brief 要带原目标双 ID 和 issue 引用；发单回执丢失时先查有没有送达，不盲目重发。回读时核对作者和终答事件，排除代答；CLI JSON 中看 `replies` 的作者、`eventId` 和 `source`，不是 `reports` 里的成员名。无法确认来源时只记未验证。摘要、代答、只带成员名的人工补报或沉默都不算复核。只读 observer 只能评估别人独立取得的证据，不能假称自己运行了检查。必需复核由前台显式等待：独立发出的复核单不会自动挂进任务树，也不能假定会随父单取消。只有相关代码、反例、判据或授权有实质变化才开下一次复核。
 
 有 issue 台账时，保留 tester 原意见和反例，再由获授权的写者记录裁定和残项。用 issuemd 时先预览，再用该预览给出的并发保护参数写入，运行 `check` 并点查该条。改判据前把原文或可持久读取的确切版本存进复核记录；若要分两次改判据和关单，每次都重新回读、预览。若判据、受测代码或授权已变，先复核受影响的结论，不能只更新并发参数重试旧裁定。回执不确定时先点查该 issue；写入可能已落地，分两步时也可能只完成了第一步。未确认的台账状态与功能结果分开报告，不盲重试、不假报关单。
 

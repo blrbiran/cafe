@@ -25,7 +25,7 @@ _Avoid_: adapter, proxy, wrapper
 某次 Order 的发起方。任何 Agent、CLI 调用者或人都可以作为 Customer；它是一次通信中的角色，不是 Agent 的类型。
 
 **Owner（所有者）**：
-一个 Order 属于的那个人：谁能回答它的问题、取消它、停止它的任务。在同一个 Home 上，这个人的 CLI 和用 `cafe web` 关联过的浏览器是同一个所有者；agent 或 MCP 客户端是另外的 Customer，只拥有它自己发起的 Order。
+一个 Order 属于的那个人：谁能回答它的问题、取消它、停止它的任务。在同一个 Home 上，这个人就是本机的 CLI key（替他运行 `cafe` 的 agent，如 Claude Code、Codex、pi，也用这把 key），加上用 `cafe web` 关联过的浏览器。通过扩展提问的已注册 Barista、未关联的浏览器是另外的 Customer，只拥有自己发起的 Order。本人（这把 CLI key 或关联过的浏览器）还能取消、停止、回答在这个 Home 上开始的任何工作，不论由谁的客户端发起。
 _Avoid_: consumer, requester, client
 
 **Daemon**:

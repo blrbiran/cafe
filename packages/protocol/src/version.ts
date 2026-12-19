@@ -18,7 +18,7 @@ export type Feature = (typeof FEATURES)[number];
 export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "local-collection-v1");
 
 /**
- * Protocol 2 (#319 v10 B1), protocol 3 (Round 97), protocol 4 (Round 98), protocol 5 (#319 v16, log shipping): the one CLI/MCP↔daemon version check. A daemon older than protocol 2
+ * Protocol 2 (#319 v10 B1), protocol 3 (Round 97), protocol 4 (Round 98), protocol 5 (#319 v16, log shipping): the one CLI↔daemon version check. A daemon older than protocol 2
  * does not report `protocolVersion` in `/api/health`, which reads as protocol 1. `undefined` means
  * both sides speak the same protocol.
  */
