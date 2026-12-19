@@ -1351,6 +1351,21 @@ describe("config get", () => {
     expect(r.stdout.trim()).toBe("47821");
   });
 
+  it("sets the port of an empty Home, and of one whose port another Home's daemon holds (Round 165)", async () => {
+    const empty = home();
+    const r = cafe(empty, "config", "set", "port", "47823");
+    expect(r.status, r.stderr).toBe(0);
+    expect(parse(readFileSync(join(empty, "config.yml"), "utf8")).port).toBe(47823);
+    // Another Home's daemon answering on this Home's port: the port change is the way out.
+    const other = await startDaemon("other-home");
+    cleanup.push(other.stop);
+    const taken = home();
+    writeFileSync(join(taken, "config.yml"), `port: ${other.server.port}\n`);
+    const moved = await cafeAsync(taken, "", "config", "set", "port", "47824");
+    expect(moved.status, moved.stderr).toBe(0);
+    expect(moved.stdout).toContain("(saved; takes effect when the daemon starts)");
+  });
+
   it("a restart-only change with no daemon running takes effect when it starts (Round 165)", () => {
     const h = home();
     writeFileSync(join(h, "config.yml"), "port: 47821\n");

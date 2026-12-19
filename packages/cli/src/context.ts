@@ -350,7 +350,9 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   const old = configKeyPath(key).reduce((o, k) => o?.[k], before);
   // Asked before the save: a new `port` would otherwise point the probe away from the running daemon.
   const restartKey = configApplyMode(key) !== "hot";
-  const runningBefore = restartKey && await healthy();
+  // Only this Home's own daemon needs a restart: an empty Home has none, and another Home's daemon on
+  // the port (the collision a `port` change fixes) makes `healthy` refuse, which means "not ours".
+  const runningBefore = restartKey && configInitialized(cafeHome()) && await healthy().catch(() => false);
   setConfigValue(key, value);
   // Only hot keys can be applied to a running daemon; say which mode a key has instead of pretending.
   if (restartKey) {
