@@ -33,8 +33,7 @@ Goals
 3. The Web gets the "mine" view: questions waiting for this person at the top of the feed, and a
    "Mine" filter listing the conversations this person started.
 4. (rev.3, §4.6) The person controls this Home's work: from the CLI or any linked device they can
-   cancel or stop anything that started on this Home, whoever's client started it. Answering stays
-   with whoever asked.
+   cancel, stop or answer for anything that started on this Home, whoever's client started it.
 
 Non-goals
 - A multi-person account system, roles, or a device management UI beyond "unlink this browser".
@@ -252,17 +251,31 @@ private controls(order: Order, ownerKey?: string): boolean
   (the same check as the CLI); a missing or bad file means no person yet (only owners act, as
   rev.2). The digest is cached against the file's (ino, size, mtime), so a recreated key takes
   effect without a restart; one `lstat` per check.
-- `ownerPerson(key) === person(homePerson())` covers the CLI key itself and every device linked to
-  it (`owner_links`). A device linked to some other key is not the person here.
-- Used by `cancel` (owner branch and the stale-order advice callback), `stopTask` (human branch) and
-  `viewerOf` (`cancel`, `stop`). **Not** used by replace (`ask --thread` replacing an open Order:
-  that continues someone's conversation as them), answering (`clarificationOwner`: the question is
-  addressed to whoever asked), owner reports, linked Notices or the inbox; those stay on
-  `ownerMatches`. `ownerMatches` remains the only owner comparison; `controls` composes it.
-- Actors: a cancel/stop by the person records the caller's own human principal (as rev.2 does for
-  owners); `stopTask.requestedBy` is the root's `from.id` when the caller owns it and `"person"`
-  otherwise. Stored owner digests do not change. Replicated checks never compare cancel/stop actors
-  with the creator (§4.1), and a forwarded stop carries the Home's decision, not the credential.
+- `isHomePerson(person)`: `person(homePerson()) === person` — the CLI key itself and every device
+  linked to it (`owner_links`). A device linked to some other key is not the person here.
+- **One person per Home by construction (review I1).** `mintPairCode` accepts only a key whose person
+  is the Home person (`not_owner` otherwise), so every new link points at it. `GET /api/owner` reads
+  `linked` only for a link to the Home person; a link to another key (minted before rev.3, or to a
+  CLI key since replaced) reads as not linked, so the Web offers linking, and redeeming the Home's
+  code replaces such a stale link (a link to the current Home person is still never replaced).
+- `controls()` (with `!peer`, review M1) is used by `cancel` (owner branch and the stale-order advice
+  callback), `stopTask` (human branch) and `viewerOf` (`cancel`, `stop`).
+- **Answering (review I2).** An MCP client asks with its own key and `origin: "agent"` but has no
+  answer tool, so a member's question on its work could be answered by nobody. The person may
+  therefore answer every local question: `clarificationOwner(meta, only)` also accepts
+  `isHomePerson(only)` (so `answerableQuestion`, `answerableChildren` and the inbox's questions list
+  it for the person), and `answerClarification` accepts `ownerMatches(...) || isHomePerson(...)`. The
+  answer's actor is still the parent owner's (§4.1), so the replicated check is unchanged.
+- **Not** widened: replace (`ask --thread` replacing an open Order continues someone's conversation
+  as them), owner reports, linked Notices, and the inbox's "your conversations" (what this person
+  started); those stay on `ownerMatches`, which remains the only owner comparison.
+- Records (review I3): a cancel/stop by the person records the caller's own human principal, as
+  rev.2 does for owners. When the person is not the requester, the event's `by` is "the person at
+  <host>" (not the requester's address), and `stopTask.requestedBy` is `"person"` (so a stop replayed
+  after a restart says the same). Stored owner digests do not change. Replicated checks never compare
+  cancel/stop actors or `by` with the creator (§4.1), and a forwarded stop carries `host:<origin>`.
+- MCP keeps its own key for ask/cancel (review M3); it holds the CLI key only to report (#197).
+  Unifying the two would make every MCP client the person.
 - Scope: only work that began on this Home (`from.host === this.host`; for stop, the task root, as
   `stopRoot()` already requires). Work from other Homes still reads "belongs to <host>".
 
@@ -278,12 +291,14 @@ Web. `viewerReason` loses `other` and the `from.id` guess: `https` (no key) → 
 (conversation or task root on another Host) → `link` (browser not linked) → none.
 
 Acceptance.
-1. Daemon: the Home CLI key cancels and stops an MCP-key Order, an unlinked-browser Order and an
-   agent-created Order on this Home; a linked browser does the same; after unlink it is refused.
-2. Reverse: the MCP key and an unlinked browser still cannot cancel/stop the person's Orders or each
-   other's; a device linked to a different key is not the person; without `order-owner.key` only
-   owners act; a bad-mode key file is ignored.
-3. Replace and answer are unchanged: the person cannot replace an MCP Order or answer its question.
+1. Daemon: the Home CLI key cancels and stops an MCP-key Order and an agent-created Order on this
+   Home, and answers a member's question on an MCP Order (listed in its inbox); a linked browser does
+   the same; after unlink it is refused. The cancelled work reads "by the person at <host>".
+2. Reverse: the MCP key and an unlinked browser still cannot cancel/stop/answer for the person's
+   Orders or each other's; a device linked to a different key is not the person and reads as not
+   linked; only the Home key mints codes, and its code replaces such a stale link; without
+   `order-owner.key` only owners act; a bad-mode key file is ignored; a recreated key counts at once.
+3. Replace is unchanged: the person cannot replace an MCP Order.
 4. `viewer` agrees with the actions (cancel/stop true for the person on local work, false on work
    from another Home with `stopHost`).
 5. Web: three reasons, zh and en; linked browser on local work shows no line.
@@ -348,5 +363,16 @@ rev.1 → independent review (subagent, 2026-12-19): approve with changes, 2 CRI
 - M1 site list confirmed and `canLinkAsHuman`/retry text named; M2 replication confirmed; M3 MCP
   premise corrected; M4 state map instead of new DDL; M5 hash forms listed; M6/M9 key only on
   loopback/HTTPS and never forwarded; M8 resolved by C1.
-- Not taken: M7 (skip by transport): a plain-HTTP Root refuses on loopback too; remembering the
+- Not taken (rev.2): M7 (skip by transport): a plain-HTTP Root refuses on loopback too; remembering the
   refusal is the rule that matches the server.
+
+rev.2 → rev.3 (§4.6, #431) → independent review (subagent, 2026-12-19): approve with changes,
+0 CRITICAL / 3 IMPORTANT / 3 MINOR. Taken:
+- I1 (the minting person and the Home person could differ, leaving a "linked" browser refused with no
+  line): only the Home key mints; `linked` means linked to the Home person; the Home's code replaces a
+  stale link.
+- I2 (a member's question on an MCP client's work was answerable by nobody; the `link` line promised
+  answering): the person answers every local question; the `link` line promises what linking gives.
+- I3 (cancel/stop told workers the requester did it): `by` is "the person at <host>".
+- M1 `!peer` in the cancel branch; M2 the key file is checked by (ino, size, mtime) — one `lstat`;
+  M3 stated above.

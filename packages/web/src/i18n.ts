@@ -106,8 +106,7 @@ const zh = {
   viewerReason: {
     https: "要在这里回答或停止，请用加密地址（https）打开本页。",
     elsewhere: (host: string) => `这条对话属于 ${host}，请在那台机器上回答或停止。`,
-    link: "这是你在终端或另一个浏览器里发起的？在终端运行 cafe web 关联本浏览器，就能在这里回答和停止。",
-    other: "这条对话由另一个客户端（例如 agent 或 MCP）发起，只有它能回答或停止。",
+    link: "在终端运行 cafe web 关联本浏览器后，就能在这里回答你的问题，并取消或停止这台机器上的任务。",
   },
   clarificationReply: "给提问成员的答复",
   clarificationSubmit: "发送答复",
@@ -798,8 +797,7 @@ const en: Dict = {
   viewerReason: {
     https: "To answer or stop here, open this page at its encrypted (https) address.",
     elsewhere: (host: string) => `This conversation belongs to ${host}; answer or stop it there.`,
-    link: "Started from your terminal or another browser? Run cafe web in a terminal to link this browser, then answer and stop here.",
-    other: "Another client (such as an agent or MCP) started this conversation; only it can answer or stop it.",
+    link: "Run cafe web in a terminal to link this browser; then you can answer your questions here and cancel or stop this machine's tasks.",
   },
   clarificationReply: "Reply to the member who asked",
   clarificationSubmit: "Send answer",
