@@ -159,6 +159,7 @@ program
         ...(o.timeout > 0 ? { timeoutMs: o.timeout } : {}),
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         ...(caller.handBackOnQuestion ? { handBackOnQuestion: true } : {}),
+        askedHere: true,
         ...(warnings.length ? { warnings } : {}),
         waitReport: o.waitReport !== false,
         reportGraceMs: o.reportWait,

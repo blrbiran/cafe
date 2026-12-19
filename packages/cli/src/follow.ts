@@ -62,6 +62,8 @@ export interface FollowOptions {
    * instead of waiting out its budget: the agent relays it to the person. Nothing is cancelled.
    */
   handBackOnQuestion?: boolean;
+  /** Round 160: `ask` follows its own Order; its own relay claim is not news to it. */
+  askedHere?: boolean;
 }
 
 type WaitReply = { from: string; text: string; final: boolean; source?: string };
@@ -352,7 +354,7 @@ async function followStream(
   state.currentOrderId = targetOrderId;
   const observed = detail?.meta.orderId === targetOrderId ? detail.meta.status : undefined;
   state.observedOrderStatus = observed && isOpenStatus(observed) ? "open" : observed;
-  if (!deps.jsonOut && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
+  if (!deps.jsonOut && !opts.quiet && !opts.askedHere && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
     deps.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
   }
   // #119: surface caller-side warnings (e.g. a typo channel being created) in plain text, not only in --json.
