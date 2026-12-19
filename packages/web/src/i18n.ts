@@ -301,7 +301,7 @@ const zh = {
   livePause: "暂停",
   liveResume: "继续",
   liveSynced: (s: string) => `实时推送 · 最近同步 ${s}`,
-  liveEmpty: "还没有事件。",
+  liveEmpty: "打开这一页以后还没有新事件。之前的对话在「问答」里。",
   liveHiddenBeat: "心跳已隐藏",
   liveGap: "重连期间错过了部分事件，下面的列表可能不完整；完整记录请打开对应会话。刷新页面可重新开始。",
   eventType: {
@@ -994,7 +994,7 @@ const en: Dict = {
   livePause: "Pause",
   liveResume: "Resume",
   liveSynced: (s) => `Live · last update ${s}`,
-  liveEmpty: "No events yet.",
+  liveEmpty: "Nothing has happened since this page opened. Earlier conversations are under Conversations.",
   liveHiddenBeat: "heartbeats hidden",
   liveGap: "Some events were missed while reconnecting; this list may be incomplete. Open a conversation for its full record, or reload the page to start fresh.",
   eventType: {
