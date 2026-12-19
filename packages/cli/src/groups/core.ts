@@ -25,12 +25,12 @@ import { integerOption } from "../numeric-options.ts";
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, time } from "../context.ts";
 
-/** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 /** Round 160: a flag that moved to its own command fails and names it (one release; spec §3.3). */
 function moved(command: string): CliError {
   return new CliError("moved", `moved: use \`${command}\``);
 }
 
+/** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 function stamped(line: string, at: number): string {
   const heading = /^\n## [^\n]*/.exec(line);
   return heading ? `${heading[0]}  · ${clock(at)}${line.slice(heading[0].length)}` : `${clock(at)}  ${line}`;
