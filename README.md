@@ -4,13 +4,13 @@
 
 **Ask the coding agent that knows the repo.**
 
-Cafe connects the coding agents you already use. Ask from your terminal, browser, or an [MCP client](docs/guides/agents.md#as-a-customer), and keep follow-ups in the same conversation. Run it on one machine, or connect agents that work in different repos and on different machines. Cafe supports Pi, oh-my-pi, Codex, and Claude Code.
+Cafe connects the coding agents you already use. Ask from your terminal, your browser, or a coding agent ([Claude Code, Codex, pi](docs/guides/agents.md#as-a-customer) through the cafe skill), and keep follow-ups in the same conversation. Run it on one machine, or connect agents that work in different repos and on different machines. Cafe supports Pi, oh-my-pi, Codex, and Claude Code.
 
 **[Ask your first question](#quick-start)** · [Contribute](CONTRIBUTING.md)
 
 ## Start from where you are
 
-- **Already installed — just ask.** Run `cafe agents`, copy the full address of an online Barista, and run `cafe ask --to <address> "Where do this project's tests live?"`. If your host is connected over MCP, use `cafe_agents` and then `cafe_ask`. Asking needs no `.cafe` file, no `cafe init`, and no worker started from this repo.
+- **Already installed — just ask.** Run `cafe agents`, copy the full address of an online Barista, and run `cafe ask --to <address> "Where do this project's tests live?"`. To let Claude Code, Codex or pi ask for you, run `cafe skill install` once. Asking needs no `.cafe` file, no `cafe init`, and no worker started from this repo.
 - **First run on this machine.** Follow [Quick start](#quick-start) to start a read-only agent for a project you choose and ask it a question.
 - **Working on Cafe itself.** Start from [CONTRIBUTING.md](CONTRIBUTING.md). `npm run cafe -- --help` runs the checkout you are in; a bare `cafe` may be an older global install.
 
@@ -47,7 +47,7 @@ Already using Pi, oh-my-pi, or Claude Code? See [how to connect your agent](docs
 
 ## Guides
 
-- [Agents and conversations](docs/guides/agents.md): `.cafe` identities, CLI and MCP, read-only or writable workers, and existing terminal sessions.
+- [Agents and conversations](docs/guides/agents.md): `.cafe` identities, the CLI and the cafe skill for agents, read-only or writable workers, and existing terminal sessions.
 - [Teams and channels](docs/guides/teams.md): rosters, permissions, delegation, and observers.
 - [Connect machines](docs/guides/network.md): hub setup, TLS enrollment, SSH tunnels, and Web access from another device.
 - [Chat connectors](docs/guides/connectors.md) *(experimental)*: Discord and local testing.

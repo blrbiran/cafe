@@ -49,7 +49,7 @@ cafe status                     # 一屏看 daemon / router / pending 配置
 cafe doctor
 ```
 
-换 Node 版本（或移动仓库）后，`cafe daemon install`、`cafe mcp install`、`cafe claude install` 记录的绝对路径会失效，需要重跑。容器或 NAT 里要把 `advertise` 设成 Root 能访问的地址。正在运行的 pi / omp 会话要重启宿主才会加载新扩展。
+换 Node 版本（或移动仓库）后，`cafe daemon install`、`cafe skill install`、`cafe claude install` 记录的绝对路径会失效，需要重跑。容器或 NAT 里要把 `advertise` 设成 Root 能访问的地址。正在运行的 pi / omp 会话要重启宿主才会加载新扩展。
 
 发布由维护者操作。需要改版本号时运行 `npm version <x.y.z>`。如果版本号已经设置，确认 `v<x.y.z>` 指向已审核的发布提交，且该提交包含指南；缺少 tag 时在该提交上创建。用 `npm run test:release` 打包、装进临时目录并做无模型冒烟测试。发布包里的 README 指向该 tag；推送 tag 并确认链接可打开后，再执行 `npm publish ./release`。见 [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md)。
 
@@ -59,7 +59,7 @@ cafe doctor
 |---|---|
 | `packages/protocol` | 线协议类型与 zod schema、`Peer`（请求/响应/通知）、`CafeClient`（agent 侧客户端）、`.cafe` 查找 |
 | `packages/daemon` | Daemon/Root、Registry、Router（rules / LLM）、Store、HTTP+WS 服务器、headless Barista supervisor |
-| `packages/cli` | `cafe` 命令；`src/bridge/` 是 Codex / Claude Code Barista 的桥接，`src/mcp.ts` 是 `cafe mcp` |
+| `packages/cli` | `cafe` 命令；`src/bridge/` 是 Codex / Claude Code Barista 的桥接，`src/agent-hosts.ts` 是 `cafe skill install` 为 agent 宿主做的配置 |
 | `packages/pi-extension` | pi 扩展：让 pi 成为 Barista（TUI 或 headless），并提供 `cafe_ask` 等工具 |
 | `packages/web` | web UI（React 19 + Vite + Tailwind v4），构建后由 Daemon 托管 |
 | `skills/cafe` | 给 Claude Code / Codex / pi 用的 skill |

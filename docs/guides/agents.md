@@ -17,26 +17,32 @@ role: barista        # or customer (asks only, never receives Orders)
 concurrency: 1       # headless worker processes
 ```
 
-- Without a `.cafe`: Customers (CLI, MCP, Claude Code / Codex) work anonymously under the directory name; Baristas (`serve`, `barista start`) need an explicit identity and are pointed at `cafe init`.
+- Without a `.cafe`: Customers (CLI, Claude Code / Codex through the skill) work anonymously under the directory name; Baristas (`serve`, `barista start`) need an explicit identity and are pointed at `cafe init`.
 - A directory named `.cafe` is cafe's data directory (`~/.cafe`), not an identity file; `cafe init` will not overwrite it.
 - A broken `.cafe` reports the file path, the missing field and a minimal template instead of a raw `EISDIR` / ZodError.
 - In a Git repository, a team `.cafe` is a runtime roster that can change outside a branch merge. `cafe init` prompts you to ignore it; use `cafe init --gitignore` to write the ignore entry. `cafe team start` and `sync` warn if the roster is tracked. For an already tracked roster, add the ignore entry and run `git rm --cached .cafe` to stop merging stale copies; this keeps the working file.
 
 ## As a Customer
 
-- **Claude Code / Codex (MCP recommended)**: `cafe mcp install` registers `cafe mcp` at user scope (`--dry-run` only prints the commands, `--client claude|codex` installs one). Tools: `cafe_agents`, `cafe_ask`, `cafe_wait`, `cafe_cancel`. It registers absolute node + cafe.js paths; reinstall after changing Node versions or moving the repo.
-- **skill**: `cafe skill install` symlinks `~/.claude/skills/cafe` and `~/.agents/skills/cafe`. Codex references it as `$cafe`, pi as `/skill:cafe`.
+- **Claude Code / Codex / pi (one step): `cafe skill install`.** Agents ask through the `cafe` CLI, and the cafe skill teaches them how. The command:
+  - symlinks `~/.claude/skills/cafe` and `~/.agents/skills/cafe` (Codex references the skill as `$cafe`, pi as `/skill:cafe`);
+  - writes `~/.codex/rules/cafe.rules`, so Codex can run cafe's asking and reading commands (`agents`, `ask`, `wait`, `thread`, `threads`, `inbox`, `search`, `stats`, `status`) outside its sandbox without a prompt. The sandbox blocks the local daemon otherwise. `answer`, `cancel`, `stop`, `delete`, `reply`, `report` and every admin command still ask for your approval. Restart open Codex sessions to load the rule;
+  - removes the retired `cafe mcp` registration from Claude Code and Codex.
 
-How each host exposes cafe (all of them can also ask through the CLI or MCP):
+  `cafe skill uninstall` undoes it.
+- **Inside Codex or Claude Code**, `cafe ask` records itself as relayed by that agent (`--origin agent`, customer name `codex` or `claude-code`). It also stops waiting after 100 s without cancelling, so the host's shell timeout never cuts it off. The output ends with the `cafe wait` command that continues. Explicit `--origin`, `--as`, `--timeout` and `--wait-timeout` win.
+- **MCP is retired (Round 160).** `cafe mcp` now only tells an old registration to run `cafe skill install`. Claude Desktop's chat and Cowork modes run shell commands in a VM that cannot reach this machine, so they are not supported.
+
+How each host exposes cafe (all of them can also ask through the CLI):
 
 | Host | Natural entry | Notes |
 |---|---|---|
-| Codex | `$cafe` + MCP tools | `cafe mcp install` makes Codex a **Customer**; `cafe barista start --agent codex` makes it a **Barista** |
+| Codex | `$cafe` (the cafe CLI, allowed by `~/.codex/rules/cafe.rules`) | `cafe skill install` makes Codex a **Customer**; `cafe barista start --agent codex` makes it a **Barista** |
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + extension tools | the extension registers `/cafe`; the skill keeps its own `/skill:cafe` namespace |
-| Claude Code | `/cafe agents\|ask\|status\|thread\|help` (Customer, after `cafe commands install --agent claude`), `/cafe-barista off\|on` (plugin session control), skill, MCP | the Claude plugin owns `/cafe-barista`; `/cafe` is the same Customer entry as pi/omp |
+| Claude Code | `/cafe agents\|ask\|status\|thread\|help` (Customer, after `cafe commands install --agent claude`), `/cafe-barista off\|on` (plugin session control), skill | the Claude plugin owns `/cafe-barista`; `/cafe` is the same Customer entry as pi/omp |
 
-`cafe mcp install` only lets the host **ask** other agents. To let it **answer**, start a Barista: `cafe barista start --dir <dir> --agent codex|claude`, or `cafe serve --preset codex|claude` (both read-only by default; `--write` widens it).
-- **CLI**: `cafe ask "..."`, `cafe ask --to billing "..."`, `cafe ask --broadcast "..."` (explicitly ask every Barista; normal routing asks one, or at most a few when nobody clearly owns it), `cafe ask --attach ./log.txt "..."`, `cafe reply <threadId> --agent <address> --attach ./out.txt "..."` (reply as a target Barista from a script), `cafe ask --thread <id> "follow-up"`, `cafe inbox`, `cafe thread <id>`, `cafe thread <id> --download <attachmentId>`, `cafe tail` (every routed / delivered / acked / replied / closed event; `--json` for JSONL, `--host` / `--type` / `--thread` to filter, heartbeats hidden by default).
+`cafe skill install` only lets the host **ask** other agents. To let it **answer**, start a Barista: `cafe barista start --dir <dir> --agent codex|claude`, or `cafe serve --preset codex|claude` (both read-only by default; `--write` widens it).
+- **CLI**: `cafe ask "..."`, `cafe ask --to billing "..."`, `cafe ask --broadcast "..."` (explicitly ask every Barista; normal routing asks one, or at most a few when nobody clearly owns it), `cafe ask --attach ./log.txt "..."`, `cafe reply <threadId> --agent <address> --attach ./out.txt "..."` (reply as a target Barista from a script), `cafe ask --thread <id> "follow-up"`, `cafe inbox`, `cafe thread <id>`, `cafe thread <id> --download <attachmentId>` (creates the file and never replaces one), `cafe delete <id>`, `cafe abandon-copy <id>`, `cafe tail` (every routed / delivered / acked / replied / closed event; `--json` for JSONL, `--host` / `--type` / `--thread` to filter, heartbeats hidden by default).
 - **Web**: open `http://127.0.0.1:4777/`. The nav stays fixed and the content scrolls independently. Click a conversation to open it in a side drawer; the nav's Agents item expands to show the registered agents; Settings changes display names/aliases, the routing model and supervised Baristas; Live is the network-wide event stream.
 
 For prompts that contain code blocks or shell syntax, use `cafe ask --body-file brief.md`, or pipe the prompt to `cafe ask --body-file -`. The CLI preserves UTF-8 bytes, including trailing newlines. With `--json`, keep `threadId`, `orderId`, `bodyBytes` and `bodySha256` to check the submitted body. The digest describes the submitted text, not a per-recipient routing variant. Use `--attach` for content that does not fit into the 1 MiB JSON request budget.

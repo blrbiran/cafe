@@ -17,26 +17,32 @@ role: barista        # or customer（只提问，不接 Order）
 concurrency: 1       # headless worker 进程数
 ```
 
-- 没有 `.cafe` 时：Customer（CLI、MCP、Claude Code / Codex）以目录名匿名工作；Barista（`serve`、`barista start`）需要显式身份，会提示 `cafe init`。
+- 没有 `.cafe` 时：Customer（CLI、通过 skill 提问的 Claude Code / Codex）以目录名匿名工作；Barista（`serve`、`barista start`）需要显式身份，会提示 `cafe init`。
 - 目录名也叫 `.cafe` 的是 cafe 的数据目录（`~/.cafe`），不会被当成身份文件；`cafe init` 也不会覆盖它。
 - `.cafe` 解析失败时会指出文件路径、缺失字段和最小模板，而不是裸 `EISDIR` / ZodError。
 - Git 仓库里的 team `.cafe` 是运行时名册，内容会独立于分支合并变化。`cafe init` 会提示忽略它；运行 `cafe init --gitignore` 才会写入忽略规则。若名册仍被 Git 跟踪，`cafe team start` 和 `sync` 会警告。已有跟踪文件时，添加忽略规则后运行 `git rm --cached .cafe`，停止合并旧副本；工作区文件会保留。
 
 ## 作为 Customer
 
-- **Claude Code / Codex（推荐 MCP）**：`cafe mcp install` 用户级注册 `cafe mcp`（`--dry-run` 只打印命令，`--client claude|codex` 只装一个）。工具：`cafe_agents`、`cafe_ask`、`cafe_wait`、`cafe_cancel`。注册的是绝对 node + cafe.js 路径；换了 Node 版本或移动仓库后要重装。
-- **skill**：`cafe skill install` 创建软链 `~/.claude/skills/cafe` 和 `~/.agents/skills/cafe`。Codex 用 `$cafe` 引用，pi 用 `/skill:cafe`。
+- **Claude Code / Codex / pi（一步完成）：`cafe skill install`。** agent 通过 `cafe` 命令提问，用法由 cafe skill 说明。这条命令会：
+  - 创建软链 `~/.claude/skills/cafe` 和 `~/.agents/skills/cafe`（Codex 用 `$cafe` 引用，pi 用 `/skill:cafe`）；
+  - 写入 `~/.codex/rules/cafe.rules`。Codex 的沙箱会挡住本机 daemon；有了这条规则，Codex 可以在沙箱外直接运行 cafe 的提问和查看命令（`agents`、`ask`、`wait`、`thread`、`threads`、`inbox`、`search`、`stats`、`status`），不用确认。`answer`、`cancel`、`stop`、`delete`、`reply`、`report` 和所有管理命令仍需你确认。已打开的 Codex 会话要重启才会加载规则；
+  - 从 Claude Code 和 Codex 里移除已停用的 `cafe mcp` 注册。
 
-各宿主的 cafe 入口（都可以再用 CLI 或 MCP 提问）：
+  `cafe skill uninstall` 撤销以上改动。
+- **在 Codex 或 Claude Code 里**，`cafe ask` 会记为由该 agent 转达（`--origin agent`，提问人名为 `codex` 或 `claude-code`）。它最多等 100 秒，到时只停止等待、不取消，免得宿主的 shell 超时把它掐断；输出最后会给出继续等待的 `cafe wait` 命令。显式传入的 `--origin`、`--as`、`--timeout`、`--wait-timeout` 优先。
+- **MCP 已停用（Round 160）。** `cafe mcp` 现在只会提示旧注册运行 `cafe skill install`。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
+
+各宿主的 cafe 入口（都可以再用 CLI 提问）：
 
 | 宿主 | 自然入口 | 说明 |
 |---|---|---|
-| Codex | `$cafe` + MCP 工具 | `cafe mcp install` 让 Codex 成为 **Customer**；`cafe barista start --agent codex` 才让它成为 **Barista** |
+| Codex | `$cafe`（cafe 命令，由 `~/.codex/rules/cafe.rules` 放行） | `cafe skill install` 让 Codex 成为 **Customer**；`cafe barista start --agent codex` 才让它成为 **Barista** |
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + 扩展工具 | 扩展注册 `/cafe`，skill 仍走自己的 `/skill:cafe` 命名空间 |
-| Claude Code | `/cafe agents\|ask\|status\|thread\|help`（Customer，需 `cafe commands install --agent claude`）、`/cafe-barista off\|on`（插件会话控制）、skill、MCP | Claude 插件占用 `/cafe-barista`；`/cafe` 与 pi/omp 是同一套 Customer 入口 |
+| Claude Code | `/cafe agents\|ask\|status\|thread\|help`（Customer，需 `cafe commands install --agent claude`）、`/cafe-barista off\|on`（插件会话控制）、skill | Claude 插件占用 `/cafe-barista`；`/cafe` 与 pi/omp 是同一套 Customer 入口 |
 
-`cafe mcp install` 只让宿主**提问**。要让它**回答**，启动 Barista：`cafe barista start --dir <dir> --agent codex|claude`，或 `cafe serve --preset codex|claude`（默认只读，`--write` 才放开写入）。
-- **CLI**：`cafe ask "..."`、`cafe ask --to billing "..."`、`cafe ask --thread <id> "追问"`、`cafe inbox`、`cafe thread <id>`、`cafe tail`（全网 routed / delivered / acked / replied / closed 事件；`--json` 输出 JSONL，`--host` / `--type` / `--thread` 过滤，默认隐藏心跳）。
+`cafe skill install` 只让宿主**提问**。要让它**回答**，启动 Barista：`cafe barista start --dir <dir> --agent codex|claude`，或 `cafe serve --preset codex|claude`（默认只读，`--write` 才放开写入）。
+- **CLI**：`cafe ask "..."`、`cafe ask --to billing "..."`、`cafe ask --thread <id> "追问"`、`cafe inbox`、`cafe thread <id>`、`cafe thread <id> --download <附件 ID>`（只新建文件，不覆盖已有文件）、`cafe delete <id>`、`cafe abandon-copy <id>`、`cafe tail`（全网 routed / delivered / acked / replied / closed 事件；`--json` 输出 JSONL，`--host` / `--type` / `--thread` 过滤，默认隐藏心跳）。
 - **Web**：打开 `http://127.0.0.1:4777/`。导航固定、内容独立滚动；点对话从右侧打开，列表位置不变；导航里的 Agents 可展开看已注册 agent；设置里改显示名/别名、路由模型和后台 Barista；实况页是全网事件流。
 
 正文包含代码块或 shell 语法时，用 `cafe ask --body-file brief.md`，或用管道传给 `cafe ask --body-file -`。CLI 保留 UTF-8 原字节，包括末尾换行。加 `--json` 后，可保存 `threadId`、`orderId`、`bodyBytes`、`bodySha256` 来核对提交的正文；摘要指的是原文，不代表每位成员收到的分发变体。超过 1 MiB JSON 请求预算的内容请用 `--attach`。
