@@ -106,8 +106,8 @@ codexCmd
       // Only a person's TUI session joins: `codex exec` and cafe's own threads fire the same hook.
       const { CodexTuiEngine } = await import("../bridge/codex-tui.ts");
       const engine = new CodexTuiEngine({ dir: o.dir, access: "read-only" });
-      const tui = await engine.tuiSession(o.thread).finally(() => engine.close());
-      if (!tui) return say("not a Codex TUI session; not joining");
+      const check = await engine.tuiSession(o.thread).finally(() => engine.close());
+      if (!check.tui) return say(`${check.why}; not joining`);
     }
     const sep = typeof o.parent === "string" ? o.parent.indexOf(":") : -1;
     const parent = sep > 0 ? { pid: Number(o.parent.slice(0, sep)), lstart: o.parent.slice(sep + 1) } : undefined;

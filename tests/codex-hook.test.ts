@@ -136,7 +136,7 @@ describe("the Codex session hook", () => {
   it("codex exec's threads, cafe's own app-servers, other events and directories without a .cafe do not join", async () => {
     const { repo, root, hook, logged } = await setup();
     hook({ hook_event_name: "SessionStart", session_id: "exec-1", cwd: repo, source: "startup" });
-    await waitFor(() => logged().includes("start exec-1: not a Codex TUI session; not joining"), 15_000);
+    await waitFor(() => logged().includes("start exec-1: not a Codex TUI session (originator codex_exec); not joining"), 15_000);
     // These never start a child at all, so nothing is logged.
     hook({ hook_event_name: "SessionStart", session_id: "tui-1", cwd: repo }, { CAFE_HEADLESS: "1" });
     hook({ hook_event_name: "Stop", session_id: "tui-1", cwd: repo });

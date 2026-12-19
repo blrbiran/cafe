@@ -282,8 +282,9 @@ describe("tuiSession", () => {
     const { CodexTuiEngine } = await import("../packages/cli/src/bridge/codex-tui.ts");
     const engine = new CodexTuiEngine({ dir: tmp, access: "read-only", bin: FAKE });
     cleanup.push(() => engine.close());
-    const verdicts = await Promise.all(["tui", "exec", "mine", "eph", "sub", "missing"].map((id) => engine.tuiSession(id)));
+    const verdicts = await Promise.all(["tui", "exec", "mine", "eph", "sub", "missing"].map(async (id) => (await engine.tuiSession(id)).tui));
     expect(verdicts).toEqual([true, false, false, false, false, false]);
+    expect((await engine.tuiSession("exec")).why).toBe("not a Codex TUI session (originator codex_exec)");
   });
 });
 

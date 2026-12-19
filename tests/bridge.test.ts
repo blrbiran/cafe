@@ -147,6 +147,8 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
       started: true,
       reason: expect.stringContaining("an error (responseStreamDisconnected) that may clear on its own"),
     });
+    // An action seen only when it completed still counts; an `other` class says nothing, so the message stays.
+    expect(declined(await ask("DONEONLY please"))).toMatchObject({ unavailable: true, started: true, reason: "codex failed: the model stopped" });
   });
 
   it("--write gives workspace-write, never more", async () => {

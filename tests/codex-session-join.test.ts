@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { readProcessStart } from "../packages/daemon/src/proc/processStart.ts";
 import { readState, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 // Round 162 (spec 2026-12-19 codex session join §3.3): a Codex TUI session's hook tells the daemon it
@@ -26,12 +27,14 @@ async function setup() {
   const root = await startDaemon("root", { mode: "root", noSupervisor: false });
   cleanup.push(root.stop);
   let clock = 1000;
+  // A live Codex process to watch: this test process stands in for it.
+  const parent = { pid: process.pid, lstart: (await readProcessStart(process.pid))! };
   const post = async (body: Record<string, unknown>) => {
-    const res = await fetch(`http://${root.addr}/api/codex-session`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ at: clock++, ...body }) });
+    const res = await fetch(`http://${root.addr}/api/codex-session`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ at: clock++, ...(body.event === "start" ? { parent } : {}), ...body }) });
     return { status: res.status, body: await res.json() };
   };
   const workers = () => root.daemon.supervisor!.list();
-  return { tmp, repo, root, post, workers };
+  return { tmp, repo, root, post, workers, parent };
 }
 
 describe("a Codex session joins cafe by itself", () => {
@@ -44,7 +47,7 @@ describe("a Codex session joins cafe by itself", () => {
     // The same session again (a resume): nothing changes.
     expect((await post({ event: "start", thread: "t1", dir: repo })).body).toMatchObject({ joined: true });
     expect(workers()).toHaveLength(1);
-    expect(readState(root.home, "baristas.json")).toMatchObject([{ dir: repo, tui: true, thread: "t1", session: {} }]);
+    expect(readState(root.home, "baristas.json")).toMatchObject([{ dir: repo, tui: true, thread: "t1", session: { parent: { pid: process.pid } } }]);
     // Another session's end changes nothing; this session's end removes the member.
     expect((await post({ event: "end", thread: "other", dir: repo })).body).toMatchObject({ joined: false });
     expect(workers()).toHaveLength(1);
@@ -112,17 +115,43 @@ describe("a Codex session joins cafe by itself", () => {
     expect((await post({ event: "start", thread: "t1", dir: repo, parent: { pid: "x" } })).status).toBe(400);
   }, 30_000);
 
-  it("a joined member whose Codex process is gone is dropped, and is not restored", async () => {
-    const { repo, root, post, workers } = await setup();
-    const live = { pid: process.pid, lstart: (await import("../packages/daemon/src/proc/processStart.ts")).readProcessStart };
-    const lstart = await live.lstart(process.pid);
-    await post({ event: "start", thread: "t1", dir: repo, parent: { pid: process.pid, lstart } });
+  it("a joined member whose Codex process is gone is dropped; a session without one does not join", async () => {
+    const { repo, root, post, workers, parent } = await setup();
+    expect((await post({ event: "start", thread: "t1", dir: repo, parent: undefined })).body).toMatchObject({ joined: false, reason: expect.stringContaining("Codex process") });
+    await post({ event: "start", thread: "t1", dir: repo });
     expect(await root.daemon.supervisor!.checkSessions()).toBe(0);
     expect(workers()).toHaveLength(1);
-    // The same pid with another start time is another process: the session's Codex is gone.
-    await post({ event: "start", thread: "t1", dir: repo, parent: { pid: process.pid, lstart: "Mon Jan  1 00:00:00 2001" } });
+    // The same pid with another start time is another process: the session's Codex is gone. The new parent
+    // is saved at once, so a restart judges the right process.
+    const dead = { pid: parent.pid, lstart: "Mon Jan  1 00:00:00 2001" };
+    await post({ event: "start", thread: "t1", dir: repo, parent: dead });
+    expect(readState(root.home, "baristas.json")).toMatchObject([{ session: { parent: dead } }]);
     expect(await root.daemon.supervisor!.checkSessions()).toBe(1);
     expect(workers()).toEqual([]);
     expect(readState(root.home, "baristas.json")).toEqual([]);
+  }, 30_000);
+
+  it("a person's Barista that gave up is not taken over (its spec would be lost)", async () => {
+    const { repo, root, post, workers } = await setup();
+    const [w] = root.daemon.supervisor!.start({ dir: repo, agent: "codex", tui: true, thread: "t1" });
+    const worker = (root.daemon.supervisor as unknown as { workers: Array<{ failed: boolean; spec: { dir: string } }> }).workers.find((x) => x.spec.dir === w!.dir)!;
+    worker.failed = true;
+    expect((await post({ event: "start", thread: "t2", dir: repo })).body).toMatchObject({ joined: false, reason: expect.stringContaining("someone started") });
+    expect(workers()).toMatchObject([{ dir: repo }]);
+    expect(workers()[0]!.joinedThread).toBeUndefined();
+  }, 30_000);
+
+  it("on restart, a session member whose Codex is gone (or never known) is not restored and leaves the saved list", async () => {
+    const { repo, root, post, parent } = await setup();
+    await post({ event: "start", thread: "t1", dir: repo });
+    const home = root.home;
+    const saved = readState(home, "baristas.json");
+    const manual = { dir: repo + "/src", agent: "codex", tui: true, thread: "t2" };
+    const { writeState } = await import("./helpers.ts");
+    await root.daemon.supervisor!.shutdown();
+    writeState(home, "baristas.json", [{ ...saved[0], session: { parent: { pid: parent.pid, lstart: "Mon Jan  1 00:00:00 2001" } } }, { ...saved[0], thread: "t3", session: {} }, manual]);
+    const result = await root.daemon.supervisor!.restore();
+    expect(result.notes.filter((n) => n.includes("ended while cafe was down"))).toHaveLength(2);
+    expect(readState(home, "baristas.json")).toEqual([manual]);
   }, 30_000);
 });

@@ -251,7 +251,7 @@ export class CodexEngine implements Engine {
       const off = server.on((method, p) => {
         if (p.threadId !== tid) return;
         if (method.startsWith("turn/") || method.startsWith("item/")) sawTurn = true;
-        if (method === "item/started" && (!turnId || p.turnId === turnId)) items.add(String(p.item?.type));
+        if ((method === "item/started" || method === "item/completed") && (!turnId || p.turnId === turnId)) items.add(String(p.item?.type));
         if (method === "item/completed" && p.item?.type === "agentMessage" && (!turnId || p.turnId === turnId)) {
           const text = String(p.item.text ?? "");
           if (p.item.phase === "final_answer") finalAnswer = text;

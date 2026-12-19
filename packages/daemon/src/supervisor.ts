@@ -418,7 +418,7 @@ export class Supervisor {
         }
       }
     }
-    let sessionsGone = false;
+    const goneSessions: BaristaSpec[] = [];
     {
       try {
         const savedStates = this.syncStates();
@@ -430,9 +430,9 @@ export class Supervisor {
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
           // Round 162: a joined Codex session whose Codex process is gone (a reboot) is not brought back.
           const parent = spec.session?.parent;
-          if (parent && (await readProcessStart(parent.pid)) !== parent.lstart) {
+          if (spec.session && (!parent || (await readProcessStart(parent.pid)) !== parent.lstart)) {
             result.notes.push(`${spec.dir}: Codex session ${spec.thread} ended while cafe was down; its member is not restored`);
-            sessionsGone = true;
+            goneSessions.push(spec);
             continue;
           }
           try {
@@ -484,7 +484,10 @@ export class Supervisor {
       if (skipped.size) this.skippedTeamRestores.set(dir, skipped);
       else if (note) result.notes.push(note);
     }
-    if (sessionsGone) this.save();
+    if (goneSessions.length) {
+      this.persistQuietly("Barista specs", () => this.store.state.replaceList("barista_specs",
+        this.store.state.list<BaristaSpec>("barista_specs").filter((spec) => !goneSessions.some((gone) => sameJson(gone, spec)))));
+    }
     this.watchSessions();
     return result;
   }
@@ -1584,16 +1587,23 @@ export class Supervisor {
       if (bound) this.dropSession(current!, "its Codex session ended");
       return { joined: false, member, reason: bound ? "the session ended" : "not this session's member" };
     }
+    // A joined member always has a Codex process to watch, or a lost SessionEnd would leave it forever.
+    if (!r.parent) return { joined: false, member, reason: "the hook could not identify the Codex process to watch; not joining" };
     if (this.stoppedSessions.has(r.thread)) return { joined: false, member, reason: "its member was stopped with cafe barista stop; a new Codex session joins again" };
     if (bound && !current!.failed) {
-      if (r.parent) current!.spec.session = { parent: r.parent };
+      const old = current!.spec.session?.parent;
+      if (old?.pid !== r.parent.pid || old.lstart !== r.parent.lstart) {
+        current!.spec.session = { parent: r.parent };
+        this.save();
+      }
       return { joined: true, member };
     }
-    if (current && !current.failed && !current.spec.session) {
+    // A Barista someone started is never taken over, even after it gave up: their spec would be lost.
+    if (current && !current.spec.session) {
       return { joined: false, member, reason: `a ${current.spec.agent ?? "pi"} Barista someone started already serves ${current.spec.dir}` };
     }
     if (current) this.dropSession(current, `a newer Codex session (${r.thread}) joined`, false);
-    this.start({ dir, agent: "codex", tui: true, thread: r.thread, session: r.parent ? { parent: r.parent } : {} });
+    this.start({ dir, agent: "codex", tui: true, thread: r.thread, session: { parent: r.parent } });
     this.watchSessions();
     return { joined: true, member };
   }
@@ -1623,7 +1633,9 @@ export class Supervisor {
     let dropped = 0;
     for (const w of joined) {
       const parent = w.spec.session!.parent!;
-      if ((await readProcessStart(parent.pid)) === parent.lstart || !this.workers.includes(w)) continue;
+      const alive = (await readProcessStart(parent.pid)) === parent.lstart;
+      // A rebind during the await replaced the worker or its parent: judge it at the next check.
+      if (alive || !this.workers.includes(w) || w.spec.session?.parent !== parent) continue;
       this.dropSession(w, "its Codex process is gone");
       dropped++;
     }

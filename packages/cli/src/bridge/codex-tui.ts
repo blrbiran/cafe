@@ -127,12 +127,15 @@ export class CodexTuiEngine implements Engine {
    * Measured on codex-cli 0.176: `codex exec` and cafe's own app-servers also start threads (and fire
    * `SessionStart`); Codex's thread metadata tells them apart by `originator`; a subagent has a parent thread.
    */
-  async tuiSession(threadId: string): Promise<boolean> {
+  async tuiSession(threadId: string): Promise<{ tui: boolean; why: string }> {
     try {
       const { thread } = await (await this.start()).request<Json>("thread/read", { threadId });
-      return thread?.originator === "codex-tui" && !thread.ephemeral && !thread.parentThreadId;
-    } catch {
-      return false;
+      if (thread?.originator !== "codex-tui") return { tui: false, why: `not a Codex TUI session (originator ${thread?.originator ?? "unknown"})` };
+      if (thread.ephemeral) return { tui: false, why: "an ephemeral Codex thread" };
+      if (thread.parentThreadId) return { tui: false, why: `a subagent of ${thread.parentThreadId}` };
+      return { tui: true, why: "a Codex TUI session" };
+    } catch (err) {
+      return { tui: false, why: `cannot read the Codex thread: ${(err as Error).message}` };
     }
   }
 
@@ -225,8 +228,8 @@ export class CodexTuiEngine implements Engine {
     }
   }
 
-  private async turnOf(server: AppServer, threadId: string, clientId: string, itemsView?: "full"): Promise<Json | undefined> {
-    const res = await server.request<Json>("thread/turns/list", { threadId, limit: 20, ...(itemsView ? { itemsView } : {}) });
+  private async turnOf(server: AppServer, threadId: string, clientId: string, itemsView?: "full", limit = 20): Promise<Json | undefined> {
+    const res = await server.request<Json>("thread/turns/list", { threadId, limit, ...(itemsView ? { itemsView } : {}) });
     return ((res.data ?? []) as Json[]).find((t) => ((t.items ?? []) as Json[]).some((it) => it.type === "userMessage" && it.clientId === clientId));
   }
 
@@ -236,7 +239,8 @@ export class CodexTuiEngine implements Engine {
    * Unreadable means it may have.
    */
   private async acted(server: AppServer, threadId: string, clientId: string): Promise<boolean> {
-    const turn = await this.turnOf(server, threadId, clientId, "full").catch(() => undefined);
+    // The finished turn is almost always the newest: read 3 in full (command output can be large), then 20.
+    const turn = await this.turnOf(server, threadId, clientId, "full", 3).then((t) => t ?? this.turnOf(server, threadId, clientId, "full")).catch(() => undefined);
     if (turn?.itemsView !== "full") return true;
     return codexActed(((turn.items ?? []) as Json[]).map((it) => String(it.type)));
   }

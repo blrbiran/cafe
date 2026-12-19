@@ -45,6 +45,11 @@ async function runTurn(threadId, turnId, text) {
     send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution", id: "c1", command: "echo hi" } } });
     return fail({ message: "stream disconnected before completion", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } });
   }
+  if (q.includes("DONEONLY")) {
+    // A command reported only when it completed (no item/started).
+    send({ method: "item/completed", params: { threadId, turnId, item: { type: "fileChange", id: "f1" } } });
+    return fail({ message: "the model stopped", codexErrorInfo: "other" });
+  }
   await ask("item/commandExecution/requestApproval", { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" });
   if (q.includes("SLOW")) {
     // `turn/interrupt` can arrive before this waiter is registered (the bridge aborts the moment the
