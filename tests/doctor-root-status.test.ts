@@ -84,3 +84,29 @@ describe("doctor Hub status (#384)", () => {
     expect(check).toMatchObject({ level: "ok", next: "run `cafe daemon restart` to apply the saved hub mode" });
   });
 });
+
+// Round 166 walkthrough: with the daemon down, doctor said "fetch failed" (read like a crash) and
+// "hub status unknown" on a machine that uses no hub.
+describe("doctor with this Home's daemon down", () => {
+  async function down(stopped: boolean) {
+    const home = tempDir(cleanup, "cafe-doctor-down-");
+    vi.stubEnv("PATH", home);
+    if (stopped) writeFileSync(join(home, "daemon.stopped"), "stopped by test\n");
+    const refused: typeof fetch = async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" }) });
+    };
+    const { checks } = await runDoctor({ home, cwd: home, userHome: home, base: "http://127.0.0.1:1", verifyHome: home, fetchImpl: refused });
+    return { daemon: checks.find((c) => c.name === "daemon")!, root: checks.find((c) => c.name === "root")! };
+  }
+
+  it("says a person stopped it, as a warning with the way back", async () => {
+    const { daemon, root } = await down(true);
+    expect(daemon).toEqual({ name: "daemon", level: "warn", detail: "stopped (someone ran cafe daemon stop): agents do not answer and questions are not sent until it starts", next: "cafe daemon start" });
+    expect(root).toEqual({ name: "root", level: "ok", detail: "this machine only (no hub set)" });
+  });
+
+  it("says it is not running, without fetch jargon", async () => {
+    const { daemon } = await down(false);
+    expect(daemon).toEqual({ name: "daemon", level: "fail", detail: "not running (nothing listens on http://127.0.0.1:1)", next: "cafe daemon start" });
+  });
+});

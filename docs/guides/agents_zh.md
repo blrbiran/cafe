@@ -31,7 +31,7 @@ concurrency: 1       # headless worker 进程数
 
   `cafe skill uninstall` 撤销以上改动。
 - **在 Codex 或 Claude Code 里**，`cafe ask` 会记为由该 agent 转达（`--origin agent`，提问人名为 `codex` 或 `claude-code`）。它最多等 100 秒，到时只停止等待、不取消，免得宿主的 shell 超时把它掐断；输出最后会给出继续等待的 `cafe wait` 命令。显式传入的 `--origin`、`--as`、`--timeout`、`--wait-timeout` 优先。
-- **没有 MCP server。** Round 160 停用，Round 161 删除。旧注册会启动失败，`cafe doctor` 会指出它，`cafe skill install` 会把它移除。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
+- **没有 MCP server。** agent 通过 skill 使用 CLI。旧的 `cafe mcp` 注册会启动失败，`cafe doctor` 会指出它，`cafe skill install` 会把它移除。Claude Desktop 的聊天和 Cowork 模式在虚拟机里执行 shell，连不到本机，因此不支持。
 
 各宿主的 cafe 入口（都可以再用 CLI 提问）：
 
@@ -116,6 +116,6 @@ cafe serve --exec "<任意命令>" --dir ~/code/billing    # 或 --preset claude
 提问回执里的 `threadId` 指对话，`orderId` 指这一轮。把两者都保存下来。Pi/OMP 用 `cafe_result({ threadId, orderId })` 读完整结果，终端用 `cafe thread <threadId> --order <orderId>`。核对后来送达的汇报时，查看精确读取中的 `(result report)`，或在频道 JSON 中匹配 `finalReport.orderId`。回复计数不含这些汇报。读取失败时说明缺少什么证据。获准读取该对话的 observer 想读当前轮时可以省略 `orderId`。
 
 - `cafe ask --wait-timeout <秒>` 和 `cafe wait --wait-timeout <秒>` 都只结束等待，不取消 Order。续等超时且工作未结束时，`cafe wait` 以非零码退出；未看见状态时不会猜测。`cafe ask --timeout <秒>` 在 Order 仍开放时会请求取消，遇到成员正在等你回答 Cafe 澄清问题时只结束等待。普通提问时 Ctrl-C 会请求取消。等待委派汇报，或有 Cafe 澄清问题等你回答时，Ctrl-C 只结束等待。用 `cafe wait <threadId> --order <orderId>` 等待指定轮次，或用 `cafe thread <threadId> --order <orderId>` 查看它。关闭记录里有未完成的委派任务时，后者显示关闭机器当时看到的数量。用 `cafe thread <threadId>` 查当前进度，加 `--children` 可查看关联任务。
-- 回答方是会委派的前门时，它自己的回复（「已派给 dev…」）会先关掉 Order，这时工作还没做完。`cafe ask` 和 `cafe wait` 会在委派工作运行期间继续等待，汇总一到就打印出来。所有子任务都结束后，最多再等 `--report-wait <秒>`（默认 120）；汇总仍未到时会如实说明，并给出之后查看的命令（`cafe wait <threadId>`）。只停止等汇报不会取消任何任务。加 `--no-wait-report` 则在 Order 关闭时立即返回。MCP 的 `cafe_ask` 会在 `wait_seconds` 之内等待仍在运行的子任务。
+- 回答方是会委派的前门时，它自己的回复（「已派给 dev…」）会先关掉 Order，这时工作还没做完。`cafe ask` 和 `cafe wait` 会在委派工作运行期间继续等待，汇总一到就打印出来。所有子任务都结束后，最多再等 `--report-wait <秒>`（默认 120）；汇总仍未到时会如实说明，并给出之后查看的命令（`cafe wait <threadId>`）。只停止等汇报不会取消任何任务。加 `--no-wait-report` 则在 Order 关闭时立即返回。
 - **停止整个任务。** `cafe stop <threadId>`（或在 Web 对话里点「停止整个任务」）会结束这个任务派出去的所有工作：正在做的委派工作会被中断，这个任务不会再开始任何新工作——子任务完成后也不会再唤醒前门。已经拿到的结果会保留。命令会回答**已停止**、**正在停止…**或**无法确认**，并说明原因，比如较旧的 Cafe 扩展或其他类型的 Agent 无法确认已停止。其他机器上的工作也会停：你的机器会通知每台持有这个任务工作的机器，并一直重试到对方答复；状态会点名暂时联系不上（或运行旧版 Cafe）的机器。机器之间需要启用 TLS。`cafe cancel` 仍只取消一个进行中的 Order。请在发问的那台机器上停止；一个 Home 停止过任务后，较旧的 Cafe 版本会拒绝打开它。
 - **删除已结束的对话**（`cafe delete <id>`）时，如果在发问的那台机器上删，也会通知收到过它工作的其他机器；它们收到通知后，不再接受挂在它下面的新关联工作。

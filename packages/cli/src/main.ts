@@ -21,7 +21,11 @@ const WANTS_JSON = process.argv.slice(2).includes("--json");
 function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string; issues?: unknown; exitCode?: number; receipt?: AskReceipt; linkedWork?: CliError["linkedWork"] } = {}): void {
   const code = extra.exitCode ?? 1;
   if (WANTS_JSON) {
-    const data = JSON.stringify({ error, message, ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
+    // Round 166: the next step is its own field, so an agent reads it without parsing the message.
+    const at = message.indexOf("\nnext: ");
+    const next = at < 0 ? undefined : message.slice(at + "\nnext: ".length);
+    if (next !== undefined) message = message.slice(0, at);
+    const data = JSON.stringify({ error, message, ...(next ? { next } : {}), ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
     // A pipe can buffer the whole error, including its receipt, past this turn.
     process.stdout.write(`${data}\n`, () => process.exit(code));
     return;

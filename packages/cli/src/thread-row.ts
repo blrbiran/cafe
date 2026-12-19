@@ -44,7 +44,7 @@ export function formatThreadRow(
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
   // Round 165: an agent that has since gone offline is named by the address its reply recorded, not its internal ID.
   const known = (id: string) => agents.get(id)?.address ?? t.replies?.find((r) => r.agentId === id && r.address)?.address ?? "an agent no longer online";
-  const targets = [...new Set(t.targets.map(known))].join(",") || "-";
+  const targets = [...new Set(t.targets.map(known))].join(",") || "nobody";
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
   const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);

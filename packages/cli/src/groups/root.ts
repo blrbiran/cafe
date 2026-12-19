@@ -5,7 +5,7 @@ import { cafeHome, homeId, loadConfig, setConfigValue } from "../../../daemon/sr
 import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts";
 import { describeFetchError } from "../../../daemon/src/net-errors.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
-import { trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
+import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { hubLink, type HubLinkInput } from "@cafe/protocol";
 import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
@@ -54,7 +54,7 @@ root
     if (!haveCa && tls.mode === "tls" && tls.caFingerprint) {
       // A child that has not joined yet: the fingerprint it will accept is the one to compare with the
       // Root's `cafe root show` (doctor's "compare the CA fingerprint", #94).
-      out(`${where}\nsha256:${tls.caFingerprint} (expected; this Host has not joined the network yet, so it has no CA — compare with \`cafe root show\` on the Root)`, {
+      out(`${where}\nCA fingerprint: sha256:${tls.caFingerprint} (expected; this Host has not joined the network yet, so it has no CA — compare with \`cafe root show\` on the Root)`, {
         mode: c.mode,
         root: c.root,
         security: tls.mode,
@@ -64,7 +64,7 @@ root
       return;
     }
     if (!haveCa) {
-      out(`${where}\nsha256: (no CA on this Host — TLS is ${tls.mode}${tls.mode === "tls" ? " but the CA is not written yet; start the daemon once" : ""})`, {
+      out(`${where}\nCA fingerprint: none yet (no CA on this Host — TLS is ${tls.mode}${tls.mode === "tls" ? " but the CA is not written yet; start the daemon once" : ""})`, {
         mode: c.mode,
         root: c.root,
         security: tls.mode,
@@ -90,7 +90,7 @@ root
     }
     const joinInfo = c.mode === "root" ? joinText({ ...candidates, fingerprint, invitationRequired: tls.mode === "tls" }) : undefined;
     const howTo = joinInfo ? `\n${joinInfo.text}` : "";
-    out(`${where}\nsha256:${fingerprint}${howTo}`, {
+    out(`${where}\nCA fingerprint: sha256:${fingerprint}${howTo}`, {
       mode: c.mode,
       root: c.root,
       security: tls.mode,
@@ -112,14 +112,22 @@ root
     if (link?.kind === "refused") {
       throw new Error(`root ${c.root} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }
+    if (link?.kind === "online") {
+      const hub = link.hub ?? c.root;
+      return out(`root ${hub} online (this machine's daemon is connected to it)`, { root: hub, online: true, via: "daemon" });
+    }
     const tls = readTlsConfig(c);
     try {
       // A TLS Root is reached over https; the CA is applied so the probe verifies rather than skips.
+      let ca: string | undefined;
       if (tls.mode === "tls" && tls.caFingerprint) {
         const caPath = tls.ca ?? join(cafeHome(), "tls", "ca.crt");
-        if (existsSync(caPath)) trustCaForClient(readFileSync(caPath, "utf8"));
+        if (existsSync(caPath)) trustCaForClient((ca = readFileSync(caPath, "utf8")));
       }
-      const res = await fetch(`${daemonHttpUrl(c.root, { tls: tls.mode === "tls" })}/api/health`, {
+      // The daemon's own rule for a Root address (resolveDaemonUrl): a main address is upgraded by
+      // asking that machine for its TLS port. The daemon may save the hub's main address as `root`.
+      const target = tls.mode === "tls" ? await tlsAddressOf(c.root, { ca }) : c.root;
+      const res = await fetch(`${daemonHttpUrl(target, { tls: tls.mode === "tls" })}/api/health`, {
         headers: { authorization: `Bearer ${c.token}` },
         signal: AbortSignal.timeout(2000),
       });
@@ -130,7 +138,7 @@ root
     } catch (err) {
       // Round 164: undici's "fetch failed" hid whether the Root is stopped, asleep or unreachable.
       const why = describeFetchError(err, c.root);
-      const next = why.code === "ECONNREFUSED" ? "\nnext: the Root machine answers but its cafe daemon is not listening: start it there (cafe daemon start); `cafe root show` on the Root prints the address to use"
+      const next = why.code === "ECONNREFUSED" ? "\nnext: the Root machine is reachable, but no cafe daemon listens on that port: start it there (cafe daemon start); `cafe root show` on the Root prints the address to use"
         : why.code === "ETIMEDOUT" || why.code === "EHOSTUNREACH" || why.code === "ENETUNREACH" ? "\nnext: check that the Root machine is on, awake and on a network this machine can reach"
         : "";
       throw new Error(`root ${c.root}: ${why.error}${next}`);

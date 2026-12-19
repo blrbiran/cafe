@@ -4772,6 +4772,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return { targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure: code };
     };
     const routed = (ids: string[], reason: string): RoutingDecision => ({ targets: ids, mode: "unicast", reason, router: "explicit", candidates: [] });
+    // Round 166: a name nobody online carries is not always a typo. With the Root unreachable the
+    // other machines' agents are invisible; with nobody online at all, a stopped agent is likelier.
+    const unknownTarget = (names: string[]): RoutingDecision => {
+      const decision = (failure: "unknown_team" | "no_online_barista", reason: string, hubOffline = false): RoutingDecision =>
+        ({ targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure, ...(hubOffline ? { hubOffline: true as const } : {}) });
+      if ((!parsed?.host || parsed.host !== this.host) && this.expectsRoot() && !this.rootOnline) {
+        return decision("unknown_team", `no agent named ${order.to} on this machine, and the agents on other machines are known through the Root, which this machine cannot reach now`, true);
+      }
+      if (!this.registry.all().some((r) => r.role === "barista" && r.status !== "offline")) {
+        return decision("no_online_barista", `no agent is online, so nobody can take ${order.to}`);
+      }
+      return decision("unknown_team", `unknown target ${order.to}${didYouMean(parsed!.name, names)}`);
+    };
     if (!roster) {
       const ids = this.explicitTargets(order);
       if (ids.length === 1) return routed(ids, `explicit address ${order.to}`);
@@ -4862,11 +4875,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
       // r48: a name that is no member, team or duty anywhere is not a "duty"; say "unknown target".
-      if (duty.failure === "unknown_team") {
-        const hint = askerHint();
-        if (hint) return hint;
-        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
-      }
+      if (duty.failure === "unknown_team") return askerHint() ?? unknownTarget(recipientNames(view, order));
       if (duty.failure) {
         const names = duty.choices?.length ? `: ${duty.choices.join(", ")}; choose a recipient explicitly` : "";
         // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
@@ -4887,9 +4896,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
-      const hint = askerHint();
-      if (hint) return hint;
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      return askerHint() ?? unknownTarget(recipientNames(view, order));
     }
     return failure("no_online_barista", `no online barista at ${order.to}`);
   }
