@@ -67,6 +67,7 @@ export function newThreadMeta(env: ThreadEnvelope, file: string, summarize: (bod
     ...(order.origin ? { origin: order.origin } : {}),
     ...(order.via ? { via: order.via } : {}),
     ...(order.provenanceVerified !== undefined ? { provenanceVerified: order.provenanceVerified } : {}),
+    ...(order.humanClarifications ? { personSent: true as const } : {}),
     targets: [],
     status: "routing",
     summary: summarize(order.body),
@@ -115,6 +116,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.origin = ev.order.origin;
       meta.via = ev.order.via;
       meta.provenanceVerified = ev.order.provenanceVerified;
+      if (ev.order.humanClarifications) meta.personSent = true; else delete meta.personSent;
       if (ev.order.task) meta.task = ev.order.task; else delete meta.task;
       meta.reason = undefined;
       meta.router = undefined;

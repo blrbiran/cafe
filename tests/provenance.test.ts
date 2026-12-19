@@ -37,6 +37,9 @@ describe("order provenance", () => {
     expect(meta.origin).toBe("agent");
     expect(meta.via).toEqual({ address: "claude#1@mac" });
     expect(meta.provenanceVerified).toBe(false);
+    // No person's credential on this link: the relay stays a claim (Round 165).
+    expect(meta.personSent).toBeUndefined();
+    expect(askerOf(dictFor("en"), meta).verb).toBe("claimed relay (unverified)");
   });
 
   it("defaults a web Order to human with no via", async () => {
@@ -57,5 +60,20 @@ describe("order provenance", () => {
       provenanceVerified: false,
     });
     expect(display).toEqual({ who: "claimed-agent@remote", verb: "claimed relay (unverified)" });
+  });
+
+  // Round 165 walkthrough: every question a person's own Claude Code asked showed "claimed relay
+  // (unverified)". Sent with the person's credential, the person is accountable; the agent is a description.
+  it("an agent-run CLI with the person's own credential is a relay, not an unverified claim", async () => {
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    const res = await fetch(`http://${root.addr}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": "b".repeat(64) },
+      body: JSON.stringify({ body: "where are the tests?", as: "claude-code", origin: "agent" }),
+    }).then((r) => r.json()) as { threadId: string };
+    const meta = root.daemon.thread(res.threadId)!.meta;
+    expect(meta).toMatchObject({ origin: "agent", provenanceVerified: false, personSent: true });
+    expect(askerOf(dictFor("en"), meta).verb).toBe("relayed");
   });
 });

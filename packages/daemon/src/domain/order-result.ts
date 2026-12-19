@@ -98,7 +98,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   const order = creation ? {
     from: creation.from.address,
     body: creation.body,
-    ...(creation.origin === "agent" && creation.provenanceVerified !== true
+    ...(creation.origin === "agent" && creation.provenanceVerified !== true && !creation.humanClarifications
       ? { unverifiedRelay: creation.via?.address ?? creation.from.address } : {}),
   } : undefined;
   // #336: keep the exact Order's recorded close separate from current task progress.

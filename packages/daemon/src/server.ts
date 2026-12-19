@@ -1678,7 +1678,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   if (waitEvidence) {
     res.setHeader("x-cafe-wait-evidence", "1");
     // The current Order's displayed relay keeps its warning even if its creation is off-page.
-    if (meta.orderId === until && meta.origin === "agent" && meta.provenanceVerified !== true) {
+    if (meta.orderId === until && meta.origin === "agent" && meta.provenanceVerified !== true && !meta.personSent) {
       const relay = meta.via?.address ?? meta.from.address;
       if (relay) res.setHeader("x-cafe-wait-unverified-relay", Buffer.from(relay).subarray(0, 512).toString("base64url"));
     }

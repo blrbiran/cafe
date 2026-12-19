@@ -1378,6 +1378,12 @@ export const ThreadMeta = z.object({
   /** Whether origin/via are authenticated actor provenance rather than display claims. */
   provenanceVerified: z.boolean().optional(),
   /**
+   * Round 165: the current turn was sent with a person's own credential on its Home (the Order's
+   * `humanClarifications`). That person is accountable for it whatever agent ran the command, so an
+   * unauthenticated `via` is a description, not an unverified claim to warn about.
+   */
+  personSent: z.literal(true).optional(),
+  /**
    * #123: set on a Thread returned by `channel threads --full`; its `replies` carry the latest
    * reply's complete text instead of the list preview. Not persisted and not replicated.
    */
