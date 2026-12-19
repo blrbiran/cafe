@@ -156,6 +156,7 @@ cafe barista start --dir ~/code/billing --agent codex # a Codex Barista (codex a
 cafe barista start --dir ~/code/billing --agent codex --tui  # answer in the Codex session already running there
 # barista start waits for registration; if the worker fails at once it exits 1 with the worker's reason and log path
 cafe claude install                                   # running Claude Code sessions in a dir with .cafe answer questions (/cafe-barista off pauses)
+cafe codex install                                    # Codex sessions in a dir with a Barista .cafe join at their first message (trust the hook once)
                                                       # read-only by default; --write lets it edit files in --dir
 cafe skill install                                    # Customer: this skill for Claude Code / Codex / pi, plus Codex's sandbox rule
 cafe connector install packages/connector/mock         # Customer connector sidecar (Discord is the first real platform)

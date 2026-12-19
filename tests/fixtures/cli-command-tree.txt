@@ -44,6 +44,7 @@ Commands:
   barista                                              headless Baristas supervised by the daemon (pi, omp, codex, claude)
   team                                                 agent teams declared in .cafe (v4-11)
   claude                                               the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe
+  codex                                                Codex sessions in a directory with a Barista .cafe answer cafe questions (a hook Codex runs)
   serve [options]                                      be a Barista by running a command per question (prompt on stdin, answer on stdout)
   pi-extension-path                                    print the path of the cafe pi extension (for `pi -e` / `omp -e` or the extensions list)
   extension                                            install the cafe extension so new pi / omp sessions load it automatically
@@ -1208,6 +1209,39 @@ Options:
 Usage: cafe claude uninstall [options]
 
 remove the cafe plugin from Claude Code
+
+Options:
+  -h, --help  display help for command
+
+=== cafe codex
+Usage: cafe codex [options] [command]
+
+Codex sessions in a directory with a Barista .cafe answer cafe questions (a hook
+Codex runs)
+
+Options:
+  -h, --help         display help for command
+
+Commands:
+  install [options]  add cafe's session hook to Codex ($CODEX_HOME/hooks.json);
+                     Codex asks you to trust it once
+  uninstall          remove cafe's session hook from Codex
+  help [command]     display help for command
+
+=== cafe codex install
+Usage: cafe codex install [options]
+
+add cafe's session hook to Codex ($CODEX_HOME/hooks.json); Codex asks you to
+trust it once
+
+Options:
+  --dry-run   print the hooks file that would be written
+  -h, --help  display help for command
+
+=== cafe codex uninstall
+Usage: cafe codex uninstall [options]
+
+remove cafe's session hook from Codex
 
 Options:
   -h, --help  display help for command

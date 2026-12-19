@@ -37,7 +37,7 @@ How each host exposes cafe (all of them can also ask through the CLI):
 
 | Host | Natural entry | Notes |
 |---|---|---|
-| Codex | `$cafe` (the cafe CLI, allowed by `~/.codex/rules/cafe.rules`) | `cafe skill install` makes Codex a **Customer**; `cafe barista start --agent codex` makes it a **Barista** |
+| Codex | `$cafe` (the cafe CLI, allowed by `~/.codex/rules/cafe.rules`) | `cafe skill install` makes Codex a **Customer**; `cafe codex install` makes the Codex sessions you open in a Barista directory **Baristas**; `cafe barista start --agent codex` runs a headless one |
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + extension tools | the extension registers `/cafe`; the skill keeps its own `/skill:cafe` namespace |
 | Claude Code | `/cafe agents\|ask\|status\|thread\|help` (Customer, after `cafe commands install --agent claude`), `/cafe-barista off\|on` (plugin session control), skill | the Claude plugin owns `/cafe-barista`; `/cafe` is the same Customer entry as pi/omp |
 
@@ -91,9 +91,15 @@ cafe claude install            # install cafe's Claude Code plugin (--dry-run fi
                                # in the session: /cafe-barista shows the address and pauses/resumes
                                # once installed, each daemon start brings the plugin up to date with
                                # this cafe; new Claude Code sessions load it
-cafe barista start --dir ~/code/billing --agent codex --tui   # attach to the Codex session in that dir
+cafe codex install             # add cafe's session hook to Codex (once; --dry-run first)
+                               # Codex asks you to trust the new hooks at its next start: Trust all and continue
+                               # a Codex session in a dir with a Barista .cafe then joins at its first message
+                               # and leaves when it closes; cafe barista stop --dir <dir> takes it out
+cafe barista start --dir ~/code/billing --agent codex --tui   # without the hook: attach to the Codex session in that dir
                                                              # (one session: used and named; several: pass --thread <id>)
 ```
+
+With the hook, the session you are typing in is the member: a newer Codex session for the same `.cafe` takes over, `codex exec` and other non-interactive runs never join, and a Barista someone started for that directory (`cafe barista start`) is left alone. `cafe barista list` shows a joined session as `(joined from Codex session <id>)`. A member whose session went away without closing (a reboot, a crashed Codex) is removed within 30 s.
 
 Questions enter as a new turn when the session is idle; approvals stay with you in the terminal. cafe never guesses between several sessions in one directory — the command lists them and asks for `--thread <id>`, because the newest one is often the session you are typing in. If a question has not started within 120 s (busy, interrupted with Esc and no new message yet, or closed) it is declined as "temporarily unavailable". See [ADR-0006](../adr/0006-tui-sessions-as-baristas.md).
 

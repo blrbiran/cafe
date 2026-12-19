@@ -6,7 +6,8 @@ import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
-import { homeId, loadConfig } from "../../daemon/src/config.ts";
+import { cafeHome, homeId, loadConfig } from "../../daemon/src/config.ts";
+import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
@@ -186,6 +187,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     ["claude", "--agent claude"],
   ] as const) {
     checks.push(runtimeVersionCheck(bin, flag, spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 })));
+  }
+  // Round 162: whether Codex sessions join cafe by themselves (optional), and whether the hook still runs.
+  if (checks.some((c) => c.name === "codex" && c.level === "ok")) {
+    const hook = codexHookState(opts.home ?? cafeHome(), opts.env ?? process.env);
+    checks.push({ name: "codex-join", level: hook.state === "broken" ? "warn" : "ok", detail: hook.detail, ...(hook.state === "installed" ? {} : { next: "cafe codex install" }) });
   }
 
   const skillLinks = [join(userHome, ".claude/skills/cafe"), join(userHome, ".agents/skills/cafe")].filter((p) => existsSync(p));

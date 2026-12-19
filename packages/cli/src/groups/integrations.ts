@@ -64,6 +64,61 @@ claudeCmd
     out(results.join("\n"), results);
   });
 
+// Round 162 (spec 2026-12-19 codex session join): a person's Codex TUI sessions join cafe by themselves.
+const codexHookArgv = () => [process.execPath, join(here, "..", "bin", "codex-hook.mjs")];
+const codexCmd = program.command("codex").description("Codex sessions in a directory with a Barista .cafe answer cafe questions (a hook Codex runs)");
+codexCmd
+  .command("install")
+  .description("add cafe's session hook to Codex ($CODEX_HOME/hooks.json); Codex asks you to trust it once")
+  .option("--dry-run", "print the hooks file that would be written")
+  .action(async (o) => {
+    const { codexHookPlan, installCodexHook } = await import("../codex-hook.ts");
+    const plan = codexHookPlan(cafeHome(), codexHookArgv());
+    const r = installCodexHook(cafeHome(), plan, !!o.dryRun);
+    if (o.dryRun) return out(`would write ${r.hooksFile}:\n${r.text}`, { ...r, dryRun: true });
+    out([
+      `added cafe's session hook to ${r.hooksFile} (${r.command})`,
+      "Codex asks you to review the new hooks the next time it starts: choose Trust all and continue (or review them).",
+      "A Codex session in a directory with a Barista .cafe then joins cafe at its first message and leaves when it closes.",
+      "cafe barista stop --dir <dir> takes a session out; cafe codex uninstall stops sessions joining.",
+    ].join("\n"), r);
+  });
+codexCmd
+  .command("uninstall")
+  .description("remove cafe's session hook from Codex")
+  .action(async () => {
+    const { codexHookPlan, uninstallCodexHook } = await import("../codex-hook.ts");
+    const r = uninstallCodexHook(codexHookPlan(cafeHome(), codexHookArgv()));
+    out(r.removed ? `removed cafe's session hook from ${r.hooksFile}` : `cafe's session hook was not in ${r.hooksFile}`, r);
+  });
+codexCmd
+  .command("session", { hidden: true })
+  .description("a Codex session started or ended (run by the Codex hook)")
+  .argument("<event>", "start or end")
+  .requiredOption("--thread <id>", "the Codex thread")
+  .requiredOption("--dir <dir>", "the session's working directory")
+  .requiredOption("--at <ms>", "when the hook ran", Number)
+  .option("--parent <pid:lstart>", "the Codex process that ran the hook")
+  .action(async (event: string, o) => {
+    const say = (m: string) => console.log(`[${new Date().toISOString()}] ${event} ${o.thread}: ${m}`);
+    if (event !== "start" && event !== "end") throw new Error("event must be start or end");
+    if (event === "start") {
+      // Only a person's TUI session joins: `codex exec` and cafe's own threads fire the same hook.
+      const { CodexTuiEngine } = await import("../bridge/codex-tui.ts");
+      const engine = new CodexTuiEngine({ dir: o.dir, access: "read-only" });
+      const tui = await engine.tuiSession(o.thread).finally(() => engine.close());
+      if (!tui) return say("not a Codex TUI session; not joining");
+    }
+    const sep = typeof o.parent === "string" ? o.parent.indexOf(":") : -1;
+    const parent = sep > 0 ? { pid: Number(o.parent.slice(0, sep)), lstart: o.parent.slice(sep + 1) } : undefined;
+    if (!process.env.CAFE_DAEMON) await ensureDaemon();
+    const r = await api<{ joined: boolean; member?: string; reason?: string }>("/api/codex-session", {
+      method: "POST",
+      body: JSON.stringify({ event, thread: o.thread, dir: o.dir, at: o.at, ...(parent ? { parent } : {}) }),
+    });
+    say(r.joined ? `joined as ${r.member}` : `${r.member ? `${r.member}: ` : ""}${r.reason ?? "no change"}`);
+  });
+
 program
   .command("serve")
   .description("be a Barista by running a command per question (prompt on stdin, answer on stdout)")

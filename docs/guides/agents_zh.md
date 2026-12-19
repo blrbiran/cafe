@@ -37,7 +37,7 @@ concurrency: 1       # headless worker 进程数
 
 | 宿主 | 自然入口 | 说明 |
 |---|---|---|
-| Codex | `$cafe`（cafe 命令，由 `~/.codex/rules/cafe.rules` 放行） | `cafe skill install` 让 Codex 成为 **Customer**；`cafe barista start --agent codex` 才让它成为 **Barista** |
+| Codex | `$cafe`（cafe 命令，由 `~/.codex/rules/cafe.rules` 放行） | `cafe skill install` 让 Codex 成为 **Customer**；`cafe codex install` 让你在 Barista 目录里开的 Codex 会话成为 **Barista**；`cafe barista start --agent codex` 起一个后台的 |
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + 扩展工具 | 扩展注册 `/cafe`，skill 仍走自己的 `/skill:cafe` 命名空间 |
 | Claude Code | `/cafe agents\|ask\|status\|thread\|help`（Customer，需 `cafe commands install --agent claude`）、`/cafe-barista off\|on`（插件会话控制）、skill | Claude 插件占用 `/cafe-barista`；`/cafe` 与 pi/omp 是同一套 Customer 入口 |
 
@@ -91,9 +91,15 @@ cafe claude install            # 装 cafe 的 Claude Code 插件（--dry-run 先
                                # 会话里：/cafe-barista 看地址、暂停或恢复
                                # 装过一次后，daemon 每次启动都会把插件更新到当前 cafe 的版本；
                                # 新开的 Claude Code 会话就会用上
-cafe barista start --dir ~/code/billing --agent codex --tui   # 接入该目录里的 Codex 会话
+cafe codex install             # 给 Codex 装上 cafe 的会话钩子（一次即可；可先 --dry-run）
+                               # Codex 下次启动会请你确认新钩子：选 Trust all and continue
+                               # 之后在有 Barista .cafe 的目录里开的 Codex 会话，发第一条消息时自动加入，关掉时离开；
+                               # cafe barista stop --dir <dir> 可以把它撤下
+cafe barista start --dir ~/code/billing --agent codex --tui   # 不装钩子时：接入该目录里的 Codex 会话
                                                              # （只有一个是直接用它并报出 id；多个要 --thread <id>）
 ```
+
+装了钩子后，成员就是你正在打字的那个会话：同一个 `.cafe` 下开了新的 Codex 会话，就由新会话接替；`codex exec` 等非交互运行不会加入；有人用 `cafe barista start` 为这个目录起的 Barista 不会被替换。`cafe barista list` 里自动加入的会话显示为 `(joined from Codex session <id>)`。会话没正常关闭就没了（重启机器、Codex 崩溃）时，30 秒内移除。
 
 问题在会话空闲时作为新的一轮进入，审批照常在终端里由你处理。同一目录里有多个 Codex 会话时，cafe 不会替你猜——命令会列出它们并让你用 `--thread <id>` 选，因为“最新的那个”往往正是你正在打字的会话。120 秒内没开始（忙、按 Esc 打断后还没发新消息、或已关闭）就以“暂时不可用”婉拒。设计见 [ADR-0006](../adr/0006-tui-sessions-as-baristas.md)。
 

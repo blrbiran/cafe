@@ -126,6 +126,8 @@ if (existsSync(join(root, "LICENSE"))) cpSync(join(root, "LICENSE"), join(out, "
 
 mkdirSync(join(out, "bin"));
 cpSync(join(root, "packages/cli/bin/node-check.mjs"), join(out, "bin/node-check.mjs"));
+// Round 162: the Codex session hook (plain Node; starts bin/cafe.js beside it).
+cpSync(join(root, "packages/cli/bin/codex-hook.mjs"), join(out, "bin/codex-hook.mjs"));
 writeFileSync(
   join(out, "bin/cafe.js"),
   `#!/usr/bin/env node
