@@ -47,3 +47,15 @@ describe("task stop lines (#410)", () => {
     ]);
   });
 });
+
+// Round 165 walkthrough: an agent that went offline showed as its internal ID in `cafe threads`.
+describe("cafe threads target column", () => {
+  it("names an offline agent by the address its reply recorded, never by its ID", () => {
+    const base = { threadId: "T1", status: "done", kind: "order", createdAt: 1, closedAt: 2, from: { id: "cli:x", address: "cli@mac", host: "mac" }, summary: "q" };
+    const answered = formatThreadRow({ ...base, targets: ["01AGENT"], replies: [{ agentId: "01AGENT", address: "project-agent#1@mac", text: "a", at: 1 }] } as never, new Map());
+    expect(answered).toContain("→ project-agent#1@mac");
+    const silent = formatThreadRow({ ...base, targets: ["01AGENT"], replies: [] } as never, new Map());
+    expect(silent).toContain("→ an agent no longer online");
+    expect(silent).not.toContain("01AGENT");
+  });
+});

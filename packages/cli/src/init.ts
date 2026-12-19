@@ -6,7 +6,6 @@ import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { loadConfig, usesHub } from "../../daemon/src/config.ts";
 import { quoteShellArg } from "./shell.ts";
 
 export interface InitOptions {
@@ -48,21 +47,6 @@ function yamlString(value: string): string {
 
 // Round 165: the machine that creates the first invitation becomes the hub; nobody names the role first.
 export const HUB_OPTION_ADVICE = "Optional, for several machines: run `cafe host invite --name <machine>` on the machine that should be the hub; it becomes the hub (Root) and prints the command for the other machine.";
-
-function initHubAdvice(): string | undefined {
-  if (process.env.CAFE_DAEMON) return undefined;
-  try {
-    const config = loadConfig();
-    if (usesHub(config)) return undefined;
-    if (config.mode === "root") {
-      return "If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart` to apply the saved hub mode.";
-    }
-    return HUB_OPTION_ADVICE;
-  } catch {
-    // Creating a project identity does not require a readable daemon configuration.
-    return undefined;
-  }
-}
 
 function sameIdentityFile(current: Stats, original: Stats): boolean {
   return current.isFile() && current.dev === original.dev && current.ino === original.ino && current.ctimeMs === original.ctimeMs;
@@ -175,7 +159,7 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
   }
 
   const id = identity.data;
-  const content = `# Agent identity for cafe. ${basename(dir)} answers Orders matching this description.
+  const content = `# Agent identity for cafe. ${id.name} answers questions matching this description.
 # See \`cafe --help\` and the cafe skill. Edit this file, then reconnect the agent.
 name: ${yamlString(id.name)}
 description: ${yamlString(id.description)}
@@ -224,10 +208,9 @@ concurrency: ${id.concurrency}
   const gitignoreFile = gitRepo && opts.gitignore ? addToGitignore(dir) : undefined;
   const next =
     id.role === "barista"
-      ? [`cafe barista start --dir ${dir}`, `pi -e "$(cafe pi-extension-path)"`, `cafe daemon status`]
-      : [`cafe skill install`, `cafe ask "your first question"`, `cafe daemon status`];
-  const hubAdvice = initHubAdvice();
-  if (hubAdvice) next.push(hubAdvice);
+      // Round 165: the two steps of the README; other runtimes and the hub are in the guides.
+      ? [`cafe barista start --dir ${dir}   # an agent answers from here in the background (pi; add --agent codex or --agent claude)`, `cafe ask --to ${id.name} "your first question"`]
+      : [`cafe skill install`, `cafe ask "your first question"`];
   if (gitTracked) {
     next.push(gitignoreFile
       ? `committed .cafe is still tracked; run \`git rm --cached ${CAFE_FILE_NAME}\` to stop branch merges rewriting this roster`
@@ -235,7 +218,7 @@ concurrency: ${id.concurrency}
   } else if (gitignoreFile) {
     next.push(`added ${CAFE_FILE_NAME} to ${gitignoreFile} as requested`);
   } else if (gitRepo && !cafeFileIsIgnored(dir)) {
-    next.push(`this .cafe can hold a runtime roster; add it to .gitignore to avoid branch merges rewriting the team. Run \`cafe init --gitignore\` to add it now`);
+    next.push(`tip: .cafe belongs to this machine; keep it out of git so merging branches never rewrites it: cafe init --gitignore`);
   }
   return { file, identity: id, next, ...(backupFile ? { backupFile } : {}), ...(gitTracked ? { gitTracked } : {}), ...(gitignoreFile ? { gitignoreFile } : {}) };
 }

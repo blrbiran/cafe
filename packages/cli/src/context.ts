@@ -348,10 +348,15 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   if (key !== "port" && !process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
   const before = loadConfig() as Record<string, any>;
   const old = configKeyPath(key).reduce((o, k) => o?.[k], before);
+  // Asked before the save: a new `port` would otherwise point the probe away from the running daemon.
+  const restartKey = configApplyMode(key) !== "hot";
+  const runningBefore = restartKey && await healthy();
   setConfigValue(key, value);
   // Only hot keys can be applied to a running daemon; say which mode a key has instead of pretending.
-  if (configApplyMode(key) !== "hot") {
-    return { human: `${key} = ${value}\n(saved; restart required: cafe daemon restart)`, data: { [key]: value, applied: false, restartRequired: true } };
+  if (restartKey) {
+    return runningBefore
+      ? { human: `${key} = ${value}\n(saved; restart required: cafe daemon restart)`, data: { [key]: value, applied: false, restartRequired: true } }
+      : { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
   }
   if (!(await healthy())) return { human: `${key} = ${value}`, data: { [key]: value, applied: false } };
   const res = await api<any>("/api/reload", { method: "POST" });
@@ -363,9 +368,8 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   return { human: `${key} = ${value}\n${running}`, data: { [key]: value, applied: true, ...res } };
 }
 
-/** Start the local daemon in the background if it is not running (lock in the daemon prevents duplicates). */
 /**
- * A daemon for this command. Starting one on the way is a convenience, so it is said, and it never
+ * A daemon for this command (started in the background; the daemon's lock prevents duplicates). Starting one on the way is a convenience, so it is said, and it never
  * overrides a person's `cafe daemon stop` (stoppedMarker); `explicit`: the person asked for a daemon
  * (cafe daemon start / restart, becoming the hub).
  */
@@ -700,7 +704,8 @@ export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent:
  * address differs after a move (#104); `(offline, last heard Ns ago)`.
  */
 export function rootLine(h: HubLinkInput): string {
-  if (!h.root) return "mDNS discovery";
+  // Round 165: said even when discovery is off or (TLS) cannot join by itself; a hub comes from an invitation.
+  if (!h.root) return "none, this machine only (cafe host invite adds another machine)";
   const link = hubLink(h);
   switch (link.kind) {
     case "online": return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;

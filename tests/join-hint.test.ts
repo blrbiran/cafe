@@ -59,3 +59,10 @@ describe("join addresses on a multi-interface Root (#95)", () => {
     expect(joinAddresses({ port: 4777, lan: [] })).toEqual({ addresses: ["127.0.0.1:4777"], advertised: false });
   });
 });
+
+// Round 165 walkthrough: a proxy's TUN address (198.18.0.1) was offered as the way in.
+it("join suggestions leave out addresses other machines cannot dial, unless nothing else exists", async () => {
+  const { joinAddresses } = await import("../packages/daemon/src/net/addresses.ts");
+  expect(joinAddresses({ port: 4777, tlsPort: 4778, lan: ["198.18.0.1", "192.168.3.9", "169.254.1.2"] }).addresses).toEqual(["192.168.3.9:4778"]);
+  expect(joinAddresses({ port: 4777, tlsPort: 4778, lan: ["198.18.0.1"] }).addresses).toEqual(["198.18.0.1:4778"]);
+});

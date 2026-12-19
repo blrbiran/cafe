@@ -250,10 +250,10 @@ daemon
         `url:       ${base()}`,
         `web:       ${webLine(base(), settings.web?.https)}`,
         `advertise: ${loadConfig().advertise ?? "(not set; other machines use any local address)"}`,
-        `root:      ${s.isRoot ? "self" : rootLine(h)}`,
+        `root:      ${s.isRoot ? "this machine is the hub" : rootLine(h)}`,
         `tls:       ${tlsLine(h.tls)}`,
         `router:    ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}`,
-        `agents:    ${s.agents.length} (registry v${s.registryVersion})`,
+        `agents:    ${s.agents.length}`,
         // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
         `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length

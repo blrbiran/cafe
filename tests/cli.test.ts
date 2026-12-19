@@ -1351,13 +1351,13 @@ describe("config get", () => {
     expect(r.stdout.trim()).toBe("47821");
   });
 
-  it("marks a config change that needs a restart", () => {
+  it("a restart-only change with no daemon running takes effect when it starts (Round 165)", () => {
     const h = home();
     writeFileSync(join(h, "config.yml"), "port: 47821\n");
     const r = cafe(h, "config", "set", "mode", "root");
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain("restart required");
-    expect(r.stdout).toContain("cafe daemon restart");
+    expect(r.stdout).toContain("(saved; takes effect when the daemon starts)");
+    expect(r.stdout).not.toContain("restart required");
     expect(parse(readFileSync(join(h, "config.yml"), "utf8")).mode).toBe("root");
   });
 

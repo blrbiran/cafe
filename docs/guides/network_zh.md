@@ -10,7 +10,7 @@
 
 **机器 A** 是提问用的笔记本。**机器 B** 是工作站，运行中心节点和答题 agent，也存放要问的仓库。
 
-两台机器都用新的 Cafe Home。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
+两台机器都用新的 Cafe Home（Cafe Home 是 cafe 存放状态的目录：`~/.cafe`，或 `CAFE_HOME` 指定的路径）。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
 
 ### 机器 B · 启动中心节点和 agent
 
@@ -24,7 +24,7 @@ cafe root show
 cafe host invite --name laptop
 ```
 
-看到 `registered as` 再继续。第一次邀请会先说明本机成为了中心节点。邀请会打印可直接执行的 `cafe connect` 命令，含共享 token、一次性邀请码和 CA 指纹。在 B 上用 `cafe root show` 核对指纹，通过私下渠道把命令交给 A。选 A 能访问的 B 地址。邀请通常使用 B 的 TLS 端口（默认 4778）。如果改用 B 的主地址（默认端口 4777），A 还需要能访问 TLS 端口。
+看到 `registered as` 再继续。第一次邀请会先说明本机成为了中心节点。邀请会打印可直接执行的 `cafe connect` 命令，含共享 token、一次性邀请码和 CA 指纹。通过私下渠道把命令交给 A。命令里固定了 B 的 CA 指纹；如果传递渠道可能被人改动，就把 B 上 `cafe root show` 显示的指纹念给 A 那边的人，让对方在运行前核对和命令里的一致。选 A 能访问的 B 地址。邀请通常使用 B 的 TLS 端口（默认 4778）。如果改用 B 的主地址（默认端口 4777），A 还需要能访问 TLS 端口。
 
 ### 机器 A · 连接、提问并追问
 

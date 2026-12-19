@@ -924,6 +924,8 @@ export function orderDeliveryFailure(result: {
   const next = decision.hubOffline ? "`cafe root test` says why the Root is unreachable (start its daemon if it is stopped); ask again once `cafe daemon status` shows the Root online"
     : code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
+    // Round 165: a mistyped name is the commonest first-run miss; the code stays for scripts.
+    : code === "unknown_team" ? "see the names you can ask with `cafe agents` (`cafe team status --all` for teams), then ask again with --to <name>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }

@@ -34,6 +34,8 @@ describe("cafe init", () => {
     expect(id).toMatchObject({ name: "widgets", description: "owns widgets", role: "barista", concurrency: 1 });
     expect(readFileSync(file, "utf8")).toContain("#");
     expect(r.stdout).toContain(`cafe barista start --dir ${realpathSync(dir)}`);
+    // Round 165: the README's two steps, not a pi command or the daemon status.
+    expect(r.stdout).not.toContain("pi-extension-path");
   });
 
   it("defaults the name to the directory and works without a TTY", () => {
@@ -122,7 +124,7 @@ describe("cafe init", () => {
     expect(git("init", "-q").status).toBe(0);
     const result = cafe(dir, "init", "--yes");
     expect(result.status).toBe(0);
-    expect(result.stdout).toMatch(/runtime roster.*\.gitignore/i);
+    expect(result.stdout).toContain("keep it out of git so merging branches never rewrites it");
     expect(result.stdout).toContain("cafe init --gitignore");
     expect(existsSync(join(dir, ".gitignore"))).toBe(false);
     expect(git("status", "--short", "--", ".cafe").stdout.trim()).toBe("?? .cafe");
@@ -138,35 +140,15 @@ describe("cafe init", () => {
     expect(git("check-ignore", ".cafe").status).toBe(0);
   });
 
-  it("offers the hub as an optional next step, not a first-run requirement (#384)", () => {
-    const dir = temp();
-    const r = cafe(dir, "init", "--yes");
-    expect(r.status).toBe(0);
-    // Round 165: the machine that invites becomes the hub; nobody is sent to `--root` first.
-    expect(r.stdout).toContain("Optional, for several machines: run `cafe host invite --name <machine>` on the machine that should be the hub");
-    expect(r.stdout).not.toContain("--root");
-    expect(existsSync(join(dir, ".home"))).toBe(false);
-  });
-
-  it("explains how to apply saved hub mode if the daemon is still standalone (#384)", () => {
+  // Round 165: the hub is set up by inviting another machine (docs/guides/network.md); init is about this project.
+  it.each(["", "mode: root\n", "mode: daemon\nroot: hub:4777\n"])("says nothing about a hub (%j)", (config) => {
     const dir = temp();
     const cafeHome = join(dir, ".home");
     mkdirSync(cafeHome);
-    writeFileSync(join(cafeHome, "config.yml"), "mode: root\n");
+    if (config) writeFileSync(join(cafeHome, "config.yml"), config);
     const result = cafe(dir, "init", "--yes");
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart`");
-    expect(result.stdout).not.toContain("cafe host invite");
-  });
-
-  it.each(["mode: daemon\nroot: hub:4777\n", "security:\n  tls:\n    rootHostId: hub\n"])("omits hub setup advice for a Home joined to another hub (%j)", (config) => {
-    const dir = temp();
-    const cafeHome = join(dir, ".home");
-    mkdirSync(cafeHome);
-    writeFileSync(join(cafeHome, "config.yml"), config);
-    const result = cafe(dir, "init", "--yes");
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain("cafe host invite");
+    expect(result.stdout).not.toMatch(/hub|--root|mode root/);
   });
 
   it("rejects an invalid name before writing", () => {

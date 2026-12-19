@@ -37,12 +37,14 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
-  const targets = t.targets.map((id) => agents.get(id)?.address ?? id).join(",") || "-";
+  // Round 165: an agent that has since gone offline is named by the address its reply recorded, not its internal ID.
+  const known = (id: string) => agents.get(id)?.address ?? t.replies?.find((r) => r.agentId === id && r.address)?.address ?? "an agent no longer online";
+  const targets = t.targets.map(known).join(",") || "-";
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
   const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);
