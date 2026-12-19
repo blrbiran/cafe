@@ -56,10 +56,13 @@ daemon
   .action(async (o) => {
     // Never report another CAFE_HOME's daemon on this port as "running" (#88).
     if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
-    if (o.root) setConfigValue("mode", "root");
-    await ensureDaemon({ root: o.root });
+    // Round 165: a running plain daemon is restarted into the role, not left as it was.
+    const hub = o.root ? await import("../hub.ts") : undefined;
+    const role = hub ? await hub.becomeRoot({ implicit: false }) : (await ensureDaemon(), undefined);
     const h = await api("/api/health");
-    out(`cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
+    const line = `cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`;
+    const roleLine = role && hub?.becameRootLine(role);
+    out(roleLine ? `${roleLine}\n${line}` : line, { ...h, ...role });
   });
 daemon
   .command("stop")
@@ -73,29 +76,7 @@ daemon
   .command("restart")
   .description("stop and start the daemon (config changes marked restart required)")
   .action(async () => {
-    const cfg = loadConfig();
-    const shutdown = async () => { await api("/api/shutdown", { method: "POST" }); };
-    const waitStopped = async () => {
-      for (let i = 0; i < 50; i++) {
-        if (!(await healthy())) break;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
-      await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
-    };
-    const mark = stdoutLogMark(cafeHome());
-    const managed = await (await import("../service.ts")).restartManagedService(cafeHome(), {
-      verifyRunning: () => assertNotForeign(cafeHome()), shutdown, waitStopped,
-    });
-    if (managed) {
-      await awaitManagedStart(cafeHome(), mark, `the autostart job for ${cafeHome()} was restarted`);
-    } else {
-      if (await ownDaemonRunning()) {
-        await shutdown();
-        await waitStopped();
-      }
-      await ensureDaemon({ root: cfg.mode === "root" });
-    }
+    await (await import("../hub.ts")).restartDaemon();
     const h = await api("/api/health");
     out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });

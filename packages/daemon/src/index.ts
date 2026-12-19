@@ -405,6 +405,12 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
       try {
         const roots = (await discoverRoots(2000)).filter((r) => r.host !== config.host);
         if (!shouldSearch()) return;
+        if (roots.length === 1 && security.mode === "tls") {
+          // Round 165: an encrypted hub admits only enrolled machines, so pointing at it here would
+          // only end in a refusal (and make this standalone look like a member of that network).
+          daemon.log(`found the hub ${roots[0]!.host} at ${roots[0]!.addr}; to join it, run cafe host invite on that machine and the cafe connect command it prints here`);
+          return;
+        }
         if (roots.length === 1) {
           daemon.setRoot(roots[0]!.addr);
           daemon.log(`discovered root ${roots[0]!.host} at ${roots[0]!.addr}`);

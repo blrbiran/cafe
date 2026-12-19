@@ -6,7 +6,7 @@ import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
-import { cafeHome, homeId, loadConfig } from "../../daemon/src/config.ts";
+import { cafeHome, homeId, loadConfig, usesHub } from "../../daemon/src/config.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
@@ -257,7 +257,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const verifiedLocal = !!opts.verifyHome && isLoopbackAddr(opts.base);
     // #384: use the same explicit expectation as the Web. The absence of a configured address
     // cannot tell a standalone daemon from one that has lost a previously discovered hub.
-    const local = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
+    const local = verifiedLocal && !usesHub(cfg)
       ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
       : undefined;
     checks.push(rootCheck(hubLink(daemonInfo), { ...(local ? { local } : {}), ...(verifiedLocal && cfg.root ? { offline: "cafe root test" } : {}) }));

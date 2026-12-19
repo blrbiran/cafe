@@ -142,9 +142,9 @@ describe("cafe init", () => {
     const dir = temp();
     const r = cafe(dir, "init", "--yes");
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain("Optional for a multi-machine setup.");
-    expect(r.stdout).toContain("run `cafe daemon start --root` if the daemon is stopped");
-    expect(r.stdout).toContain("If it is running, run `cafe config set mode root` followed by `cafe daemon restart`");
+    // Round 165: the machine that invites becomes the hub; nobody is sent to `--root` first.
+    expect(r.stdout).toContain("Optional, for several machines: run `cafe host invite --name <machine>` on the machine that should be the hub");
+    expect(r.stdout).not.toContain("--root");
     expect(existsSync(join(dir, ".home"))).toBe(false);
   });
 
@@ -156,7 +156,7 @@ describe("cafe init", () => {
     const result = cafe(dir, "init", "--yes");
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain("If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart`");
-    expect(result.stdout).not.toContain("cafe daemon start --root");
+    expect(result.stdout).not.toContain("cafe host invite");
   });
 
   it.each(["mode: daemon\nroot: hub:4777\n", "security:\n  tls:\n    rootHostId: hub\n"])("omits hub setup advice for a Home joined to another hub (%j)", (config) => {
@@ -166,7 +166,7 @@ describe("cafe init", () => {
     writeFileSync(join(cafeHome, "config.yml"), config);
     const result = cafe(dir, "init", "--yes");
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain("cafe daemon start --root");
+    expect(result.stdout).not.toContain("cafe host invite");
   });
 
   it("rejects an invalid name before writing", () => {

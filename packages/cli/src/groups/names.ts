@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { type AgentRecord, type DaemonRecord } from "@cafe/protocol";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { joinCommandsFor } from "../../../daemon/src/net/addresses.ts";
+import { CliError } from "../errors.ts";
 import { inviteText } from "../join-text.ts";
 
 import { api, healthy, localOperatorKey, out } from "../context.ts";
@@ -25,11 +26,18 @@ host
   });
 host
   .command("invite")
-  .description("Root only: create a one-use invitation for another Host (printed once; expires in 30 minutes)")
+  .description("create a one-use invitation for another machine (printed once; expires in 30 minutes); the machine that invites is the hub")
   .option("--name <name>", "the joining Host's routing name")
   .option("--replace <host>", "re-enroll this Host: to let a removed machine back in, or after a key change (it must be offline)")
   .action(async (o: { name?: string; replace?: string }) => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
+    // Round 165: inviting is what makes a machine the hub; nobody has to know about `--root` first.
+    const hub = await import("../hub.ts");
+    // Letting a removed machine back in presumes a network this machine already runs as its hub.
+    if (o.replace && !(await healthy() && (await api<{ isRoot: boolean }>("/api/health")).isRoot)) {
+      throw new CliError("not_root", `--replace lets a removed machine back into a network; this machine is not its hub\nnext: run cafe host invite --replace ${o.replace} on the hub`);
+    }
+    const role = await hub.becomeRoot({ implicit: true });
+    const roleLine = hub.becameRootLine(role);
     const r = await api<{ inviteCode: string; hostId: string; host: string; expiresAt: number }>("/api/host/invites", {
       method: "POST",
       headers: { "x-cafe-operator-key": localOperatorKey() },
@@ -43,7 +51,8 @@ host
     const [command] = joinCommandsFor({ addresses: addresses.slice(0, 1), token, inviteCode: r.inviteCode, caFingerprint: settings.join?.caFingerprint ?? "<root-ca>" });
     const incomplete = /<[^>]+>/.test(command!);
     const text = inviteText({ host: r.host, expiresAt: r.expiresAt, command: command!, otherAddresses: addresses.slice(1) });
-    out(incomplete ? `${text}\nwarning: this Root's address, CA pin or token could not be read; replace the <...> parts (cafe root show).` : text, { ...r, command, otherAddresses: addresses.slice(1), ...(incomplete ? { incomplete: true } : {}) });
+    const shown = incomplete ? `${text}\nwarning: this Root's address, CA pin or token could not be read; replace the <...> parts (cafe root show).` : text;
+    out(roleLine ? `${roleLine}\n${shown}` : shown, { ...r, command, otherAddresses: addresses.slice(1), ...(incomplete ? { incomplete: true } : {}), ...(role.becameRoot ? { becameRoot: true } : {}) });
   });
 
 host

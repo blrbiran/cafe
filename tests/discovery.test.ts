@@ -31,4 +31,17 @@ describe("mDNS discovery", () => {
     cleanup.push(child.stop);
     await waitFor(() => child.daemon.rootOnline && child.daemon.config.root === root.addr, 8000);
   });
+
+  // Round 165: an encrypted hub admits only enrolled machines; a TLS standalone that saw it is not a member.
+  it("a TLS Daemon that finds a Root only says how to join; it does not point itself at it", async () => {
+    const root = await startDaemon("hub2", { config: { mode: "root" } });
+    cleanup.push(root.stop);
+    if ((await discoverRoots(1500)).length === 0) return console.warn("mDNS multicast unavailable here; skipping");
+    const logs: string[] = [];
+    const child = await startDaemon("pc10", { config: { security: { mode: "tls", tls: { port: 0 } } }, log: (m: string) => logs.push(m) });
+    cleanup.push(child.stop);
+    await waitFor(() => logs.some((l) => l.includes("found the hub hub2")), 8000);
+    expect(child.daemon.config.root).toBeUndefined();
+    expect(child.daemon.expectsRoot()).toBe(false);
+  });
 });

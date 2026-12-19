@@ -60,8 +60,7 @@ describe("doctor Hub status (#384)", () => {
   it("is neutral for a verified standalone daemon and offers an optional hub setup", async () => {
     const check = await rootCheck({ expected: false });
     expect(check).toMatchObject({ level: "ok", detail: expect.stringContaining("this machine only") });
-    expect(check.next).toContain("Optional for a multi-machine setup");
-    expect(check.next).toContain("`cafe config set mode root` followed by `cafe daemon restart`");
+    expect(check.next).toContain("run `cafe host invite --name <machine>` on the machine that should be the hub");
   });
 
   it("identifies an expected Hub as unreachable without requiring a configured address", async () => {

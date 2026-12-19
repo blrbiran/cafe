@@ -972,6 +972,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
       this.store.setKv("rootHostId", identity.hostId);
+    } else if (this.rootHostId === identity.hostId) {
+      // Round 165: a Root turned back into a plain daemon (`cafe config set mode daemon`) still has its
+      // own ID stored as the Root's; left there it would make this standalone expect a hub that is itself.
+      this.rootHostId = undefined;
+      this.store.deleteKv("rootHostId");
     }
     const record = this.daemonRecords.get(this.host);
     if (record) record.hostId = identity.hostId;

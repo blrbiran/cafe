@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { loadConfig } from "../../daemon/src/config.ts";
+import { loadConfig, usesHub } from "../../daemon/src/config.ts";
 import { quoteShellArg } from "./shell.ts";
 
 export interface InitOptions {
@@ -46,14 +46,14 @@ function yamlString(value: string): string {
   return JSON.stringify(value);
 }
 
-// #384: start --root sets the mode but returns early when a daemon is already running.
-export const HUB_OPTION_ADVICE = "Optional for a multi-machine setup. To make this machine the hub (Root), run `cafe daemon start --root` if the daemon is stopped. If it is running, run `cafe config set mode root` followed by `cafe daemon restart`.";
+// Round 165: the machine that creates the first invitation becomes the hub; nobody names the role first.
+export const HUB_OPTION_ADVICE = "Optional, for several machines: run `cafe host invite --name <machine>` on the machine that should be the hub; it becomes the hub (Root) and prints the command for the other machine.";
 
 function initHubAdvice(): string | undefined {
   if (process.env.CAFE_DAEMON) return undefined;
   try {
     const config = loadConfig();
-    if (config.root || config.security.tls.rootHostId) return undefined;
+    if (usesHub(config)) return undefined;
     if (config.mode === "root") {
       return "If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart` to apply the saved hub mode.";
     }
