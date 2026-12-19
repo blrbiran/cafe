@@ -643,6 +643,7 @@ const zh = {
   // router labels
   router: { rules: "关键词匹配", llm: "模型判断", explicit: "指定", followup: "追问给原回答者" } as Record<string, string>,
   askEveryone: "按你的要求广播给了所有 agent。",
+  whyHubOffline: "这个 agent 在另一台机器上，要经过 Root 才能找到，而这台机器现在连不上 Root。在终端运行 cafe root test 查看原因，Root 恢复在线后再问。",
   whyNoAgent: "还没有在线的 agent。要启动一个：在项目目录运行 cafe init --yes，再运行 cafe barista start（加 --agent codex 或 --agent claude 改用它们）。",
   whyRules: "问题里的关键词和它声明的职责、标签匹配（关键词匹配）。",
   whyExplicit: "提问时指定了它（指定）。",
@@ -1329,6 +1330,7 @@ const en: Dict = {
 
   router: { rules: "keyword match", llm: "model decision", explicit: "chosen by the asker", followup: "follow-up to the earlier answerer" },
   askEveryone: "Broadcast to every agent, as requested.",
+  whyHubOffline: "That agent is on another machine, reached through the Root, and this machine cannot reach the Root now. Run cafe root test in a terminal to see why, and ask again once the Root is back online.",
   whyNoAgent: "No agent is online yet. To start one, run cafe init --yes and then cafe barista start in the project's directory (add --agent codex or --agent claude to use those).",
   whyRules: "Keywords in the question match its stated responsibility and tags (keyword match).",
   whyExplicit: "The asker chose it (chosen by the asker).",

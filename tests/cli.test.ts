@@ -1382,7 +1382,8 @@ describe("config get", () => {
     expect(r.status).toBe(0);
     const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "shared" });
-    expect(r.stdout).toContain("restart required");
+    // Round 164: a stopped daemon is told to start, not to "restart".
+    expect(r.stdout).toContain("saved root 10.0.0.5:4777\nnext: cafe daemon start");
   });
 
   // #256: on the Root itself, cafe connect used to demote mode:root → mode:daemon pointed at this
@@ -1399,6 +1400,17 @@ describe("config get", () => {
 
   // #256: without an invitation there is no certificate, so writing mode/root/token would leave a
   // config that looks configured but can never connect. Fail before any write.
+  // Round 164: "fetch failed" did not say whether the Root is stopped or unreachable.
+  it("root test says the Root's daemon is not listening, and what to do", () => {
+    const h = home();
+    writeFileSync(join(h, "config.yml"), "port: 47821\nroot: 127.0.0.1:47822\ntoken: t\nsecurity:\n  mode: plaintext\n");
+    const r = cafe(h, "root", "test");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("root 127.0.0.1:47822: connection refused (ECONNREFUSED)");
+    expect(r.stderr).toContain("next: the Root machine answers but its cafe daemon is not listening: start it there (cafe daemon start)");
+    expect(r.stderr).not.toContain("fetch failed");
+  });
+
   it("connect without an invitation refuses an unenrolled machine", () => {
     const h = home();
     const original = "port: 47821\n";
@@ -1469,7 +1481,7 @@ describe("config get", () => {
     ].join("\n"));
     const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "new", "--invite", "CODE");
     expect(r.status, r.stderr).toBe(0);
-    expect(r.stdout).toContain("already enrolled");
+    expect(r.stdout).toContain("this machine already belongs to the Root at");
     const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "new" });
   });

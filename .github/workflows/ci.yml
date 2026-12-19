@@ -9,6 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -54,6 +55,30 @@ jobs:
         env:
           CAFE_RELEASE_SKIP_RUNTIMES: "1"
         run: npm run test:release
+
+  native-service:
+    # The real autostart path a person gets: `cafe daemon install/stop/start/restart/uninstall` against
+    # launchd and systemd --user, judged by launchctl/systemctl themselves. Hosted runners are throwaway
+    # accounts with no cafe service, so the production job name is safe here (the script refuses to run
+    # where one is installed).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    name: native service (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - if: runner.os == 'Linux'
+        # The runner's user manager is up; linger keeps it from going away between steps.
+        run: sudo loginctl enable-linger "$USER" && echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - run: node scripts/check-native-service.ts --real-service
 
   claude-plugin:
     # `cafe claude install` and the plugin's own tests need Claude Code on PATH and a login. Without

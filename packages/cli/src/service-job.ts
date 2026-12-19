@@ -4,6 +4,7 @@ import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
+import { CliError } from "./errors.ts";
 
 /**
  * #319 v20 B2: the service job is the OS-level identity, not a Home. Every cooperating
@@ -69,13 +70,14 @@ export function safeAccountHome(): string {
   }
 }
 
-export const LAUNCHD_THROTTLE_SECONDS = 10;
+/** How long launchd (ThrottleInterval) and systemd (RestartSec) wait before restarting a daemon that exited. */
+export const SERVICE_RESTART_SECONDS = 10;
 const MANAGER_QUERY_TIMEOUT_MS = 5_000;
 
 export const defaultRunner: ServiceJobRunner = (cmd, budget) => {
   // launchctl can wait for the remaining ThrottleInterval of a recently stopped job.
   // Give that bounded wait time to finish instead of declaring the release failed halfway through.
-  const timeout = MANAGER_QUERY_TIMEOUT_MS + (cmd[0] === "launchctl" && cmd[1] === "kickstart" ? LAUNCHD_THROTTLE_SECONDS * 1000 : 0);
+  const timeout = MANAGER_QUERY_TIMEOUT_MS + (cmd[0] === "launchctl" && cmd[1] === "kickstart" ? SERVICE_RESTART_SECONDS * 1000 : 0);
   try {
     const stdout = execFileSync(cmd[0]!, cmd.slice(1), {
       encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: Math.min(timeout, budget ?? timeout),
@@ -90,7 +92,9 @@ export const defaultRunner: ServiceJobRunner = (cmd, budget) => {
     // A timed-out child can still exit with a numeric status if it handles SIGTERM.
     const exited = typeof e.status === "number" && e.status > 0 && e.code === undefined && !e.signal;
     const fallback = exited && stdout.trim() ? "" : e.message ?? "";
-    return { ok: false, stdout, stderr: String(e.stderr ?? "").trim() || fallback };
+    // launchctl's "Try re-running the command as root" is wrong advice for a per-user (gui/<uid>) job.
+    const stderr = String(e.stderr ?? "").replace(/\n?Try re-running the command as root[^\n]*/g, "").trim();
+    return { ok: false, stdout, stderr: stderr || fallback };
   }
 };
 
@@ -98,7 +102,11 @@ export type ServiceJobObservation =
   | { kind: "absent"; job: ServiceJobIdentity; detail: string }
   | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string; launchdIdle?: true }
   | { kind: "foreign"; job: ServiceJobIdentity; home?: string; detail: string }
-  | { kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true };
+  | {
+    kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true;
+    /** Linux, systemctl could not reach the user bus: "none" there is no user manager; "unset" there is one, but this shell does not name it. */
+    userBus?: "none" | "unset";
+  };
 
 type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; path?: string; bin?: string; argv?: string[]; raw: string } | { kind: "unreadable"; detail: string };
 type Manager =
@@ -377,12 +385,29 @@ function standardLinuxBus(job: ServiceJobIdentity): boolean {
   return (!envRuntime || envRuntime === runtime) && (!envBus || envBus === `unix:path=${runtime}/bus`);
 }
 
-// The standalone exception belongs only to a systemctl failure without a standard user bus.
-function noLinuxUserBus(job: ServiceJobIdentity, detail: string): boolean {
+/**
+ * Why systemctl could not reach this account's user bus, if that is the failure: "none" when the user
+ * manager is not running (no login session, no linger: the standalone exception belongs only to this),
+ * "unset" when it runs but this shell has no XDG_RUNTIME_DIR (su, sudo -u on a lingering account).
+ */
+function linuxUserBus(job: ServiceJobIdentity, detail: string): "none" | "unset" | undefined {
   const absentBus = /^Failed to connect to (?:bus|user scope bus via local transport): (?:No such file or directory|No medium found|\$DBUS_SESSION_BUS_ADDRESS and \$XDG_RUNTIME_DIR not defined)\b/;
-  if (job.platform !== "linux" || !absentBus.test(detail) || !standardLinuxBus(job)) return false;
+  if (job.platform !== "linux" || !absentBus.test(detail) || !standardLinuxBus(job)) return undefined;
   const runtime = `/run/user/${job.uid}`;
-  return [join(runtime, "systemd", "private"), join(runtime, "bus")].every(definitionMissing);
+  if ([join(runtime, "systemd", "private"), join(runtime, "bus")].every(definitionMissing)) return "none";
+  return process.env.XDG_RUNTIME_DIR ? undefined : "unset";
+}
+
+/** The one wording of a job this command must not touch: what is wrong, and what to do about it. */
+export function serviceJobError(observation: Extract<ServiceJobObservation, { kind: "foreign" | "unknown" }>): CliError {
+  const code = `service_job_${observation.kind}`;
+  const uid = observation.job.uid;
+  const next = observation.kind === "unknown" && observation.userBus === "none"
+    ? `systemd --user is not running for this login, so autostart cannot be managed from it.\nnext: run this from a direct login as this user (SSH or console, not su or sudo -u), or ask an admin for sudo loginctl enable-linger ${userInfo().username}; until then cafe daemon start runs the daemon without autostart`
+    : observation.kind === "unknown" && observation.userBus === "unset"
+      ? `this shell does not name your systemd --user (XDG_RUNTIME_DIR is not set, as after su or sudo -u).\nnext: export XDG_RUNTIME_DIR=/run/user/${uid} and run the command again`
+      : "next: check CAFE_HOME and the installed service definition before retrying";
+  return new CliError(code, `${code}: ${observation.detail}\n${next}`);
 }
 
 /**
@@ -397,7 +422,7 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
   if (manager.kind === "failed") {
     return {
       kind: "unknown", job, detail: `the service manager is not readable: ${manager.detail}`,
-      ...(disk.kind === "missing" && noLinuxUserBus(job, manager.detail) ? { standaloneLinux: true } : {}),
+      ...((bus) => bus ? { userBus: bus, ...(disk.kind === "missing" && bus === "none" ? { standaloneLinux: true as const } : {}) } : {})(linuxUserBus(job, manager.detail)),
     };
   }
 
@@ -491,7 +516,7 @@ function linuxInstallState(job: ServiceJobIdentity, runner: ServiceJobRunner, ho
 }
 
 /** A complete override map plus the generated, default-enabled definition determines enablement. */
-function assertLaunchdEnabled(stdout: string, label: string): void {
+function launchdDisabled(stdout: string, label: string): boolean {
   const rows = stdout.trim().split(/\r?\n/).map((line) => line.trim());
   const invalid = () => new Error("launchd disabled override readback is not recognized");
   if (rows.shift() !== "disabled services = {" || rows.pop() !== "}") throw invalid();
@@ -502,7 +527,7 @@ function assertLaunchdEnabled(stdout: string, label: string): void {
     if (!match || overrides.has(match[1])) throw invalid();
     overrides.set(match[1], match[2]);
   }
-  if (overrides.get(label) === "disabled") throw new Error("the launchd job is disabled; no recovery start was requested");
+  return overrides.get(label) === "disabled";
 }
 
 export interface LockedServiceJob {
@@ -514,7 +539,13 @@ export interface LockedServiceJob {
   unloadLaunchdForInstall(cafeHome: string, expected: FileImage | undefined): void;
   requireUnloadedLaunchd(expected: FileImage | undefined): void;
   bootstrapUnloadedLaunchd(expected: FileImage): void;
+  /**
+   * Installing autostart is the person asking for login start: a `launchctl disable` override left on
+   * the label (it makes bootstrap fail with "5: Input/output error") is lifted. True when it was there.
+   */
+  enableLaunchd(): boolean;
   uninstall(cafeHome: string): boolean;
+  /** Start the installed job; a launchd job that was booted out (not disabled) is bootstrapped again. */
   start(cafeHome: string): "started" | "absent";
   /** For an unchanged Cafe-generated definition only. Never kicks a transitioning or active job. */
   startIdleLaunchd(cafeHome: string, expected: FileImage, verifySelection: () => void, deadline: number): boolean;
@@ -543,7 +574,7 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     const observation = observeServiceJob(job, cafeHome, using);
     if (observation.kind === "owned") return observation;
     if (observation.kind === "absent") return undefined;
-    throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    throw serviceJobError(observation);
   };
   const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   const waitFor = (check: () => boolean, timeoutMs = 3000): boolean => {
@@ -625,6 +656,20 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       requireUnloadedLaunchd(expected);
       run(["launchctl", "bootstrap", job.domain, job.file]);
     },
+    enableLaunchd() {
+      if (job.platform !== "darwin") throw new Error("expected a launchd job");
+      // An override list this parser does not recognize is not a reason to refuse the install: bootstrap
+      // then reports launchd's own error.
+      let disabled = false;
+      try {
+        disabled = launchdDisabled(run(["launchctl", "print-disabled", job.domain]).stdout, job.label);
+      } catch {
+        return false;
+      }
+      if (!disabled) return false;
+      run(["launchctl", "enable", `${job.domain}/${job.label}`]);
+      return true;
+    },
     uninstall(cafeHome) {
       const before = requireOwned(cafeHome);
       if (!before) return false;
@@ -649,8 +694,16 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     start(cafeHome) {
       const before = requireOwned(cafeHome);
       if (!before) return "absent";
-      if (job.platform === "darwin") run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
-      else run(["systemctl", "--user", "start", job.label]);
+      if (job.platform === "linux") run(["systemctl", "--user", "start", job.label]);
+      else if (before.loaded) run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
+      else {
+        // Booted out by hand, or not loaded at login: the definition is ours, so load it (RunAtLoad starts
+        // it). A disabled label is the person's choice and is not overridden by a start.
+        if (launchdDisabled(run(["launchctl", "print-disabled", job.domain]).stdout, job.label)) {
+          throw new Error(`service_job_disabled: launchd has ${job.label} disabled, so it does not start\nnext: cafe daemon install turns autostart back on (or cafe daemon uninstall, then cafe daemon start runs it without autostart)`);
+        }
+        run(["launchctl", "bootstrap", job.domain, job.file]);
+      }
       return "started";
     },
     startIdleLaunchd(cafeHome, expected, verifySelection, deadline) {
@@ -664,7 +717,9 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
         return state.launchdIdle === true;
       };
       if (!idle()) return false;
-      assertLaunchdEnabled(run(["launchctl", "print-disabled", job.domain], false, using).stdout, job.label);
+      if (launchdDisabled(run(["launchctl", "print-disabled", job.domain], false, using).stdout, job.label)) {
+        throw new Error("the launchd job is disabled; no recovery start was requested");
+      }
       if (!idle()) return false;
       assertFileImage(job.file, expected);
       verifySelection();

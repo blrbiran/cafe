@@ -108,7 +108,12 @@ open http://127.0.0.1:4777/
 
 The same gate runs in CI (`.github/workflows/ci.yml`) on every push/PR: typecheck, the full test
 suite, `routing:eval` (rules only), web check + build, and `test:release`. The Claude plugin test is a
-separate job that is skipped when `claude` is not on the runner.
+separate job that is skipped when `claude` is not on the runner. The `native-service` job (Round 164)
+runs `node scripts/check-native-service.ts --real-service` on `macos-latest` and `ubuntu-latest`: the real
+`cafe daemon install/stop/start/restart/uninstall` against launchd and systemd --user, judged by
+launchctl/systemctl. It uses the production job name, so it refuses to run where a cafe service exists;
+never run it on the user's Mac. Locally it runs in the OrbStack VM `round128-native-check`; for macOS push
+a branch and use `gh workflow run ci --ref <branch>` (the workflow has `workflow_dispatch`).
 
 Scratch home for experiments (never touch the user's `~/.cafe`); turn discovery off so it does not answer on the LAN:
 
@@ -229,6 +234,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A blocking ask has a limit (round 56, #289, v4-26 rev.4).** `cafe_ask({ wait: true })` blocks at most 10 minutes (`askWaitMs`, `CAFE_ASK_WAIT_MS` for tests), then returns what arrived and hands the Order back to the ordinary reply path. It never cancels. No new parameter (a schema change would hit running members, #200). A plain hand-back is `handedBack`: its close wakes even with no text when no conclusion arrived, and a cancel by someone else wakes with "no answer will come". `collect: "all"` survives. A delegated hand-back keeps an ordinary entry and wakes through the delegation branch; it is told not to report the parent yet.
 - **An operational decline says whether anything was done (round 56, v4-30; Round 161 asymmetric contract).** `order.declined.started` is recorded by the decliner only: `false` = certainly nothing was done (the one strong claim; a wrong `false` invites a double run), `true` = it may have changed something, omitted = unknown. Do not make `true` precise everywhere: acked-only retirement, headless spawns, Codex and stored records set it whenever work could have begun. The Claude Code plugin sets a precise `false` (no main-loop `tool.call` in the Order's turn); Round 162: Codex members too — only passive items (`userMessage`, `hookPrompt`, `agentMessage`, `reasoning`, `plan`, `contextCompaction`) mean nothing was done, any other or unknown item type may have acted (`codexActed`); the TUI path must read the finished turn with `itemsView: "full"` because Codex's default summary view drops commands and file changes. Failure wording lives only in `bridge/failure.ts` `stoppedReason`. Text comes from `declineStartedNote` ("nothing was done" / "it may have made changes"); the Web uses `unavailableText`/`declineKind`/`declineStep` ("没动手" / "可能已动手" / "没能处理" when unknown). Never infer it in the daemon.
 - **The daemon keeps the Claude Code plugin copy current (Round 161).** Claude Code loads the plugin in place from `<CAFE_HOME>/claude-marketplace/cafe`; `cafe daemon run` calls `refreshClaudePlugin` after start (lease held): per-file atomic replace, content-hash version, a working `cafe.json` argv is kept. Never go back to "only `cafe claude install` writes it": fixes then never reach sessions.
+- **Native autostart is accepted in CI, not by hand (Round 164).** `scripts/check-native-service.ts --real-service` (CI job `native-service`, macOS + Ubuntu) drives the real CLI with the production job name; it refuses where a cafe service exists, so never run it on the user's Mac. A change to `service.ts`, `service-job.ts` or `groups/daemon.ts` is checked there. Install/start/restart report a managed daemon's own start failure through one helper (`awaitManagedStart`); every refusal over a job is worded by `serviceJobError`. `cafe daemon install` lifts a launchd `disable` (the person asked for login start; never rolled back); `cafe daemon start` does not.
+- **A doctor warning means something this machine uses is missing or broken (Round 164).** An unused runtime (codex, claude, pi, the skill) is `ok … (optional)`; "used" = an Agent registered on this Host or a supervised Barista (`/api/baristas`).
 - **The daemon role lives in `config.yml` only (Round 163, #386).** `daemon install --root` sets `mode: root` exactly like `daemon start --root` (`setConfigValue`), through `InstallHooks.prepare` after every ownership/state check and before the old daemon stops; it is never rolled back. The install transaction in `service.ts` covers the service definition and job only and never reads or writes `config.yml`. Do not put the role into the launchd/systemd definition (two truths) or bring back config snapshots/restores.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 - **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
@@ -281,6 +288,60 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 164 — 原生自启动验收进 CI；两机首跑走查修掉 8 处让人走错路的提示
+
+**起因。** 台账开放项只剩 #376、#409（外部条件）和 #386、#431（已建议关闭）。用户问「有没有本质上更好的方案」：真实环境的问题（launchd/systemd、真实 OS、两台机器）一直靠人发现，原生服务实测 Round 121、126、128、132、134、135、163 至少手工做了 7 轮，每轮写一次性脚本，测试者再按 macOS、Linux 各复测一次。本轮把这部分变成 CI，再按指南当一回新用户走两机流程。
+
+**用户决定（本轮）。** 同意推临时分支跑探针（已删）；按 agent 建议和顺序做；允许改写判据、必要的付费真跑；有 spec 要独立评审；每阶段可提交；做完 local merge 并 push origin main。
+
+**阶段 1：原生自启动验收（`ad9d5952`、`67e5bb6b`）。**
+- 探针：`macos-latest` 能 `launchctl bootstrap gui/501`，`ubuntu-latest` 的 `systemctl --user` 可用（bus 在 `/run/user/1001/bus`）。仓库公开，macOS 分钟不计费。
+- `scripts/check-native-service.ts --real-service`：用生产 label（`dev.cafe.daemon` / `cafe.service`）驱动真实 `cafe daemon install/stop/start/restart/uninstall`，以 `launchctl print` / `systemctl --user show` + `/api/health` 为判据（不用 cafe 自己的读回）。已有 cafe 服务或没带 `--real-service` 时拒绝运行；finally 里卸载作业、删定义、macOS 再 `launchctl enable`。CI 新 job `native-service`（macOS + Ubuntu，Node 24），push main / PR / `workflow_dispatch` 都跑。**绝不在用户的 Mac 上跑**；本地 Linux 用 OrbStack VM，macOS 推分支后 `gh workflow run ci --ref <branch>`。
+- 覆盖（两平台各 10–12 项）：dry-run --root 不改东西；install --root 后作业 PID = Health PID、isRoot；kill -9 后被服务管理器拉起；stop 后超过重启节流也不回来；start/restart 走作业；运行中重装保持 Root；uninstall 干净、二次 uninstall 说没装；macOS 禁用 label 的 install 和 start；Linux 无用户 bus；端口被另一个 HTTP 服务占用。
+- 首跑发现并修复：
+  - 端口被占时 install 5 秒后 rc 0、说 `not answering yet, see ~/.cafe/daemon.log`（路径写死）；托管 start/restart 等满 60 秒给泛泛的提示。现在一个 `awaitManagedStart`（`context.ts`）三处共用：记下 `daemon.stdout.log` 的偏移，等 Health，一旦出现新的 `cafe: …` 行就停，说原因、作业每 10 秒自动重试（`cafe daemon uninstall` 可停）、真实日志路径；install 以 `daemon_not_started` 非零退出但保留作业。实测 1 秒报出（原来约 110 秒）。另一个 daemon 占着本 Home 的租约（抢启动输了）时继续等赢家，抛错前再探一次。`startupReason` 只读偏移后最多 64 KiB。
+  - macOS label 被 `launchctl disable` 时 bootstrap 报 `5: Input/output error` 外加 launchctl 的「Try re-running the command as root」（对用户级作业是错的建议）。install 是人明确要开机自启：检查通过后、bootstrap 前读 `print-disabled`，被禁用才 `launchctl enable` 并说明，不回滚（同 #386 角色）；解析不了的 override 列表不拦安装。`start` 只是「现在跑」：作业没加载（手工 bootout）时 bootstrap 定义；被禁用则 `service_job_disabled` + next，不替人启用。runner 统一去掉 run-as-root 那行。
+  - Linux 没有用户 bus：原来说 `check CAFE_HOME`。现在 `serviceJobError`（`service-job.ts`）一处措辞，install/start/restart/update retarget/锁内操作都用：没有用户 manager → 真实登录或 `sudo loginctl enable-linger <user>`；有 manager 但 shell 没设 `XDG_RUNTIME_DIR`（`su`/`sudo -u` 的形状，CI 跑出来的）→ `export XDG_RUNTIME_DIR=/run/user/<uid>`。原生检查会照着建议做一遍并确认安装成功。
+  - `SERVICE_RESTART_SECONDS` 一处定义 launchd ThrottleInterval、systemd RestartSec 和提示里的 10 秒。
+- spec：`docs/superpowers/specs/2026-12-20-cafe-native-service-check-design.md`。独立评审：approve with changes，7 条全采纳（su 形状、租约竞争、阻塞的端口模拟器改成子进程、finally 恢复 enable、宽容解析、失败时也说明已解禁、spec 措辞）。注意：本阶段 spec 是和探索性实现一起写的，评审在第一版实现之后。
+
+**阶段 2：两机首跑走查（`96347cb6`、`ef09343d`、`57a779fd`、评审修正 `21715864`）。** 按 `docs/guides/network.md` 走：Mac 上隔离 Root（另设端口、TLS、无 discovery），OrbStack Ubuntu 当子机，真实 TLS 邀请、真实 Codex 回答 + 追问（2 次模型调用）。主流程正常；修了让人走错路的提示：
+- `cafe doctor` 在指南里只提问的机器上报 5 条 warning（codex、claude、pi 扩展、身份、skill）。现在 warning 只表示「这台机器在用的东西缺了或坏了」：codex/claude 只有本机有 Agent 在用（`/api/agents` 的 `agent` 字段，doctor 本来就拉）才 warn，否则 `ok … (optional)` 且带 `missing: true`；pi 扩展只有 `~/.pi` 存在或本机 Agent 用 pi/omp 时才 warn；skill 只有装了 codex 或 claude 才 warn；没有 `.cafe` 是 ok。`codex-join` 只在 codex 装了时显示。
+- `cafe connect` 打印 Host/Root 的 ULID 和「restart required」，而新机器的 daemon 根本没跑。现在说 `joined the network as <host> through the Root at <addr>` 和 `next: cafe daemon start`（daemon 在跑才说 restart）；ID 只在 `--json`。邀请文字同步。
+- 全新 Home 的 `daemon status` 显示 `migrated from v0`：建库不算迁移（v0 且已有表的老 Home 仍算）。
+- Root 停了以后，子机 `cafe agents` 说 `no agents yet` 并建议在本机启动 agent；`cafe ask --to x@另一台` 说 `no online barista` 加同样的建议。现在 `cafe agents` 说别的机器的 agent 没列出是因为 Root 连不上（`next: cafe root test`）；显式地址指向另一台机器且 Root 不在线时，决策带 `hubOffline: true`，CLI 和 Web（`whyHubOffline`，中英）都说是 Root 的问题。
+- `cafe root test` 原来只说 `fetch failed`。现在复用 daemon 的 `describeFetchError`：连接被拒 → Root 机器在但 cafe daemon 没监听，去那边 `cafe daemon start`；超时/不可达 → 检查 Root 机器是否开机、在同一网络。
+- 独立评审（approve with changes，0 CRITICAL）采纳：`hubOffline` 只在 `expectsRoot()` 时设置（没配 Root 的 Home 不会被说成 Root 的问题，和 Web 的 hub link 同一规则）；doctor 的「本机在用的运行时」= 本机注册的 Agent ∪ `/api/baristas` 的托管 Barista（codex 没了导致 Barista 注册失败时仍然 warn）；doctor 多一个 `/api/baristas` 请求；同一函数上的文档注释合并。评审确认 `hubOffline` 跨版本安全：`RoutingDecision` 是默认剥离未知键的 `z.object`，决策不参与事件哈希。
+
+**门禁。**
+- 完整回归（最后一次，评审修正之后）：424 个文件、2926 个测试通过，3 个跳过，0 失败；typecheck、Web check + build、`routing:eval` 通过。第一次完整回归红了 1 条 `doc-comment-hygiene`（doctor.ts 两段文档注释叠在一起），修后重跑全绿。CI 上 `native-service` 两个平台在开发分支跑过 3 次，最后一次全绿（Linux 10 项、macOS 12 项）。
+- 走查实跑：Mac 隔离 Root（端口 47911/47912、TLS、无 discovery）+ OrbStack Ubuntu 子机；真实 Codex 回答、追问各一次（付费，用户本轮允许）；修复后在 VM 上重走 connect、doctor、Root 停/起、agents、ask、root test，输出都符合预期。临时 Home、VM 里的代码和作业都已清理，OrbStack 已停。
+- 没跑 `test:release`、多 Host 压测和写页闸门：本轮不碰打包、复制和存储写路径（store.ts 只改了建库时的 `migrated` 标记）。CI 会跑 `test:release`。
+
+**已知边界（不做）。**
+- macOS 上只占 `127.0.0.1:<port>` 的程序挡不住 daemon 的 `0.0.0.0` 绑定，本机客户端会连到那个程序：需要有人恰好在 cafe 端口上开 loopback-only 服务，罕见，不改。
+- 原生检查不覆盖：登录/重启后自启、`cafe update` 改指向（需要发布布局）、真实模型、两台物理机。
+- macOS 系统设置「登录项 → 允许在后台」关掉 cafe（BTM）是否等同 `launchctl disable`，没有环境验证。
+- 端口被占时作业每 10 秒重试一次，直到原因消除或 uninstall；不做「预检拒装」，因为那会把 daemon 自己的端口检查复制一份到 CLI。
+
+**下一步 / 等人。**
+- 测试者复测 Round 160–164 的条目（见下方建议）。
+- 用户决定：是否在自己的 `~/.codex` 运行 `cafe codex install`；#409 选定受看护仓库和费用上限。
+- #376（ssh1）、#335、Discord：外部条件不变。
+
+**给台账维护者的建议。**
+
+```text
+新条目（Round 164 发现并已修，建议直接以「已修」录入）｜原生自启动：1）端口被占时 cafe daemon install 返回 0 并说 not answering yet、指向写死的 ~/.cafe/daemon.log，托管的 start/restart 等满 60 秒才给泛泛的提示；现在三处都在 daemon 打印原因后立刻报出（实测 1 秒），说明作业每 10 秒自动重试、cafe daemon uninstall 可停，install 以 daemon_not_started 非零退出但保留作业。2）macOS 上 launchd 禁用了 dev.cafe.daemon 时 install 报 5: Input/output error 外加 launchctl 的「以 root 重跑」错误建议；现在 install 会重新启用并说明，start 遇到被禁用的作业给 service_job_disabled 和下一步，手工 bootout 后的作业 start 会重新加载。3）Linux 在 su / sudo -u 或无用户会话的 shell 里 install 说 check CAFE_HOME；现在分别给 export XDG_RUNTIME_DIR=/run/user/<uid> 或真实登录 / loginctl enable-linger。复测：CI 的 native-service 任务（macOS、Ubuntu）每次推送都在真实 launchd/systemd 上跑这些场景；手工复测可在一次性虚拟机里运行 node scripts/check-native-service.ts --real-service（会用正式的作业名，不要在装了 cafe 服务的机器上跑）。
+新条目（Round 164 两机走查发现并已修，建议以「已修」录入）｜多机首跑的错误引导：1）只提问的机器 cafe doctor 报 5 条 warning（codex、claude、pi 扩展、身份、skill），现在只对本机在用的运行时告警，其余显示 ok 和 optional；2）cafe connect 打印 Host/Root ULID 并要求 restart，而新机器的 daemon 没在跑，现在说 joined the network as <host> 和 next: cafe daemon start；3）全新 Home 的 daemon status 显示 migrated from v0，已去掉；4）Root 停了以后子机的 cafe agents 说 no agents yet、cafe ask --to 别的机器的 agent 说 no online barista 并建议在本机启动 agent，现在都说是 Root 连不上（next: cafe root test），Web 同样；5）cafe root test 只说 fetch failed，现在说是 Root 的 daemon 没监听还是机器不可达，并给下一步。复测：按 docs/guides/network.md 用两台机器走一遍，然后停掉 Root 的 daemon，在另一台上跑 cafe agents、cafe ask --to <那台的 agent>、cafe root test。
+#386｜Round 163 的建议不变（建议「已修」）。补充：Round 164 起 CI 每次推送都在真实 macOS launchd 和 Ubuntu systemd 上跑 install --dry-run --root、install --root、崩溃重启、stop/start/restart、重装、uninstall，测试者不必再按平台手工复测，可以凭 CI 的 native-service 任务记录关闭。
+#431｜沿用 Round 160、163 的建议，按「已修」关闭。
+#353｜Round 162、163 的建议不变；用户还没在自己的 ~/.codex 运行 cafe codex install。
+#376、#409｜维持「部分解决」，外部条件不变：#376 等测试者在 ssh1 升级复测，#409 等 owner 指定受看护仓库和费用上限。本轮复制、存储写路径、team-goals 零改动。
+复核（不改）｜延后和不改的条目（#18、#27、#33、#39、#73、#299、#328、#329、#330、#332、#343、#346、#348、#349、#378）重新从用户角度看过，没有新的触发条件，维持。
+台账文件｜请录入 Round 160 到 164 小节里还没录入的新条目；cafe_dogfooding/issue-20261119.archive.md 仍然缺失，请找回并提交。
+```
 
 ### Round 163 — #386 结构解：角色只在 config.yml 一处，安装事务不再碰它；macOS/Linux 原生实测
 
@@ -5799,6 +5860,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - Web: maybe a routing-quality view (eval numbers are only in `tests/routing-eval.test.ts` and `cafe stats`).
 
 ## 8. Traps already found
+
+- **Round 164.** `rm` is aliased to `rm -i` in this shell like `cp` (a heredoc-fed command blocks on the prompt): use `/bin/rm -f`. System `python3` is 3.9: a script whose single line is very long with Chinese text fails with "Non-UTF-8 code starting with '\\xef'" (tokenizer bug); run it as `python3 -c "exec(open(F, encoding='utf-8').read())"`. In a native check, a server inside the same Node process cannot answer while the CLI runs under `spawnSync`: start blockers as child processes.
 
 - **Agent-host markers in tests (Round 160).** The CLI reads `CODEX_THREAD_ID` / `CLAUDECODE` (`caller.ts`). A test run from inside Codex or Claude Code would otherwise get agent defaults (origin agent, 100 s wait). `vitest.config.ts` deletes both, so caller tests must set them explicitly.
 - **A helper inserted above a function steals its doc comment (Round 160, twice).** `doc-comment-hygiene` fails on two stacked `/** */` blocks. Put a new helper after the existing function's comment+body, or merge the comments.

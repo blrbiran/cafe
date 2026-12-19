@@ -4756,8 +4756,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private explicitDecision(order: Order, refuseUnresolved = false): RoutingDecision {
     const parsed = order.to ? parseAddress(this.normalizeAddress(order.to)) : undefined;
     const roster = parsed && !parsed.host && parsed.n === undefined ? this.senderRoster(order) : undefined;
+    // Round 164: an agent on another Host is visible only through the Root; with the Root unreachable,
+    // say that instead of "nobody online" (which sends the person to start an agent here).
+    // Only where a Root is expected (the Web's hub link rule): a standalone Home has no Root to blame.
+    const viaOfflineHub = (code: string) => code === "no_online_barista" && !!parsed?.host && parsed.host !== this.host && this.expectsRoot() && !this.rootOnline;
     const failure = (code: NonNullable<RoutingDecision["failure"]>, reason: string, refuse = false): RoutingDecision => {
       if (refuseUnresolved && refuse) throw new RpcError(code, reason);
+      if (viaOfflineHub(code)) return { targets: [], mode: "unicast", reason: `${reason}: ${parsed!.host} is reached through the Root, which this machine cannot reach now`, router: "explicit", candidates: [], failure: code, hubOffline: true };
       return { targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure: code };
     };
     const routed = (ids: string[], reason: string): RoutingDecision => ({ targets: ids, mode: "unicast", reason, router: "explicit", candidates: [] });
@@ -4880,7 +4885,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (hint) return hint;
       return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
-    return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
+    return failure("no_online_barista", `no online barista at ${order.to}`);
   }
 
   /**

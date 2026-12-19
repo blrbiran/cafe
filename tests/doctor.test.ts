@@ -73,6 +73,31 @@ describe("cafe doctor", () => {
     }));
   });
 
+  // Round 164: a warning means something this Host uses is missing; an unused runtime is optional.
+  it.each([
+    { name: "a machine that only asks", agents: [], baristas: [], warn: [] as string[] },
+    { name: "a registered codex Agent here", agents: [{ host: "test-box", agent: "codex" }], baristas: [], warn: ["codex"] },
+    { name: "a supervised codex Barista that failed to register", agents: [], baristas: [{ agent: "codex", running: false, state: "failed" }], warn: ["codex"] },
+    { name: "a codex Agent on another Host", agents: [{ host: "other-box", agent: "codex" }], baristas: [], warn: [] },
+    { name: "a supervised pi Barista", agents: [], baristas: [{ agent: "pi" }], warn: ["extension"] },
+  ])("warns only about runtimes this Host uses: $name", async ({ agents, baristas, warn }) => {
+    const home = tempDir(cleanup, "cafe-doc-runtimes-");
+    const responses: Record<string, unknown> = {
+      "/api/health": { host: "test-box", homeId: homeId(home), isRoot: true, protocolVersion: PROTOCOL_VERSION },
+      "/api/team-rosters": [], "/api/agents": agents, "/api/baristas": baristas, "/api/doctor": { checks: [] },
+    };
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => Response.json(responses[new URL(String(input)).pathname]));
+    vi.stubEnv("PATH", "");
+    cleanup.push(() => vi.unstubAllEnvs());
+    const { checks } = await runDoctor({ base: "http://127.0.0.1:4777", home, userHome: home, cwd: home, fetchImpl });
+    const byName = Object.fromEntries(checks.map((c) => [c.name, c]));
+    for (const name of ["codex", "claude", "extension", "skill", "identity"]) {
+      expect(byName[name]?.level, `${name}: ${byName[name]?.detail}`).toBe(warn.includes(name) ? "warn" : "ok");
+    }
+    expect(byName["codex-join"]).toBeUndefined();
+    expect(byName.claude).toMatchObject({ missing: true });
+  });
+
   it.each([
     { base: "http://127.0.0.1:4777", synced: true, local: true },
     { base: "http://127.0.0.1:4777", synced: false, local: true },
@@ -108,6 +133,7 @@ describe("cafe doctor", () => {
         { ...entry, role: "customer", address: "lab#5@test-box" },
         { ...entry, agent: "codex", address: "lab#6@test-box" },
       ],
+      "/api/baristas": [],
       "/api/doctor": { checks: [] },
     };
     const fetchImpl = vi.fn<typeof fetch>(async (input) => Response.json(responses[new URL(String(input)).pathname]));
@@ -118,7 +144,7 @@ describe("cafe doctor", () => {
 
     expect(result.ok).toBe(true);
     expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-      "/api/health", "/api/team-rosters", "/api/agents", "/api/doctor",
+      "/api/health", "/api/team-rosters", "/api/agents", "/api/baristas", "/api/doctor",
     ]);
     const checks = result.checks.filter((check) => check.name === "team sessions");
     if (!local) {

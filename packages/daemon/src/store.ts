@@ -565,6 +565,8 @@ export class Store {
     try {
       const version = readVersion();
       if (version > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${version}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
+      // A database with no tables is being created, not migrated (a pre-ladder home is v0 with tables).
+      const created = version === 0 && this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get() === undefined;
       if (version < 1) this.schemaV1();
       if (version < 2) this.schemaV2();
       if (version < 3) this.schemaV3();
@@ -580,7 +582,7 @@ export class Store {
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
-        this.schemaRun.migrated = true;
+        this.schemaRun.migrated = !created;
       }
       this.db.exec("COMMIT");
     } catch (error) {

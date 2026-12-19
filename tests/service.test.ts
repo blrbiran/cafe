@@ -13,8 +13,9 @@ const ok = (stdout = ""): ServiceJobRunnerResult => ({ ok: true, stdout, stderr:
 const missing = (): ServiceJobRunnerResult => ({ ok: false, stdout: "", stderr: "Could not find service" });
 
 /** A stateful launchd double: the file is real, the loaded definition is what the test says. */
-function fakeLaunchd(file: string, home: string, initial?: { home: string; node: string; path: string; bin?: string; active?: boolean }) {
+function fakeLaunchd(file: string, home: string, initial?: { home: string; node: string; path: string; bin?: string; active?: boolean }, opts: { disabled?: boolean } = {}) {
   let loaded = initial;
+  let disabled = opts.disabled === true;
   const commands: string[][] = [];
   const target = `gui/${process.getuid?.() ?? 501}/${LABEL}`;
   const runner = (cmd: string[]): ServiceJobRunnerResult => {
@@ -27,6 +28,10 @@ function fakeLaunchd(file: string, home: string, initial?: { home: string; node:
       return ok(`${loaded.active ? "state = running\npid = 4242" : "state = not running"}\nprogram = ${loaded.node}\narguments = {\n\t${loaded.node}\n\t${bin}\n\tdaemon\n\trun\n}\npath = ${file}\nCAFE_HOME => ${loaded.home}`);
     }
     if (cmd[1] === "bootout") { loaded = undefined; return ok(); }
+    if (cmd[1] === "print-disabled") return ok(`disabled services = {\n${disabled ? `\t"${LABEL}" => disabled\n` : ""}}`);
+    if (cmd[1] === "enable" && cmd[2] === target) { disabled = false; return ok(); }
+    // Real launchd refuses to load a disabled label this way.
+    if (cmd[1] === "bootstrap" && disabled) return { ok: false, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" };
     if (cmd[1] === "bootstrap") {
       const content = readFileSync(file, "utf8");
       const args = [...(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(content)?.[1] ?? "").matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => m[1]!);
@@ -41,7 +46,7 @@ function fakeLaunchd(file: string, home: string, initial?: { home: string; node:
     if (cmd[1] === "kickstart") return ok();
     return { ok: false, stdout: "", stderr: `unexpected launchctl ${cmd.slice(1).join(" ")}` };
   };
-  return { runner, commands, file, home, loaded: () => loaded };
+  return { runner, commands, file, home, loaded: () => loaded, disabled: () => disabled };
 }
 
 describe("guarded idle launchd start", () => {
@@ -342,6 +347,39 @@ describe("autostart service files", () => {
     expect(readFileSync(join(home, "settings.yml"), "utf8")).toBe("mode: daemon\n");
   });
 
+  it("lifts a launchd disable override when installing, and only when one is there (Round 164)", async () => {
+    const hooks = { verifyRunning: async () => false, shutdown: async () => { throw new Error("unexpected shutdown"); }, waitStopped: async () => {} };
+    for (const disabled of [true, false]) {
+      const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+      const f = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
+      const fake = fakeLaunchd(f.file, home, undefined, { disabled });
+      await expect(installManagedService(f, hooks, { runner: fake.runner })).resolves.toEqual({ reenabled: disabled });
+      expect(fake.loaded()).toMatchObject({ home });
+      expect(fake.disabled()).toBe(false);
+      const verbs = fake.commands.map((c) => c[1]);
+      expect(verbs.includes("enable")).toBe(disabled);
+      if (disabled) expect(verbs.indexOf("enable")).toBeLessThan(verbs.indexOf("bootstrap"));
+    }
+  });
+
+  it("starts an installed launchd job that is not loaded, but never one the person disabled (Round 164)", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+    const f = serviceFile({ ...spec, home, platform: "darwin" });
+    mkdirSync(dirname(f.file), { recursive: true });
+    writeFileSync(f.file, f.content);
+    const opts = { platform: "darwin" as const, accountHome: home };
+    const spawn = () => { throw new Error("unexpected manual spawn"); };
+    const unloaded = fakeLaunchd(f.file, spec.cafeHome);
+    expect(startOrRunDaemon(spec.cafeHome, { ...opts, runner: unloaded.runner }, spawn)).toEqual({ kind: "managed" });
+    expect(unloaded.loaded()).toMatchObject({ home: spec.cafeHome });
+    expect(unloaded.commands.some((c) => c[1] === "kickstart")).toBe(false);
+
+    const disabled = fakeLaunchd(f.file, spec.cafeHome, undefined, { disabled: true });
+    expect(() => startOrRunDaemon(spec.cafeHome, { ...opts, runner: disabled.runner }, spawn)).toThrow(/service_job_disabled[\s\S]*next: cafe daemon install/);
+    expect(disabled.loaded()).toBeUndefined();
+    expect(disabled.commands.some((c) => c[1] === "bootstrap" || c[1] === "enable")).toBe(false);
+  });
+
   it("previews only an absent or owned job without writing a definition or lock (#386)", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
     const f = serviceFile({ ...spec, home, platform: "darwin" });
@@ -428,6 +466,9 @@ describe("autostart service files", () => {
     vi.stubEnv("DBUS_SESSION_BUS_ADDRESS", undefined);
     try {
       expect(launch()).toEqual({ kind: "manual", started: "child" });
+      // Installing from such a login says why and what to do instead of "check CAFE_HOME" (Round 164).
+      const unit = serviceFile({ ...spec, cafeHome: "/u/.cafe", home: accountHome, platform: "linux" });
+      expect(() => assertServiceInstallable(unit, { ...opts, runner: disconnected })).toThrow(/systemd --user is not running for this login[\s\S]*enable-linger/);
       vi.stubEnv("XDG_RUNTIME_DIR", join(accountHome, "unverified-session"));
       expect(launch).toThrow(/service_job_unknown/);
       vi.stubEnv("XDG_RUNTIME_DIR", undefined);

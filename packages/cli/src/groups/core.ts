@@ -7,7 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Command } from "commander";
-import { afterCancelEventIds, START_AGENT_NEXT, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
@@ -23,7 +23,7 @@ import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
-import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, time } from "../context.ts";
+import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, time } from "../context.ts";
 
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
@@ -160,7 +160,9 @@ program
   .description("list registered agents")
   .action(async () => {
     await ensureDaemon();
-    const [list, snap] = await Promise.all([api<Array<AgentRecord & { currentThread?: string }>>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot")]);
+    const [list, snap, health] = await Promise.all([
+      api<Array<AgentRecord & { currentThread?: string }>>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot"), api<HubLinkInput>("/api/health"),
+    ]);
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
@@ -168,7 +170,13 @@ program
         const waiting = reportedTerminalWait(a);
         return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${agentAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
       });
-    out(lines.join("\n") || `no agents yet\nnext: ${START_AGENT_NEXT}`, list);
+    // Round 164: other machines' agents come through the Root; without it, an empty list is not "no agents".
+    const link = hubLink(health);
+    const hub = link.kind === "offline" || link.kind === "refused"
+      ? `agents on other machines are not listed: the Root is unreachable (${rootLine(health).split("\n")[0]})\nnext: cafe root test`
+      : undefined;
+    if (!lines.length) return out(hub ?? `no agents yet\nnext: ${START_AGENT_NEXT}`, list);
+    out([...lines, ...(hub ? [hub] : [])].join("\n"), list);
   });
 
 /** Short "what runs it" column for `cafe agents`: the agent kind (pi, omp, codex, claude, command), `·tui` when
@@ -568,6 +576,10 @@ program
   .option("--ca-fingerprint <sha256>", "the Root's CA fingerprint (`cafe root show` on the Root); pins the trust anchor")
   .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
   .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
+    // The config is saved by then: a daemon of another Home on this port must not turn that into an error.
+    const applyNext = async () => (await ownDaemonRunning().catch(() => false))
+      ? "next: cafe daemon restart (the running daemon picks up the new network on restart)"
+      : "next: cafe daemon start";
     const token = o.token;
     if (!token) throw new Error("--token is required (cafe config get token on the Root)");
     // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
@@ -608,12 +620,12 @@ program
       // redeemed (a replay of the same code is idempotent at the Root). Only a code that cannot be
       // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
       // re-pointing an already-enrolled machine.
-      const repoint = (reason: string) => {
+      const repoint = async (reason: string) => {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);
         setConfigValue("token", token);
         if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        out(`${reason}; this machine is already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`,
+        out(`${reason}; this machine already belongs to the Root at ${clean}; saved that address and the new token\n${await applyNext()}`,
           { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
       };
       const placeholder = /^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim());
@@ -698,10 +710,13 @@ program
       setConfigValue("token", token);
       if (pin) setConfigValue("security.tls.caFingerprint", pin);
     }
+    // Plain words for the person (the Host and Root IDs stay in --json); the next step depends on
+    // whether this Home's daemon is running, so a fresh machine is not told to "restart" (Round 164).
+    const next = await applyNext();
     out(
       enrolledHostId
-        ? `enrolled Host ${enrolledHostId} with Root ${enrolledRootId}; restart required: cafe daemon restart`
-        : `saved root ${clean}${pin ? ` with CA pin ${pin}` : ""}; restart required: cafe daemon restart`,
+        ? `joined the network as ${loadConfig().host} through the Root at ${clean}\n${next}`
+        : `saved root ${clean}${pin ? ` with CA pin ${pin}` : ""}\n${next}`,
       { mode: "daemon", root: clean, restartRequired: true, ...(pin ? { caFingerprint: pin } : {}), ...(enrolledHostId ? { hostId: enrolledHostId, rootHostId: enrolledRootId } : {}) },
     );
   });
