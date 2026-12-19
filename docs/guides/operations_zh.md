@@ -26,7 +26,7 @@ retention:
 
 `cafe root set <addr>` 和 `cafe config set <k> <v>` 会同时更新文件；`cafe root set` 还会更新正在运行的连接。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
 
-同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。如果 launchd 里这个作业被禁用了（`launchctl disable`），`cafe daemon install` 会重新启用并说明；`cafe daemon start` 不会替你启用。作业下的 daemon 起不来时（比如端口被占），install、start、restart 会直接打印 daemon 自己给出的原因，作业每 10 秒重试一次，原因消除后自己起来（`cafe daemon uninstall` 可停止重试）。Linux 上请在该用户的真实登录里运行：用 `su` 或 `sudo -u` 切过来的，先 `export XDG_RUNTIME_DIR=/run/user/$(id -u)`；完全没有用户会话的，用 `sudo loginctl enable-linger <用户名>`。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
+同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 找到 Root，`cafe root discover` 可手动查看。明文网络上只找到一个时会自动连（token 仍需手动设置）。加密网络（默认）上中心节点只接受登记过的机器，所以 Daemon 只在日志里说明怎么加入：在中心节点上运行 `cafe host invite`，再在本机运行它打印的 `cafe connect` 命令。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。如果 launchd 里这个作业被禁用了（`launchctl disable`），`cafe daemon install` 会重新启用并说明；`cafe daemon start` 不会替你启用。作业下的 daemon 起不来时（比如端口被占），install、start、restart 会直接打印 daemon 自己给出的原因，作业每 10 秒重试一次，原因消除后自己起来（`cafe daemon uninstall` 可停止重试）。Linux 上请在该用户的真实登录里运行：用 `su` 或 `sudo -u` 切过来的，先 `export XDG_RUNTIME_DIR=/run/user/$(id -u)`；完全没有用户会话的，用 `sudo loginctl enable-linger <用户名>`。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
 
 ### 备份数据库
 
@@ -70,7 +70,7 @@ open http://127.0.0.1:4777/
 
 只有端口上确实没有服务在听时，命令才会自动启动 daemon。如果检查因为别的原因失败（典型是沙箱屏蔽了 localhost，比如 Codex 的只读模式），会直接说明连不上 daemon，而不是再启动一个。
 
-`cafe daemon stop` / `restart` 只会操作**当前 `CAFE_HOME`** 的 daemon：daemon 在 `/api/health` 里报告自己 home 的标识，属于别的 home 的 daemon（或没有 `config.yml` 的 `CAFE_HOME`）会被拒绝，而不是被关掉。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","suggestions"?}`），退出码 1。
+需要 daemon 的命令（`cafe ask`、`cafe agents`、编辑器里的 cafe 扩展）在 daemon 没运行时会顺手启动它，并在 stderr 说明；但在 `cafe daemon stop` 之后不会：它们会说 daemon 已停止，并提示 `cafe daemon start`。停止状态一直保持，直到人再次启动 cafe（`cafe daemon start` / `restart`、`cafe barista start`、`cafe web`），或装了自启动时下次登录。`cafe daemon stop` / `restart` 只会操作**当前 `CAFE_HOME`** 的 daemon：daemon 在 `/api/health` 里报告自己 home 的标识，属于别的 home 的 daemon（或没有 `config.yml` 的 `CAFE_HOME`）会被拒绝，而不是被关掉。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","suggestions"?}`），退出码 1。
 
 `GET /api/health` 还返回 `startedAt` 和分清口径的指标（整表的事件权威计数 `eventAuthority` 已移到 `GET /api/metrics`，鉴权为 loopback 或 daemon token，避免 100 ms 存活探测去跑全表）：`*SinceStart` 是本次启动以来的累计，重启归零（`eventsSinceStart`、`appendBytesSinceStart`、`metaWritesSinceStart`、`metaBytesSinceStart`）；`*Total` 是库里的总量（`threadsTotal`、`indexedEventsTotal`）；`last*` 是最近一次操作的耗时（`lastSnapshotMs`、`lastSearchMs`）；`subscribedThreads` 是当前的 thread 订阅数。
 

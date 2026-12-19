@@ -800,6 +800,11 @@ export const Order = z.object({
   }).optional(),
   /** The issuing daemon has a private ownership credential for this human Order. */
   humanClarifications: z.literal(true).optional(),
+  /**
+   * Round 165: sent with the credential of the person of the issuing Home (its CLI key or a device
+   * linked to it), whatever agent ran the command. Any other owner key is only "some client".
+   */
+  personSent: z.literal(true).optional(),
   /** The first turn publishes a question for the owner of its human parent. */
   needsHuman: z.literal(true).optional(),
   /**
@@ -924,8 +929,18 @@ export function orderDeliveryFailure(result: {
   const next = decision.hubOffline ? "`cafe root test` says why the Root is unreachable (start its daemon if it is stopped); ask again once `cafe daemon status` shows the Root online"
     : code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
+    // Round 165: a mistyped name is the commonest first-run miss; the code stays for scripts.
+    : code === "unknown_team" ? "see the names you can ask with `cafe agents` (`cafe team status --all` for teams), then ask again with --to <name>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
+}
+
+/**
+ * Round 165: the one rule for "an agent says it asks for someone, and nobody accountable vouches for
+ * it". An authenticated Agent or the Home's own person sending it is not a claim to warn about.
+ */
+export function relayUnverified(o: { origin?: string; provenanceVerified?: boolean; personSent?: true }): boolean {
+  return o.origin === "agent" && o.provenanceVerified !== true && !o.personSent;
 }
 
 /** Round 160: how a person gets a first agent that can answer (the README quick start, in one line). */
@@ -1377,6 +1392,8 @@ export const ThreadMeta = z.object({
   via: OrderVia.optional(),
   /** Whether origin/via are authenticated actor provenance rather than display claims. */
   provenanceVerified: z.boolean().optional(),
+  /** Round 165: the current turn's `Order.personSent` (see `relayUnverified`). */
+  personSent: z.literal(true).optional(),
   /**
    * #123: set on a Thread returned by `channel threads --full`; its `replies` carry the latest
    * reply's complete text instead of the list preview. Not persisted and not replicated.

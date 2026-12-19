@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -1678,7 +1678,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   if (waitEvidence) {
     res.setHeader("x-cafe-wait-evidence", "1");
     // The current Order's displayed relay keeps its warning even if its creation is off-page.
-    if (meta.orderId === until && meta.origin === "agent" && meta.provenanceVerified !== true) {
+    if (meta.orderId === until && relayUnverified(meta)) {
       const relay = meta.via?.address ?? meta.from.address;
       if (relay) res.setHeader("x-cafe-wait-unverified-relay", Buffer.from(relay).subarray(0, 512).toString("base64url"));
     }

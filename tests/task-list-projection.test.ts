@@ -131,3 +131,21 @@ it("chooses the local Order scope after the Root response but preserves the requ
   expect(result).not.toHaveProperty("taskStatus");
   expect(result).not.toHaveProperty("pendingChildren");
 });
+
+// Round 165: a machine that uses no hub holds every child itself. Its finished conversation is
+// complete, not "in progress, task status incomplete" (the Web read the old partial flag that way).
+it("a standalone daemon's child view is complete, so a finished Thread is not left unknown", async () => {
+  const solo = await startDaemon("list-root", { mode: "daemon", config: { discovery: false }, bind: "127.0.0.1" });
+  stop.push(solo.stop);
+  const { daemon } = solo;
+  expect(daemon.expectsRoot()).toBe(false);
+  const done = row("solo-done");
+  daemon.store.putThread(done);
+  await expect(daemon.childView(done.threadId, 200)).resolves.toEqual({ children: [], partial: false });
+  const projected = await daemon.projectTaskMeta(done);
+  expect(projected.childrenPartial).toBeUndefined();
+  // A member whose hub is away still says its view is incomplete.
+  daemon.config.root = "10.9.9.9:4777";
+  expect(daemon.expectsRoot()).toBe(true);
+  await expect(daemon.childView(done.threadId, 200)).resolves.toMatchObject({ partial: true });
+});

@@ -236,6 +236,11 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The daemon keeps the Claude Code plugin copy current (Round 161).** Claude Code loads the plugin in place from `<CAFE_HOME>/claude-marketplace/cafe`; `cafe daemon run` calls `refreshClaudePlugin` after start (lease held): per-file atomic replace, content-hash version, a working `cafe.json` argv is kept. Never go back to "only `cafe claude install` writes it": fixes then never reach sessions.
 - **Native autostart is accepted in CI, not by hand (Round 164).** `scripts/check-native-service.ts --real-service` (CI job `native-service`, macOS + Ubuntu) drives the real CLI with the production job name; it refuses where a cafe service exists, so never run it on the user's Mac. A change to `service.ts`, `service-job.ts` or `groups/daemon.ts` is checked there. Install/start/restart report a managed daemon's own start failure through one helper (`awaitManagedStart`); every refusal over a job is worded by `serviceJobError`. `cafe daemon install` lifts a launchd `disable` (the person asked for login start; never rolled back); `cafe daemon start` does not.
 - **A doctor warning means something this machine uses is missing or broken (Round 164).** An unused runtime (codex, claude, pi, the skill) is `ok … (optional)`; "used" = an Agent registered on this Host or a supervised Barista (`/api/baristas`).
+- **The machine that invites becomes the hub (Round 165).** `cafe host invite` on a standalone saves `mode: root` and (re)starts its daemon as the Root (`becomeRoot`, `packages/cli/src/hub.ts`); `cafe daemon start --root` uses the same function and now restarts a running plain daemon instead of only saving the mode. "Set to use a hub" is one predicate, `usesHub(config)` (daemon `config.ts`: `config.root` or a pinned `security.tls.rootHostId`), shared by invite, `cafe init` and `cafe doctor`; such a machine's invite is refused with the hub as next step. Restart code lives once in `restartDaemon()` (`cafe daemon restart` calls it). The role still lives in `config.yml` only (#386).
+- **A person's `cafe daemon stop` holds (Round 165).** It leaves `<CAFE_HOME>/daemon.stopped` (`stoppedMarker`); the daemon deletes it whenever it starts (start, restart, login autostart). `ensureDaemon()` without `explicit: true` refuses with `daemon_stopped` + `next: cafe daemon start`, and an implicit start prints one stderr line. Only person commands pass `explicit` (daemon start/restart, becoming the hub, `barista start`, `cafe web`); stop writes the marker before the shutdown request. The pi extension runs `cafe daemon start --auto` (hidden), which honours the stop.
+- **A standalone's child view is complete (Round 165).** `childView` treats `!expectsRoot()` like the Root: a machine without a hub holds every child. Calling it partial made the Web show every opened conversation "in progress, task status incomplete".
+- **An agent run with the Home person's credential is a relay, not an unverified claim (Round 165).** `Order.personSent` is set only when the owner key is this Home's person (`isHomePerson`: its CLI key or a device linked to it) — never from `humanClarifications`, which any owner key gets. `relayUnverified()` (protocol) is the one rule for the Web, the exact result's `unverifiedRelay` and the wait header. Threads from before Round 165 keep the old label.
+- **On an encrypted Home mDNS only says how to join (Round 165).** A TLS hub admits only enrolled machines, so discovery logs "found the hub …; run cafe host invite there and the cafe connect it prints here" instead of writing `config.root`. Plaintext keeps auto-connect.
 - **The daemon role lives in `config.yml` only (Round 163, #386).** `daemon install --root` sets `mode: root` exactly like `daemon start --root` (`setConfigValue`), through `InstallHooks.prepare` after every ownership/state check and before the old daemon stops; it is never rolled back. The install transaction in `service.ts` covers the service definition and job only and never reads or writes `config.yml`. Do not put the role into the launchd/systemd definition (two truths) or bring back config snapshots/restores.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 - **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
@@ -288,6 +293,58 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 165 — 谁发邀请谁是中心节点；新用户走查修掉单机「进行中」误报、stop 不停、自己的 agent 被标「未验证」等
+
+**起因。** 台账开放项只剩 #376、#409（外部条件）和 #386、#431（Round 159/163 已修，测试者的台账停在 Round 158 的代码）。用户要求从头想「有没有本质上更好的方案」：#386 争的是角色存在哪，更根本的问题是新用户为什么要先懂「Root」、先敲 `--root`。实测：不加 `--root` 起 daemon 再 `cafe host invite`，只有一行 `not_root`，没有下一步。另派一个只读 README 的子 agent 当新用户在隔离 Home 走单机流程（3 次付费 Codex 提问），找出 13 条。
+
+**用户决定（本轮）。** 按 agent 建议和顺序做；批准改写必要判据、必要的付费真跑；spec 需独立评审；每阶段可提交；做完 local merge 并 push origin main。瞬时错误自动重投**不做**（Claude Code 在 StopFailure 前已自己退避重试，且 Claude 侧没有「动没动手」的信号，重投可能做两遍；Round 161/162 的失败措辞才是正解）。
+
+**阶段 1：谁发邀请谁是中心节点（`c7db36e2`）。** spec `docs/superpowers/specs/2026-12-20-cafe-hub-by-invite-design.md`，独立评审 approve with changes（1 CRITICAL + 5 IMPORTANT 全采纳，见 spec 末节）。
+- `cafe host invite` 在单机上：存 `mode: root`，daemon 在跑就重启（报出进行中的会话数），没跑就以 Root 启动，第一行说明本机成为中心节点并给出撤销方法；已设了别的中心节点（`usesHub`）的机器拒绝并指向那台；`--replace` 不提权；`CAFE_DAEMON` 指向别处时拒绝。
+- `cafe daemon start --root` 对正在跑的普通 daemon 原来只改配置不重启（#384 的老坑），现在同一个 `becomeRoot` 会重启。
+- 评审发现的两处原有缺陷一并修：TLS Root 降级为普通 daemon 后仍把自己当成中心节点（`setLocalHostIdentity` 清掉等于自身的 `rootHostId`）；加密 Home 上 mDNS 会把 `config.root` 指向一个只接受登记机器的中心节点（现在只记日志说明怎么加入）。
+- `usesHub(config)` 一处定义，invite、`cafe init`、`cafe doctor` 共用；`HUB_OPTION_ADVICE` 改为「在要当中心的机器上 `cafe host invite --name <machine>`」。Web 单机网络页说明怎么加机器。指南、SKILL.md 去掉先 `--root` 的步骤。
+- 实跑：Mac 上两个隔离 Home，A 直接 invite（提权 0.7 秒），B 用打印的命令 connect 后在线；B 再 invite 被拒并指向 A。
+
+**阶段 2：新用户走查的修复（`3dfd3c4c`、`9238d43b`、`39d86d4d`、`61d7337a` 及后续两笔）。**
+- 单机 Web 打开已答完的会话变成「进行中 · 任务状态不完整」（默认单机用法都中）：`childView` 把没有中心节点的机器当成「中心节点掉线、数据不全」。现在 `!expectsRoot()` 和 Root 一样视为完整。重复的「Task status: Task status is…」措辞也改了。
+- `cafe daemon stop` 后 `cafe agents`/`cafe ask` 静默重新拉起 daemon，还说 no agents yet 让人去 init：现在 stop 留 `daemon.stopped`，只需要 daemon 的命令和 pi 扩展会说已停止并给 `cafe daemon start`；隐式启动会在 stderr 说一句；托管 agent 还在启动时 `cafe agents` 说正在启动而不是没有。
+- 本人的 Claude Code/Codex 代问被标「claimed relay (unverified)」：`personSent` 记下「用本人凭据发出」，只有没人负责的代问才标未验证。
+- 其余：`--to` 拼错名字给下一步；`daemon status` 不再说 mDNS discovery、不显示 registry 版本；没 daemon 时 `config set` 说启动时生效（实跑发现并修了自己引入的空 Home 回归）；加入建议去掉 169.254/198.18（代理 TUN 地址）；Web「停止等待」改「取消这个问题」、英文冒号、团队/设置/Live 空态措辞；`cafe init` 只给 README 的两步；`cafe threads` 下线 agent 显示记录的地址；network 指南说明 Cafe Home、指纹在加入方核对。
+- 走查里不改的：Mine 计数是「等你回答的问题数」，不是会话数（设计如此）；Web 取消后 CLI 显示「cancelled by <提问者地址>」（同一个人的凭据，daemon 分不清是 CLI 还是浏览器，语义正确）；`daemon status` 在没运行时退出码 0；doctor 的 Web 构建过期提示只出现在源码目录。
+
+**阶段 3：分支独立评审（approve with changes，`086e0d77`）。**
+- IMPORTANT 采纳：任何格式合法的 owner key 都会得到 `humanClarifications`，所以由它推出的「本人发出」可以被随便一把新 key 冒充。改为 `Order.personSent` 只在 key 属于本 Home 的人（`isHomePerson`：CLI key 或关联到它的设备）时设置；「代问是否未验证」只有 protocol 的 `relayUnverified()` 一处，Web、精确结果、等待响应头共用。Round 165 之前的会话保持原标签。
+- 其余采纳：stop 先写 `daemon.stopped` 再请求关闭（失败则撤回），避免和顺手启动的 daemon 竞争；`cafe barista start`、`cafe web` 算人主动启动；进行中会话超过 100 显示 100+；多个离线目标去重；`cafe agents` 说「在运行但还没注册」；提权后重启失败说明 mode 已保存。
+
+**门禁。** 完整回归 （评审修正之后的最后一次）：425 个文件、2940 个测试通过，3 个跳过，0 失败；typecheck、Web build、`routing:eval` 74/74 通过。第一次完整回归红了 2 条：`config set` 的探测会联系旧端口上的 daemon（#382 的规则，改为看本 Home 的 daemon 锁），以及 TLS Web 地址列表跟着加入地址一起去掉了 198.18（测试期望改为与 `joinAddresses` 一致）。CI `native-service`（macOS、Ubuntu）在 round-165 分支跑过且通过（本轮改了 `groups/daemon.ts`）。没跑 `test:release`、多 Host 压测、写页闸门：不碰打包、复制和存储写路径（`thread-state.ts` 只多投影一个可选字段）。
+
+**下一步 / 等人。**
+- README 快速上手装的是已发布的 0.1.5，指南写的是源码 0.2.0（走查第 9 条）：要 owner 决定何时把 0.2.0 发布到 npm，发布后 README 改成 0.2.0 并去掉 network 指南里的源码安装步骤。
+- #409 选定受看护仓库和费用上限；#376 等测试者在 ssh1 复测；用户是否在自己的 `~/.codex` 运行 `cafe codex install`。
+- 本机真实 daemon 是 Root，本轮 `childView` 改动只影响非 Root；合并后已重启。
+
+**给台账维护者的建议。**
+
+```text
+#431｜建议按「已修」关闭。Round 159 起 viewerReason 只剩 https、elsewhere、link 三种，「由 agent 或 MCP 发起」这条死路已删除；本 Home 的人（CLI 凭据和关联的浏览器）可以回答、取消、停止本机所有工作。台账里的现象是按 Round 158 的代码记的。
+#386｜建议按「已修」关闭，并把判据改成结构不变量：角色只存在 config.yml 一处，不写进 launchd/systemd 定义（写进去会有两份真相，还要做不一致检查和旧定义迁移）；daemon install --root 和 daemon start --root 一样，在归属检查之后存 mode: root，安装失败也不回退（这是用户明确要的角色变更）；安装事务本身只管服务定义和作业。原生证据：CI 的 native-service 任务每次推送都在真实 macOS launchd 和 Ubuntu systemd 上跑 install --dry-run --root、install --root、崩溃重启、stop/start/restart、重装、uninstall。补充：Round 165 起人不必再知道 --root，在要当中心的机器上运行 cafe host invite 即可（见下方新条目）。
+#353｜状态写的是「延后」，但 Round 162 已做 cafe codex install（Codex 会话自动加入）。建议改为「已修」。
+#376｜维持「部分解决」，等测试者在 ssh1 升级后复测。本轮复制和存储写路径零改动。
+#409｜维持「部分解决」，等 owner 指定受看护仓库和费用上限。本轮 team-goals 零改动。
+#299｜本轮复核：截断时已提示总字数并给出 cafe thread 指路，维持。
+#348｜本轮复核：本机 12 条结果汇报没有一条和最后一条回复同文，没有复现，维持。
+#332｜本轮复核：原前提「需要真实 launchd 环境」现在 CI 已有，但默认的旧路径工作正常，也没有用户反馈；要搬进 CI 还得打两份发布包，维持延后。
+复核（不改）｜#18、#27、#33、#39、#73、#328、#329、#330、#343、#346、#349、#378 从用户角度重看过，没有新的触发条件，维持。
+新条目（Round 165 已修，建议以「已修」录入）｜多机设置要先懂 Root：不加 --root 起 daemon 后 cafe host invite 只报 not_root、没有下一步；daemon 已在跑时 cafe daemon start --root 只改配置不重启。现在在哪台机器上发第一份邀请，哪台就成为中心节点（存 mode: root，必要时重启 daemon，第一行说明并给出撤销方法）；已设了别的中心节点的机器拒绝并指向那台；daemon start --root 会重启成中心节点。顺带修了两处：TLS Root 降级为普通 daemon 后仍把自己当中心节点；加密网络上 mDNS 会把 root 指向一个只接受登记机器的中心节点（现在只记日志说明怎么加入）。复测：两台机器上按 docs/guides/network.md 走一遍，B 只运行 cafe daemon start 和 cafe host invite --name laptop，不运行 --root；A 运行打印的 cafe connect 后在线；再在 A 上运行 cafe host invite，应被拒绝并指向 B。
+新条目（Round 165 已修）｜单机 Web 打开已答完的会话后显示「进行中」和「任务状态不完整」，会话一直留在进行中分组：没有中心节点的机器被当成「中心节点掉线、子任务数据不全」。复测：单机（mode: daemon、没有 root）问一个问题，答完后在 Web 打开它，应显示已回答，不出现「不完整」提示，也不在进行中分组里。
+新条目（Round 165 已修）｜cafe daemon stop 之后，cafe agents、cafe ask 会静默重新拉起 daemon，并说 no agents yet、让人去 cafe init。现在 stop 会一直保持，这些命令说 daemon 已停止并给出 cafe daemon start；cafe daemon start、restart 或下次登录自启后恢复。没 stop 过时顺手启动会在 stderr 说一句；托管的 agent 还在启动时 cafe agents 说正在启动。复测：cafe daemon stop 后运行 cafe agents、cafe ask --to x hi、cafe barista list，都应提示已停止且端口没有监听；cafe daemon start 后恢复正常。
+新条目（Round 165 已修）｜本人在 Claude Code 或 Codex 里通过 cafe 提的问题，在 Web 上每条都标「声称代问（未验证）」。现在用本人凭据发出的问题显示「代问」，只有没人负责的代问才标未验证。复测：在 Claude Code 里让它运行 cafe ask 提一个问题，Web 列表和会话里不再出现「未验证」。
+新条目（Round 165 已修）｜新用户首跑的提示：--to 写错名字只报 unknown_team、没有下一步（现在给出 cafe agents）；daemon status 在没开 discovery 时显示 root: mDNS discovery、显示 registry 版本；没 daemon 时 cafe config set 说 restart required；邀请把代理工具的 198.18.x 虚拟地址列为备用地址；Web「停止等待」按钮实际是取消工作（改为「取消这个问题」）；英文界面里有全角冒号；cafe init 推荐 pi 命令并附中心节点建议；cafe threads 里下线的 agent 显示成内部 ID；network 指南没解释 Cafe Home、让人在 B 上自己和自己核对指纹。复测：在空的 CAFE_HOME 里按 README 快速上手走一遍，再按上面各项逐一看输出。
+待 owner 决定（不是缺陷）｜README 快速上手安装已发布的 0.1.5，而指南写的是源码 0.2.0；新用户照 README 装完，指南对不上。需要 owner 决定何时把 0.2.0 发布到 npm。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍然缺失，git 历史里也没有，已关条目的正文和判据读不出来（issuemd 报 W278）。请找回；确实找不回就用 issuemd sync issue-20261119.md --archive-lost --dry-run 预览后标记。另请补录 Round 160 到 165 小节里还没录入的新条目。
+```
 
 ### Round 164 — 原生自启动验收进 CI；两机首跑走查修掉 8 处让人走错路的提示
 

@@ -229,6 +229,24 @@ export function homeId(home = cafeHome()): string {
   return createHash("sha256").update(path).digest("hex").slice(0, 16);
 }
 
+/**
+ * The stored half of "this machine uses a hub": a Root address set by hand or by `cafe connect`, or
+ * the Root identity an enrolment pinned. The one test for "standalone" wherever a config is read
+ * without the daemon (`cafe init`, `cafe doctor`, the hub a `cafe host invite` would create).
+ */
+export function usesHub(config: Pick<CafeConfig, "mode" | "root" | "security">): boolean {
+  return config.mode !== "root" && !!(config.root || config.security.tls.rootHostId);
+}
+
+/**
+ * Round 165: `cafe daemon stop` leaves this file, so commands that only need a daemon (cafe ask,
+ * cafe agents, an editor's cafe extension) do not start the one a person just stopped. The daemon
+ * removes it when it starts, however it was started (cafe daemon start, restart, login autostart).
+ */
+export function stoppedMarker(home = cafeHome()): string {
+  return join(home, "daemon.stopped");
+}
+
 export function configInitialized(home = cafeHome()): boolean {
   return existsSync(configPath(home));
 }

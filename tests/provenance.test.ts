@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 import { askerOf } from "../packages/web/src/outcome.ts";
@@ -37,6 +39,9 @@ describe("order provenance", () => {
     expect(meta.origin).toBe("agent");
     expect(meta.via).toEqual({ address: "claude#1@mac" });
     expect(meta.provenanceVerified).toBe(false);
+    // No person's credential on this link: the relay stays a claim (Round 165).
+    expect(meta.personSent).toBeUndefined();
+    expect(askerOf(dictFor("en"), meta).verb).toBe("claimed relay (unverified)");
   });
 
   it("defaults a web Order to human with no via", async () => {
@@ -57,5 +62,26 @@ describe("order provenance", () => {
       provenanceVerified: false,
     });
     expect(display).toEqual({ who: "claimed-agent@remote", verb: "claimed relay (unverified)" });
+  });
+
+  // Round 165 walkthrough: every question a person's own Claude Code asked showed "claimed relay
+  // (unverified)". Sent with this Home's person credential, the person is accountable; the agent is a
+  // description. Any other owner key is only "some client" (review: a fresh key must not vouch).
+  it("an agent-run CLI with the Home person's credential is a relay; a fresh key stays an unverified claim", async () => {
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    const homeKey = "b".repeat(64);
+    writeFileSync(join(root.home, "order-owner.key"), homeKey, { mode: 0o600 });
+    const ask = (key: string) => fetch(`http://${root.addr}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": key },
+      body: JSON.stringify({ body: "where are the tests?", as: "claude-code", origin: "agent" }),
+    }).then((r) => r.json()) as Promise<{ threadId: string }>;
+    const mine = root.daemon.thread((await ask(homeKey)).threadId)!.meta;
+    expect(mine).toMatchObject({ origin: "agent", provenanceVerified: false, personSent: true });
+    expect(askerOf(dictFor("en"), mine).verb).toBe("relayed");
+    const stranger = root.daemon.thread((await ask("c".repeat(64))).threadId)!.meta;
+    expect(stranger.personSent).toBeUndefined();
+    expect(askerOf(dictFor("en"), stranger).verb).toBe("claimed relay (unverified)");
   });
 });

@@ -359,7 +359,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
       : first
       ? plain(first.text)
       : bucket === "unanswered" && meta.declines.length
-        ? meta.declines.map((d) => `${whoAddress(d.agentId, agents, meta)}：${d.reason}`).join(" · ")
+        ? meta.declines.map((d) => `${whoAddress(d.agentId, agents, meta)}${t.colon}${d.reason}`).join(" · ")
         : undefined;
   const previewAgentId = historical?.agentId ?? report?.agentId ?? first?.agentId;
   const previewAddress = historical?.address ? partyLabel({ id: historical.agentId, address: historical.address }, agents, meta) : (previewAgentId ? whoAddress(previewAgentId, agents, meta) : "");
@@ -399,14 +399,14 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         <div className="flex flex-col gap-0.5 text-xs text-muted">
           <div className="truncate">
             <span className="kind-tag text-ok">{t.resultReport}</span>{" "}
-            <span className="mono text-ok">{previewAddress}</span>：{preview}
+            <span className="mono text-ok">{previewAddress}</span>{t.colon}{preview}
           </div>
           {report.truncated && <div>{t.reportLength(report.length ?? report.text.length)}</div>}
         </div>
       )}
       {bucket === "answered" && !report && (first || historical) && (
         <div className="truncate text-xs text-muted">
-          <span className={`mono ${previewSource === "operator" ? "text-warn" : "text-ok"}`}>{previewSource === "operator" ? t.operatorOverride(previewAddress) : previewAddress}</span>：{preview}
+          <span className={`mono ${previewSource === "operator" ? "text-warn" : "text-ok"}`}>{previewSource === "operator" ? t.operatorOverride(previewAddress) : previewAddress}</span>{t.colon}{preview}
           {first && meta.replies.length > 1 && <span> · {t.moreReplies(meta.replies.length - 1)}</span>}
           {(meta.repliesTruncated || meta.repliesOmitted) && <span className="text-warn"> · {t.summaryNotFull}</span>}
         </div>
@@ -414,7 +414,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
       {bucket === "active" && latest && (
         <div className="truncate text-xs text-muted">
           <span className="kind-tag">{t.progressTag}</span>{" "}
-          <span className="mono">{whoAddress(latest.agentId, agents, meta)}</span>：{plain(latest.text)}
+          <span className="mono">{whoAddress(latest.agentId, agents, meta)}</span>{t.colon}{plain(latest.text)}
         </div>
       )}
       {bucket === "unanswered" && preview && <div className="truncate text-xs text-muted">{preview}</div>}

@@ -2,7 +2,7 @@
 
 [Project home](../../README.md) · [中文](network_zh.md)
 
-The machine you choose as the hub runs the **Root Daemon**. On a fresh Home, start it with `cafe daemon start --root`. To promote a running standalone instance, run `cafe config set mode root` and then `cafe daemon restart`. Install the same Cafe version across machines and follow [the enrollment steps](#addressing-and-access). Discovery does not replace the credentials in the enrollment steps. The Web UI shows **Hub unreachable** when it expects a hub and cannot connect. `cafe init` configures the project identity; it does not promote this machine to a hub.
+The machine where you create the first invitation (`cafe host invite`) becomes the hub, the **Root Daemon**: the command saves the role in `config.yml`, restarts this machine's daemon when needed, and says so on its first line. A machine that already joined another network is not turned into a second hub; the command tells you which machine to invite from. Scripted setups can still use `cafe daemon start --root` (a running daemon is restarted as the hub). Install the same Cafe version across machines and follow [the enrollment steps](#addressing-and-access). Discovery does not replace the credentials in the enrollment steps. The Web UI shows **Hub unreachable** when it expects a hub and cannot connect. `cafe init` configures the project identity; it does not promote this machine to a hub.
 
 The main listener defaults to 4777 and the TLS listener to 4778. The sending daemon routes by rules or a configured model. The hub shares the agent registry and relays cross-machine Orders. If it goes offline, local Orders can still run and reachable peers can exchange Orders directly. The hub catches up when it returns. See [transport and recovery decisions](../adr).
 
@@ -10,7 +10,7 @@ The main listener defaults to 4777 and the TLS listener to 4778. The sending dae
 
 **Machine A** is the laptop where you ask. **Machine B** is the workstation that hosts the repo, the Hub, and the answering agent.
 
-Use fresh Cafe Homes on both machines. From the same Cafe source revision on each, run `npm ci` and `npm link --workspace @cafe/cli`, then confirm `cafe --version`. The commands below use source **0.2.0** and its one-use invitation. For the published npm **0.1.5**, use [its TLS connection instructions](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md#addressing-and-access).
+Use fresh Cafe Homes on both machines (a Cafe Home is the directory cafe keeps its state in: `~/.cafe`, or the path in `CAFE_HOME`). From the same Cafe source revision on each, run `npm ci` and `npm link --workspace @cafe/cli`, then confirm `cafe --version`. The commands below use source **0.2.0** and its one-use invitation. For the published npm **0.1.5**, use [its TLS connection instructions](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md#addressing-and-access).
 
 ### Machine B · Start the Hub and agent
 
@@ -18,13 +18,13 @@ With a signed-in Codex CLI, run these commands from a repo with no `.cafe` file.
 
 ```bash
 cafe init --yes --name project-agent --description "Answers questions about this project"
-cafe daemon start --root
+cafe daemon start
 cafe barista start --agent codex
 cafe root show
 cafe host invite --name laptop
 ```
 
-Wait for `registered as`. The invitation prints a runnable `cafe connect` command with the shared token, a one-use code and the CA fingerprint. Compare that fingerprint with `cafe root show` on B and share the command privately with A. Use a B address reachable from A. The invite usually names the TLS listener (default 4778). If you use B's main address instead (default port 4777), A also needs to reach the TLS listener.
+Wait for `registered as`. The first invitation says this machine became the hub. The invitation prints a runnable `cafe connect` command with the shared token, a one-use code and the CA fingerprint. Share the command privately with A. The command pins B's CA fingerprint; if the channel could be altered, read the fingerprint from `cafe root show` on B to the person at A, who checks it matches the one in the command before running it. Use a B address reachable from A. The invite usually names the TLS listener (default 4778). If you use B's main address instead (default port 4777), A also needs to reach the TLS listener.
 
 ### Machine A · Connect, ask, and follow up
 

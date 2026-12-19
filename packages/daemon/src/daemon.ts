@@ -972,6 +972,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
       this.store.setKv("rootHostId", identity.hostId);
+    } else if (this.rootHostId === identity.hostId) {
+      // Round 165: a Root turned back into a plain daemon (`cafe config set mode daemon`) still has its
+      // own ID stored as the Root's; left there it would make this standalone expect a hub that is itself.
+      this.rootHostId = undefined;
+      this.store.deleteKv("rootHostId");
     }
     const record = this.daemonRecords.get(this.host);
     if (record) record.hostId = identity.hostId;
@@ -3894,6 +3899,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(p.collect ? { collect: p.collect } : {}),
       from,
       ...(owner?.success ? { humanClarifications: true as const } : {}),
+      ...(owner?.success && this.isHomePerson(this.ownerPerson(ownerKey)) ? { personSent: true as const } : {}),
       ...(needsHuman ? { needsHuman: true as const } : {}),
       // Agent RPC identity is authoritative; HTTP owner-linked children are attributed to their human owner.
       origin: authenticatedAgent ? "agent" : ownerLinkedParent ? "human" : p.origin ?? "human",
@@ -9026,7 +9032,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       partial: partial || all.length > pageLimit,
       ...(all.length > pageLimit ? { nextCursor: all[pageLimit - 1]!.threadId } : {}),
     });
-    if (this.isRoot) return pageOf(localPage, localPartial);
+    // A Root holds every child; so does a machine that uses no hub (Round 165: a standalone's view
+    // was called partial, which the Web shows as "in progress, task status incomplete" for good).
+    if (this.isRoot || !this.expectsRoot()) return pageOf(localPage, localPartial);
     const parent = this.metaOf(threadId);
     const partialPage = () => ({ children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) });
     if (parent?.from.host !== this.host || !this.rootOnline) return partialPage();

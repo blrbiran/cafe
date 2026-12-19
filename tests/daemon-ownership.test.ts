@@ -223,7 +223,8 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
     const replacement = d.port === 4799 ? 4800 : 4799;
     const r = await cafe(home, "config", "set", "port", String(replacement));
     expect(r.status).toBe(0);
-    expect(r.stdout).toMatch(/restart required/);
+    // Round 165: this Home's own daemon is not running (no lock), so the port takes effect when it starts.
+    expect(r.stdout).toMatch(/takes effect when the daemon starts/);
     expect(readFileSync(join(home, "config.yml"), "utf8")).toContain(`port: ${replacement}`);
     expect(d.hits).toEqual([]);
   });

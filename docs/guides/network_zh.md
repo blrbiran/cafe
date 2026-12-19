@@ -2,7 +2,7 @@
 
 [项目首页](../../README_zh.md) · [English](network.md)
 
-选一台机器作为中心节点（Root Daemon）。在全新的 Cafe Home 上运行 `cafe daemon start --root`。如果单机 daemon 已经在运行，先执行 `cafe config set mode root`，再执行 `cafe daemon restart`。每台机器安装同一版本，再按[地址与访问](#地址与访问)登记。局域网发现不能替代登记所需的凭证。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 配置当前目录的 agent 身份，不会把本机设为中心节点。
+在哪台机器上发出第一份邀请（`cafe host invite`），哪台就成为中心节点（Root Daemon）：命令会把角色存进 `config.yml`，必要时重启本机 daemon，并在第一行说明。已经加入别人网络的机器不会因此变成第二个中心节点，命令会告诉你去哪台机器上发邀请。脚本化部署也可以直接用 `cafe daemon start --root`（daemon 已在运行时会重启成中心节点）。每台机器安装同一版本，再按[地址与访问](#地址与访问)登记。局域网发现不能替代登记所需的凭证。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 配置当前目录的 agent 身份，不会把本机设为中心节点。
 
 主监听端口默认是 4777，TLS 端口默认是 4778。由发起方的 daemon 按规则或配置的模型选择 agent。中心节点同步名册并转发跨机器的 Order。中心节点离线时，本机仍可接单，能够互通的机器可以直连。中心节点恢复后会补齐记录。详见[传输与恢复相关的架构决策](../adr)。
 
@@ -10,7 +10,7 @@
 
 **机器 A** 是提问用的笔记本。**机器 B** 是工作站，运行中心节点和答题 agent，也存放要问的仓库。
 
-两台机器都用新的 Cafe Home。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
+两台机器都用新的 Cafe Home（Cafe Home 是 cafe 存放状态的目录：`~/.cafe`，或 `CAFE_HOME` 指定的路径）。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
 
 ### 机器 B · 启动中心节点和 agent
 
@@ -18,13 +18,13 @@
 
 ```bash
 cafe init --yes --name project-agent --description "回答这个项目的问题"
-cafe daemon start --root
+cafe daemon start
 cafe barista start --agent codex
 cafe root show
 cafe host invite --name laptop
 ```
 
-看到 `registered as` 再继续。邀请会打印可直接执行的 `cafe connect` 命令，含共享 token、一次性邀请码和 CA 指纹。在 B 上用 `cafe root show` 核对指纹，通过私下渠道把命令交给 A。选 A 能访问的 B 地址。邀请通常使用 B 的 TLS 端口（默认 4778）。如果改用 B 的主地址（默认端口 4777），A 还需要能访问 TLS 端口。
+看到 `registered as` 再继续。第一次邀请会先说明本机成为了中心节点。邀请会打印可直接执行的 `cafe connect` 命令，含共享 token、一次性邀请码和 CA 指纹。通过私下渠道把命令交给 A。命令里固定了 B 的 CA 指纹；如果传递渠道可能被人改动，就把 B 上 `cafe root show` 显示的指纹念给 A 那边的人，让对方在运行前核对和命令里的一致。选 A 能访问的 B 地址。邀请通常使用 B 的 TLS 端口（默认 4778）。如果改用 B 的主地址（默认端口 4777），A 还需要能访问 TLS 端口。
 
 ### 机器 A · 连接、提问并追问
 

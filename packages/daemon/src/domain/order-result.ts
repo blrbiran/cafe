@@ -1,4 +1,4 @@
-import { linkedChildOutcome, orderReplyView, projectTaskStatus, unresolvedAcceptedReply, type ChildFact, type OrderFailureEvidence, type OrderFailurePreview, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { linkedChildOutcome, orderReplyView, relayUnverified, projectTaskStatus, unresolvedAcceptedReply, type ChildFact, type OrderFailureEvidence, type OrderFailurePreview, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
 const FAILURE_LIMIT = 32;
 const FAILURE_REASON_LIMIT = 1024;
@@ -98,7 +98,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   const order = creation ? {
     from: creation.from.address,
     body: creation.body,
-    ...(creation.origin === "agent" && creation.provenanceVerified !== true
+    ...(relayUnverified(creation)
       ? { unverifiedRelay: creation.via?.address ?? creation.from.address } : {}),
   } : undefined;
   // #336: keep the exact Order's recorded close separate from current task progress.

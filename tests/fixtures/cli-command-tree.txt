@@ -665,9 +665,9 @@ Options:
 Commands:
   rename <name>                   change the name shown in the UI and CLI (hot;
                                   no restart)
-  invite [options]                Root only: create a one-use invitation for
-                                  another Host (printed once; expires in 30
-                                  minutes)
+  invite [options]                create a one-use invitation for another
+                                  machine (printed once; expires in 30 minutes);
+                                  the machine that invites is the hub
   identity                        show this Host's stable Host ID and pinned
                                   Root Host ID
   alias <alias>                   add a name that still identifies this Host in
@@ -697,8 +697,8 @@ Options:
 === cafe host invite
 Usage: cafe host invite [options]
 
-Root only: create a one-use invitation for another Host (printed once; expires
-in 30 minutes)
+create a one-use invitation for another machine (printed once; expires in 30
+minutes); the machine that invites is the hub
 
 Options:
   --name <name>     the joining Host's routing name

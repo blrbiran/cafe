@@ -1,9 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -53,49 +53,44 @@ daemon
   .command("start")
   .description("start the daemon in the background if not running")
   .option("--root", "run as the Root Daemon (also persisted to config)")
+  // An editor extension starting cafe on the way: it does not override a person's `cafe daemon stop`.
+  .addOption(new Option("--auto").hideHelp())
   .action(async (o) => {
     // Never report another CAFE_HOME's daemon on this port as "running" (#88).
     if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
-    if (o.root) setConfigValue("mode", "root");
-    await ensureDaemon({ root: o.root });
+    // Round 165: a running plain daemon is restarted into the role, not left as it was.
+    const hub = o.root ? await import("../hub.ts") : undefined;
+    const role = hub ? await hub.becomeRoot({ implicit: false }) : (await ensureDaemon({ explicit: !o.auto }), undefined);
     const h = await api("/api/health");
-    out(`cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
+    const line = `cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`;
+    const roleLine = role && hub?.becameRootLine(role);
+    out(roleLine ? `${roleLine}\n${line}` : line, { ...h, ...role });
   });
 daemon
   .command("stop")
   .description("stop the background daemon")
   .action(async () => {
-    if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
-    await api("/api/shutdown", { method: "POST" });
+    // Round 165: stopped means stopped until a person starts it (or logs in again with autostart).
+    // Written before the shutdown: a daemon started on the way afterwards deletes it, never the reverse.
+    const marker = process.env.CAFE_DAEMON ? undefined : stoppedMarker();
+    if (!(await ownDaemonRunning())) {
+      if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
+      return out("cafe daemon is not running", { running: false });
+    }
+    if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
+    try {
+      await api("/api/shutdown", { method: "POST" });
+    } catch (err) {
+      if (marker) rmSync(marker, { force: true });
+      throw err;
+    }
     out("cafe daemon stopping", { stopping: true });
   });
 daemon
   .command("restart")
   .description("stop and start the daemon (config changes marked restart required)")
   .action(async () => {
-    const cfg = loadConfig();
-    const shutdown = async () => { await api("/api/shutdown", { method: "POST" }); };
-    const waitStopped = async () => {
-      for (let i = 0; i < 50; i++) {
-        if (!(await healthy())) break;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
-      await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
-    };
-    const mark = stdoutLogMark(cafeHome());
-    const managed = await (await import("../service.ts")).restartManagedService(cafeHome(), {
-      verifyRunning: () => assertNotForeign(cafeHome()), shutdown, waitStopped,
-    });
-    if (managed) {
-      await awaitManagedStart(cafeHome(), mark, `the autostart job for ${cafeHome()} was restarted`);
-    } else {
-      if (await ownDaemonRunning()) {
-        await shutdown();
-        await waitStopped();
-      }
-      await ensureDaemon({ root: cfg.mode === "root" });
-    }
+    await (await import("../hub.ts")).restartDaemon();
     const h = await api("/api/health");
     out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });
@@ -261,10 +256,10 @@ daemon
         `url:       ${base()}`,
         `web:       ${webLine(base(), settings.web?.https)}`,
         `advertise: ${loadConfig().advertise ?? "(not set; other machines use any local address)"}`,
-        `root:      ${s.isRoot ? "self" : rootLine(h)}`,
+        `root:      ${s.isRoot ? "this machine is the hub" : rootLine(h)}`,
         `tls:       ${tlsLine(h.tls)}`,
         `router:    ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}`,
-        `agents:    ${s.agents.length} (registry v${s.registryVersion})`,
+        `agents:    ${s.agents.length}`,
         // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
         `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length

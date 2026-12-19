@@ -1,5 +1,5 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { clarificationProgress, isAbortableOrderPrompt, recordedAddresses, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
+import { clarificationProgress, isAbortableOrderPrompt, recordedAddresses, relayUnverified, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
@@ -120,13 +120,13 @@ export function partyLabel(party: { id?: string; address: string }, agents: Reco
  */
 export function askerOf(
   t: Dict,
-  source: { from: { address: string; id?: string }; origin?: "human" | "agent"; via?: { address: string; id?: string }; provenanceVerified?: boolean },
+  source: { from: { address: string; id?: string }; origin?: "human" | "agent"; via?: { address: string; id?: string }; provenanceVerified?: boolean; personSent?: true },
   followUp = false,
   agents: Record<string, AgentRecord> = {},
 ): { who: string; verb: string } {
   if (source.origin === "agent") return {
     who: partyLabel(source.via ?? source.from, agents),
-    verb: source.provenanceVerified === true ? t.relayedVerb : t.unverifiedRelayedVerb,
+    verb: relayUnverified(source) ? t.unverifiedRelayedVerb : t.relayedVerb,
   };
   if (source.from.address.startsWith("web@")) return { who: t.you, verb: followUp ? t.followUpLabel : t.askedVerb };
   return { who: partyLabel(source.from, agents), verb: followUp ? t.followUpLabel : t.askedVerb };

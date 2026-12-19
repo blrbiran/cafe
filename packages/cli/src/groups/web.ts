@@ -16,7 +16,8 @@ export function registerWeb(program: Command): void {
     .option("--link", "print a one-use encrypted link for another device (a phone): works once within 5 minutes")
     .option("--unlink-all", "unlink every browser and device linked to you (a lost phone)")
     .action(async (o: { print?: boolean; link?: boolean; unlinkAll?: boolean }) => {
-      await ensureDaemon();
+      // Opening the Web is a person asking for cafe to run, even after a `cafe daemon stop`.
+      await ensureDaemon({ explicit: true });
       const headers = { "x-cafe-operator-key": localOperatorKey(), "x-cafe-order-owner": orderOwnerKey() };
       if (o.unlinkAll) {
         const r = await api<{ removed: number }>("/api/owner/unlink-all", { method: "POST", headers, redirect: "error" });

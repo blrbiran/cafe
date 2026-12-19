@@ -4,7 +4,7 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
-import { cafeHome, loadConfig, saveRuntimeConfig } from "./config.ts";
+import { cafeHome, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
@@ -116,6 +116,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
   const releaseLease = acquireWriterLease(home);
   if (!releaseLease) throw busy();
+  // A running daemon is not stopped, whoever started it (see stoppedMarker).
+  rmSync(stoppedMarker(home), { force: true });
   const opened: StartupResources = {};
   let releasePid: (() => void) | undefined;
   let stopping: Promise<void> | undefined;
@@ -405,6 +407,12 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
       try {
         const roots = (await discoverRoots(2000)).filter((r) => r.host !== config.host);
         if (!shouldSearch()) return;
+        if (roots.length === 1 && security.mode === "tls") {
+          // Round 165: an encrypted hub admits only enrolled machines, so pointing at it here would
+          // only end in a refusal (and make this standalone look like a member of that network).
+          daemon.log(`found the hub ${roots[0]!.host} at ${roots[0]!.addr}; to join it, run cafe host invite on that machine and the cafe connect command it prints here`);
+          return;
+        }
         if (roots.length === 1) {
           daemon.setRoot(roots[0]!.addr);
           daemon.log(`discovered root ${roots[0]!.host} at ${roots[0]!.addr}`);

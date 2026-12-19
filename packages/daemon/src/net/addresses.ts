@@ -55,8 +55,19 @@ export function joinAddresses(o: { advertise?: string; port: number; tlsPort?: n
     const tlsAddress = hostWithPort(bareHost(address), port);
     return { addresses: namesMainPort && tlsAddress !== address ? [tlsAddress, address] : [address], advertised: true };
   }
-  const lan = o.lan.length ? o.lan : ["127.0.0.1"];
+  const reachable = o.lan.filter((a) => !unreachableFromOthers(a));
+  const lan = reachable.length ? reachable : o.lan.length ? o.lan : ["127.0.0.1"];
   return { addresses: lan.map((a) => hostWithPort(a, port)), advertised: false };
+}
+
+/**
+ * Round 165: addresses another machine cannot dial, left out of join suggestions when any other
+ * exists: link-local 169.254/16, and 198.18/15 (RFC 2544 benchmarking), which proxy tools such as
+ * Clash or Surge give their TUN interface — a newcomer was offered `198.18.0.1` as the way in.
+ */
+function unreachableFromOthers(ip: string): boolean {
+  const [a, b] = ip.split(".").map(Number);
+  return (a === 169 && b === 254) || (a === 198 && (b === 18 || b === 19));
 }
 
 /**

@@ -27,7 +27,8 @@ barista
     if (o.tui && o.agent !== "codex") throw new Error("--tui is for --agent codex; for Claude Code run `cafe claude install`");
     if (o.thread && !o.tui) throw new Error("--thread needs --tui");
     if (o.tui && (o.write || o.model)) throw new Error("--tui uses the session's own model and permissions; drop --write / --model");
-    await ensureDaemon();
+    // Starting an agent is a person asking for cafe to run, even after a `cafe daemon stop`.
+    await ensureDaemon({ explicit: true });
     const dir = resolve(o.dir);
     // A TUI Barista is only useful next to a running Codex session. Check here, where the person is
     // looking, instead of only inside the supervised worker whose error nobody sees (#82). A remote
