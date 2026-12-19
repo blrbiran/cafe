@@ -51,7 +51,7 @@ Commands:
   commands                                             slash-command entry points for pi / omp / Claude Code / Codex
   artifacts                                            report and collect attachment blobs no Thread points at (#186)
   doctor                                               check daemon, identity, extension, skill and root; print the next command
-  skill                                                manage the cafe skill for Claude Code / Codex / pi
+  skill                                                the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI
   connector                                            out-of-process Customer connectors (v4-3; Discord first)
   help [command]                                       display help for command
 
@@ -1399,24 +1399,39 @@ Options:
 === cafe skill
 Usage: cafe skill [options] [command]
 
-manage the cafe skill for Claude Code / Codex / pi
+the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI
 
 Options:
-  -h, --help         display help for command
+  -h, --help           display help for command
 
 Commands:
-  install [options]  symlink it into ~/.claude/skills/cafe and
-                     ~/.agents/skills/cafe
-  help [command]     display help for command
+  install [options]    link it into ~/.claude/skills/cafe and
+                       ~/.agents/skills/cafe, let Codex run cafe's Customer
+                       commands outside its sandbox, and remove the retired cafe
+                       MCP server
+  uninstall [options]  remove cafe's skill links and its Codex rule
+  help [command]       display help for command
 
 === cafe skill install
 Usage: cafe skill install [options]
 
-symlink it into ~/.claude/skills/cafe and ~/.agents/skills/cafe
+link it into ~/.claude/skills/cafe and ~/.agents/skills/cafe, let Codex run
+cafe's Customer commands outside its sandbox, and remove the retired cafe MCP
+server
 
 Options:
   --dry-run   print what would change
-  --force     replace an existing link or directory cafe did not create
+  --force     replace an existing link, directory or Codex rule file cafe did
+              not create
+  -h, --help  display help for command
+
+=== cafe skill uninstall
+Usage: cafe skill uninstall [options]
+
+remove cafe's skill links and its Codex rule
+
+Options:
+  --dry-run   print what would change
   -h, --help  display help for command
 
 === cafe connector

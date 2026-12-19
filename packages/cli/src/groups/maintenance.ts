@@ -1,11 +1,12 @@
-import { existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { Command } from "commander";
 import { cafeHome, loadConfig } from "../../../daemon/src/config.ts";
 
 import { api, base, ensureDaemon, isLocalDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
+import { hostRunner, installSkill, uninstallSkill, type HostPaths } from "../agent-hosts.ts";
 
 /** Round 92 (#319 v9 E2): the `maintenance` commands, registered by main.ts in their original order. */
 export function registerMaintenance(program: Command): void {
@@ -50,61 +51,31 @@ program
     if (!res.ok) process.exitCode = 1;
   });
 
-function lstatSafe(p: string) {
-  try {
-    return lstatSync(p);
-  } catch {
-    return undefined;
-  }
+const skill = program
+  .command("skill")
+  .description("the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI");
+skill
+  .command("install")
+  .description("link it into ~/.claude/skills/cafe and ~/.agents/skills/cafe, let Codex run cafe's Customer commands outside its sandbox, and remove the retired cafe MCP server")
+  .option("--dry-run", "print what would change")
+  .option("--force", "replace an existing link, directory or Codex rule file cafe did not create")
+  .action((o) => {
+    const lines = installSkill(hostPaths(here), { dryRun: !!o.dryRun, force: !!o.force });
+    out(lines.join("\n"), { results: lines, dryRun: !!o.dryRun });
+  });
+skill
+  .command("uninstall")
+  .description("remove cafe's skill links and its Codex rule")
+  .option("--dry-run", "print what would change")
+  .action((o) => {
+    const lines = uninstallSkill(hostPaths(here), { dryRun: !!o.dryRun });
+    out(lines.join("\n"), { results: lines, dryRun: !!o.dryRun });
+  });
 }
 
-program
-  .command("skill")
-  .description("manage the cafe skill for Claude Code / Codex / pi")
-  .command("install")
-  .description("symlink it into ~/.claude/skills/cafe and ~/.agents/skills/cafe")
-  .option("--dry-run", "print what would change")
-  .option("--force", "replace an existing link or directory cafe did not create")
-  .action((o) => {
-    // Published package: dist/cli.js with ../skills/cafe; repo: packages/cli/src → ../../../skills/cafe.
-    const src = [resolve(here, "../skills/cafe"), resolve(here, "../../../skills/cafe")].find((d) => existsSync(join(d, "SKILL.md")))!;
-    const targets = [join(homedir(), ".claude/skills/cafe"), join(homedir(), ".agents/skills/cafe")];
-    const done: string[] = [];
-    for (const t of targets) {
-      const existing = lstatSafe(t);
-      if (existing) {
-        const isLink = existing.isSymbolicLink();
-        const target = isLink ? readlinkSync(t) : undefined;
-        if (target === src) {
-          done.push(`${t} (already linked)`);
-          continue;
-        }
-        // A stale link to another checkout (repo moved) is safe to repoint.
-        if (isLink && !o.force) {
-          if (o.dryRun) {
-            done.push(`${t} -> ${src} (would repoint from ${target})`);
-          } else {
-            rmSync(t, { force: true });
-            symlinkSync(src, t);
-            done.push(`${t} -> ${src} (repointed from ${target})`);
-          }
-          continue;
-        }
-        if (o.force && !o.dryRun) {
-          rmSync(t, { recursive: true, force: true });
-          symlinkSync(src, t);
-          done.push(`${t} -> ${src} (replaced; was ${target ?? "a directory"})`);
-          continue;
-        }
-        done.push(`${t} (exists${isLink ? ` -> ${target}` : ""}, skipped — rerun with --force to replace)`);
-        continue;
-      }
-      if (!o.dryRun) {
-        mkdirSync(dirname(t), { recursive: true });
-        symlinkSync(src, t);
-      }
-      done.push(o.dryRun ? `${t} -> ${src} (dry run)` : `${t} -> ${src}`);
-    }
-    out(done.join("\n"), { targets: done, dryRun: !!o.dryRun });
-  });
+/** The skill shipped with this CLI: published package dist/cli.js → ../skills/cafe; repo packages/cli/src → ../../../skills/cafe. */
+export function hostPaths(here: string): HostPaths {
+  const skillSrc = [resolve(here, "../skills/cafe"), resolve(here, "../../../skills/cafe")].find((d) => existsSync(join(d, "SKILL.md")))!;
+  const userHome = homedir();
+  return { skillSrc, userHome, env: process.env, run: hostRunner(userHome, process.env) };
 }
