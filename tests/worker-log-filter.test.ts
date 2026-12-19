@@ -107,3 +107,31 @@ describe("UI repaint frames are throttled (#362)", () => {
     expect(kept.trim().split("\n")).toHaveLength(1);
   });
 });
+
+// Round 161: a real 18-day headless log was 7.7 MiB, 65% of it `available_commands_update` (the same
+// ~57 KB command list at every start) and 7% `agent_end` (every message of the run, already logged one
+// by one in `message_end`). They are reduced to a count; the rest of the frame stays.
+describe("frames that repeat what the log already has are counted (Round 161)", () => {
+  it("counts the command list and the run's messages, keeping the other fields", () => {
+    const filter = new WorkerLogFilter();
+    const commands = Array.from({ length: 300 }, (_, i) => ({ name: `cmd${i}`, description: "x".repeat(150) }));
+    const a = JSON.parse(filter.write(frame({ type: "available_commands_update", commands })));
+    expect(a).toEqual({ type: "available_commands_update", commands: 300 });
+    const messages = Array.from({ length: 40 }, () => ({ role: "assistant", content: "y".repeat(2000) }));
+    const line = filter.write(frame({ type: "agent_end", messages, willRetry: false }));
+    expect(JSON.parse(line)).toEqual({ type: "agent_end", messages: 40, willRetry: false });
+    expect(line.length).toBeLessThan(100);
+  });
+
+  it("keeps only the role of message_start: its message is logged whole at message_end", () => {
+    const filter = new WorkerLogFilter();
+    const message = { role: "user", content: [{ type: "text", text: "z".repeat(5000) }] };
+    expect(JSON.parse(filter.write(frame({ type: "message_start", message })))).toEqual({ type: "message_start", message: { role: "user" } });
+    expect(JSON.parse(filter.write(frame({ type: "message_end", message })))).toEqual({ type: "message_end", message });
+  });
+
+  it("leaves a frame of those types without the array as it was", () => {
+    const filter = new WorkerLogFilter();
+    expect(filter.write("{\"type\":\"agent_end\",\"timestamp\":1}\n")).toBe("{\"type\":\"agent_end\",\"timestamp\":1}\n");
+  });
+});

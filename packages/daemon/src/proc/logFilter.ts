@@ -5,7 +5,8 @@
  * to its 16 MiB cap in about 20 minutes, throwing away the useful lines with the noise.
  *
  * This filter is line-oriented: complete lines are parsed, the two streaming types are reduced to
- * their incremental information (the delta, or just the tool identity), and everything else —
+ * their incremental information (the delta, or just the tool identity), frames that repeat what is
+ * already logged are reduced to a count or a role (Round 161), and everything else —
  * non-JSON stderr, unknown frames, malformed lines — passes through byte-for-byte. A trailing
  * partial line is buffered until it completes or the caller flushes.
  */
@@ -86,6 +87,16 @@ export class WorkerLogFilter {
         ...(typeof delta === "string" ? { delta } : {}),
       });
     }
+    // Round 161: a frame that only repeats what the log already has keeps its shape, its array as a count;
+    // `message_start` keeps the role (the whole message is logged at its `message_end`).
+    const repeated = typeof f.type === "string" ? COUNTED.get(f.type) : undefined;
+    if (repeated && Array.isArray((frame as Record<string, unknown>)[repeated])) {
+      return JSON.stringify({ ...frame, [repeated]: ((frame as Record<string, unknown>)[repeated] as unknown[]).length });
+    }
+    if (f.type === "message_start") {
+      const role = (frame as { message?: { role?: unknown } }).message?.role;
+      return JSON.stringify({ ...frame, message: typeof role === "string" ? { role } : {} });
+    }
     if (f.type === "tool_execution_update") {
       return JSON.stringify({
         type: "tool_execution_update",
@@ -115,6 +126,13 @@ export class WorkerLogFilter {
     return line;
   }
 }
+
+/**
+ * Round 161: frames whose big array repeats what is already logged: the command list a runtime prints at
+ * every start (65% of a real 18-day log), and the whole run's messages at `agent_end` (each one is already
+ * in its `message_end`).
+ */
+const COUNTED = new Map([["available_commands_update", "commands"], ["agent_end", "messages"]]);
 
 /** #362: UI-only repaint methods a headless worker never displays; see `rpc-ui.ts` FIRE_AND_FORGET. */
 const UI_REPAINT = new Set(["setStatus", "setWidget", "setTitle", "set_editor_text"]);
