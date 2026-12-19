@@ -7,7 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Command, Option } from "commander";
-import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, START_AGENT_NEXT, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
@@ -172,7 +172,7 @@ program
         const waiting = reportedTerminalWait(a);
         return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${agentAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
       });
-    out(lines.join("\n") || "(no agents)", list);
+    out(lines.join("\n") || `no agents yet\nnext: ${START_AGENT_NEXT}`, list);
   });
 
 /** Short "what runs it" column for `cafe agents`: the agent kind (pi, omp, codex, claude, command), `·tui` when

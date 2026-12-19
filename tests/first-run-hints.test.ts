@@ -1,0 +1,48 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { orderDeliveryFailure, START_AGENT_NEXT } from "@cafe/protocol";
+import { startDaemon, useCleanup } from "./helpers.ts";
+
+const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
+const cleanup = useCleanup();
+
+/** Round 160 new-user walkthrough: a first run with no agent must say what to do next. */
+describe("first-run hints", () => {
+  it("a failed delivery says what happened once and, where there is one, the next step", () => {
+    const none = orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "no eligible baristas", failure: "no_online_barista" } })!;
+    expect(none.message).toBe("Not delivered: no eligible baristas (Thread T, Order O)");
+    expect(none.next).toContain("cafe agents");
+    expect(none.next).toContain(START_AGENT_NEXT);
+    const noOwner = orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "nobody", noOwner: true } })!;
+    expect(noOwner.code).toBe("no_owner");
+    expect(noOwner.next).toContain("--to <address>");
+    expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_team" } })!.next).toBeUndefined();
+  });
+
+  it("cafe agents and cafe ask on an empty network point at starting an agent", async () => {
+    const d = await startDaemon("first-run");
+    cleanup.push(() => d.stop());
+    const home = mkdtempSync(join(tmpdir(), "cafe-first-run-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    writeFileSync(join(home, "config.yml"), `port: ${d.server.port}\nhost: cli\ntoken: t0k\n`);
+    // Async: the daemon runs in this process, so a blocking spawn would starve it.
+    const cafe = (...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+      const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+      let stdout = "";
+      let stderr = "";
+      p.stdout.on("data", (c) => (stdout += c));
+      p.stderr.on("data", (c) => (stderr += c));
+      p.on("close", (status) => done({ status, stdout, stderr }));
+    });
+    const agents = await cafe("agents");
+    expect(agents.status, agents.stderr).toBe(0);
+    expect(agents.stdout).toBe(`no agents yet\nnext: ${START_AGENT_NEXT}\n`);
+    const ask = await cafe("ask", "where do the tests live?");
+    expect(ask.status).toBe(1);
+    expect(ask.stderr).toMatch(/^cafe: no_online_barista: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);
+    expect(ask.stderr).not.toContain("Not delivered (");
+  });
+});
