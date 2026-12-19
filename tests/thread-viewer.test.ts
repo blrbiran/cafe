@@ -1,3 +1,5 @@
+import { request as httpRequest } from "node:http";
+import { networkInterfaces } from "node:os";
 import { expect, it } from "vitest";
 import { barista, identity, startDaemon, useCleanup, waitFor } from "./helpers.ts";
 
@@ -41,4 +43,39 @@ it("reports cancel/stop on the detail and answerable questions on the children l
   expect(follow.threadId).toBe(parent.threadId);
   expect((await detail(mine)).viewer).toMatchObject({ cancel: false });
   expect((await detail(theirs)).viewer).toMatchObject({ cancel: true });
+});
+
+/** The machine's LAN address, so a request reaches the daemon as a remote (non-loopback) caller. */
+function lanAddress(): string | undefined {
+  for (const list of Object.values(networkInterfaces())) for (const ni of list ?? []) if (ni.family === "IPv4" && !ni.internal) return ni.address;
+  return undefined;
+}
+
+function remote(addr: string, path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port: Number(addr.split(":")[1]), path, method: init.method ?? "GET", headers: { authorization: "Bearer t0k", ...init.headers }, localAddress: lanAddress() }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end(init.body);
+  });
+}
+
+it("ignores the owner key on a remote plain-HTTP read and refuses it on a cancel (§4.3)", async () => {
+  // Without a non-loopback interface every request is loopback; nothing remote to check.
+  if (!lanAddress()) return;
+  const d = await startDaemon("viewer-remote", { mode: "root" });
+  cleanup.push(d.stop);
+  const mine = "b".repeat(64);
+  const order = await d.daemon.createOrder({ kind: "order", body: "hold", to: "nobody" }, undefined, mine).catch(() => undefined);
+  const threadId = order?.threadId ?? (await d.daemon.createOrder({ kind: "order", body: "hold" }, undefined, mine)).threadId;
+  const detail = await remote(d.addr, `/api/threads/${threadId}`, { headers: { "x-cafe-order-owner": mine } });
+  expect(detail.status).toBe(200);
+  expect(JSON.parse(detail.body).viewer).toBeUndefined();
+  const cancel = await remote(d.addr, `/api/threads/${threadId}/cancel`, { method: "POST", headers: { "x-cafe-order-owner": mine, "content-type": "application/json" }, body: JSON.stringify({ orderId: order?.orderId ?? "x" }) });
+  expect(cancel.status).toBe(403);
+  expect(JSON.parse(cancel.body).error).toBe("tls_required");
 });

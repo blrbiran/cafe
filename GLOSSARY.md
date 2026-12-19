@@ -36,7 +36,7 @@ _Avoid_ consumer, requester, client
 
 **Owner**
 
-The person an Order belongs to: who may answer its questions, cancel it or stop its task. On one Home the person's CLI and the browsers linked with `cafe web` are the same owner; an agent or MCP client is a separate Customer and owns only its own Orders.
+The person an Order belongs to: who may answer its questions, cancel it or stop its task. On one Home the person's CLI and the browsers linked with `cafe web` are the same owner; an agent or MCP client is a separate Customer and owns only its own Orders. The person (that CLI key or a linked browser) also cancels, stops and answers for any work that began on their Home, whoever's client started it.
 
 _Avoid_ account, user (for this sense)
 

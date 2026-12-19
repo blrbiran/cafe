@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { Methods } from "@cafe/protocol";
@@ -57,6 +57,13 @@ it("a stop on the task's Home cancels work another Home created and refuses new 
   await waitFor(() => !!worker.daemon.metaOf(child.threadId));
   // The worker Home stamps its own child with the owner Home's task.
   expect(worker.daemon.metaOf(child.threadId)!.task).toEqual({ threadId: rootOrder.threadId, orderId: rootOrder.orderId, host: owner.daemon.host });
+  // Spec one person §4.3/§4.6: on the worker Home its person may cancel the child (local work) but is
+  // told to stop the task on the Home it began on; a stranger may do neither.
+  const workerPerson = "e".repeat(64);
+  writeFileSync(join(worker.home, "order-owner.key"), workerPerson, { mode: 0o600 });
+  const childMeta = worker.daemon.metaOf(child.threadId)!;
+  expect(worker.daemon.viewerOf(childMeta, workerPerson)).toEqual({ cancel: true, stop: false, stopHost: owner.daemon.host });
+  expect(worker.daemon.viewerOf(childMeta, "c".repeat(64))).toEqual({ cancel: false, stop: false, stopHost: owner.daemon.host });
 
   const stopped = await stop();
   expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);

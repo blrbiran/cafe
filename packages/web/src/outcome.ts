@@ -277,15 +277,14 @@ export function declineStep(t: Dict, d: UnavailableDecline & { skipped?: boolean
 }
 
 /**
- * Spec 2026-12-19 one person §4.3: why this viewer is not offered Answer/Cancel/Stop here, so the
- * page says what to do instead of failing after the person acts. `linked`: this browser is linked
- * to the person on this Home (then the owner is someone else, such as an agent or MCP client).
+ * Spec 2026-12-19 one person §4.3/§4.6: why this viewer is not offered Answer/Cancel/Stop here, so the
+ * page says what to do instead of failing after the person acts. A linked browser is the person, who
+ * may cancel and stop all work that began on this Home, so it needs no reason there.
  */
-export type ViewerReason = "https" | "elsewhere" | "link" | "other";
-export function viewerReason(meta: ThreadMeta, host: string, opts: { keyless: boolean; linked?: boolean; taskHost?: string }): ViewerReason {
+export type ViewerReason = "https" | "elsewhere" | "link";
+export function viewerReason(meta: ThreadMeta, host: string, opts: { keyless: boolean; linked?: boolean; taskHost?: string }): ViewerReason | undefined {
   if (opts.keyless) return "https";
   // `taskHost`: the task this conversation belongs to began on another Host (stop it there).
   if (meta.from.host !== host || (opts.taskHost && opts.taskHost !== host)) return "elsewhere";
-  if (!meta.from.id.startsWith("cli:") || opts.linked) return "other";
-  return "link";
+  return opts.linked ? undefined : "link";
 }

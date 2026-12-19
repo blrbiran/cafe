@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
@@ -17,6 +17,8 @@ async function home() {
   const d = await startDaemon("pair");
   cleanup.push(d.stop);
   const operator = readFileSync(join(d.home, "operator.key"), "utf8");
+  // §4.6: `cli` is this Home's CLI key, the person who links devices.
+  writeFileSync(join(d.home, "order-owner.key"), cli, { mode: 0o600 });
   const call = async (method: string, path: string, headers: Record<string, string>, body?: unknown) => {
     const res = await fetch(`http://${d.addr}${path}`, {
       method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers }, ...(body ? { body: JSON.stringify(body) } : {}),
@@ -68,18 +70,21 @@ it("never re-links a browser that belongs to someone else, and never links a per
   const { d, mint, redeem } = await home();
   const other = "e".repeat(64);
   expect((await redeem((await mint(cli)).body.code, browser)).status).toBe(200);
-  // A code from another credential cannot take the browser over.
-  const takeover = await redeem((await mint(other)).body.code, browser);
-  expect(takeover.status).toBe(409);
+  // §4.6 (review I1): only this Home's CLI key mints, so no other credential can take the browser over.
+  const foreign = await mint(other);
+  expect(foreign.status).toBe(400);
+  expect(foreign.body.error).toBe("not_owner");
   expect(d.daemon.store.ownerLinks.person(digest(browser))).toBe(digest(cli));
-  // The person itself (with a linked device) cannot become someone's device.
-  expect((await redeem((await mint(other)).body.code, cli)).status).toBe(409);
   // Redeeming with the person's own key changes nothing.
   expect((await redeem((await mint(cli)).body.code, cli)).body).toEqual({ linked: true });
   // A device's code mints for its person: links stay one level.
   const viaDevice = d.daemon.mintPairCode(browser);
   d.daemon.redeemPairCode(viaDevice.code, phone);
   expect(d.daemon.store.ownerLinks.person(digest(phone))).toBe(digest(cli));
+  // A key with devices of its own (linked before only the Home key could mint) cannot become a device.
+  const stranger = "f".repeat(64);
+  expect(d.daemon.store.ownerLinks.link(digest(other), digest(stranger))).toBe("linked");
+  expect(() => d.daemon.redeemPairCode(d.daemon.mintPairCode(cli).code, stranger)).toThrow(expect.objectContaining({ code: "conflict" }));
 });
 
 it("expires codes after 5 minutes and keeps at most 16 live", async () => {

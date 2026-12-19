@@ -31,6 +31,7 @@ import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
 import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
 import { OperatorCredentials, type MaintenanceProofs } from "./api/update-maintenance-auth.ts";
+import { HomePerson } from "./home-person.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
@@ -679,6 +680,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
+      this.#homePerson = new HomePerson(opts.home);
       this.#operatorCredentials = new OperatorCredentials(opts.home, {
         read: () => this.store.getKv<string>("operator-key-digest"),
         commit: (digest) => { this.store.durably(() => this.store.setKv("operator-key-digest", digest)); },
@@ -977,6 +979,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   readonly #operatorCredentials: OperatorCredentials;
+  /** Spec one person §4.6: this Home's CLI owner key, the person who controls its work. */
+  readonly #homePerson: HomePerson;
 
   private get operatorKeyDigest(): string { return this.#operatorCredentials.digest; }
 
@@ -4267,7 +4271,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw notOwner();
     }
     const owner = this.clarificationOwner(meta);
-    if (!owner || !this.ownerMatches(owner.digest, ownerKey)) throw notOwner();
+    // §4.6: the asker's own person, or the person at this Home (an MCP client has no answer path).
+    if (!owner || !(this.ownerMatches(owner.digest, ownerKey) || this.isHomePerson(this.ownerPerson(ownerKey)))) throw notOwner();
     const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".
     this.assertTaskAdmits(this.affiliate(parent));
@@ -5941,7 +5946,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!operator && (auth.operatorKey !== undefined || !OwnershipKey.safeParse(auth.ownerKey).success)) return;
       try {
         return observeCancelLinkedWork(this.store, threadId, scope, (root) =>
-          root.from.host === this.host && (!!operator || this.ownsCancellation(root, auth.ownerKey)));
+          root.from.host === this.host && (!!operator || this.controls(root, auth.ownerKey)));
       } catch {
         this.log("could not observe linked work for cancellation advice");
       }
@@ -5976,6 +5981,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const registeredCreator = agentId && this.agents.get(agentId) === peer && t.order.from.id === agentId;
     let actor: ThreadEnvelope["actor"];
     let actorCredential: { kind: "human" | "operator"; credentialDigest: string } | undefined;
+    let cancelledBy: string | undefined;
     if (registeredCreator) {
       actor = { kind: "agent", principalId: agentId };
     } else if (peer && t.customerPeer === peer) {
@@ -5989,10 +5995,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("not_order_owner", "the installed connector does not own this Order");
       }
       actor = { kind: "connector", principalId: principal.principalId };
-    } else if (this.ownsCancellation(t.order, auth.ownerKey)) {
+    } else if (!auth.peer && this.controls(t.order, auth.ownerKey)) {
       actorCredential = { kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!) };
+      if (!this.ownsCancellation(t.order, auth.ownerKey)) cancelledBy = this.personLabel;
     } else {
-      throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
+      throw new RpcError("not_order_owner", "only the requester, the person at this Home (the CLI or a browser linked with `cafe web`) or a local operator can cancel this Order");
     }
     if (t.order.clarificationRecipient && this.facts.close(current.file, orderId)) {
       // The legacy retry reuses its failed Order ID. The old close would block the new terminal
@@ -6013,7 +6020,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return [{ address: rec.address, since: prompt.since, ...(prompt.title ? { title: prompt.title } : {}),
         ...(abortable ? { omitTerminalActionHint: true } : {}) }];
     });
-    this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
+    this.emitEvent(t.order, { type: "order.cancelled", by: cancelledBy ?? (actor?.kind === "operator" ? "operator" : t.order.from.address) }, { actor });
     this.orderInput(t, { kind: "command", command: "cancel" });
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
     const recovered = observed.size ? await this.observeCancelRecovery(observed) : [];
@@ -6047,11 +6054,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean; stopHost?: string } {
     const current = meta.orderId ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
-    const cancel = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
+    const cancel = !!current && current.from.host === this.host && this.controls(current, ownerKey);
     const resolved = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId) : undefined;
     // The task began on another Host: say where it can be stopped.
     if (resolved && !resolved.root) return { cancel, stop: false, stopHost: resolved.rootRef.host };
-    return { cancel, stop: !!resolved?.root && this.ownsCancellation(resolved.root, ownerKey) };
+    return { cancel, stop: !!resolved?.root && this.controls(resolved.root, ownerKey) };
   }
 
   /** Spec 2026-12-19 one person §4.2: live pair codes, by digest; in memory (a restart means `cafe web` again). */
@@ -6064,6 +6071,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   mintPairCode(ownerKey: string | undefined, now = Date.now()): { code: string; expiresAt: number } {
     const person = this.ownerPerson(ownerKey);
     if (!person) throw new RpcError("caller_identity_required", "send the CLI owner credential to link a browser");
+    // §4.6 (review I1): one person per Home by construction — only this Home's CLI key links devices.
+    if (!this.isHomePerson(person)) throw new RpcError("not_owner", "link browsers with this Home's CLI owner key (run `cafe web` here)");
     for (const [digest, entry] of this.pairCodes) if (entry.expiresAt <= now) this.pairCodes.delete(digest);
     while (this.pairCodes.size >= PAIR_CODES_MAX) this.pairCodes.delete(this.pairCodes.keys().next().value!);
     const code = base32(randomBytes(16));
@@ -6082,7 +6091,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (entry) this.pairCodes.delete(digest);
       throw new RpcError("pair_code_invalid", "this link has expired or was already used; run `cafe web` again");
     }
-    const outcome = this.store.ownerLinks.link(ownershipDigest(key.data), entry.person, now);
+    const device = ownershipDigest(key.data);
+    // §4.6 (review I1): a link to someone who is no longer the person here (another key, or a CLI key
+    // since replaced) is stale; the Home's own code, confirmed by a click, replaces it.
+    const current = this.store.ownerLinks.linked(device) ? this.store.ownerLinks.person(device) : undefined;
+    if (current && current !== entry.person && !this.isHomePerson(current) && this.isHomePerson(entry.person)) this.store.ownerLinks.unlink(device);
+    const outcome = this.store.ownerLinks.link(device, entry.person, now);
     if (outcome === "conflict") {
       throw new RpcError("conflict", "this browser is already linked to someone else here, or others are linked to it; unlink it in Settings first");
     }
@@ -6110,11 +6124,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { removed };
   }
 
-  /** §4.2: whether the browser holding `ownerKey` is linked to a person here. */
+  /**
+   * §4.2: whether the browser holding `ownerKey` is linked to the person at this Home (§4.6). A link
+   * to some other key (or to a CLI key since replaced) reads as not linked, so the Web offers linking.
+   */
   ownerStatus(ownerKey: string | undefined): { linked: boolean } {
     const key = OwnershipKey.safeParse(ownerKey);
     if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential");
-    return { linked: this.store.ownerLinks.linked(ownershipDigest(key.data)) };
+    const digest = ownershipDigest(key.data);
+    return { linked: this.store.ownerLinks.linked(digest) && this.isHomePerson(this.store.ownerLinks.person(digest)) };
   }
 
   /** §4.3: the children on this page whose question this owner credential can answer now. */
@@ -6156,11 +6174,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       requestedBy = `connector:${principal.principalId}`;
       actor = { kind: "connector", principalId: principal.principalId };
-    } else if (!peer && this.ownsCancellation(root, auth.ownerKey)) {
-      requestedBy = root.from.id;
+    } else if (!peer && this.controls(root, auth.ownerKey)) {
+      requestedBy = this.ownsCancellation(root, auth.ownerKey) ? root.from.id : "person";
       actor = { kind: "human", principalId: this.store.principals.put({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
     } else {
-      throw new RpcError("not_order_owner", "only the requester or a local operator can stop this task");
+      throw new RpcError("not_order_owner", "only the requester, the person at this Home (the CLI or a browser linked with `cafe web`) or a local operator can stop this task");
     }
     const key = taskKey(rootRef);
     const record = this.store.recordTaskStop(key, {
@@ -6186,7 +6204,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private applyTaskStop(record: TaskStopRecord, actor: ThreadEnvelope["actor"]): void {
     const key = recordKey(record, this.host);
     // Workers are told who stopped the task: the person (or Agent) who started it.
-    const by = this.findParentOrder(record.orderId, record.threadId)?.from.address ?? "the task's requester";
+    // §4.6: or the person at this Home, when they stopped someone else's task.
+    const by = record.requestedBy === "person" ? this.personLabel : this.findParentOrder(record.orderId, record.threadId)?.from.address ?? "the task's requester";
     for (const t of [...this.tracking.values()]) {
       if (t.state.status !== "open" || t.order.from.host !== this.host) continue;
       if (orderStopKey(t.order, this.host) !== key) continue;
@@ -7626,6 +7645,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
+   * Spec 2026-12-19 one person rev.3 §4.6: who may cancel or stop an Order — its requester, or the
+   * person at this Home (the CLI key or a device linked to it) for work that began here. Replace,
+   * answer, reports and the inbox stay with the requester (`ownerMatches`).
+   */
+  private controls(order: Order, ownerKey?: string): boolean {
+    if (this.ownsCancellation(order, ownerKey)) return true;
+    return order.from.host === this.host && this.isHomePerson(this.ownerPerson(ownerKey));
+  }
+
+  /** §4.6: this person is the one at this Home: its CLI key, or a device linked to that key. */
+  private isHomePerson(person: string | undefined): boolean {
+    const home = person && this.#homePerson.digest();
+    return !!home && this.store.ownerLinks.person(home) === person;
+  }
+
+  /** §4.6: the label the cancelled work is told it was stopped by, when the person (not its requester) did it. */
+  private get personLabel(): string { return `the person at ${this.host}`; }
+
+  /**
    * Spec 2026-12-19 one person §4.1: the one owner rule. A stored owner digest and the caller's owner
    * key match when they are the same person on this Home: the same credential, or a device linked
    * to it (`cafe web`). Every "is this yours" decision goes through here or `ownerPerson`.
@@ -7665,7 +7703,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host) return undefined;
     const digest = this.store.getKv<string>(`human-owner:${parent.orderId}`);
     // `only` (a person): someone else's question costs no journal read (the inbox scans every unanswered one).
-    if (!digest || (only !== undefined && this.store.ownerLinks.person(digest) !== only)) return undefined;
+    // §4.6: the person at this Home may answer every local question.
+    if (!digest || (only !== undefined && this.store.ownerLinks.person(digest) !== only && !this.isHomePerson(only))) return undefined;
     const delivered = this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host);
     return delivered ? { parent, digest } : undefined;
   }
