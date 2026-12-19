@@ -61,3 +61,44 @@ describe("Web: why nobody got it", () => {
     }
   });
 });
+
+// Round 164 two-machine walkthrough: with the Root down, a child said "no agents yet" and told the person
+// to start an agent here, though the agent they asked for lives on another machine.
+describe("a child whose Root is unreachable", () => {
+  it("says the Root is the problem in cafe agents, cafe ask and the Web", async () => {
+    const d = await startDaemon("lonely-child", { config: { root: "127.0.0.1:1" } });
+    cleanup.push(() => d.stop());
+    const home = mkdtempSync(join(tmpdir(), "cafe-lonely-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    writeFileSync(join(home, "config.yml"), `port: ${d.server.port}\nhost: cli\ntoken: t0k\n`);
+    const cafe = (...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+      const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+      let stdout = "";
+      let stderr = "";
+      p.stdout.on("data", (c) => (stdout += c));
+      p.stderr.on("data", (c) => (stderr += c));
+      p.on("close", (status) => done({ status, stdout, stderr }));
+    });
+    const agents = await cafe("agents");
+    expect(agents.status, agents.stderr).toBe(0);
+    expect(agents.stdout).toMatch(/^agents on other machines are not listed: the Root is unreachable \(127\.0\.0\.1:1 \(offline[^\n]*\)\)\nnext: cafe root test\n$/);
+    expect(agents.stdout).not.toContain("no agents yet");
+
+    const ask = await cafe("ask", "--to", "project-agent#1@workstation", "where do the tests live?");
+    expect(ask.status).toBe(1);
+    expect(ask.stderr).toContain("workstation is reached through the Root, which this machine cannot reach now");
+    expect(ask.stderr).toMatch(/next: `cafe root test` says why the Root is unreachable/);
+    expect(ask.stderr).not.toContain("cafe barista start");
+
+    // A local name is still "nobody online here", with the start-an-agent advice.
+    const local = await cafe("ask", "--to", "helper#1@lonely-child", "hi");
+    expect(local.stderr).toContain(START_AGENT_NEXT);
+
+    const { whyText } = await import("../packages/web/src/outcome.ts");
+    const { dictFor } = await import("../packages/web/src/i18n.ts");
+    for (const lang of ["zh", "en"] as const) {
+      const t = dictFor(lang);
+      expect(whyText(t, { router: "explicit", targets: [], failure: "no_online_barista", hubOffline: true })).toBe(t.whyHubOffline);
+    }
+  });
+});

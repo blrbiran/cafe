@@ -862,6 +862,11 @@ export type SubOrderFailure = z.infer<typeof SubOrderFailure>;
 
 export const RoutingDecision = z.object({
   targets: z.array(z.string()),
+  /**
+   * Round 164: the named Host is reached through the Root, and this machine cannot reach the Root now,
+   * so "nobody online" is about the link, not about that Host's agents.
+   */
+  hubOffline: z.literal(true).optional(),
   mode: DeliveryMode,
   reason: z.string(),
   router: z.enum(["explicit", "followup", "llm", "rules"]),
@@ -908,7 +913,7 @@ export type RoutingDecision = z.infer<typeof RoutingDecision>;
 export function orderDeliveryFailure(result: {
   threadId: string;
   orderId: string;
-  decision?: { targets: string[]; reason: string; needsHuman?: boolean; failure?: string; noOwner?: boolean };
+  decision?: { targets: string[]; reason: string; needsHuman?: boolean; failure?: string; noOwner?: boolean; hubOffline?: true };
 }) {
   const { threadId, orderId, decision } = result;
   if (decision?.targets?.length !== 0 || decision.needsHuman) return undefined;
@@ -916,7 +921,8 @@ export function orderDeliveryFailure(result: {
   const reference = `Thread ${threadId}, Order ${orderId}`;
   // Round 160: the caller shows `code` itself; the message says what happened and, when there is a
   // generic one, what to do next (a first run hit "no eligible baristas" with no way forward).
-  const next = code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
+  const next = decision.hubOffline ? "`cafe root test` says why the Root is unreachable (start its daemon if it is stopped); ask again once `cafe daemon status` shows the Root online"
+    : code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };

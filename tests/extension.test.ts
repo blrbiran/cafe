@@ -158,6 +158,8 @@ describe("pi extension via extensions[] and packages[] (#314)", () => {
     expect(piExtensionCheck(old, f.source).detail).toContain("src/index.ts");
     f.write({});
     expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source)).toMatchObject({ level: "warn", detail: `pi: not installed (${f.source})` });
+    // Round 164: an account without pi only learns it is optional.
+    expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source, false)).toMatchObject({ level: "ok", detail: "pi is not set up on this account (optional: only for pi members)" });
   });
 
   it("install never adds a second copy when the package form is present", () => {

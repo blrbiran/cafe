@@ -305,3 +305,26 @@ describe("exact-stop writer gate evidence (#399)", () => {
     try { expect(release).toBeTypeOf("function"); } finally { release?.(); }
   });
 });
+
+// Round 164: `cafe daemon status` said "migrated from v0" on a brand-new Home.
+describe("schema status of a new database", () => {
+  it("does not call creating a database a migration, but still calls a pre-ladder v0 home one", () => {
+    const fresh = tempDir(cleanup, "cafe-fresh-");
+    const store = openStore(fresh);
+    try {
+      expect(store.schemaStatus()).toMatchObject({ version: OPEN_SCHEMA_VERSION, from: 0, migrated: false });
+    } finally {
+      store.close();
+    }
+    const old = tempDir(cleanup, "cafe-v0-");
+    const db = new DatabaseSync(join(old, "cafe.db"));
+    db.exec("CREATE TABLE legacy_marker (x INTEGER)");
+    db.close();
+    const upgraded = openStore(old);
+    try {
+      expect(upgraded.schemaStatus()).toMatchObject({ version: OPEN_SCHEMA_VERSION, from: 0, migrated: true });
+    } finally {
+      upgraded.close();
+    }
+  });
+});

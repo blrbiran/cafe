@@ -5,7 +5,11 @@ import { runtimeVersionCheck } from "../packages/cli/src/doctor.ts";
 describe("doctor runtime version line (r48)", () => {
   const err = (code: string) => Object.assign(new Error(`spawnSync claude ${code}`), { code });
   it("says missing only when the binary is not found", () => {
-    expect(runtimeVersionCheck("claude", "--agent claude", { error: err("ENOENT"), status: null }).detail).toBe("claude not on PATH (needed for --agent claude)");
+    expect(runtimeVersionCheck("claude", "--agent claude", { error: err("ENOENT"), status: null })).toMatchObject({ level: "warn", detail: "claude not on PATH (an Agent here runs --agent claude)" });
+  });
+  it("calls a runtime this Home does not use optional, not a warning (Round 164)", () => {
+    expect(runtimeVersionCheck("codex", "--agent codex", { error: err("ENOENT"), status: null }, false))
+      .toMatchObject({ level: "ok", detail: "codex is not installed (optional: only for --agent codex)", next: "install codex and sign in" });
   });
   it("says slow, not missing, on a timeout", () => {
     const line = runtimeVersionCheck("claude", "--agent claude", { error: err("ETIMEDOUT"), status: null });

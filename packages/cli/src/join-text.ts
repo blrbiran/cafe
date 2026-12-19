@@ -49,6 +49,6 @@ export function inviteText(i: { host: string; expiresAt: number; command: string
   ];
   // §4 (round 43): one one-use invite = one command. Other addresses are named, not repeated as commands.
   if (i.otherAddresses.length) lines.push(`if that machine cannot reach this address, change it in the command to one of: ${i.otherAddresses.join(", ")}`);
-  lines.push("then run `cafe daemon restart` on that machine. The code is shown once and stored only as a digest on this Root.");
+  lines.push("then start the daemon on that machine as the command's output says (cafe daemon start; restart if it was already running). The code is shown once and stored only as a digest on this Root.");
   return lines.join("\n");
 }

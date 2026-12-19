@@ -1382,7 +1382,8 @@ describe("config get", () => {
     expect(r.status).toBe(0);
     const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "shared" });
-    expect(r.stdout).toContain("restart required");
+    // Round 164: a stopped daemon is told to start, not to "restart".
+    expect(r.stdout).toContain("saved root 10.0.0.5:4777\nnext: cafe daemon start");
   });
 
   // #256: on the Root itself, cafe connect used to demote mode:root → mode:daemon pointed at this
@@ -1469,7 +1470,7 @@ describe("config get", () => {
     ].join("\n"));
     const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "new", "--invite", "CODE");
     expect(r.status, r.stderr).toBe(0);
-    expect(r.stdout).toContain("already enrolled");
+    expect(r.stdout).toContain("this machine already belongs to the Root at");
     const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "new" });
   });
