@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAUNCHD_THROTTLE_SECONDS, lockServiceJob, observeServiceJob, safeAccountHome, serviceJob, type LockedServiceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { SERVICE_RESTART_SECONDS, lockServiceJob, serviceJobError, observeServiceJob, safeAccountHome, serviceJob, type LockedServiceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 import { assertFileImage, readFileImage, replaceFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { CliError } from "./errors.ts";
 import { acquireDaemonLease } from "./maintenance-lock.ts";
@@ -88,7 +88,7 @@ export function serviceFile(spec: ServiceSpec): ServiceFile {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>${LAUNCHD_THROTTLE_SECONDS}</integer>
+  <key>ThrottleInterval</key><integer>${SERVICE_RESTART_SECONDS}</integer>
   <key>StandardOutPath</key><string>${xml(log)}</string>
   <key>StandardErrorPath</key><string>${xml(log)}</string>
 </dict>
@@ -113,7 +113,7 @@ ExecStart=${q(spec.node)} ${q(spec.bin)} daemon run
 Environment=${q(`CAFE_HOME=${spec.cafeHome}`)}
 Environment=${q(`PATH=${spec.path}`)}
 Restart=on-failure
-RestartSec=10
+RestartSec=${SERVICE_RESTART_SECONDS}
 StandardOutput=append:${log}
 StandardError=append:${log}
 
@@ -175,7 +175,7 @@ export function retargetInstalledService(
   try {
     const observation = locked.inspect(cafeHome);
     if (observation.kind === "absent") return "absent";
-    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    if (observation.kind === "foreign" || observation.kind === "unknown") throw serviceJobError(observation);
     const f = serviceFile({
       platform,
       node: opts.node ?? observation.node ?? process.execPath,
@@ -192,9 +192,7 @@ export function retargetInstalledService(
 }
 
 function requireInstallable(observation: ServiceJobObservation): void {
-  if (observation.kind !== "foreign" && observation.kind !== "unknown") return;
-  const code = `service_job_${observation.kind}`;
-  throw new CliError(code, `${code}: ${observation.detail}\nnext: check CAFE_HOME and the installed service definition before retrying`);
+  if (observation.kind === "foreign" || observation.kind === "unknown") throw serviceJobError(observation);
 }
 
 /** The preview is advisory: read back the job without opening a lock or creating files. */
@@ -254,7 +252,7 @@ async function verifyRestoredJob(locked: LockedServiceJob, home: string, hooks: 
   throw new Error("the previous job did not confirm its Health PID after restoration");
 }
 
-async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial: ServiceJobObservation, hooks: InstallHooks): Promise<void> {
+async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial: ServiceJobObservation, hooks: InstallHooks): Promise<InstallResult> {
   const prior = readFileImage(f.file);
   if (Boolean(prior) !== (initial.kind === "owned")) throw new Error("the service definition changed before installation");
   const home = f.cafeHome;
@@ -282,6 +280,7 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
     assertFileImage(f.file, prior);
   }
   let stopped = false;
+  let reenabled = false;
   let attemptedEnable = false;
   let candidateMayHaveRun = false;
   let candidate: FileImage | undefined;
@@ -322,6 +321,8 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
       release();
     }
     if (!priorLinux) {
+      // Like the role, lifting a disabled override is what the person asked for and is never undone.
+      reenabled = locked.enableLaunchd();
       locked.bootstrapUnloadedLaunchd(candidate);
       const active = locked.inspect(home);
       if (active.kind !== "owned" || !active.loaded) throw new Error("launchd did not confirm the installed job");
@@ -415,18 +416,23 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
       const backup = retainInstallPreimage(home, candidate ? prior : undefined, linux ? "service.unit" : "service.plist");
       throw new CliError("service_install_recovery_required", `${primary}\nRecovery incomplete: ${(recoveryError as Error).message}${backup}${next || "\nnext: check the job before retrying"}`);
     }
-    throw new CliError("service_install_failed", `${primary}\n${outcome}${next}`);
+    const lifted = reenabled ? `\nlaunchd had ${f.label} disabled; that was lifted and stays lifted.` : "";
+    throw new CliError("service_install_failed", `${primary}\n${outcome}${lifted}${next}`);
   }
+  return { reenabled };
 }
 
 /** Install under the job lock and check ownership before stopping a process or changing files. */
-export async function installManagedService(f: ServiceFile, hooks: InstallHooks, opts: ServiceJobOptions = {}): Promise<void> {
+/** `reenabled`: launchd had the label disabled and the install lifted it. */
+export type InstallResult = { reenabled: boolean };
+
+export async function installManagedService(f: ServiceFile, hooks: InstallHooks, opts: ServiceJobOptions = {}): Promise<InstallResult> {
   const job = jobFor(f, opts)!;
   const { locked, release } = lockServiceJob(job, opts);
   try {
     const initial = locked.inspect(f.cafeHome);
     requireInstallable(initial);
-    await installChecked(f, locked, initial, hooks);
+    return await installChecked(f, locked, initial, hooks);
   } finally {
     release();
   }
@@ -456,7 +462,7 @@ export function startOrRunDaemon<T>(
       locked.start(cafeHome);
       return { kind: "managed" };
     }
-    if (!allowsStandalone(observation)) throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    if (!allowsStandalone(observation) && (observation.kind === "foreign" || observation.kind === "unknown")) throw serviceJobError(observation);
     return { kind: "manual", started: spawnManual() };
   } finally {
     release();
@@ -475,7 +481,7 @@ export async function restartManagedService(
   try {
     const observation = locked.inspect(cafeHome);
     if (allowsStandalone(observation)) return false;
-    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    if (observation.kind === "foreign" || observation.kind === "unknown") throw serviceJobError(observation);
     if (await hooks.verifyRunning()) {
       await hooks.shutdown();
       await hooks.waitStopped();

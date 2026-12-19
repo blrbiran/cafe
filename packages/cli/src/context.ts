@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -388,6 +388,7 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
         `next: wait a moment and run \`cafe daemon status\`; see ${join(home, "daemon.log")}`,
     );
   }
+  const mark = stdoutLogMark(home);
   // The job check and the manual spawn share one lock: an installer cannot take the job between them.
   const decision = (await import("./service.ts")).startOrRunDaemon(home, {}, () => {
     // Raw startup output (before the daemon's own logger opens) goes to daemon.stdout.log; daemon.log
@@ -406,13 +407,7 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
       closeSync(out);
     }
   });
-  if (decision.kind === "managed") {
-    if (await untilHealthy(waitMs, () => true)) return;
-    throw new Error(
-      `the installed autostart job for ${home} was asked to start but is not answering on ${base()} after ${Math.round(waitMs / 1000)} s.\n` +
-        `next: check the service and ${join(home, "daemon.log")}; no second daemon was started`,
-    );
-  }
+  if (decision.kind === "managed") return awaitManagedStart(home, mark, `the autostart job for ${home} was started (no second daemon was started)`);
   const { child, stdoutLog, from, exited } = decision.started;
   // Wait while the daemon is alive: a slow start is not a failed one.
   if (await untilHealthy(waitMs, () => !exited(), child.pid)) return;
@@ -435,13 +430,13 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
 }
 
 /** Poll health every 100 ms for up to `ms` while `alive()`; after 5 s, say once that it is still starting. */
-export async function untilHealthy(ms: number, alive: () => boolean, pid?: number): Promise<boolean> {
+export async function untilHealthy(ms: number, alive: () => boolean, pid?: number, probe: () => Promise<boolean> = healthy): Promise<boolean> {
   const deadline = Date.now() + ms;
   let told = false;
   const started = Date.now();
   while (Date.now() < deadline && alive()) {
     await new Promise((r) => setTimeout(r, 100));
-    if (await healthy()) return true;
+    if (await probe()) return true;
     if (!told && Date.now() - started > 5_000) {
       told = true;
       process.stderr.write(`cafe daemon${pid ? ` (pid ${pid})` : ""} is still starting…\n`);
@@ -463,15 +458,61 @@ export function lockHolder(home: string): number | undefined {
 /** Kept as the CLI's name for the shared check. */
 export const alivePid = processAlive;
 
-/** The daemon's own `cafe: …` error line written to daemon.stdout.log since byte `from`, if any. */
+/**
+ * The daemon's own `cafe: …` error line written to daemon.stdout.log since byte `from`, if any. Reads only
+ * the bytes after `from` (the file is not capped and this runs on every poll of a start).
+ */
 export function startupReason(file: string, from: number): string | undefined {
+  let fd: number | undefined;
   try {
-    const text = readFileSync(file).subarray(from).toString("utf8");
-    const line = text.split("\n").reverse().find((l) => l.startsWith("cafe: "));
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    if (size <= from) return undefined;
+    const bytes = Buffer.alloc(Math.min(size - from, 64 * 1024));
+    readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+    const line = bytes.toString("utf8").split("\n").reverse().find((l) => l.startsWith("cafe: "));
     return line?.slice("cafe: ".length).trim();
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
+}
+
+/** Where a managed daemon's raw output goes (the job's StandardOutPath / StandardOutput), and its size now. */
+export function stdoutLogMark(home: string): { file: string; from: number } {
+  const file = join(home, "daemon.stdout.log");
+  try {
+    return { file, from: statSync(file).size };
+  } catch {
+    return { file, from: 0 };
+  }
+}
+
+/**
+ * After the autostart job was installed, started or restarted: wait for Health, and stop waiting as soon as
+ * the daemon has said why it cannot start (port in use, bad config), because the job only retries the same
+ * thing. `done` says what already happened ("installed …"), so the error never reads as if nothing did.
+ */
+export async function awaitManagedStart(home: string, mark: { file: string; from: number }, done: string, probe: () => Promise<boolean> = healthy): Promise<void> {
+  const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
+  let reason: string | undefined;
+  // A reason is final only while no daemon holds this Home: one that exited because another starter won
+  // the lease ("already running") means the winner is coming up, as in the manual path. One more probe
+  // covers a daemon that came up between the last poll and the reason.
+  const failed = () => (reason = startupReason(mark.file, mark.from)) !== undefined && lockHolder(home) === undefined;
+  if (await untilHealthy(waitMs, () => !failed(), undefined, probe) || await probe()) return;
+  if (lockHolder(home) !== undefined) reason = undefined;
+  const logs = `see ${join(home, "daemon.log")} and ${mark.file}`;
+  if (!reason) {
+    throw new CliError("daemon_not_started", `${done}, but the daemon is not answering on ${base()} after ${Math.round(waitMs / 1000)} s.\nnext: run cafe daemon status in a moment; ${logs}`);
+  }
+  const { SERVICE_RESTART_SECONDS } = await import("./service-job.ts");
+  throw new CliError(
+    "daemon_not_started",
+    `${done}, but the daemon could not start: ${reason}\n` +
+      `The autostart job tries again every ${SERVICE_RESTART_SECONDS} s, so it starts by itself once that is fixed (cafe daemon uninstall stops the retries); ${logs}`,
+  );
 }
 
 // ---------------------------------------------------------------------------

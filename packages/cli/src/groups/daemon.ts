@@ -10,7 +10,7 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, threadCount, untilHealthy, versionLines } from "../context.ts";
+import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
@@ -83,12 +83,12 @@ daemon
       if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
       await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
     };
+    const mark = stdoutLogMark(cafeHome());
     const managed = await (await import("../service.ts")).restartManagedService(cafeHome(), {
       verifyRunning: () => assertNotForeign(cafeHome()), shutdown, waitStopped,
     });
     if (managed) {
-      const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
-      if (!(await untilHealthy(waitMs, () => true))) throw new Error(`the restarted autostart job is not answering on ${base()}`);
+      await awaitManagedStart(cafeHome(), mark, `the autostart job for ${cafeHome()} was restarted`);
     } else {
       if (await ownDaemonRunning()) {
         await shutdown();
@@ -204,8 +204,10 @@ daemon
     const localBase = `http://127.0.0.1:${localPort}`;
     const runningHere = (expectedPid?: number) => assertNotForeign(f.cafeHome, "local-preview", localPort, expectedPid);
     let roleSaved = false;
+    let reenabled = false;
+    const mark = stdoutLogMark(f.cafeHome);
     try {
-      await (await import("../service.ts")).installManagedService(f, {
+      ({ reenabled } = await (await import("../service.ts")).installManagedService(f, {
         verifyRunning: runningHere,
         shutdown: async () => {
           const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
@@ -216,16 +218,20 @@ daemon
           await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
         },
         prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
-      });
+      }));
     } catch (error) {
       if (roleSaved && error instanceof Error) {
         error.message += "\nAutostart was not installed, but mode: root is saved in config.yml: the daemon runs as the Root from its next start (cafe daemon restart if it is running).";
       }
       throw error;
     }
-    for (let i = 0; i < 50 && !(await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-    const role = roleSaved ? "; this machine is now the Root (mode: root saved in config.yml)" : "";
-    out(`installed ${f.file}; daemon ${(await runningHere()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}${role}`, { file: f.file, setsRoot: roleSaved });
+    const notes = [
+      ...(reenabled ? [`launchd had ${f.label} disabled; autostart is enabled again`] : []),
+      ...(roleSaved ? ["this machine is now the Root (mode: root saved in config.yml)"] : []),
+    ].map((n) => `; ${n}`).join("");
+    // The local listener, like the ownership checks above (not a CAFE_DAEMON target).
+    await awaitManagedStart(f.cafeHome, mark, `installed ${f.file}${notes}`, () => runningHere());
+    out(`installed ${f.file}; daemon running${notes}`, { file: f.file, setsRoot: roleSaved, reenabled });
   });
 daemon
   .command("uninstall")

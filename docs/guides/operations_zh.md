@@ -26,7 +26,7 @@ retention:
 
 `cafe root set <addr>` 和 `cafe config set <k> <v>` 会同时更新文件；`cafe root set` 还会更新正在运行的连接。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
 
-同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
+同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。如果 launchd 里这个作业被禁用了（`launchctl disable`），`cafe daemon install` 会重新启用并说明；`cafe daemon start` 不会替你启用。作业下的 daemon 起不来时（比如端口被占），install、start、restart 会直接打印 daemon 自己给出的原因，作业每 10 秒重试一次，原因消除后自己起来（`cafe daemon uninstall` 可停止重试）。Linux 上请在该用户的真实登录里运行：用 `su` 或 `sudo -u` 切过来的，先 `export XDG_RUNTIME_DIR=/run/user/$(id -u)`；完全没有用户会话的，用 `sudo loginctl enable-linger <用户名>`。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
 
 ### 备份数据库
 
