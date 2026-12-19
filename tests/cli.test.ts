@@ -1422,7 +1422,7 @@ describe("config get", () => {
     const r = cafe(h, "root", "test");
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("root 127.0.0.1:47822: connection refused (ECONNREFUSED)");
-    expect(r.stderr).toContain("next: the Root machine answers but its cafe daemon is not listening: start it there (cafe daemon start)");
+    expect(r.stderr).toContain("next: the Root machine is reachable, but no cafe daemon listens on that port: start it there (cafe daemon start)");
     expect(r.stderr).not.toContain("fetch failed");
   });
 

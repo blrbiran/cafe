@@ -41,9 +41,12 @@ export function joinText(j: { addresses: string[]; advertised: boolean; fingerpr
  * command runs as-is. One one-use code exists, so there is one command (the first, recommended
  * address); the other addresses are listed for a machine that cannot reach it.
  */
-export function inviteText(i: { host: string; expiresAt: number; command: string; otherAddresses: string[] }): string {
+export function inviteText(i: { host: string; expiresAt: number; command: string; otherAddresses: string[] }, now = Date.now()): string {
+  // Round 166: a bare clock time had no date; say how long it lasts, then when.
+  const minutes = Math.max(1, Math.round((i.expiresAt - now) / 60_000));
+  const at = new Date(i.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const lines = [
-    `Host invitation for ${i.host} (one use; expires ${new Date(i.expiresAt).toLocaleTimeString()})`,
+    `Host invitation for ${i.host} (one use; expires in ${minutes} minute${minutes === 1 ? "" : "s"}, at ${at})`,
     "run this on that machine:",
     `  ${i.command}`,
   ];

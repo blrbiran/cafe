@@ -6,11 +6,12 @@ import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
-import { cafeHome, homeId, loadConfig, usesHub } from "../../daemon/src/config.ts";
+import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
+import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
-import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
+import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
@@ -89,7 +90,17 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       );
     }
   } catch (err) {
-    checks.push({ name: "daemon", level: "fail", detail: `not reachable at ${opts.base}: ${(err as Error).message}`, next: "cafe daemon start" });
+    // Round 166: a daemon this Home's person stopped is a state they chose, not a fault; one that is
+    // simply not running is said plainly ("fetch failed" read like a crash).
+    const local = !!opts.verifyHome && isLoopbackAddr(opts.base);
+    const why = describeFetchError(err, opts.base);
+    checks.push(
+      local && why.code === "ECONNREFUSED" && existsSync(stoppedMarker(opts.verifyHome!))
+        ? { name: "daemon", level: "warn", detail: "stopped (someone ran cafe daemon stop): agents do not answer and questions are not sent until it starts", next: "cafe daemon start" }
+        : local && why.code === "ECONNREFUSED"
+          ? { name: "daemon", level: "fail", detail: `not running (nothing listens on ${opts.base})`, next: "cafe daemon start" }
+          : { name: "daemon", level: "fail", detail: `not reachable at ${opts.base}: ${why.error}`, next: "cafe daemon start" },
+    );
   }
 
   // v4-31 (#301) / r58 (#302): this Host's running teams, for the identity check (a worktree's copy of
@@ -167,8 +178,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   const source = opts.source ?? defaultExtensionPath();
   const piUsed = existsSync(join(userHome, ".pi")) || runtimesHere.has("pi") || runtimesHere.has("omp");
   checks.push(piExtensionCheck(piExtensionState(userHome, source), source, piUsed));
-  const omp = ompExtensionState(source);
-  if (omp.available && !omp.installed) checks.push({ name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" });
+  // omp creates ~/.omp/natives the first time anything runs it (this check included); only a real
+  // omp session makes ~/.omp/agent. An unused omp is not asked at all: no process, no row.
+  const ompUsed = existsSync(join(userHome, ".omp", "agent")) || runtimesHere.has("omp");
+  const ompCheck = ompUsed ? ompExtensionCheck(ompExtensionState(source)) : undefined;
+  if (ompCheck) checks.push(ompCheck);
   // #222: a terminal started before the current extension file behaves like the old build. The
   // status line already reports build time; the doctor must also flag a running member that is
   // older than the file, so "my member runs an old playbook" has a visible cause and a next step.
@@ -263,11 +277,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     checks.push(rootCheck(hubLink(daemonInfo), { ...(local ? { local } : {}), ...(verifiedLocal && cfg.root ? { offline: "cafe root test" } : {}) }));
   } else if (cfg.mode === "root") {
     checks.push({ name: "root", level: "ok", detail: "configured as the hub; daemon not running" });
-  } else if (!cfg.root) {
-    checks.push({ name: "root", level: "warn", detail: "hub status unknown while the daemon is not reachable" });
+  } else if (!usesHub(cfg)) {
+    // Round 166: nothing to check on a machine that uses no hub; "unknown" was jargon on a first run.
+    checks.push({ name: "root", level: "ok", detail: "this machine only (no hub set)" });
   } else if (cfg.security.mode !== "plaintext") {
     // TLS invariant (v4-6 §10.3): the CLI never dials the Root in plaintext with the token.
-    checks.push({ name: "root", level: "warn", detail: `${cfg.root}: cannot check the hub while the daemon is not running (it holds the encrypted link)`, next: "cafe daemon start" });
+    checks.push({ name: "root", level: "warn", detail: `${cfg.root ?? "the hub"}: cannot check the hub while the daemon is not running (it holds the encrypted link)`, next: "cafe daemon start" });
   } else {
     try {
       const res = await get(`http://${cfg.root}/api/health`, { signal: AbortSignal.timeout(1500), headers });
@@ -361,6 +376,12 @@ export function piExtensionCheck(pi: PiExtensionState, source: string, used = tr
   if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
   if (!used) return { name: "extension", level: "ok", detail: "pi is not set up on this account (optional: only for pi members)", next: "cafe extension install --agent pi" };
   return { name: "extension", level: "warn", detail: `pi: not installed (${source})`, next: "cafe extension install --agent pi" };
+}
+
+/** Where omp is used (Round 164 rule, as for pi): a missing cafe extension is a warning. */
+export function ompExtensionCheck(omp: OmpExtensionState): DoctorCheck | undefined {
+  if (!omp.available || omp.installed) return undefined;
+  return { name: "omp", level: "warn", detail: `omp: the cafe extension is not installed (${omp.detail})`, next: "cafe extension install --agent omp" };
 }
 
 /** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */

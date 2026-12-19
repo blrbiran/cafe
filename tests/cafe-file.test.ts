@@ -59,7 +59,7 @@ describe("shipped .cafe examples (#204)", () => {
   it("parses the bilingual agent and team guides and the packaged skill", async () => {
     const { parseCafeFile } = await import("@cafe/protocol/cafe-file");
     const root = new URL("..", import.meta.url).pathname;
-    for (const file of ["docs/guides/agents.md", "docs/guides/agents_zh.md", "docs/guides/teams.md", "docs/guides/teams_zh.md", "skills/cafe/SKILL.md"]) {
+    for (const file of ["docs/guides/agents.md", "docs/guides/agents_zh.md", "docs/guides/teams.md", "docs/guides/teams_zh.md", "skills/cafe/references/operate.md"]) {
       const text = (await import("node:fs")).readFileSync(join(root, file), "utf8");
       // Take every ```yaml block that reads like an identity (has a top-level name:).
       const blocks = [...text.matchAll(/```yaml\n([\s\S]*?)```/g)].map((m) => m[1]!).filter((b) => /^name:/m.test(b));

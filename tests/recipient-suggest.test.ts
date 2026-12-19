@@ -51,3 +51,21 @@ describe("a misspelled recipient names the likely one (r48)", () => {
     expect(unrelated.decision.reason).toBe("no member or duty named designer in team shop");
   });
 });
+
+// Round 166 review: on a child whose Root is down, a near-miss of a local agent's name is a typo,
+// not "the Root is unreachable"; an unrelated name is the Root's to explain.
+describe("a misspelled name on a child whose Root is down", () => {
+  it("names the likely local agent before blaming the Root", async () => {
+    const d = await startDaemon("lonely-suggest", { config: { root: "127.0.0.1:1" } });
+    cleanup.push(d.stop);
+    const solo = await barista(d.addr, identity("billing"));
+    cleanup.push(() => solo.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const typo = await c.ask({ body: "x", to: "biling" });
+    expect(typo.decision).toMatchObject({ failure: "unknown_team", reason: expect.stringMatching(/unknown target biling.*did you mean billing\?/) });
+    expect(typo.decision.hubOffline).toBeUndefined();
+    const elsewhere = await c.ask({ body: "x", to: "project-agent" });
+    expect(elsewhere.decision).toMatchObject({ failure: "unknown_team", hubOffline: true });
+  });
+});

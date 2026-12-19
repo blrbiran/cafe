@@ -29,8 +29,9 @@ describe("first-run hints", () => {
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), `port: ${d.server.port}\nhost: cli\ntoken: t0k\n`);
     // Async: the daemon runs in this process, so a blocking spawn would starve it.
+    let cwd = home;
     const cafe = (...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
-      const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+      const p = spawn(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
       let stdout = "";
       let stderr = "";
       p.stdout.on("data", (c) => (stdout += c));
@@ -52,6 +53,16 @@ describe("first-run hints", () => {
     expect(ask.status).toBe(1);
     expect(ask.stderr).toMatch(/^cafe: no_online_barista: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);
     expect(ask.stderr).not.toContain("Not delivered (");
+    // Round 166 walkthrough: a name asked while nobody is online is not "unknown target" (a typo).
+    const stopped = await cafe("ask", "--to", "project-agent", "hi");
+    expect(stopped.stderr).toContain("no_online_barista: Not delivered: no agent is online, so nobody can take project-agent");
+    // A directory that already has its agent's .cafe is told to start that agent, not to create one.
+    const repo = mkdtempSync(join(tmpdir(), "cafe-first-run-repo-"));
+    cleanup.push(() => rmSync(repo, { recursive: true, force: true }));
+    writeFileSync(join(repo, ".cafe"), "name: project-agent\ndescription: answers\nrole: barista\n");
+    cwd = repo;
+    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start project-agent, this directory's agent, with the runtime it used: cafe barista start --agent codex (or --agent claude, pi, omp)\n");
+    cwd = home;
     // Round 164 review: a Home with no Root is never told the Root is the problem.
     const elsewhere = await cafe("ask", "--to", "helper#1@workstation", "hi");
     expect(elsewhere.stderr).toContain(START_AGENT_NEXT);
@@ -93,7 +104,7 @@ describe("a child whose Root is unreachable", () => {
     });
     const agents = await cafe("agents");
     expect(agents.status, agents.stderr).toBe(0);
-    expect(agents.stdout).toMatch(/^agents on other machines are not listed: the Root is unreachable \(127\.0\.0\.1:1 \(offline[^\n]*\)\)\nnext: cafe root test\n$/);
+    expect(agents.stdout).toMatch(/^agents on other machines are not listed: the Root is unreachable: 127\.0\.0\.1:1 \(offline[^\n]*\)\nnext: cafe root test\n$/);
     expect(agents.stdout).not.toContain("no agents yet");
 
     const ask = await cafe("ask", "--to", "project-agent#1@workstation", "where do the tests live?");
@@ -101,6 +112,11 @@ describe("a child whose Root is unreachable", () => {
     expect(ask.stderr).toContain("workstation is reached through the Root, which this machine cannot reach now");
     expect(ask.stderr).toMatch(/next: `cafe root test` says why the Root is unreachable/);
     expect(ask.stderr).not.toContain("cafe barista start");
+
+    // Round 166: a short name may be an agent on another machine; with the Root down that is the cause.
+    const short = await cafe("ask", "--to", "project-agent", "where do the tests live?");
+    expect(short.stderr).toContain("no agent named project-agent on this machine, and the agents on other machines are known through the Root, which this machine cannot reach now");
+    expect(short.stderr).toMatch(/next: `cafe root test` says why the Root is unreachable/);
 
     // A local name is still "nobody online here", with the start-an-agent advice.
     const local = await cafe("ask", "--to", "helper#1@lonely-child", "hi");

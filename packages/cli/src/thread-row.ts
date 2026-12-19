@@ -1,5 +1,5 @@
 import { clock } from "./clock.ts";
-import { clarificationProgress, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, isOpenStatus, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
 
@@ -44,7 +44,8 @@ export function formatThreadRow(
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
   // Round 165: an agent that has since gone offline is named by the address its reply recorded, not its internal ID.
   const known = (id: string) => agents.get(id)?.address ?? t.replies?.find((r) => r.agentId === id && r.address)?.address ?? "an agent no longer online";
-  const targets = [...new Set(t.targets.map(known))].join(",") || "-";
+  // Round 166: no target on a closed Thread means nobody got it; on an open one routing has not chosen yet.
+  const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
   const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);

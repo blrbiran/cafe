@@ -207,6 +207,11 @@ describe("team records and team addressing", () => {
     cleanup.push(d.stop);
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
+    // Round 166: with nobody online at all, a name cannot be told from a stopped agent; say nobody is online.
+    const empty = await c.ask({ body: "hello?", to: "nope" });
+    expect(empty.decision).toMatchObject({ targets: [], failure: "no_online_barista", reason: "no agent is online, so nobody can take nope" });
+    const b = await barista(d.addr, identity("billing"));
+    cleanup.push(() => b.client.close());
     const res = await c.ask({ body: "hello?", to: "nope" });
     expect(res.decision).toMatchObject({ targets: [], failure: "unknown_team" });
   });

@@ -35,14 +35,14 @@ export function buildProgram(): Command {
     `
 Quick start:
   cafe init                                  create a .cafe identity in this directory
-  cafe daemon start                          start the daemon (standalone on a fresh install)
-  cafe daemon start --root                   optional: use a stopped daemon as the hub
-  cafe config set mode root                  to promote a running daemon, then run cafe daemon restart
-  cafe extension install                     load the cafe extension in new pi / omp sessions
+  cafe daemon start                          start the daemon
+  cafe barista start --agent codex           an agent that answers about this directory (also pi, omp, claude)
+  cafe ask --to <name> "<question>"          ask it; cafe agents lists who can answer
   cafe skill install                         let Claude Code / Codex / pi agents ask through cafe (skill + Codex sandbox rule)
-  cafe barista start --dir <dir>             a pi/omp Barista for that directory
-  cafe config set router.model <provider/model>   optional: LLM routing
+  cafe extension install                     let new pi / omp sessions answer through cafe
   cafe web                                   open the web UI, linked to you
+  cafe host invite --name <machine>          add another machine (this one becomes the hub)
+  cafe config set router.model <provider/model>   optional: LLM routing
 `,
   );
 

@@ -9,7 +9,7 @@ import { renderTeamPlaybook } from "@cafe/protocol";
 // "never routed to, never ack"; playbook: "acknowledge and reply to directly addressed Orders"), and
 // nothing caught the drift. This test pins the shared sentence so editing one side alone fails.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
-const skill = readFileSync(join(repo, "skills/cafe/SKILL.md"), "utf8");
+const skill = readFileSync(join(repo, "skills/cafe/references/teams.md"), "utf8");
 
 function observerPlaybook(): string {
   return renderTeamPlaybook({

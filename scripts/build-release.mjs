@@ -116,7 +116,8 @@ const docsRef = `v${encodeURIComponent(rootPkg.version)}`;
 for (const file of ["README.md", "README_zh.md"]) {
   const source = join(root, file);
   if (!existsSync(source)) continue;
-  const text = readFileSync(source, "utf8").replace(/\]\((?![#/])(?:\.\/)?([^():\s]+)\)/g, (_link, target) => {
+  // A note that holds only until this version is on npm (`<!-- until-published -->`) never ships in it.
+  const text = readFileSync(source, "utf8").replace(/<!-- until-published -->[\s\S]*?<!-- \/until-published -->\n*/g, "").replace(/\]\((?![#/])(?:\.\/)?([^():\s]+)\)/g, (_link, target) => {
     const tree = target.split("#", 1)[0].endsWith("/") ? "tree" : "blob";
     return `](${repository}/${tree}/${docsRef}/${target})`;
   });

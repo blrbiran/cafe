@@ -37,5 +37,6 @@ describe("cafe host invite text (#247)", () => {
     expect(text.match(/cafe connect/g)).toHaveLength(1);
     expect(text).toContain("change it in the command to one of: 100.64.0.2:4778");
     expect(text).not.toMatch(/<[^>]+>/);
+    expect(text.split("\n")[0]).toMatch(/^Host invitation for laptop \(one use; expires in 30 minutes, at .+\)$/);
   });
 });

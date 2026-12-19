@@ -151,7 +151,7 @@ program
       if (res.collectionPolicy?.version === "local-collection-v1") {
         warnings.push("After the first answer, Cafe may keep waiting for members who acknowledged the question, until the deadline.");
       }
-      if (!jsonOut()) console.log(`thread ${res.threadId}`);
+      if (!jsonOut()) console.log(`thread ${res.threadId} (order ${res.orderId})`);
       const status = await follow(res.threadId, {
         orderId: res.orderId,
         receipt,

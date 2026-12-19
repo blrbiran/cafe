@@ -6,6 +6,8 @@
 //   npm run test:release                  # skip the optional pi-coding-agent dependency (offline, fast)
 //   npm run test:release -- --with-optional   # also install it and check the LLM router loads
 //   npm run test:release -- --skip-build      # reuse an existing release/
+//   npm run test:release -- --upgrade-from published   # run everything on a Home the newest older
+//                                             # npm release made (or --upgrade-from 0.1.5)
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -15,8 +17,15 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2);
+const args = new Set(argv);
 const withOptional = args.has("--with-optional");
+const upgradeIndex = argv.indexOf("--upgrade-from");
+const upgradeFrom = upgradeIndex < 0 ? null : argv[upgradeIndex + 1];
+if (upgradeIndex >= 0 && (!upgradeFrom || upgradeFrom.startsWith("--"))) {
+  console.error("--upgrade-from needs a version or `published` (the newest npm release older than this one)");
+  process.exit(2);
+}
 const work = mkdtempSync(join(tmpdir(), "cafe-release-test-"));
 const results = [];
 let failed = false;
@@ -50,6 +59,25 @@ const freePort = () =>
     });
   });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const versionParts = (v) => (/^\d+\.\d+\.\d+$/.test(v) ? v.split(".").map(Number) : null);
+const olderVersion = (a, b) => {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+};
+// The release a person upgrades from: the newest published final version older than this one.
+function previousRelease(name, version) {
+  const mine = versionParts(version);
+  if (upgradeFrom !== "published") {
+    const asked = versionParts(upgradeFrom);
+    if (!asked || !mine || !olderVersion(asked, mine)) throw new Error(`--upgrade-from ${upgradeFrom} is not a release older than ${version}`);
+    return upgradeFrom;
+  }
+  const published = JSON.parse(execFileSync("npm", ["view", name, "versions", "--json"], { encoding: "utf8" }));
+  const older = [].concat(published).map((v) => [v, versionParts(v)]).filter(([, p]) => p && mine && olderVersion(p, mine));
+  older.sort((x, y) => (olderVersion(x[1], y[1]) ? -1 : 1));
+  if (!older.length) throw new Error(`no published ${name} release is older than ${version}`);
+  return older.at(-1)[0];
+}
 
 try {
   if (!args.has("--skip-build")) execFileSync("node", [join(root, "scripts/build-release.mjs")], { cwd: root, stdio: "inherit" });
@@ -61,7 +89,7 @@ try {
   const tgz = join(packDir, readdirSync(packDir).find((f) => f.endsWith(".tgz")));
   const files = execFileSync("tar", ["tzf", tgz], { encoding: "utf8" }).split("\n").filter(Boolean);
   check("tarball contents", () => {
-    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
+    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
       assert(files.includes(`package/${f}`), `missing ${f}`);
     // The Claude Code mod is TypeScript that Claude Code loads itself; nothing else ships as .ts or node_modules.
     const stray = files.filter((f) => /\.ts$|node_modules|\.map$/.test(f) && f !== "package/claude-plugin/hooks/register.ts");
@@ -80,6 +108,7 @@ try {
       const customerAnchor = suffix ? "作为-customer" : "as-a-customer";
       assert(text.includes(`${base}/blob/v${pkg.version}/docs/guides/agents${suffix}.md#${customerAnchor})`), `${file} lost its Customer section anchor`);
       assert(text.includes(`${base}/tree/v${pkg.version}/docs/adr/)`), `${file} does not link to tagged architecture decisions`);
+      assert(!text.includes("until-published"), `${file} still carries the until-published note`);
       const relative = [...text.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1]).filter((href) => !/^(?:https?:\/\/|#)/.test(href));
       assert(!relative.length, `${file} has unresolved relative links: ${relative.join(", ")}`);
     }
@@ -103,6 +132,43 @@ try {
   const cafeIn = (cwd, ...a) => execFileSync(cafeBin, a, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const cafe = (...a) => cafeIn(root, ...a);
 
+  // --upgrade-from: the Home below is first made by an older published release (one answered
+  // conversation, one Codex agent), and every check after this runs on that upgraded Home.
+  let legacy = null;
+  if (upgradeFrom) {
+    const from = previousRelease(pkg.name, pkg.version);
+    const oldPrefix = join(work, "old-prefix");
+    execFileSync("npm", ["i", "-g", "--prefix", oldPrefix, "--omit=optional", "--no-audit", "--no-fund", `${pkg.name}@${from}`], { stdio: "pipe" });
+    const oldDir = join(work, "legacy");
+    mkdirSync(oldDir);
+    const old = (...a) => execFileSync(join(oldPrefix, "bin", "cafe"), a, { cwd: oldDir, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    check(`a ${from} Home answers a question before the upgrade`, () => {
+      old("init", "--yes", "--name", "legacy-agent", "--description", "Answered before the upgrade");
+      old("daemon", "start");
+      const launch = old("barista", "start", "--agent", "codex");
+      assert(launch.includes("registered as legacy-agent#"), launch);
+      const answer = old("ask", "--to", "legacy-agent", "asked before the upgrade");
+      assert(answer.includes("q=asked before the upgrade"), answer.slice(-200));
+      const [thread] = JSON.parse(execFileSync("curl", ["-s", `http://127.0.0.1:${port}/api/threads?limit=1`], { encoding: "utf8" }));
+      assert(thread?.threadId && thread.status === "done", `no closed Thread: ${JSON.stringify(thread)}`);
+      legacy = { from, threadId: thread.threadId };
+      old("daemon", "stop");
+      return from;
+    });
+    let oldGone = false;
+    for (let i = 0; i < 100 && !oldGone; i++) {
+      try {
+        execFileSync("curl", ["-sf", `http://127.0.0.1:${port}/api/health`], { stdio: "ignore" });
+        await sleep(100);
+      } catch {
+        oldGone = true;
+      }
+    }
+    if (!legacy) throw new Error(`could not prepare a ${from} Home to upgrade`);
+    // The new daemon must not race the old one for the port and the database.
+    if (!oldGone) throw new Error(`the ${from} daemon was still answering 10 s after cafe daemon stop`);
+  }
+
   check("cafe --version", () => {
     const v = cafe("--version");
     assert(v === pkg.version, `got ${v}, package is ${pkg.version}`);
@@ -113,6 +179,20 @@ try {
     assert(p.endsWith(join("dist", "pi-extension.js")) && existsSync(p), p);
   });
   check("daemon start", () => cafe("daemon", "start").replace(/\s+/g, " "));
+  if (legacy) {
+    check(`the upgraded Home keeps the ${legacy.from} conversation`, () => {
+      const threads = JSON.parse(execFileSync("curl", ["-s", `http://127.0.0.1:${port}/api/threads?limit=20`], { encoding: "utf8" }));
+      const thread = threads.find((t) => t.threadId === legacy.threadId);
+      assert(thread?.status === "done", `earlier Thread ${legacy.threadId}: ${JSON.stringify(thread)}`);
+      const shown = cafe("thread", legacy.threadId);
+      assert(shown.includes("asked before the upgrade"), shown.slice(-300));
+    });
+    await checkAsync(`the ${legacy.from} agent comes back and answers on the new release`, async () => {
+      for (let i = 0; i < 100 && !cafe("agents").includes("legacy-agent#"); i++) await sleep(200);
+      const answer = cafeIn(join(work, "legacy"), "ask", "--to", "legacy-agent", "asked after the upgrade");
+      assert(answer.includes("q=asked after the upgrade"), answer.slice(-200));
+    });
+  }
   check("web UI served", () => {
     const html = execFileSync("curl", ["-s", `http://127.0.0.1:${port}/`], { encoding: "utf8" });
     assert(html.includes("<title>cafe</title>"), "no cafe page");

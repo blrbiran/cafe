@@ -5,7 +5,9 @@ import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { shellWord } from "../shell.ts";
 import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
@@ -173,7 +175,7 @@ program
     // Round 164: other machines' agents come through the Root; without it, an empty list is not "no agents".
     const link = hubLink(health);
     const hub = link.kind === "offline" || link.kind === "refused"
-      ? `agents on other machines are not listed: the Root is unreachable (${rootLine(health).split("\n")[0]})\nnext: cafe root test`
+      ? `agents on other machines are not listed: the Root is unreachable: ${rootLine(health).split("\n")[0]}\nnext: cafe root test`
       : undefined;
     if (!lines.length) {
       if (hub) return out(hub, list);
@@ -182,10 +184,28 @@ program
       const coming = workers.filter((w) => w.state !== "failed");
       if (coming.length) return out(`no agent is online yet: ${coming.map((w) => w.member ?? basename(w.dir)).join(", ")} ${coming.length === 1 ? "is" : "are"} running but not registered yet\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)`, list);
       if (workers.length) return out(`no agents: the ${workers.length === 1 ? "agent" : `${workers.length} agents`} this daemon runs failed to start\nnext: cafe barista list`, list);
-      return out(`no agents yet\nnext: ${START_AGENT_NEXT}`, list);
+      return out(`no agents yet\nnext: ${startHereNext() ?? START_AGENT_NEXT}`, list);
     }
     out([...lines, ...(hub ? [hub] : [])].join("\n"), list);
   });
+
+/**
+ * Round 166: where this directory already has an agent's `.cafe` (it answered before, then was stopped),
+ * the next step is to start that agent, not to create one.
+ */
+function startHereNext(): string | undefined {
+  try {
+    const file = findCafeFile(process.cwd());
+    if (!file) return undefined;
+    const doc = readCafeFile(file);
+    if (doc.role !== "barista" || doc.team) return undefined;
+    const dir = dirname(file);
+    // `cafe barista start` alone runs pi; a stopped agent is not remembered, so name the runtime.
+    return `start ${doc.name}, this directory's agent, with the runtime it used: cafe barista start${dir === resolve(process.cwd()) ? "" : ` --dir ${shellWord(dir)}`} --agent codex (or --agent claude, pi, omp)`;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Short "what runs it" column for `cafe agents`: the agent kind (pi, omp, codex, claude, command), `·tui` when
  * someone is using it in a terminal (`·bg` when that session runs in the background with no terminal),

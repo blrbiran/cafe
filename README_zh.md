@@ -20,10 +20,12 @@ Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览�
 
 这个例子需要 **Node.js 22.19 或更新版本**，以及**已登录的 Codex CLI**。进入一个你想提问、还没有 `.cafe` 文件的仓库。这里启动的 agent 默认只读。
 
-下面的例子使用 npm 已发布的 Cafe **0.1.5**。
+<!-- until-published -->
+> **0.2.0 还没发布到 npm。** 在那之前，`npm install -g @blrbiran/cafe` 装到的是 0.1.5，和本文的说明对不上：请从源码安装（[CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)），或者按 [0.1.5 的 README](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md) 操作。
+<!-- /until-published -->
 
 ```bash
-npm install -g @blrbiran/cafe@0.1.5
+npm install -g @blrbiran/cafe
 cafe init --yes --name project-agent --description "回答这个项目的问题"
 cafe daemon start
 cafe barista start --agent codex
@@ -53,7 +55,7 @@ cafe ask --to project-agent "这个项目的测试放在哪？"
 - [聊天平台接入](docs/guides/connectors_zh.md)（实验）：Discord 和本地测试。
 - [运维与排障](docs/guides/operations_zh.md)：配置、排障、备份、升级和回退。
 
-使用指南对应当前源码版本。npm 0.1.5 的文档见[该包对应源码提交的 README](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md)。如果实际行为不同，用 `cafe --version` 查看 CLI 版本，用 `cafe status` 查看运行中的 daemon 版本。发布说明入口见 [GitHub Releases](https://github.com/blrbiran/cafe/releases)。
+使用指南对应 `main` 上的代码；npm 包里的 README 链接的是它自己那个版本的指南。如果实际行为不同，用 `cafe --version` 查看 CLI 版本，用 `cafe status` 查看运行中的 daemon 版本。发布说明入口见 [GitHub Releases](https://github.com/blrbiran/cafe/releases)。
 
 ## 参与贡献
 

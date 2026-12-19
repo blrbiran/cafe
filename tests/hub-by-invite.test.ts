@@ -128,6 +128,10 @@ describe("cafe daemon stop holds", () => {
       expect(r.status, args.join(" ")).toBe(1);
       expect(r.stderr).toContain("the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
     }
+    // Round 166: under --json the next step is its own field, not a line inside the message.
+    const json = cafe(home, "agents", "--json");
+    expect(json.status).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({ error: "daemon_stopped", message: "the cafe daemon is stopped (someone ran cafe daemon stop)", next: "cafe daemon start" });
     expect(await fetch(`http://127.0.0.1:${port}/api/health`).then(() => true, () => false)).toBe(false);
     const started = cafe(home, "daemon", "start");
     expect(started.status).toBe(0);

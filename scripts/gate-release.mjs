@@ -21,6 +21,8 @@ const steps = [
   ["routing eval", ["npm", "run", "routing:eval"]],
   ["authority drill", ["node", "scripts/authority-drill.ts"]],
   ["release smoke test", ["npm", "run", "test:release"]],
+  // The same smoke test on a Home the newest older npm release made: what an upgrading person runs.
+  ["upgrade from the published release", ["npm", "run", "test:release", "--", "--skip-build", "--upgrade-from", "published"]],
 ];
 
 await acquireHeavyLock("gate:release");

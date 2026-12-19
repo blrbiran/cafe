@@ -32,7 +32,9 @@ npm run test:stress          # Tier 3, when the diff touches replication/storage
                              #   set on the branch and on the merge base, interleaved (--rounds 3);
                              #   fails only on failures the base does not have (--force to run anyway)
 npm run gate:release         # Tier 4, before a release: full suite, stress, page gate, routing:eval,
-                             #   authority drill, test:release. Docs-only changes need no test run.
+                             #   authority drill, test:release on a fresh Home and on a Home the newest
+                             #   older npm release made (--upgrade-from published). Docs-only changes
+                             #   need no test run.
 CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/runtime-probe.test.ts   # also probe the installed pi/omp (test:release does)
 npm run build:web            # build the web UI → packages/web/dist
 npm run perf:tls             # TLS cost vs plaintext on one scratch daemon (report, not a gate)
@@ -44,7 +46,7 @@ cafe ask "who knows about this?"
 open http://127.0.0.1:4777/
 ```
 
-Publishing is a maintainer step. If the package version still needs changing, use `npm version <x.y.z>`. If the version is already set, make sure `v<x.y.z>` tags the reviewed release commit that contains the guides; create the tag there if it is missing. Run `npm run test:release` to pack, install into a temporary prefix and smoke-test without model calls. The packaged README links to that tag: push it and check those links before `npm publish ./release`. See [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md).
+Publishing is a maintainer step. If the package version still needs changing, use `npm version <x.y.z>`. If the version is already set, make sure `v<x.y.z>` tags the reviewed release commit that contains the guides; create the tag there if it is missing. Run `npm run gate:release`: among its steps, `test:release` packs, installs into a temporary prefix and smoke-tests without model calls, once on a fresh Home and once on a Home the newest older npm release made (this step downloads it, so it needs the network), so the upgrade a person runs is checked too. The README on `main` describes `main` and installs the latest published package, so publish when a round changes what people see; the docs never describe two versions at once. While `main` is ahead of npm, the README carries a short note between `<!-- until-published -->` markers (the package never ships it); delete it right after `npm publish`. The packaged README links to that tag: push it and check those links before `npm publish ./release`. See [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md).
 
 ### Upgrade an existing source install
 

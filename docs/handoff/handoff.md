@@ -241,6 +241,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A standalone's child view is complete (Round 165).** `childView` treats `!expectsRoot()` like the Root: a machine without a hub holds every child. Calling it partial made the Web show every opened conversation "in progress, task status incomplete".
 - **An agent run with the Home person's credential is a relay, not an unverified claim (Round 165).** `Order.personSent` is set only when the owner key is this Home's person (`isHomePerson`: its CLI key or a device linked to it) — never from `humanClarifications`, which any owner key gets. `relayUnverified()` (protocol) is the one rule for the Web, the exact result's `unverifiedRelay` and the wait header. Threads from before Round 165 keep the old label.
 - **On an encrypted Home mDNS only says how to join (Round 165).** A TLS hub admits only enrolled machines, so discovery logs "found the hub …; run cafe host invite there and the cafe connect it prints here" instead of writing `config.root`. Plaintext keeps auto-connect.
+- **A release is checked on the Home the last release made (Round 166).** `npm run test:release -- --upgrade-from published` installs the newest older npm release, makes a Home with it (one answered question, one Codex agent on the fake codex), stops it, and runs the whole smoke test on that upgraded Home, plus: the old conversation is kept and the old agent answers on the new release. `gate:release` runs it after the fresh-Home smoke test; CI keeps only the fresh one (no npm download per push). `cafe update apply` cannot cross a protocol change, so 0.1.5 → 0.2.0 is `npm install -g`.
+- **Docs on `main` describe `main` (Round 166).** README, the network guide and `docs/index.html` install `@blrbiran/cafe` without a version; the packed README links to its own `v<version>` tag (`build-release.mjs`). A round that changes what people see ends with a release, so docs never describe two versions. Release notes live in `docs/releases/v<version>.md` (for `gh release create --notes-file`).
+- **`cafe root test` reads the daemon's link first (Round 166).** While this Home's daemon runs and its hub link is online, that is the answer (as for doctor, #428). Otherwise it probes, resolving the address with the daemon's own `tlsAddressOf`: a child may save the hub's main (plaintext-port) address as `root`, which is right for the link and was wrong for a TLS probe.
+- **A name nobody online carries is not always a typo (Round 166).** `explicitDecision`'s `unknownTarget`: on a child whose Root is unreachable it is `hubOffline` ("agents on other machines are known through the Root"); with no barista online at all it is `no_online_barista`; only otherwise `unknown_team` (+ did-you-mean). No history scan on the failure path.
+- **Under `--json` the next step is its own field (Round 166).** `main.ts fail()` splits `\nnext: …` out of `message` into `next`; text mode is unchanged.
+- **The cafe skill is the asking core (Round 166).** `skills/cafe/SKILL.md` (~6 KB, read on every use) holds asking, waiting, answering, IDs and the daemon-stopped rule; teams/observers live in `references/teams.md` (the observer-rule consistency test reads it) and operations/config/`.cafe` format in `references/operate.md`.
+- **omp counts as used only with `~/.omp/agent` (Round 166).** Running `omp` (doctor's own `omp plugin list`) creates `~/.omp/natives`, so `~/.omp` proved nothing. An unused omp is not probed at all.
 - **The daemon role lives in `config.yml` only (Round 163, #386).** `daemon install --root` sets `mode: root` exactly like `daemon start --root` (`setConfigValue`), through `InstallHooks.prepare` after every ownership/state check and before the old daemon stops; it is never rolled back. The install transaction in `service.ts` covers the service definition and job only and never reads or writes `config.yml`. Do not put the role into the launchd/systemd definition (two truths) or bring back config snapshots/restores.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 - **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
@@ -293,6 +300,63 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 166 — 发布候选：门禁验证从 0.1.5 升级；文档只描述 main；发布包走查修掉 root test 误报、离线名字报「unknown target」、skill 太长
+
+**起因。** 台账开放项只剩 #376（等 ssh1）和 #409（等 owner）。本质问题不是找不到缺陷，而是修复到不了用户：npm 上的 0.1.5 是 2026-11-25 发的，到本轮 main 已领先 1408 个提交，README 装的就是 0.1.5，Round 159–165 修的新手问题真实用户一个都没拿到；README 一边钉 0.1.5、一边说指南对应源码，是「两份事实」。上一轮的走查用的是链接到源码的全局 cafe，测的是没人在跑的东西。
+
+**用户决定（本轮）。** 按 agent 建议做：先做发布候选和升级检查，再用打好的包走查（A 多机、B 从 agent 里用 cafe，各最多 3–4 次付费），`npm publish` 留给 owner；台账归档文件丢失按「先 dry-run 给人看、由测试者执行」处理；做完 local merge 并 push origin main。
+
+**阶段 1：发布门禁和文档（`9a4731ee`）。**
+- 先实测：真实 npm 0.1.5 建的 Home（一问一答 + 一个 Codex agent），用当前代码直接打开，迁移到 schema v12，旧会话在、agent 自动回来、能继续回答。
+- `test:release --upgrade-from published`：装 npm 上比当前版本旧的最新版，建 Home，停掉，然后整套冒烟都在升级后的 Home 上跑，另加「旧会话还在」「旧 agent 在新版回答」。`gate:release` 多一步跑它；CI 仍只跑全新 Home（不每次推送都下载 npm）。
+- README、network 指南、`docs/index.html` 不再钉 0.1.5；main 的文档只描述 main，打包时 README 链接改写到自己的 tag（原有机制）。发布说明草稿 `docs/releases/v0.2.0.md`（升级步骤：所有机器一起升，`cafe update apply` 跨不了协议，用 `npm install -g`；破坏性变化：协议 7、`cafe mcp` 删除、`thread --rm` 等搬到 `cafe delete`/`abandon-copy`）。
+- `cafe --help` 的快速上手改成和 README 一致，去掉 Round 165 已不需要的 `--root` / `config set mode root`。
+- doctor：omp 扩展缺失只在用 omp 时告警（Round 164 规则漏了 omp）。
+
+**阶段 2：发布包走查（`62219592`）。** 两个子 agent 用 `npm pack` 出的 0.2.0 装进隔离 prefix：A 同一台 Mac 两个 Home 照 network 指南走（3 次 Codex 付费），B 隔离 HOME 下 `cafe skill install` 后让 `codex exec` 通过 cafe 提问（4 次付费）。都没有 blocker，主流程都通。修了：
+- `cafe root test` 在 daemon 和 doctor 都说在线时报 `ERR_SSL_WRONG_VERSION_NUMBER`：子机会把 hub 的主端口地址存成 `root`（连接时 daemon 用 `tlsAddressOf` 问出 TLS 端口），root test 却直接对它做 TLS。现在 daemon 在跑且已连上就以 daemon 的连接为准（同 #428），否则用 daemon 同一个 `tlsAddressOf` 解析。回归测试在旧代码上复现了走查的原文。
+- 按名字问一个离线的 agent 报 `unknown target`、指向 `cafe team status --all`：子机 Root 断开时说是 Root 的问题（`hubOffline`），一个在线 agent 都没有时报 `no_online_barista`；`cafe agents` 在有 `.cafe` 的目录里提示启动这个 agent 而不是 `cafe init`。
+- skill 17 KB 每次全读：拆成 ~7 KB 的提问核心 `SKILL.md`，团队/observer 在 `references/teams.md`，运维/配置/`.cafe` 格式在 `references/operate.md`；修正「命令会自动启动 daemon」（人停掉的不会）、`?before=`（实为 `--before <eventId>`）、`usually cafe#1`。
+- `--json` 报错的下一步单独放 `next` 字段。
+- doctor：人停掉的 daemon 是 warn 并说明，没运行说「not running」而不是 fetch failed，没 hub 不再报「hub status unknown」；omp 只在有 `~/.omp/agent` 时算在用（doctor 自己跑 `omp plugin list` 会建 `~/.omp/natives`，用 `~/.omp` 判断是自我应验），不在用时不再启动 omp 进程。
+- 小处：等待中的 ask 第一行带 Order ID；`root show` 标注「CA fingerprint:」；邀请说「expires in 30 minutes, at hh:mm」；没送出的会话显示 `→ nobody`；agents 指南去掉 MCP `cafe_ask` 和「Round 160/161」字样。
+- 走查里不改的：同一台 Mac 上第二个 Home 要分别设 `port` 和 `security.tls.port`（只影响测试，报错已给出命令）；有 `~/.pi` 的账号对 pi 扩展告警（真实在用）；doctor 的 ok 行带可选 `next:`；agent 里跑的 ask 记为 `claude-code`（文档化行为）；doctor 的 claude 只查版本不查登录；取消后的目标显示 `acked`（下一行已写 cancelled）；`cafe init` 不提 `daemon start`（`barista start` 会顺手启动）。
+
+**阶段 3：分支独立评审（无 CRITICAL，`485264a1`）。** 采纳全部 IMPORTANT：
+- 0.2.0 上 npm 之前 main 的 README 会让人装到 0.1.5 却照 0.2.0 操作：README/README_zh/站点在 `<!-- until-published -->` 标记之间说明并给源码安装和 0.1.5 README；`build-release` 打包时删掉这段，`test-release` 断言包里没有。**`npm publish` 之后要立刻从 main 删掉这三处标记段**（CONTRIBUTING 已写）。
+- `next` 拆分只移 `next:` 那一行（`splitNext`），后面的 `warning:` 留在 message。
+- Root 断开时，本机名字拼错先给「did you mean」，不怪 Root；「Root 应在但断开」在 `explicitDecision` 里只算一次（`hubDown`）。
+- 「启动这个 agent」的提示写明 `--agent`（单独 `cafe barista start` 跑的是 pi，停掉的 agent 不记得原来的运行时），目录按需加引号。
+- MINOR 采纳：root test 先看 daemon 连接再要求 `config.root`；`--upgrade-from` 显式版本必须更旧、旧 daemon 10 秒没退就失败；`cafe reply` 移进 operate.md；开着但还没选目标的会话显示 `→ (choosing)`。不采纳：给 CliError 加 `next` 字段（几十处报错拼 `\nnext:`，出口一处拆分足够）；stopped 两处措辞共用一个常量（语境不同）。
+
+**门禁。** 完整门禁 `gate:release`：multi-Host 压测、页闸门、`routing:eval` 74/74、authority drill、全新 Home 冒烟（含本机 pi/omp 的只读探针）和「从 0.1.5 升级」冒烟全部通过；完整回归第一次红 1 条（`teams-api` 期望空网络里问不存在的名字报 `unknown_team`，按本轮规则应为 `no_online_barista`，测试改为两种情况各断言），重跑：427 个文件、2947 个测试通过，3 个跳过，0 失败；typecheck 通过。没改 `service.ts`/`service-job.ts`/`groups/daemon.ts`，不需要看 native-service。复制和存储写路径零改动。
+
+**下一步 / 等人。**
+- **发布 0.2.0（owner）**：在 main 上打 `v0.2.0` tag 并推送 → `npm run release:build`（或用门禁刚建好的 `release/`）→ `npm publish ./release` → `gh release create v0.2.0 --notes-file docs/releases/v0.2.0.md` → 立刻删掉 README.md、README_zh.md、docs/index.html 里 `<!-- until-published -->` 段并推送。发布后让测试者按新 README 从 npm 装一次。
+- 台账归档文件 `issue-20261119.archive.md` 磁盘和测试者仓库 git 历史里都没有（从未提交过）。`issuemd sync issue-20261119.md --archive-lost --dry-run` 已预览：360 处指针改成「外移内容已丢失」说明行。台账是测试者的文件且有未提交改动，由测试者执行。
+- 候选（需设计）：`cafe barista stop` 忘掉了这个目录用的运行时，之后不带 `--agent` 的 `cafe barista start` 会起 pi。根本修法是记住最后一次的 spec（新持久状态，注意「新表到不了老 Home」的坑）。
+- #409 选定受看护仓库和费用上限；#376 等测试者在 ssh1 复测。
+
+**给台账维护者的建议。**
+
+```text
+#376｜维持「部分解决」P0。Round 166 复制、存储写路径和 legacy 重放零改动；仍等测试者在 ssh1 升级到当前 main 后现场对账（先备份 cafe.db 和 -wal，看 /api/health 的 replication.recentRejections 为空、skipped 无 bad_identity、4 个旧 Thread 的 order.routed 到齐）。
+#409｜维持「部分解决」P2。team-goals 指南与规格零改动；仍等 owner 指定受看护仓库和费用上限。
+#330｜维持「延后」。Round 166 只改了 README 和指南的安装版本说明，docs 与台账归档仍按 owner 决定延后。
+复核（不改）｜#299、#348、#332 以及 #18、#27、#33、#39、#73、#328、#329、#343、#346、#349、#378：本轮改动不碰它们的触发条件，维持。
+新条目（Round 166 已修，建议以「已修」录入）｜cafe root test 在 daemon 和 doctor 都说中心节点在线时报 cannot establish TLS（ERR_SSL_WRONG_VERSION_NUMBER）：中心节点重启后，子机会把它的主端口地址存成 root（daemon 连接时会再问出加密端口），root test 却直接对这个地址做 TLS。现在本机 daemon 在跑且已连上时以它的连接为准，否则用 daemon 同一条规则解析地址。复测：两台机器（或同机两个 Home）组网后，在中心节点上 cafe daemon stop 再 cafe daemon start，等子机自己连回后在子机上运行 cafe root test，应显示 online；再停掉子机的 daemon 运行一次，也应显示 online。
+新条目（Round 166 已修）｜按名字问一个当前不在线的 agent 时只报 unknown_team: unknown target，并指向 cafe team status --all，让人以为名字写错了：一种是子机连不上中心节点（别的机器上的 agent 只能通过中心节点看到），一种是 agent 被停掉、网络上一个在线 agent 都没有。现在前者说中心节点连不上并指向 cafe root test，后者报 no_online_barista「no agent is online」；名字和在线 agent 很像时仍先给 did you mean；在有 .cafe 的目录里 cafe agents 提示用 cafe barista start --agent 启动这个 agent，而不是 cafe init。复测：单机 cafe barista stop 后运行 cafe ask --to <名字> hi 和 cafe agents；子机在中心节点停掉时运行 cafe ask --to <另一台机器上的 agent 名字> hi。
+新条目（Round 166 已修）｜cafe skill 的 SKILL.md 有 17 KB，agent 每次用 cafe 都整份读入，大半是团队、observer、connector、证书内容；还写着「命令会自动启动 daemon」（人 stop 之后不会）、翻页用 ?before=（CLI 实际是 --before <eventId>）、usually cafe#1。现在 SKILL.md 约 7 KB，只含提问需要的内容，团队和运维内容在 skills/cafe/references/ 下按需读取，上述三处已更正。复测：cafe skill install 后在 Codex 里用 codex exec 让它通过 cafe 提一个问题，看它是否只跑一次 cafe ask 并带回答案；wc -c 看 SKILL.md 大小。
+新条目（Round 166 已修）｜--json 报错时下一步混在 message 里（换行后跟 next:），agent 要自己解析字符串。现在单独放在 next 字段，后面的 warning 行仍留在 message。复测：cafe daemon stop 后运行 cafe agents --json，应输出 {"error":"daemon_stopped","message":"…","next":"cafe daemon start"}。
+新条目（Round 166 已修）｜cafe doctor 在 daemon 被人停掉时说 not reachable … fetch failed（像崩溃），没设中心节点也报 warn root hub status unknown；在只用 Codex 的机器上对 omp 一直报 warn（doctor 自己运行 omp plugin list 会创建 ~/.omp，又被当成「在用 omp」）。现在停掉的 daemon 显示 warn 并说明是有人 stop 的，没运行显示 not running，没中心节点显示 ok「this machine only」；omp 只在有 ~/.omp/agent 或本机跑着 omp agent 时检查。复测：cafe daemon stop 后运行 cafe doctor；在没有用过 omp 的账号下运行两次 cafe doctor，都不应出现 omp 行。
+新条目（Round 166 已修）｜小处：等待中的 cafe ask 第一行只有 thread 没有 order（文档却要求保存两个 ID）；cafe root show 的指纹行没有标签；邀请只写 expires 4:06:30 AM 没有日期；没送出的会话在 cafe threads 里显示 → -；cafe --help 的快速上手还教 --root 和 config set mode root；agents 指南还提到 MCP 的 cafe_ask 和「Round 160/161」。现在分别为 thread … (order …)、CA fingerprint: sha256:…、expires in 30 minutes, at hh:mm、→ nobody（还在选目标时为 → (choosing)）、和 README 一致的快速上手、去掉 MCP 残留。
+新条目（Round 166 已修，发布流程）｜发布门禁 gate:release 只在全新 Home 上冒烟，没人验证过从已发布版本升级。现在多一步：先用 npm 上更早的最新版（目前 0.1.5）建 Home（一问一答 + 一个 Codex agent），再用新包打开，整套冒烟都在升级后的 Home 上跑，并确认旧会话保留、旧 agent 在新版继续回答。本轮实跑通过。
+待 owner 决定（不是缺陷，进行中）｜npm 上仍是 0.1.5。README、指南和站点已改为安装最新版，并在 0.2.0 上 npm 之前用一段可自动剥离的说明提示「暂时请从源码安装或看 0.1.5 的 README」；发布包里不带这段，门禁会检查。owner 执行 npm publish 后删除这段即可。发布后请按 README 从 npm 全新安装走一遍。
+不改（走查发现，说明原因）｜同一台机器跑第二个 Home 要分别设 port 和 security.tls.port（只影响测试，报错已给出命令）；有 ~/.pi 的账号对 pi 扩展告警（确实在用）；doctor 的 ok 行带可选的 next 提示（是给想扩展的人看的，结尾一行已说明是否全部通过）；从 Claude Code 的 shell 里运行的 ask 记为 claude-code（文档化行为）；doctor 的 claude 行只查版本不查登录（登录检查要调用模型服务）；取消后的会话里目标显示 acked（下一行已写明 cancelled）。
+建议（需设计，未做）｜cafe barista stop 会忘掉这个目录上次用的运行时，之后不带 --agent 的 cafe barista start 起的是 pi，README 用户（Codex）容易起错。现在提示里写明了 --agent；根本做法是记住最后一次的启动参数，需要新增持久状态，留到下一轮设计。
+台账文件｜issue-20261119.archive.md 在本机磁盘和台账仓库的 git 历史里都找不到（从未提交过）。已用 issuemd sync issue-20261119.md --archive-lost --dry-run 预览：360 处外移指针会改成「外移内容已丢失」说明行，表格行和判据不受影响。请测试者提交当前未提交的改动后执行（去掉 --dry-run，按它打印的 next 命令），之后 check --strict 应不再有 W278。另请补录 Round 165 和 Round 166 的新条目。
+```
 
 ### Round 165 — 谁发邀请谁是中心节点；新用户走查修掉单机「进行中」误报、stop 不停、自己的 agent 被标「未验证」等
 
@@ -5917,6 +5981,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - Web: maybe a routing-quality view (eval numbers are only in `tests/routing-eval.test.ts` and `cafe stats`).
 
 ## 8. Traps already found
+
+- **Round 166.** Every scratch `cafe` command needs its own `CAFE_HOME` (and a port off 4777/4778): one command without it reached the real Root and left a failed Thread there (deleted with `cafe delete`). Running `omp` once creates `~/.omp/natives`, so `~/.omp` existing proves nothing about omp use; `~/.omp/agent` does. Walk through releases with the packed tarball in a scratch prefix (`npm run release:pack`, `npm i -g --prefix`), not the linked checkout: the tarball is what people install.
 
 - **Round 164.** `rm` is aliased to `rm -i` in this shell like `cp` (a heredoc-fed command blocks on the prompt): use `/bin/rm -f`. System `python3` is 3.9: a script whose single line is very long with Chinese text fails with "Non-UTF-8 code starting with '\\xef'" (tokenizer bug); run it as `python3 -c "exec(open(F, encoding='utf-8').read())"`. In a native check, a server inside the same Node process cannot answer while the CLI runs under `spawnSync`: start blockers as child processes.
 

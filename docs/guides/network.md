@@ -10,7 +10,7 @@ The main listener defaults to 4777 and the TLS listener to 4778. The sending dae
 
 **Machine A** is the laptop where you ask. **Machine B** is the workstation that hosts the repo, the Hub, and the answering agent.
 
-Use fresh Cafe Homes on both machines (a Cafe Home is the directory cafe keeps its state in: `~/.cafe`, or the path in `CAFE_HOME`). From the same Cafe source revision on each, run `npm ci` and `npm link --workspace @cafe/cli`, then confirm `cafe --version`. The commands below use source **0.2.0** and its one-use invitation. For the published npm **0.1.5**, use [its TLS connection instructions](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md#addressing-and-access).
+Use fresh Cafe Homes on both machines (a Cafe Home is the directory cafe keeps its state in: `~/.cafe`, or the path in `CAFE_HOME`). Install the same Cafe on both (`npm install -g @blrbiran/cafe`) and check that `cafe --version` prints the same version, 0.2.0 or later: machines on different versions cannot connect, and the one-use invitation below needs 0.2.0.
 
 ### Machine B · Start the Hub and agent
 
