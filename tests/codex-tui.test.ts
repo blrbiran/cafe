@@ -266,6 +266,27 @@ describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
   });
 });
 
+// Round 162: only a person's Codex TUI session joins cafe by itself (spec 2026-12-19 codex session join §3.1).
+describe("tuiSession", () => {
+  it("is a TUI session only for originator codex-tui, not ephemeral, without a parent thread", async () => {
+    const tmp = tempDir(cleanup, "cafe-codex-tui-session-");
+    writeFileSync(join(tmp, "threads.json"), JSON.stringify([
+      { id: "tui", cwd: tmp },
+      { id: "exec", cwd: tmp, originator: "codex_exec" },
+      { id: "mine", cwd: tmp, originator: "cafe" },
+      { id: "eph", cwd: tmp, ephemeral: true },
+      { id: "sub", cwd: tmp, parentThreadId: "tui" },
+    ]));
+    process.env.FAKE_CODEX_STATE = tmp;
+    cleanup.push(() => { delete process.env.FAKE_CODEX_STATE; });
+    const { CodexTuiEngine } = await import("../packages/cli/src/bridge/codex-tui.ts");
+    const engine = new CodexTuiEngine({ dir: tmp, access: "read-only", bin: FAKE });
+    cleanup.push(() => engine.close());
+    const verdicts = await Promise.all(["tui", "exec", "mine", "eph", "sub", "missing"].map((id) => engine.tuiSession(id)));
+    expect(verdicts).toEqual([true, false, false, false, false, false]);
+  });
+});
+
 describe("supervised Codex TUI Barista", () => {
   it("barista start --agent codex --tui runs one worker whatever the concurrency, registered as a TUI session", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "cafe-sup-codex-tui-"));

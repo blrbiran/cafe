@@ -1467,6 +1467,20 @@ const ROUTES: Route[] = [
       return send(res, 200, { stopped: sup!.stop(dir) });
     }
   } },
+  // Round 162: a Codex TUI session started or ended (its hook, via `cafe codex session`); spec 2026-12-19
+  // codex session join §3.3. Local only: it starts nothing `/api/baristas` could not.
+  { method: "POST", path: "/api/codex-session", handler: async ({ daemon, req, res }) => {
+    if (!isLoopback(req)) throw new RpcError("forbidden", "Codex sessions join from their own Host");
+    const sup = daemon.supervisor;
+    if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+    const { event, thread, dir, at, parent } = await readJsonObject(req) as { event?: unknown; thread?: unknown; dir?: unknown; at?: unknown; parent?: { pid?: unknown; lstart?: unknown } };
+    if (event !== "start" && event !== "end") throw new RpcError("bad_request", "event must be start or end");
+    if (typeof thread !== "string" || !/^[\w-]+$/.test(thread)) throw new RpcError("bad_request", "bad thread id");
+    if (typeof dir !== "string" || !dir.startsWith("/")) throw new RpcError("bad_request", "dir must be an absolute path");
+    if (typeof at !== "number" || !Number.isFinite(at)) throw new RpcError("bad_request", "at must be a time in ms");
+    if (parent !== undefined && (typeof parent?.pid !== "number" || typeof parent?.lstart !== "string" || !parent.lstart)) throw new RpcError("bad_request", "parent must be {pid, lstart}");
+    return send(res, 200, sup.codexSession({ event, thread, dir, at, ...(parent ? { parent: { pid: parent.pid as number, lstart: parent.lstart as string } } : {}) }));
+  } },
   { method: "POST", path: "/api/root", handler: async ({ daemon, req, res }) => {
     const { root } = await readJsonObject(req);
     if (typeof root !== "string" || !root) throw new RpcError("bad_request", "root required");
@@ -1544,7 +1558,7 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
 }
 
 /** Mutating calls that need a ready Barista supervisor, whatever route answers them. */
-const SUPERVISED_WRITES = new Set(["/api/baristas", "/api/teams", "/api/teams/prune", "/api/team-sync", "/api/team-relocate"]);
+const SUPERVISED_WRITES = new Set(["/api/baristas", "/api/codex-session", "/api/teams", "/api/teams/prune", "/api/team-sync", "/api/team-relocate"]);
 
 const EXACT_ROUTES = new Map<string, Route>();
 const PATTERN_ROUTES: Route[] = [];

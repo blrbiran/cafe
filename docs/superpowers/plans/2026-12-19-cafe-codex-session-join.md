@@ -1,0 +1,9 @@
+# Plan: a Codex session joins cafe by itself (Round 162)
+
+Spec: [2026-12-19-cafe-codex-session-join-design.md](../specs/2026-12-19-cafe-codex-session-join-design.md) rev.2. Each task: test first (red), implement (green), related tests only; full suite once before merge.
+
+1. **`tuiSession(threadId)`** in `packages/cli/src/bridge/codex-tui.ts`: `thread/read` → `originator === "codex-tui"`, `!ephemeral`, `!parentThreadId`. Fake `thread/read` in `tests/fixtures/fake-codex-tui.mjs` (threads.json rows may carry those fields). Tests in `tests/codex-tui.test.ts`.
+2. **Supervisor** (`packages/daemon/src/supervisor.ts`): `BaristaSpec.session?: { thread; parent?: { pid; lstart } }`; `codexSession({ event, thread, dir, parent })` with the start/end/rebind/kept/person-stopped rules, workers matched by canonical `.cafe` path (`loadAgentIdentity`); `stop()` on a joined worker remembers its thread; joined workers dropped on restore and every 30 s when the parent's `readProcessStart` differs; `list()` carries `joinedThread`. Tests: `tests/codex-session-join.test.ts` (supervisor through the HTTP route).
+3. **Route** `POST /api/codex-session` (`packages/daemon/src/server.ts`): loopback, supervised write, field validation, per-thread latest `at` (256 entries) in the Daemon, outcome in the answer. Same test file; route table test updated.
+4. **CLI**: `packages/cli/bin/codex-hook.mjs` (plain Node); `packages/cli/src/codex-hook.ts` (`codexHookPlan`, `installCodexHook`, `uninstallCodexHook`, `refreshCodexHook`, the hooks.json merge); `cafe codex install|uninstall` and hidden `cafe codex session` in `groups/integrations.ts`; `cafe daemon run` calls `refreshCodexHook`; `cafe barista list` shows joined workers; doctor `codex-join`. Tests: `tests/codex-hook.test.ts`, doctor, command tree snapshot.
+5. **Docs and real run**: guides (agents, zh), GLOSSARY if needed, handoff; real Codex TUI run per spec §4 in an isolated `CODEX_HOME` with an invalid model.

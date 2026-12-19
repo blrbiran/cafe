@@ -81,6 +81,7 @@ const BEFORE: string[] = [
   "DELETE /api/teams",
   "POST /api/teams/prune",
   "* /api/baristas",
+  "POST /api/codex-session",
   "POST /api/root",
   "POST /api/reload",
   "POST /api/shutdown",

@@ -122,6 +122,20 @@ export class CodexTuiEngine implements Engine {
     };
   }
 
+  /**
+   * Round 162: whether `threadId` is a person's Codex TUI session, the only kind that joins cafe by itself.
+   * Measured on codex-cli 0.176: `codex exec` and cafe's own app-servers also start threads (and fire
+   * `SessionStart`); Codex's thread metadata tells them apart by `originator`; a subagent has a parent thread.
+   */
+  async tuiSession(threadId: string): Promise<boolean> {
+    try {
+      const { thread } = await (await this.start()).request<Json>("thread/read", { threadId });
+      return thread?.originator === "codex-tui" && !thread.ephemeral && !thread.parentThreadId;
+    } catch {
+      return false;
+    }
+  }
+
   /** The session picked at startup stays the session: every question goes into the same queue. */
   private picked?: string;
 

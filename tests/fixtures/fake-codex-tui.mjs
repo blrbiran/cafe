@@ -34,6 +34,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return;
     case "thread/list":
       return ok({ data: read("threads.json", []), nextCursor: null });
+    case "thread/read": {
+      // Round 162: a row may carry originator / ephemeral / parentThreadId (default: a TUI session).
+      const t = read("threads.json", []).find((x) => x.id === p.threadId);
+      if (!t) return send({ id: m.id, error: { code: -32600, message: `thread not found: ${p.threadId}` } });
+      return ok({ thread: { originator: "codex-tui", parentThreadId: null, ...t } });
+    }
     case "thread/queue/add": {
       if (!read("threads.json", []).some((t) => t.id === p.threadId)) return send({ id: m.id, error: { code: -32600, message: `thread not found: ${p.threadId}` } });
       const item = { id: randomUUID(), clientUserMessageId: p.clientUserMessageId, text: p.input?.[0]?.text ?? "" };
