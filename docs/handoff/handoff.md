@@ -279,6 +279,93 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 160 — 停用 MCP：agent 只通过 CLI + cafe skill 提问；新用户走查修复
+
+**起因。** 台账只剩 4 条开放项（#376、#386、#409 等外部条件，#431 上一轮已修），本轮改做两件事：
+- 复核 MCP：发现 MCP 是第二套等待实现，和 CLI 不断分叉。实测 MCP 发起的会话里，成员的澄清问题对发起方完全不可见，`cafe_wait` 会一直空等到超时。
+- 以新用户身份走一遍（B）。
+
+**用户决定（本轮）。**
+- 整个去掉 MCP。理由：
+  - 不支持 Claude Desktop 的聊天和 Cowork 模式（shell 在虚拟机里，连不到本机）；
+  - MCP 工具定义常驻在 agent 上下文里。
+- 允许付费实测；按建议执行，最后统一报审。
+
+**设计。** [规格 rev.2](../superpowers/specs/2026-12-19-cafe-one-customer-entry-design.md)（末尾是评审记录：独立评审「改后批准」，4 IMPORTANT / 7 MINOR 全部采纳）· [计划](../superpowers/plans/2026-12-19-cafe-one-customer-entry.md)
+
+一个实现（CLI），一份说明（skill），每种宿主只需「允许运行 cafe」：
+- **Codex 的沙箱拦着 CLI。** `codex sandbox -- cafe agents` 报 EPERM，换成 Unix socket 也一样。`cafe skill install` 因此会写 `<codexHome>/rules/cafe.rules`：
+  - 文件由 cafe 管理，开头有标记行；
+  - 只用前缀规则放行 `agents ask wait thread threads inbox search stats status`；
+  - `answer`、`cancel`、`stop`、`delete`、`reply`、`report` 和管理命令仍需本人批准；
+  - 规则已用 `codex execpolicy check` 校验，并在真实 Codex 0.176.1 的 `workspace-write` 沙箱里验证可用。
+- **`cafe skill install` 还会移除旧的 MCP 注册。** Claude Code 读 `~/.claude.json`，Codex 用 `codex mcp get cafe --json`。只删 cafe 自己写的那一项。新增 `cafe skill uninstall`。`cafe doctor` 发现旧注册还在、或规则缺失时报警告，下一步是 `cafe skill install`。宿主相关的逻辑集中在 `packages/cli/src/agent-hosts.ts`；`hostRunner` 固定在给定的 HOME 下运行宿主 CLI，不会读到其他 home。
+- **`callerDefaults`（`packages/cli/src/caller.ts`）。** 有 `CODEX_THREAD_ID` 或 `CLAUDECODE=1` 时：
+  - Order 记为 origin agent，提问人是 `codex` 或 `claude-code`；
+  - `ask` 和 `wait` 最多等 100 秒，到时只停止等待、不取消，并打印继续用的 `cafe wait`；
+  - 一出现等本人回答的问题，就立即交回（`handBackOnQuestion`）；
+  - 显式参数优先；
+  - daemon 由 agent 的 shell 拉起时，只去掉这两个标记变量，`CODEX_HOME` 这类用户配置保留。
+- **提问和查看命令只做读操作。**
+  - `thread --rm` 改为 `cafe delete <id>`；`thread --abandon-copy` 和 `threads --abandon-copies` 改为 `cafe abandon-copy <id> | --owned-by <host> [--yes]`。旧参数保留一个版本，使用时报 `moved: use …`。
+  - `thread --download` 用 wx 打开文件，不覆盖已有文件。
+- **`cafe mcp` 变成占位 server，保留一个版本。** 只有一个 `cafe_removed` 工具，并带说明，引导用户运行 `cafe skill install`。`cafe mcp install` 改为执行 skill install。`mcp.ts`、它的三个测试文件和 `mcpOwnerKey` 已删除。
+- **身份。** 本机所有提问都用 CLI key，也就是本人。Round 159 的规则「MCP 不能和 CLI 共用 key」因此作废，§4 已更新。旧 MCP key 发起的会话不再出现在「我发起的对话」里，但本人仍能通过 `controls()` 取消、停止、回答它们，不需要迁移数据。
+
+**新用户走查（B）发现并修复：**
+1. 空网络第一次使用：
+   - `cafe agents` 只打印 `(no agents)`；
+   - `cafe ask` 报 `cafe: no_online_barista: Not delivered (no_online_barista): no eligible baristas`，错误码重复，也没有下一步。
+
+   现在由共用的 `orderDeliveryFailure` 给出 `next`（`START_AGENT_NEXT`：先 `cafe init --yes`，再 `cafe barista start`）；CLI 和 Pi/OMP 扩展都会显示。
+2. Web 在问题没投递出去时写着「按你的要求广播给了所有 agent」：没有目标时，`whyText` 改为显示如何启动 agent，并去掉「为什么交给它」前缀。
+3. Codex 没登录时，`cafe barista start` 仍报成功，第一个问题过约 20 秒才收到原始的 401。现在 bridge 注册前会调用 app-server 的 `account/read`；没有账号就立即以「Codex is not signed in … next: run codex login」失败，并关掉已启动的 app-server。不支持 `account/read` 的旧 Codex 不做判断。已在真实的已登录和未登录 Codex 上验证。
+4. 把 `cafe web` 链接粘贴到已打开的标签页时，因为只改了 hash，关联码被悄悄忽略。现在 hash 变化里带 pair 或 token 时会重新加载一次。已在真实浏览器验证。
+5. 成员提问后永久离线，本人既删不掉会话（「is waiting for an answer」），取消又返回 stale，没有任何下一步。现在 `observeDeleteDependencies` 的 `answerable` 参数跳过不再处于 awaiting 的问题；删除父会话后，问题转为 `parent_deleted` 终态。还能回答的问题仍会阻止删除，拒绝信息里给出 `cafe answer` 命令。已做反向验证。
+6. `ask` 不再向提问者自己显示「claimed relay (unverified)」。
+
+**不做（不值得细抠）：**
+- 没有 daemon 时，`cafe config set` 仍提示「restart required」。端口变更不能连旧 daemon，为改一句措辞要增加的分支不划算，已撤回。
+- `cafe init` 对单个 Barista 也给出 roster 的 gitignore 提示和 `pi -e` 提示。
+- Web 在没人回答的会话里仍显示「路由：关键词匹配」和追问框。
+
+**验证。**
+- 每个任务先写测试再实现；交回问题和删除这两项做了反向验证。
+- 完整回归共跑了三次。最后一次：2882 通过、3 跳过、1 个真失败（文档注释叠在一起，修好后单独重跑通过），偶发 0，日志里没有 Unhandled。typecheck、Web 检查和构建、`routing:eval` 74/74、`test:release` 均通过。`test:release` 新增两项检查：旧 `cafe mcp` 注册被引导到 skill install，以及 skill install 本身。
+- 本机实测：
+  - 重启 Root；
+  - `cafe skill install`：写入规则，删除 Claude Code 和 Codex 的旧 MCP 注册；改动前已把配置备份到 scratchpad；
+  - `cafe doctor` 无警告；
+  - 真实 Codex（`codex exec -s workspace-write`）中，`cafe ask` 839 毫秒得到回答，Thread 记为 `agent codex@…`；
+  - 一个会提澄清的探针 Barista：Codex 里 159 毫秒拿到「needs your answer」和 `cafe answer` 命令；本人回答后，答案送达成员；
+  - Claude Code（本会话）中提问，记为 `claude-code@…`。
+- 新用户走查用了一个独立的 CAFE_HOME（端口 4877）：快速上手的 Codex 回答耗时 14 秒，Web 关联和「我的」页正常。
+- 没跑多 Host 压测和写页闸门：本轮不碰复制、存储和 schema。
+
+**下一步 / 等人。**
+- 测试者复测 Round 160 的新条目（见下方建议），尤其是 Codex 规则（需要重启 Codex）和「问题立即交回」。
+- 用户自己的 ccmem 全局规则里还有旧建议，例如「优先用 cafe MCP 工具」（m19304）、「cafe_agents/cafe_ask/cafe_wait」（m19278），与本轮决定冲突，需要用户自己更新；agent 不改用户的 ccmem。
+- `cafe mcp` 占位和 `thread/threads` 的旧参数，下一个版本删除。
+- #376、#386、#409、#335、Discord：外部条件不变。
+
+**给台账维护者的建议。**
+
+```text
+#431｜建议按「已修」关闭。owner 已批准按 Round 159/160 的规则改写判据：一个 Home 只有一个人，就是本机 CLI 的 order-owner.key，加上用 cafe web 关联到它的设备。同一 Home 上不存在「另一个人」；另一个人使用自己的 CAFE_HOME 时，那是另一个 Home，Web 显示「属于另一台机器」(elsewhere)。新判据 1：本人能取消、停止、回答本机发起的任何会话，不论由哪个客户端发起（agent、未关联的浏览器、Round 160 之前的 MCP key）；Web 只显示 https、elsewhere、link 三种原因，不再出现「由 agent 或 MCP 发起，只有它能操作」；已关联的浏览器打开本机会话时没有原因行，直接显示取消和停止按钮。新判据 2：未关联的浏览器不能取消、停止或回答本人的会话；替换（ask --thread --replace）仍只限原提问人。新判据 3：只有本机 CLI key 能生成关联码；关联到其它 key 的旧关联在设置页显示为未关联，重新运行 cafe web 关联会替换它。复测：在 Claude Code 或 Codex 里让 agent 用 cafe ask 发起一个耗时的问题，再在终端运行 cafe cancel <thread>（不加 --operator），应成功；在未关联的浏览器里打开该会话，应提示「运行 cafe web 关联」且没有取消按钮，关联后出现取消和停止按钮。证据：tests/home-person.test.ts、owner-pair.test.ts、thread-viewer.test.ts、web-viewer-reason.test.tsx。
+新条目建议（已修，P1）｜标题：MCP 发起的会话里，成员的澄清问题对发起方完全不可见，cafe_wait 一直空等到超时。现象：Claude Code 或 Codex 通过 cafe MCP 的 cafe_ask 提问，成员 escalate 了一个澄清问题；cafe_wait 只返回 Not answered yet 或 still working，直到预算耗尽，问题只出现在 Web 的「我的」页。根因：MCP 是第二套等待实现，只读父会话里这一单的事件，而澄清问题是子会话；CLI 在 #294 已经能处理同样的情况，MCP 一直没有跟上。修复（Round 160，owner 决定）：整个停用 MCP，agent 改为通过 cafe skill 运行 CLI。在 Codex 或 Claude Code 里，一旦有等本人回答的问题，cafe ask 和 cafe wait 会立即停止等待，打印问题、对应的 cafe answer 命令和继续等待用的 cafe wait 命令，不取消任何东西。复测：运行 cafe skill install 并重启 Codex；在 Codex 里让 agent 用 cafe ask 提一个会让成员提问的问题；agent 应在几秒内拿到「<成员> needs your answer: …」并转问你；你回答后 agent 运行 cafe answer（Codex 会请求批准）。证据：tests/cli-follow.test.ts 中的 hands a member's question back at once。
+新条目建议（已修，P2）｜标题：cafe skill install 一步接入 Claude Code、Codex、pi，Codex 沙箱不再挡住 cafe。现象：Codex 默认沙箱里运行 cafe 会报 EPERM（cannot reach the cafe daemon），用 Unix socket 也一样被挡。修复：cafe skill install 除了链接 skill，还会写入 ~/.codex/rules/cafe.rules，只放行提问和查看命令（agents、ask、wait、thread、threads、inbox、search、stats、status）。answer、cancel、stop、delete、reply、report 和所有管理命令仍需 Codex 批准。它也会移除 Claude Code 和 Codex 里旧的 cafe MCP 注册；cafe skill uninstall 撤销以上改动；cafe doctor 在旧注册还在或规则缺失时给出警告。复测：运行 cafe skill install，再执行 codex sandbox -- cafe agents --json，应返回 EPERM（这是沙箱本身的行为，规则只在 Codex 会话里生效）；重启 Codex 后在会话里让它运行 cafe agents --json，应直接成功、不弹批准；让它运行 cafe cancel <id>，应弹出批准；cafe doctor 不再出现 mcp 或 rule 警告。证据：tests/agent-hosts.test.ts，其中一项用 codex execpolicy check 校验规则。
+新条目建议（已修，P2）｜标题：agent 提的问题被记成人提的。现象：agent 用 shell 运行 cafe ask 时，Order 记为 origin human、提问人 cli，Web 显示成人提问，汇报等待也按人的规则处理。修复：CLI 根据环境识别调用方。有 CODEX_THREAD_ID 时记为 origin agent、提问人 codex；CLAUDECODE=1 时记为 origin agent、提问人 claude-code。识别出 agent 时，最多等待 100 秒，之后只停止等待、不取消，并给出继续用的 cafe wait 命令。显式传入的参数优先。复测：在 Claude Code 里运行 cafe ask --to <某成员> "…"，Web 上应显示提问人 claude-code@<host>、标为 agent 转达；一个耗时超过 100 秒的问题应在约 100 秒时返回「still running … continue with cafe wait …」，并且该 Order 没有被取消。证据：tests/caller-defaults.test.ts。
+新条目建议（已修，P3）｜标题：会删数据或写文件的操作从 thread 和 threads 移到独立命令；下载不再覆盖已有文件。原因：提问和查看命令要能整体放行给 agent 沙箱，所以不能再带删除或管理参数。变化：cafe thread --rm 改为 cafe delete <id>；cafe thread --abandon-copy 和 cafe threads --owned-by <host> --abandon-copies 改为 cafe abandon-copy <id> 或 cafe abandon-copy --owned-by <host> [--yes]。旧参数在一个版本内保留，使用时报错 moved: use …，指出新命令。cafe thread --download 遇到已有文件会报 file exists 并保留原文件。复测：运行上面这些旧参数，应报 moved 并给出新命令；新命令行为不变；往已有同名文件的目录下载，应失败且原文件不变。证据：tests/daemon-ownership.test.ts、attachments.test.ts。
+#376｜维持「部分解决 P0」，等测试者在 ssh1 复测；本轮复制和 legacy 部分零改动。复测步骤不变：先备份 ~/.cafe/cafe.db 和 -wal，升级并重启后，/api/health 的 replication.recentRejections 应为空，skipped 里没有 bad_identity，4 个旧 Thread 的 order.routed 全部到齐。
+#386｜维持「部分解决 P2」。代码侧判据 1、2、3 已在代码里：dry-run 先做归属检查（assertServiceInstallable），失败时还原 config；只差在隔离的原生 launchd/systemd 环境里做一次失败安装的实证。本轮 service 和 config 零改动；不建议再细抠。
+#409｜维持「部分解决 P2」。按 agent 建议（owner 同意）本轮不跑真实一轮；team-goals 指南只把 cafe --json ask 改成 cafe ask --json（这样 agent 沙箱规则也能匹配），流程没有变化。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍然缺失，已关闭条目的正文读不到；请测试者找回并提交。
+新条目建议（已修，P2）｜标题：Codex 没登录时，cafe barista start --agent codex 仍报成功，第一个问题过约 20 秒才收到原始的 401。修复：worker 注册前会调用 Codex app-server 的 account/read；没有账号就立即失败，并提示「Codex is not signed in for this user (HOME=…)；next: run codex login」，不再注册一个答不了问题的 agent。复测：在未登录 Codex 的账号下（或设置 HOME 为一个空目录），运行 cafe init --yes 和 cafe barista start --agent codex，应在几秒内以上述提示失败；运行 codex login 后再启动，应正常注册并能回答。证据：tests/bridge.test.ts 中的 codex barista preflight。
+新条目建议（已修，P2）｜标题：新用户第一次使用时，空网络上的提示没有下一步。现象：cafe agents 只打印 (no agents)；cafe ask 报 cafe: no_online_barista: Not delivered (no_online_barista): no eligible baristas，错误码重复，也没说该做什么；Web 的会话详情写着「为什么交给它：按你的要求广播给了所有 agent」，而问题根本没投递出去。修复：cafe agents 显示 no agents yet 和 next（cafe init --yes，然后 cafe barista start）；cafe ask 报 Not delivered: …，下一行给出 next；Web 显示「还没有在线的 agent。要启动一个：…」。复测：用一个全新的 CAFE_HOME（另设端口）依次运行 cafe agents、cafe ask "…"，再在 Web 打开这个失败的会话。证据：tests/first-run-hints.test.ts。
+新条目建议（已修，P3）｜标题：把 cafe web 的关联链接粘贴到已打开的标签页时，什么都不发生。原因：只有页面首次加载时才读 #pair=；在已打开的页面里粘贴只改了 hash。修复：hash 里出现关联码或 token 时，页面重新加载一次，然后像新打开一样提示关联。复测：先打开 http://127.0.0.1:4777/，再在同一个标签页的地址栏粘贴 cafe web --print 打出的链接，应出现「把这个浏览器关联到…」的提示。
+新条目建议（已修，P2）｜标题：成员提了澄清问题后永久离线，本人既删不掉这条会话，也取消不了。现象：cafe delete <父会话> 报 thread_has_dependents … is waiting for an answer；cafe cancel 报 stale_order；cafe answer 也被拒（提问方已离线），没有任何下一步。修复：提问方离线、问题已不能回答时，不再阻止删除；删除父会话后，该问题转为 expired / parent_deleted 终态。提问方在线、问题还能回答时仍阻止删除，拒绝信息里给出 cafe answer <父会话> <问题会话> '<answer>'。复测：让一个成员发起澄清后退出它的进程，cafe thread <父会话> --children 显示 expired: the asker is offline，此时 cafe delete <父会话> 应成功；成员在线时删除应被拒，且信息里带 cafe answer 命令。证据：tests/clarification-restart.test.ts 中的 asker is gone。
+```
+
 ### Round 159 — #431：本机的人能取消、停止、回答本机所有工作（one person 规格 rev.3 §4.6）
 
 **起因。** 台账新条目 #431 报告：Web 根据 `from.id` 是否以 `cli:` 开头来猜原因，把同 Home 另一把凭据（另一个浏览器、MCP 等）发起的会话说成「由 agent 或 MCP 发起，只有它能操作」；未关联的浏览器会被提示「运行 cafe web 关联」，可关联后仍然不能操作。查证发现问题范围更大：
@@ -5511,6 +5598,10 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 
 ## 8. Traps already found
 
+- **Agent-host markers in tests (Round 160).** The CLI reads `CODEX_THREAD_ID` / `CLAUDECODE` (`caller.ts`). A test run from inside Codex or Claude Code would otherwise get agent defaults (origin agent, 100 s wait). `vitest.config.ts` deletes both, so caller tests must set them explicitly.
+- **A helper inserted above a function steals its doc comment (Round 160, twice).** `doc-comment-hygiene` fails on two stacked `/** */` blocks. Put a new helper after the existing function's comment+body, or merge the comments.
+- **`spawnSync` against an in-process test daemon starves it (Round 160).** The daemon shares the test's event loop, so the CLI times out ("not reachable"). Use async `spawn` when the daemon comes from `startDaemon()`.
+- **The Web is served from `packages/web/dist`, and git checkout/merge refreshes source mtimes.** After a merge, `cafe doctor` warns "Web source files are newer than the last build" until `npm run build:web` plus `cafe daemon restart`. A page that is already open keeps the old bundle until it is reloaded.
 - **Unhandled errors fail the suite outside the "real failures" list (Round 158).** `npm test` can print `real failures: 2` and still have Vitest "unhandled errors" (for example a store function reading `location` in a Node-environment test). The exit code and CI fail on them. Before merging, grep the full log for `Unhandled` too, not only the summary.
 - **Liveness watchers (v4-10)**: `ws.ping()` throws while the socket is CONNECTING — attach the watcher on `open`, not on creation, or a black-holed SYN / slow TLS discovery is killed after one tick. Stop on `close` and from `Daemon.stop()`. Never ping agent/UI sockets (`tests/link-liveness.test.ts` pins the CONNECTING case).
 - **Root candidate rotation (v4-10)**: advance the index on a failed/dropped dial (not inside `scheduleReconnect`, or the first retry skips `config.root`), and guard the in-flight dial with `dialTarget`, not `config.root` — comparing to `config.root` cancels every rotated dial. A learned candidate's `initialize.host` must match the stored `rootHost` (`tests/root-failover.test.ts`).
