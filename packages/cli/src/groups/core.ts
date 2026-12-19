@@ -620,13 +620,13 @@ program
       // redeemed (a replay of the same code is idempotent at the Root). Only a code that cannot be
       // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
       // re-pointing an already-enrolled machine.
-      const repoint = (reason: string) => {
+      const repoint = async (reason: string) => {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);
         setConfigValue("token", token);
         if (pin) setConfigValue("security.tls.caFingerprint", pin);
-        return applyNext().then((next) => out(`${reason}; this machine already belongs to the Root at ${clean}; saved that address and the new token\n${next}`,
-          { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) }));
+        out(`${reason}; this machine already belongs to the Root at ${clean}; saved that address and the new token\n${await applyNext()}`,
+          { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
       };
       const placeholder = /^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim());
       if (placeholder && enrolledRoot && config.mode === "daemon" && config.root === clean) return repoint("the invitation is still the placeholder (CODE)");

@@ -44,6 +44,10 @@ describe("first-run hints", () => {
     expect(ask.status).toBe(1);
     expect(ask.stderr).toMatch(/^cafe: no_online_barista: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);
     expect(ask.stderr).not.toContain("Not delivered (");
+    // Round 164 review: a Home with no Root is never told the Root is the problem.
+    const elsewhere = await cafe("ask", "--to", "helper#1@workstation", "hi");
+    expect(elsewhere.stderr).toContain(START_AGENT_NEXT);
+    expect(elsewhere.stderr).not.toContain("reached through the Root");
   });
 });
 

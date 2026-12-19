@@ -152,11 +152,20 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       .catch(() => [])
     : [];
   const registry: any[] = Array.isArray(agents) ? agents : [];
-  // The runtimes this Host's Agents use: one it does not use is optional, never a warning (Round 164).
-  const runtimesHere = registry.filter((a) => a.host === daemonInfo?.host).map((a) => String(a.agent ?? ""));
+  // The runtimes this Host uses, never a warning when unused (Round 164): its registered Agents (TUI members
+  // included) and its supervised Baristas, which stay listed when they fail, e.g. because codex is gone.
+  const supervised: unknown = daemonInfo
+    ? await get(`${opts.base}/api/baristas`, { signal: AbortSignal.timeout(1500), headers })
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => [])
+    : [];
+  const runtimesHere = new Set([
+    ...registry.filter((a) => a.host === daemonInfo?.host).map((a) => String(a.agent ?? "")),
+    ...(Array.isArray(supervised) ? supervised.map((w: { agent?: unknown }) => String(w.agent ?? "")) : []),
+  ]);
   const userHome = opts.userHome ?? homedir();
   const source = opts.source ?? defaultExtensionPath();
-  const piUsed = existsSync(join(userHome, ".pi")) || runtimesHere.some((a) => a === "pi" || a === "omp");
+  const piUsed = existsSync(join(userHome, ".pi")) || runtimesHere.has("pi") || runtimesHere.has("omp");
   checks.push(piExtensionCheck(piExtensionState(userHome, source), source, piUsed));
   const omp = ompExtensionState(source);
   if (omp.available && !omp.installed) checks.push({ name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" });
@@ -194,7 +203,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     ["codex", "--agent codex"],
     ["claude", "--agent claude"],
   ] as const) {
-    checks.push(runtimeVersionCheck(bin, flag, spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 }), runtimesHere.includes(bin)));
+    checks.push(runtimeVersionCheck(bin, flag, spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 }), runtimesHere.has(bin)));
   }
   // Answered `--version`: an optional runtime that is absent is `ok` too, so the level alone does not say it.
   const installed = (bin: string) => checks.some((c) => c.name === bin && c.level === "ok" && !c.missing);
@@ -344,9 +353,9 @@ export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" |
 
 /**
  * #314: pi loads cafe from `extensions[]` and/or `packages[]`; say which. #313: an install still
- * naming the old entry file (src/index.ts) is a warning with the command that migrates it.
+ * naming the old entry file (src/index.ts) is a warning with the command that migrates it. `used`: pi is
+ * set up for this account (~/.pi) or this Host runs a pi/omp Agent; otherwise a missing one is optional.
  */
-/** `used`: pi is set up for this account (~/.pi) or an Agent on this Host runs pi/omp. */
 export function piExtensionCheck(pi: PiExtensionState, source: string, used = true): DoctorCheck {
   if (pi.installed && !pi.legacyEntry) return { name: "extension", level: "ok", detail: `pi: installed via ${pi.via.join(" and ")} in ${pi.settingsPath}` };
   if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
@@ -380,9 +389,9 @@ export function doctorSummary(checks: Array<{ level: string }>): string {
 
 /**
  * One native runtime's doctor line. r48: under heavy load `claude --version` took longer than 3 s and
- * doctor said "claude not on PATH" — a wrong diagnosis. Only ENOENT means missing.
+ * doctor said "claude not on PATH" — a wrong diagnosis. Only ENOENT means missing. `used`: this Host runs
+ * an Agent on it, so a missing binary breaks it; otherwise a missing one is optional (Round 164).
  */
-/** `used`: an Agent on this Host runs on this runtime, so a missing binary breaks it. */
 export function runtimeVersionCheck(bin: string, flag: string, r: { error?: Error; status: number | null; stdout?: string | null; stderr?: string | null }, used = true): DoctorCheck & { level: "ok" | "warn" } {
   const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT" && !used) return { name: bin, level: "ok", detail: `${bin} is not installed (optional: only for ${flag})`, next: `install ${bin} and sign in`, missing: true };
