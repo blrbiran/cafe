@@ -213,7 +213,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A headless dialog loop is capped (round 53).** `RpcDialogCanceller`: every third cancelled dialog sends an RPC `steer` (escalate instead), the tenth within 10 minutes sends `abort`; an `agent_end` frame resets the count so an abort never lands on the next Order.
 - **An observer reads its own channels itself (round 53, v4-26 rev.3).** `observer/read` answers only a loopback peer (`bindAgentMethods(peer, local)`; the Root uplink binds non-local) whose `team`/`member` resolve to this Host's authoritative, not removed roster entry with `observer: true`; channels come from that roster entry (never the record; `default` only if listed); a channel-less child follows its parent; mirrors refused; one `not_found` for every refusal. `order/result` stays asker-only. Loopback HTTP already reads every Thread without a token, so this adds no exposure on the Host. Digest lines carry `[thread <id>]`.
 - **The Feed's conclusion is the current Order's result report (round 53, #292 Web).** `currentReport`: `finalReport` of `meta.orderId`, not `afterCancel`, Order not failed; a report-only Thread is answered. A member waiting at a dialog shows on Agents/Teams/Conversation/Feed (`WaitLine`).
-- **One Customer entry: the CLI through the cafe skill (Round 160, spec 2026-12-19 one Customer entry).** `cafe mcp` is retired (owner decision): do not bring back a second Customer implementation. Codex reaches the daemon through `<codexHome>/rules/cafe.rules` (prefix allow for `agents ask wait thread threads inbox search stats status` only); keep those subcommands free of destructive/admin flags (`cafe delete`, `cafe abandon-copy` exist for that) and keep `answer`/`cancel` out of the rule (the person approves). Claude Desktop chat/Cowork are not targets.
+- **One Customer entry: the CLI through the cafe skill (Round 160, spec 2026-12-19 one Customer entry).** `cafe mcp` is retired (owner decision) and removed in Round 161, with the moved `thread --rm/--abandon-copy` and `threads --abandon-copies` flags (now unknown options): do not bring back a second Customer implementation; `cafe doctor` names a stale MCP registration and `cafe skill install` removes it. Codex reaches the daemon through `<codexHome>/rules/cafe.rules` (prefix allow for `agents ask wait thread threads inbox search stats status` only); keep those subcommands free of destructive/admin flags (`cafe delete`, `cafe abandon-copy` exist for that) and keep `answer`/`cancel` out of the rule (the person approves). Claude Desktop chat/Cowork are not targets.
 
 - **A pi/omp member's implicit reply is the whole run, not its last message (round 54, v4-28 #297).** `composeRunReply(w.texts, w.interims)`: the last text whole; earlier texts of the run before it, minus a one-line (<160, no newline, no backtick) lead-in beside a `toolCall`, texts written after a **foreign wake**, and repeats of the final or of an interim `cafe_reply`. Earlier part ≤ `min(3000, 3600 − final)` so the asker's 4 000-char clipped view keeps the whole final text, with a "[… N characters … not included]" marker. Only messages sent with `triggerTurn: true` carry `details.wake: true` and can mark text foreign; a digest/note without a wake never does (it lands at a turn boundary inside the run). Own Threads come only from `cafe_ask` for the active Order. Explicit `cafe_reply({ finalResult })` and `frozen` are unchanged. Member playbook line "End your run with the complete answer" is pi/omp only.
 - **A member sees its own roster description (round 54, #296).** `TeamContext.self.description` + `rosterDir` (absolute, only for a roster published on this Host); the playbook prints the description unquoted after "relative paths start at the roster directory …". Without one, a write observer is told to ask the orchestrator where to record. `cafe team context` prints the same; `cafe team status` shows an observer's description. A description edited later reaches a running member on its next registration.
@@ -226,7 +226,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **List views drop a result report of an earlier turn (round 55, #292).** `summaryMeta` and `--full` include `finalReport` only when `finalReport.orderId === meta.orderId`; the detail view keeps the stored field (with its orderId).
 - **A headless abort reads neutral (round 55, wording corrected round 56).** `finish(aborted)` declines with "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)" on a non-TUI session and "stopped at the terminal before an answer was produced" on a TUI. It never says who stopped it and never says "the operator".
 - **A blocking ask has a limit (round 56, #289, v4-26 rev.4).** `cafe_ask({ wait: true })` blocks at most 10 minutes (`askWaitMs`, `CAFE_ASK_WAIT_MS` for tests), then returns what arrived and hands the Order back to the ordinary reply path. It never cancels. No new parameter (a schema change would hit running members, #200). A plain hand-back is `handedBack`: its close wakes even with no text when no conclusion arrived, and a cancel by someone else wakes with "no answer will come". `collect: "all"` survives. A delegated hand-back keeps an ordinary entry and wakes through the delegation branch; it is told not to report the parent yet.
-- **An operational decline says whether the work started (round 56, v4-30).** `order.declined.started` is recorded by the decliner only: `false` only when nothing ran, `true` when the work began, omitted otherwise (a wrong `false` invites a double run). Bridges take it from the engine's `TurnResult.started`. Text for people and models comes from `declineStartedNote`; the Web uses `unavailableText`/`declineKind`/`declineStep` ("没开始" / "做到一半停了" / "没能处理" when unknown). Never infer it in the daemon.
+- **An operational decline says whether anything was done (round 56, v4-30; Round 161 asymmetric contract).** `order.declined.started` is recorded by the decliner only: `false` = certainly nothing was done (the one strong claim; a wrong `false` invites a double run), `true` = it may have changed something, omitted = unknown. Do not make `true` precise everywhere: acked-only retirement, headless spawns, Codex and stored records set it whenever work could have begun. The Claude Code plugin sets a precise `false` (no main-loop `tool.call` in the Order's turn). Text comes from `declineStartedNote` ("nothing was done" / "it may have made changes"); the Web uses `unavailableText`/`declineKind`/`declineStep` ("没动手" / "可能已动手" / "没能处理" when unknown). Never infer it in the daemon.
+- **The daemon keeps the Claude Code plugin copy current (Round 161).** Claude Code loads the plugin in place from `<CAFE_HOME>/claude-marketplace/cafe`; `cafe daemon run` calls `refreshClaudePlugin` after start (lease held): per-file atomic replace, content-hash version, a working `cafe.json` argv is kept. Never go back to "only `cafe claude install` writes it": fixes then never reach sessions.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 - **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
 - **A worktree's copy of `.cafe` is not the roster (round 57, #302).** Without `--dir`, every team command finds the nearest `.cafe` upward; it is a copy when its directory is not a synced root, lies strictly inside one (realpath), names the same team and channel (or is unreadable), and a `.git` entry sits between it and that root. `status`/`context` then use the root with a stderr note; `sync`/`start`/`stop` refuse and print both `--dir` choices. An explicit `--dir` is used as given (`team context`/`stop` no longer default it to cwd).
@@ -278,6 +279,69 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 161 — 成员会话出错时说清原因、是否动过手；插件副本自动更新；删除 MCP 占位
+
+**起因。** 台账没有新的开放问题（#431 已在 Round 159 修好，#376/#386/#409 等外部条件）。本轮改为翻本机的真实使用记录和长期日志，找到三处问题：
+- 12-18 有一个 agent 向 `pstack`（终端里的 Claude Code 会话）连问三次，前两次都失败，只得到 `the session could not answer: error (it had started before it stopped: review the thread …)`。查会话记录，真实原因是选中的模型不可用（`model_not_found`），Claude Code 在终端里已经给出「Run /model」。cafe 把这段原文丢了，还误导提问方「先看记录再重发」。
+- Claude Code 是从 `<CAFE_HOME>/claude-marketplace/cafe` 原地加载插件的，而这份副本只在手动运行 `cafe claude install` 时才写。本机还是 12-02 的副本，12-03 修好的 `started` 一直没有到用户手里。
+- 成员日志 7.7 MB 里有 65% 是每次启动都完整打印的命令列表，另有约 15% 是重复的消息正文。
+
+**用户决定（本轮）。** 按 agent 的建议执行；允许付费实测；`cafe mcp` 占位和旧参数本轮就删。
+
+**设计。** [规格 rev.2](../superpowers/specs/2026-12-19-cafe-member-failure-truth-design.md)（独立评审「改后批准」，2 CRITICAL、5 IMPORTANT 全部采纳；末尾附实测结论）· [计划](../superpowers/plans/2026-12-19-cafe-member-failure-truth.md)
+- **`started` 改成不对称的约定。**
+  - `false` 是唯一的强判断：确定什么都没做，可以重发。
+  - `true` 只表示「可能改过东西」。
+  - 缺省表示不知道。
+  - 措辞统一放在 `declineStartedNote` 和 Web i18n：「nothing was done / 没动手」，「it may have made changes / 可能已动手」。
+  - 评审 C1 指出：被撤下的已确认 Order、headless spawn、Codex 和历史记录都会在「可能开始了」时写 `true`。所以 `true` 不追求精确，只把措辞改成可能性。
+- **Claude 插件给出精确的 `false`。**
+  - 一个只观察的 `tool.call` 钩子：Order 这一轮里主循环调用过工具，就记为 acted；
+  - `classic.StopFailure` 带回 Claude Code 对 API 错误的分类和原文。实测发现，API 出错时 `turn.complete` 的 `answer` 是空的。
+  - session-host 生成的原因：`its session stopped with an API error (<kind>) that needs someone at its terminal | that may clear on its own; it last showed: …`；
+  - 可能自行恢复的分类是 `rate_limit`、`overloaded`、`server_error`，依据是 Claude Code 类型文档里的说明。
+- **插件副本自动更新。**
+  - `cafe daemon run` 在 daemon 起来、拿到租约之后调用 `refreshClaudePlugin`：
+    - 逐个文件原子替换，删除源里已经没有的文件；
+    - 版本号带内容哈希；
+    - 副本里的 `cafe.json` argv 只要还能用就保留，免得另一个 checkout 或 release 抢走插件。
+  - `cafe claude install` 走的是同一个函数。
+- **Codex 本轮不改。** 它的 `true` 在新措辞下是如实的。精确的 `false` 依赖各版本 Codex 会重建哪些 item 类型（评审 I3），需要先单独实测。
+- **日志。** `WorkerLogFilter` 把 `available_commands_update` 和 `agent_end` 的数组缩成计数，`message_start` 只留角色（完整消息在 `message_end` 里）。用真实日志算：缩到原来的 19–46%，16 MiB 上限能多存 2–5 倍历史。
+- **删除。** `cafe mcp` 占位、`mcp-retired.ts`，以及 `thread --rm/--abandon-copy`、`threads --abandon-copies`。这些旧参数现在都按未知参数报错，测试仍然守着「不连 daemon」这条性质。`test:release` 里的 mcp 检查也删了。
+
+**验证。**
+- 每项都先写测试，确认变红再实现。`StopFailure` 做了反向验证：去掉赋值后，正好是对应的那一条测试失败。
+- 完整回归：2888 通过，3 跳过，1 个真失败（命令树快照里还有已删的 `cafe mcp`；更新后单独重跑通过），偶发 0，日志里没有 Unhandled。
+- typecheck、Web check 和 build、`routing:eval` 74/74、`test:claude-plugin` 10/10、`test:release` 均通过。
+- 本机实测：
+  - 重启 Root 后，日志出现 `updated the cafe Claude Code plugin`，副本与仓库一致，argv 保留了原路径；
+  - 在 tmux 里开 `claude --model no-such-model-161`，探针目录下运行 `cafe ask`，提问方看到：`its session stopped with an API error (model_not_found) that needs someone at its terminal; it last showed: There's an issue with the selected model … Run /model … (nothing was done: send it again or to someone else)`；
+  - 换 haiku 让它执行一次 `echo hi`，正常回答 OK；
+  - 探针用的会话和 3 个探针 Thread 已删除。
+- 没跑多 Host 压测和写页闸门：本轮不碰复制、存储和 schema。
+
+**下一步 / 等人。**
+- 测试者复测本轮各条（见下方建议），以及 Round 160 的条目。
+- Codex 精确 `false`：要先在真实 Codex（TUI 和 headless 各一次）上，分别用无效模型和执行一条命令确认 item 和通知的行为，再决定做不做。
+- #376（ssh1）、#386、#409、#335、Discord：外部条件不变。
+
+**给台账维护者的建议。**
+
+```text
+#431｜建议按「已修」关闭（Round 159 已修，判据按 Round 159/160 改写，见 Round 160 的建议原文）。
+#330｜建议更新标题和结论：原写「MCP 保留在核心仓，决定不改」，现已被推翻。Round 160 停用 MCP，Round 161 删除 cafe mcp 占位；agent 只通过 cafe CLI 和 cafe skill 提问。状态维持「延后」或改为「已修」，由维护者决定。
+Round 160 的 7 条新条目建议仍待录入（见 Round 160 小节）。其中「会删数据或写文件的操作从 thread 和 threads 移走」一条，复测步骤改为：cafe thread <id> --rm、cafe thread <id> --abandon-copy、cafe threads --owned-by <host> --abandon-copies 都应报 error: unknown option，退出码 1，且不删除任何东西；cafe delete <id> 和 cafe abandon-copy 行为不变。
+新条目建议（已修，P2）｜标题：终端里的 Claude Code 成员出错时，提问方只看到「could not answer: error」，还被误导先看记录再重发。现象：成员会话选中的模型不可用（model_not_found）时，提问方得到「the session could not answer: error (it had started before it stopped: review the thread before sending it again)」，不知道原因，也不敢重发；真实使用中一个 agent 因此连问了三次。修复（Round 161）：插件从 Claude Code 的 StopFailure 事件取错误分类和原文；Order 这一轮没调用过任何工具时，记为什么都没做。提问方现在看到「its session stopped with an API error (model_not_found) that needs someone at its terminal; it last showed: There's an issue with the selected model … Run /model … (nothing was done: send it again or to someone else)」；rate_limit、overloaded、server_error 会说 may clear on its own。复测：在一个有 .cafe 的目录里运行 claude --model no-such-model，等 cafe agents 里出现它，再 cafe ask --to <它> "reply OK"，应看到上述原因和 nothing was done；换成正常模型再问一次，应正常回答。证据：claude-plugin/tests/register.test.ts（npm run test:claude-plugin）、tests/session-host.test.ts。
+新条目建议（已修，P2）｜标题：成员中途停下时，提示永远是「it had started before it stopped」，不管它有没有动过手。修复（Round 161）：started=false 是唯一的强判断（确定什么都没做，可以重发）；true 改称「it may have made changes before it stopped: review the thread before sending it again」，Web 显示「没动手 / 可能已动手」（英文 Nothing done / May have acted）。复测：上一条的无效模型场景显示 nothing was done；让 Claude Code 成员先执行一条命令、再在终端按 Esc 打断，应显示 may have made changes / 可能已动手。证据：tests/v4-30-started.test.ts。
+新条目建议（已修，P1）｜标题：升级 cafe 后，Claude Code 会话仍在运行旧插件，插件修复到不了用户。现象：Claude Code 从 CAFE_HOME/claude-marketplace/cafe 原地加载插件，这份副本只在手动运行 cafe claude install 时才写；本机一直是 12-02 的副本，12-03 的修复从没生效。修复（Round 161）：cafe daemon 每次启动都把副本更新到当前 cafe 的版本（逐个文件原子替换，版本号带内容哈希）；副本里能用的启动路径会保留。复测：把 CAFE_HOME/claude-marketplace/cafe/hooks/register.ts 改坏一行，cafe daemon restart，daemon 日志应出现 updated the cafe Claude Code plugin，文件恢复为与 cafe 安装一致；新开的 Claude Code 会话使用新插件。证据：tests/claude-plugin-refresh.test.ts。
+新条目建议（已修，P3）｜标题：headless 成员日志大部分是重复内容。现象：一份 18 天的日志 7.7 MB，其中 65% 是每次启动都完整打印的命令列表（约 57 KB/次），另有约 15% 是 message_start 和 agent_end 重复的消息正文。修复（Round 161）：这三类帧缩成计数或只留角色，其他内容不变；真实日志缩到原来的 19–46%，16 MiB 上限能存 2–5 倍历史。复测：重启 team 成员跑一轮，日志里 available_commands_update 只剩 commands 的数量，agent_end 只剩 messages 的数量。证据：tests/worker-log-filter.test.ts。
+新条目建议（已修，P3）｜标题：cafe mcp 占位删除。cafe mcp 现在是未知命令；旧注册在 Claude Code 或 Codex 里会显示启动失败，cafe doctor 会给出 mcp 警告，下一步是 cafe skill install。复测：cafe mcp 报 unknown command；有旧注册时 cafe doctor 出现 mcp 警告。
+#348｜维持「延后」：cafe thread 现在只显示一份答复，存储上仍是 reply 和 report 两条同文。按正文去重会吞掉独立的报告事实（已有实验结论），不值得再改。
+#376、#386、#409｜维持原状态，外部条件不变；本轮复制、service 和 team-goals 零改动。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍然缺失，请测试者找回并提交。
+```
 
 ### Round 160 — 停用 MCP：agent 只通过 CLI + cafe skill 提问；新用户走查修复
 
