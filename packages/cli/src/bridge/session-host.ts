@@ -63,6 +63,19 @@ export interface SessionHostOptions {
 
 const REPLY_NOTE = "Answer in this conversation; your final message of this turn is sent back as the reply.";
 
+/**
+ * Round 161: why a session's turn failed, for the asker. The plugin sends the kind (`error` / `refusal`)
+ * with what the session last showed (for an API error, Claude Code's own message, e.g. "Run /model…");
+ * any other `error` is already a message (a refused submit). Said as the member's session's state, so an
+ * asking agent does not try to fix it itself.
+ */
+function failureReason(error: string, shown: string): string {
+  if (error !== "error" && error !== "refusal") return `the session could not answer: ${error}`;
+  const what = error === "refusal" ? "a refusal" : "an error";
+  if (!shown) return `its session stopped with ${what} (no message; see its terminal)`;
+  return `its session stopped with ${what}; it last showed: ${shown.length > 240 ? `${shown.slice(0, 239)}…` : shown}`;
+}
+
 /** The line that starts every injected Order, so the session's turn can be matched to it. */
 export const orderMarker = (orderId: string) => `[cafe order ${orderId}]`;
 
@@ -169,13 +182,14 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   const onDone = async (b: DoneBody) => {
     if (!current || current.h.order.orderId !== b.orderId) return;
     // Review r56: the fire-and-forget /started POST can be lost or lose the race with /done, so a turn
-    // that ran must not read "not started". The mod's own flag wins; an abort or text also proves it.
-    const started = typeof b.started === "boolean" ? b.started : current.started || b.aborted === true || !!b.text?.trim();
+    // that ran must not read "not started". The mod's own flag wins; an abort or an answer also proves it
+    // (Round 161: an error's text is what the session showed, not proof that anything ran).
+    const started = typeof b.started === "boolean" ? b.started : current.started || b.aborted === true || (!b.error && !!b.text?.trim());
     const { h, cancelled } = current;
     try {
       if (cancelled) return; // the asker already knows
       const text = (b.text ?? "").trim();
-      if (b.error) await h.decline(`the session could not answer: ${b.error}`, { unavailable: true, started });
+      if (b.error) await h.decline(failureReason(b.error, text), { unavailable: true, started });
       else if (b.aborted) await h.decline("the answer was interrupted in the terminal", { unavailable: true, started });
       else if (text.startsWith(DECLINE_MARKER)) await h.decline(text.slice(DECLINE_MARKER.length).trim() || "not mine");
       else if (!text) await h.decline("the session produced no answer", { unavailable: true, started });

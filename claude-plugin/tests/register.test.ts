@@ -48,6 +48,7 @@ function fakeHost(on: any, opts: { refuse?: string[] } = {}) {
   })
   on('turn.start', (_: unknown, e: unknown) => e)
   on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+  on('tool.call', () => ({ result: 'ok' }))
 
   const feed = async (msg: Record<string, unknown>) => {
     lines.push(JSON.stringify(msg))
@@ -86,8 +87,63 @@ test('an Order becomes a turn of its own; the turn\'s final text goes back as th
   await settle()
   expect(host.posts).toEqual([
     { path: '/started', body: { orderId: 'O1' } },
-    { path: '/done', body: { orderId: 'O1', text: '9123', aborted: false, started: true } },
+    { path: '/done', body: { orderId: 'O1', text: '9123', aborted: false, started: false } },
   ])
+  host.close()
+})
+
+// Round 161 (spec 2026-12-19 member failure truth §2.1–2.2): `started: false` is the one strong claim — no
+// tool ran in the Order's turn, so sending again is safe; the session's own words ride along with an error.
+const order = async (host: ReturnType<typeof fakeHost>, $: any, id: string, turnId: string) => {
+  await host.feed({ type: 'order', orderId: id, marker: `[cafe order ${id}]`, text: `[cafe order ${id}]\nq` })
+  await $.turn.start({ text: `[cafe order ${id}]\nq`, turnId } as any)
+  await settle()
+}
+const MODEL_ERROR = "There's an issue with the selected model (group/smart[1m]). Run /model to pick a different model."
+
+test('an error turn that ran no tool says nothing was done and passes on what the session showed', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+  await order(host, $, 'E1', 'tE1')
+  await $.turn.complete({ turnId: 'tE1', answer: MODEL_ERROR, isAborted: false, reason: 'error', durationMs: 5 } as any)
+  await settle()
+  expect(host.posts.at(-1)).toEqual({ path: '/done', body: { orderId: 'E1', text: MODEL_ERROR, aborted: false, error: 'error', started: false } })
+  host.close()
+})
+
+test('a main-loop tool call in the Order\'s turn counts as acted; a subagent\'s alone does not', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+
+  // A tool call outside any Order's turn (the person's own work) marks nothing.
+  await $.tool.call({ tool: 'Bash', input: { command: 'ls' } } as any)
+  await order(host, $, 'A1', 'tA1')
+  await $.tool.call({ tool: 'Bash', input: { command: 'ls' } } as any)
+  await $.turn.complete({ turnId: 'tA1', answer: 'partial', isAborted: false, reason: 'error', durationMs: 5 } as any)
+  await settle()
+  expect(host.posts.at(-1)?.body).toMatchObject({ orderId: 'A1', error: 'error', started: true })
+
+  await order(host, $, 'S1', 'tS1')
+  await $.tool.call({ tool: 'Read', input: { file_path: '/x' }, agentId: 'sub-1' } as any)
+  await $.turn.complete({ turnId: 'tS1', answer: '', isAborted: true, reason: 'aborted', durationMs: 5 } as any)
+  await settle()
+  expect(host.posts.at(-1)?.body).toMatchObject({ orderId: 'S1', aborted: true, started: false })
+  host.close()
+})
+
+test('a refusal with no visible text passes on the API\'s explanation', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+  await order(host, $, 'R1', 'tR1')
+  await $.turn.complete({ turnId: 'tR1', answer: '', isAborted: false, reason: 'refusal', refusal: { category: 'cyber', explanation: 'declined by policy' }, durationMs: 5 } as any)
+  await settle()
+  expect(host.posts.at(-1)?.body).toEqual({ orderId: 'R1', text: 'declined by policy', aborted: false, error: 'refusal', started: false })
   host.close()
 })
 

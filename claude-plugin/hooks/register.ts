@@ -14,7 +14,8 @@ type HostMessage =
   | { type: 'cancel'; orderId: string }
   | { type: 'digest'; text: string }
 
-type Current = { orderId: string; marker: string; turnId?: string; cancelled: boolean }
+// `acted`: a main-loop tool call ran in the Order's turn, so it may have changed something (Round 161).
+type Current = { orderId: string; marker: string; turnId?: string; cancelled: boolean; acted?: boolean }
 
 // Module state: a reload starts over and spawns a new session-host (the old child dies with the old module).
 let socket: string | undefined
@@ -176,12 +177,21 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Observe only: a tool the main loop runs during the Order's turn means it may have changed something.
+  // A subagent's tools are covered by the main loop's Agent call; a call the person denies still counts.
+  on('tool.call', ($, e, next) => {
+    if (e.agentId === undefined && current?.turnId) current.acted = true
+    return next(e)
+  })
+
   on('turn.complete', ($, e, next) => {
     if (e.agentId === undefined && current?.turnId === e.turnId) {
       const order = current
       current = undefined
       const error = e.reason === 'error' || e.reason === 'refusal' ? e.reason : undefined
-      void post($, '/done', { orderId: order.orderId, text: e.answer, aborted: e.isAborted, error, started: true })
+      // Round 161: with an error, the text is what the session showed (for an API error, its message).
+      const text = e.reason === 'refusal' && !e.answer.trim() ? e.refusal.explanation ?? '' : e.answer
+      void post($, '/done', { orderId: order.orderId, text, aborted: e.isAborted, error, started: order.acted === true })
     }
     return next(e)
   })

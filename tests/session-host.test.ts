@@ -88,6 +88,14 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
       [{ text: "half", aborted: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: true })],
       [{ error: "the session was stopped", started: false }, (d) => { expect(d?.reason).toContain("the session was stopped"); expect(d).toMatchObject({ started: false }); }],
       [{ text: "", started: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: true })],
+      // Round 161: an error turn carries what the session showed; the asker reads the member's own words.
+      [{ text: "There's an issue with the selected model (x). Run /model to pick a different model.", error: "error", started: false }, (d) => {
+        expect(d?.reason).toBe("its session stopped with an error; it last showed: There's an issue with the selected model (x). Run /model to pick a different model.");
+        expect(d).toMatchObject({ unavailable: true, started: false });
+      }],
+      [{ text: "", error: "error", started: false }, (d) => expect(d?.reason).toBe("its session stopped with an error (no message; see its terminal)")],
+      // An older plugin sends no `started`: its error text is not proof that anything ran.
+      [{ text: "boom", error: "error" }, (d) => expect(d).toMatchObject({ unavailable: true, started: false })],
     ];
     for (const [i, [body, check]] of cases.entries()) {
       const t = await c.ask({ body: `q${i}`, to: "falcon" });
