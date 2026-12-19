@@ -291,7 +291,8 @@ async function reportStopped(threadId: string, opts: FollowOptions, deps: Follow
       return "unknown";
     }
     if (deps.jsonOut) writeResult(deps, opts, { threadId, status: "working", orderStatus: "open", ...consumedEvidence(evidence) });
-    else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}${opts.orderId ? ` --order ${opts.orderId}` : ""}\``);
+    // Round 160: the next step is to keep waiting (an agent host hands back at its budget), not a one-shot read.
+    else deps.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running and nothing was cancelled — continue with \`${waitCommand(threadId, opts)}\``);
     return "working";
   }
   if (!opts.orderId) {

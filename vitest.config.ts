@@ -17,6 +17,10 @@ if (process.env.CAFE_TEST_ISOLATED !== "1") {
   process.env.CAFE_TEST_ISOLATED = "1";
 }
 delete process.env.CAFE_TOKEN;
+// Round 160: the CLI reads its caller from these (packages/cli/src/caller.ts). A run from inside
+// Codex or Claude Code must test the plain-terminal defaults; caller tests set them explicitly.
+delete process.env.CODEX_THREAD_ID;
+delete process.env.CLAUDECODE;
 
 // #265: files that spawn real child processes (the CLI, `pi`, TLS tooling, bridges) are the ones
 // whose budgets broke when they shared the machine with ~200 in-process daemon tests. They run as

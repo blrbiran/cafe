@@ -9,6 +9,7 @@ import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, or
 import { AskSubmittedError, CliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
+import { callerDefaults } from "../caller.ts";
 
 /** Round 92 (#319 v9 E2): the `orders` commands, registered by main.ts in their original order. */
 export function registerOrders(program: Command): void {
@@ -35,8 +36,8 @@ program
   .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", secondsOption(false))
   .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
   .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
-  .option("--as <name>", "customer name shown to others", "cli")
-  .option("--origin <kind>", "human (default) or agent: who actually asked", "human")
+  .option("--as <name>", "customer name shown to others (default: cli, or codex / claude-code inside those agents)")
+  .option("--origin <kind>", "human or agent: who actually asked (default: agent inside Codex or Claude Code, else human)")
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
@@ -48,7 +49,12 @@ program
       command.error("error: missing required argument 'body' (or use --body-file)", { code: "commander.missingArgument" });
     }
     if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
+    // Round 160: an agent host's shell asks as that agent and hands back before the host's timeout.
+    const caller = callerDefaults();
+    o.origin ??= caller.origin;
+    o.as ??= caller.as;
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
+    const waitTimeoutMs = o.waitTimeout ?? (o.timeout > 0 ? undefined : caller.waitTimeoutMs);
     const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
     const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
     const request = {
@@ -151,7 +157,7 @@ program
         stdinConsumed: bodyFile === "-",
         ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
         ...(o.timeout > 0 ? { timeoutMs: o.timeout } : {}),
-        ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout } : {}),
+        ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         ...(warnings.length ? { warnings } : {}),
         waitReport: o.waitReport !== false,
         reportGraceMs: o.reportWait,
@@ -189,9 +195,10 @@ program
   .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
   .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
   .action(async (id: string, o) => {
+    const waitTimeoutMs = o.waitTimeout ?? callerDefaults().waitTimeoutMs;
     const status = await follow(id, {
       orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait,
-      ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout, resumedWait: true } : {}),
+      ...(waitTimeoutMs !== undefined ? { waitTimeoutMs, resumedWait: true } : {}),
     });
     process.exitCode = status === "done" ? 0 : 1;
   });

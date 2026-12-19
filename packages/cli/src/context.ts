@@ -18,6 +18,7 @@ import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
+import { daemonSpawnEnv } from "./caller.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command
@@ -411,7 +412,7 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
     try {
       const from = fstatSync(out).size;
       const args = ["--no-warnings", entryOf().main, "daemon", "run", ...(opts.root ? ["--root"] : [])];
-      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: process.env });
+      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: daemonSpawnEnv(process.env) });
       let exited = false;
       child.once("exit", () => (exited = true));
       child.unref();
