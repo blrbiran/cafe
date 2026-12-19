@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadIdentity } from "@cafe/protocol/cafe-file";
+import { findCafeFile, loadAgentIdentity, loadIdentity } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
@@ -37,6 +37,12 @@ export interface BaristaSpec {
   tui?: boolean;
   /** With `tui`: the Codex thread to use. */
   thread?: string;
+  /**
+   * Round 162: started because the Codex session `thread` joined (`cafe codex install`), not by a person.
+   * `parent` is the Codex process that ran the hook (its shared app-server, or the TUI itself): when it is
+   * gone the session is gone, even if no `SessionEnd` came (spec 2026-12-19 codex session join §3.3).
+   */
+  session?: { parent?: { pid: number; lstart: string } };
   /**
    * v4-11: this spec starts one worker per roster member; `dir` is the roster directory.
    * v4-24: `roster` is the full roster `spec` was taken from; access defaults are judged against it.
@@ -92,6 +98,8 @@ export interface WorkerInfo {
   member?: string;
   /** Set for supervised team workers. */
   rosterDir?: string;
+  /** Round 162: the Codex session (thread) that joined and started this worker. */
+  joinedThread?: string;
   /** pi, omp, codex or claude. */
   agent: string;
   slot: number;
@@ -168,6 +176,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const GUARD = join(here, "proc", "guard.mjs");
 /** After a worker's leader exits, give the pipes this long, then SIGKILL the group (grandchildren). */
 const EXIT_DRAIN_MS = 1000;
+/** Round 162: how often a joined Codex session's parent process is checked. */
+const SESSION_CHECK_MS = 30_000;
 const EXIT_NOT_FOUND = 127;
 type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
 
@@ -408,6 +418,7 @@ export class Supervisor {
         }
       }
     }
+    const goneSessions: BaristaSpec[] = [];
     {
       try {
         const savedStates = this.syncStates();
@@ -417,6 +428,13 @@ export class Supervisor {
           // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
           if (spec.team && savedStates[spec.team.rosterDir]) continue;
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
+          // Round 162: a joined Codex session whose Codex process is gone (a reboot) is not brought back.
+          const parent = spec.session?.parent;
+          if (spec.session && (!parent || (await readProcessStart(parent.pid)) !== parent.lstart)) {
+            result.notes.push(`${spec.dir}: Codex session ${spec.thread} ended while cafe was down; its member is not restored`);
+            goneSessions.push(spec);
+            continue;
+          }
           try {
             this.start(spec, false);
           } catch (error) {
@@ -466,6 +484,11 @@ export class Supervisor {
       if (skipped.size) this.skippedTeamRestores.set(dir, skipped);
       else if (note) result.notes.push(note);
     }
+    if (goneSessions.length) {
+      this.persistQuietly("Barista specs", () => this.store.state.replaceList("barista_specs",
+        this.store.state.list<BaristaSpec>("barista_specs").filter((spec) => !goneSessions.some((gone) => sameJson(gone, spec)))));
+    }
+    this.watchSessions();
     return result;
   }
 
@@ -1515,11 +1538,120 @@ export class Supervisor {
 
   stop(dir: string): number {
     const target = resolve(dir);
-    const ws = this.workers.filter((w) => w.spec.dir === target && !w.rosterDir);
+    // Round 162: a joined session's member lives at its `.cafe`'s directory; stopping from a subdirectory finds it.
+    const cafe = this.workers.some((w) => w.spec.session) ? this.cafeFileOf(target) : undefined;
+    const ws = this.workers.filter((w) => !w.rosterDir && (w.spec.dir === target || (!!cafe && !!w.spec.session && this.cafeFileOf(w.spec.dir) === cafe)));
+    // Round 162: a person stopping a joined session's member keeps that session out (a new session joins).
+    for (const w of ws) if (w.spec.session && w.spec.thread) this.stoppedSessions.add(w.spec.thread);
     for (const w of ws) this.kill(w);
-    this.workers = this.workers.filter((w) => w.spec.dir !== target || w.rosterDir);
+    this.workers = this.workers.filter((w) => !ws.includes(w));
     this.save();
     return ws.length;
+  }
+
+  /** Round 162: Codex threads whose joined member a person stopped (`cafe barista stop`); for the daemon's life. */
+  private readonly stoppedSessions = new Set<string>();
+  /** Round 162: the latest hook time seen per Codex thread (insertion order = age; at most 256). */
+  private readonly sessionEventAt = new Map<string, number>();
+  private sessionWatch?: ReturnType<typeof setInterval>;
+
+  /**
+   * Round 162: a Codex TUI session started or ended in `dir` (its hook, spec 2026-12-19 codex session join
+   * §3.3). The identity is the one a Claude Code session would take there; the member's directory is its
+   * `.cafe`'s. Only members a session started are rebound or ended: one someone started is never taken over.
+   */
+  codexSession(r: { event: "start" | "end"; thread: string; dir: string; at: number; parent?: { pid: number; lstart: string } }): { joined: boolean; member?: string; reason?: string } {
+    // Each hook event runs in its own process: an event older than the last one seen for its thread lost
+    // a race (a late end after a resume, a start delivered after its end) and changes nothing.
+    const last = this.sessionEventAt.get(r.thread);
+    if (last !== undefined && r.at < last) return { joined: false, reason: "an older event for this session" };
+    this.sessionEventAt.delete(r.thread);
+    this.sessionEventAt.set(r.thread, r.at);
+    if (this.sessionEventAt.size > 256) this.sessionEventAt.delete(this.sessionEventAt.keys().next().value!);
+    let identity: ReturnType<typeof loadAgentIdentity>;
+    try {
+      identity = loadAgentIdentity(r.dir);
+    } catch (err) {
+      return { joined: false, reason: (err as Error).message };
+    }
+    const { file } = identity;
+    if (!file) return { joined: false, reason: `no .cafe in ${r.dir} or its parents` };
+    if (identity.roster || identity.team) return { joined: false, reason: `${file} is a team roster; team members start with cafe team` };
+    if (identity.identity.role !== "barista") return { joined: false, reason: `${file} is not a barista` };
+    const cafe = realpathSync(file);
+    const dir = dirname(cafe);
+    const member = identity.identity.name;
+    const current = this.workers.find((w) => !w.rosterDir && this.cafeFileOf(w.spec.dir) === cafe);
+    const bound = current?.spec.session && current.spec.thread === r.thread;
+    if (r.event === "end") {
+      if (bound) this.dropSession(current!, "its Codex session ended");
+      return { joined: false, member, reason: bound ? "the session ended" : "not this session's member" };
+    }
+    // A joined member always has a Codex process to watch, or a lost SessionEnd would leave it forever.
+    if (!r.parent) return { joined: false, member, reason: "the hook could not identify the Codex process to watch; not joining" };
+    if (this.stoppedSessions.has(r.thread)) return { joined: false, member, reason: "its member was stopped with cafe barista stop; a new Codex session joins again" };
+    if (bound && !current!.failed) {
+      const old = current!.spec.session?.parent;
+      if (old?.pid !== r.parent.pid || old.lstart !== r.parent.lstart) {
+        current!.spec.session = { parent: r.parent };
+        this.save();
+      }
+      return { joined: true, member };
+    }
+    // A Barista someone started is never taken over, even after it gave up: their spec would be lost.
+    if (current && !current.spec.session) {
+      return { joined: false, member, reason: `a ${current.spec.agent ?? "pi"} Barista someone started already serves ${current.spec.dir}` };
+    }
+    if (current) this.dropSession(current, `a newer Codex session (${r.thread}) joined`, false);
+    this.start({ dir, agent: "codex", tui: true, thread: r.thread, session: { parent: r.parent } });
+    this.watchSessions();
+    return { joined: true, member };
+  }
+
+  private cafeFileOf(dir: string): string | undefined {
+    try {
+      const file = findCafeFile(dir);
+      return file ? realpathSync(file) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private dropSession(w: Worker, why: string, save = true): void {
+    this.log(`codex session ${w.spec.thread} in ${w.spec.dir}: ${why}; its member leaves`);
+    this.kill(w);
+    this.workers = this.workers.filter((x) => x !== w);
+    if (save) this.save();
+  }
+
+  /**
+   * A joined session whose Codex parent is gone (reboot, crashed Codex daemon, a TUI run embedded that
+   * died) ends without a `SessionEnd`: checked on restore and every 30 s while any joined member runs.
+   */
+  async checkSessions(): Promise<number> {
+    const joined = this.workers.filter((w) => w.spec.session?.parent && !w.stopping);
+    let dropped = 0;
+    for (const w of joined) {
+      const parent = w.spec.session!.parent!;
+      const alive = (await readProcessStart(parent.pid)) === parent.lstart;
+      // A rebind during the await replaced the worker or its parent: judge it at the next check.
+      if (alive || !this.workers.includes(w) || w.spec.session?.parent !== parent) continue;
+      this.dropSession(w, "its Codex process is gone");
+      dropped++;
+    }
+    if (!this.workers.some((w) => w.spec.session?.parent)) this.unwatchSessions();
+    return dropped;
+  }
+
+  private watchSessions(): void {
+    if (this.sessionWatch || !this.workers.some((w) => w.spec.session?.parent)) return;
+    this.sessionWatch = setInterval(() => void this.checkSessions(), SESSION_CHECK_MS);
+    this.sessionWatch.unref?.();
+  }
+
+  private unwatchSessions(): void {
+    clearInterval(this.sessionWatch);
+    this.sessionWatch = undefined;
   }
 
   /** On-demand diagnostics only; executable and package paths stay inside this Host. */
@@ -1536,6 +1668,7 @@ export class Supervisor {
       ...(w.cwd || w.writeScope ? { cwd: w.cwd ?? w.writeScope?.path } : {}),
       ...(w.member ? { member: w.member } : {}),
       ...(w.rosterDir ? { rosterDir: w.rosterDir } : {}),
+      ...(w.spec.session && w.spec.thread ? { joinedThread: w.spec.thread } : {}),
       agent: w.spec.agent ?? (w.spec.bin ?? this.piBin).split(/[\\/]/).pop()!,
       slot: w.slot,
       pid: w.child?.pid,
@@ -1572,6 +1705,7 @@ export class Supervisor {
 
   /** Signal every worker group (SIGTERM, SIGKILL after the grace) and resolve once they are gone or the grace passed. */
   async shutdown(): Promise<void> {
+    this.unwatchSessions();
     await Promise.allSettled(this.workers.map((w) => w.pendingProbe).filter((p): p is Promise<void> => !!p));
     const groups = this.workers.map((w) => w.child?.pid).filter((p): p is number => !!p);
     for (const w of this.workers) this.kill(w);

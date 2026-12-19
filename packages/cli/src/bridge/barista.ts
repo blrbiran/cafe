@@ -8,6 +8,7 @@ import { ClaudeEngine } from "./claude.ts";
 import { CodexEngine } from "./codex.ts";
 import { CodexTuiEngine } from "./codex-tui.ts";
 import type { Access, AgentKind, Engine, TurnResult } from "./engine.ts";
+import { stoppedReason, transientError } from "./failure.ts";
 
 /** v4-30: an operational decline carries whether the turn began, only when the engine knows. */
 const startedOf = (r: TurnResult): { started?: boolean } => (typeof r.started === "boolean" ? { started: r.started } : {});
@@ -92,7 +93,11 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
         return;
       }
       if (r.status === "failed") {
-        await h.decline(`${opts.agent} failed: ${r.error ?? "unknown error"}`, { unavailable: true, ...startedOf(r) });
+        // Round 162: a failure the runtime classified is said the same way for every runtime.
+        const why = r.errorKind
+          ? stoppedReason({ kind: r.errorKind, transient: transientError(opts.agent, r.errorKind), shown: r.error, terminal: !!opts.tui })
+          : `${opts.agent} failed: ${r.error ?? "unknown error"}`;
+        await h.decline(why, { unavailable: true, ...startedOf(r) });
       } else if (r.text.startsWith(DECLINE_MARKER)) {
         await h.decline(r.text.slice(DECLINE_MARKER.length).trim() || "not mine");
       } else if (!r.text) {

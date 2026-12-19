@@ -133,6 +133,24 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
     }
   });
 
+  // Round 162: a Codex turn that failed says whether it ran anything, with Codex's class and message.
+  if (agent === "codex") it("a failed turn says whether it acted and why, in the one wording", async () => {
+    const { ask } = await setup(agent);
+    const declined = (r: Awaited<ReturnType<typeof ask>>) => r.events.find((e) => e.event.type === "order.declined")?.event;
+    expect(declined(await ask("BADMODEL please"))).toMatchObject({
+      unavailable: true,
+      started: false,
+      reason: "its session stopped with an error (modelNotFound) that needs a person to fix its setup; it last showed: The 'no-such-model' model is not supported.",
+    });
+    expect(declined(await ask("CMDFAIL please"))).toMatchObject({
+      unavailable: true,
+      started: true,
+      reason: expect.stringContaining("an error (responseStreamDisconnected) that may clear on its own"),
+    });
+    // An action seen only when it completed still counts; an `other` class says nothing, so the message stays.
+    expect(declined(await ask("DONEONLY please"))).toMatchObject({ unavailable: true, started: true, reason: "codex failed: the model stopped" });
+  });
+
   it("--write gives workspace-write, never more", async () => {
     const { ask, logged, root } = await setup(agent, "workspace-write");
     expect(root.daemon.registry.all().find((r) => r.name === "coder")).toMatchObject({ agent, access: "write" });

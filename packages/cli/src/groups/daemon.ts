@@ -34,6 +34,14 @@ daemon
     } catch (err) {
       running.daemon.log(`could not update the cafe Claude Code plugin: ${(err as Error).message}`);
     }
+    // Round 162: the Codex session hook's node / cafe stay working after an upgrade (its command, which
+    // Codex's trust is keyed by, never changes).
+    try {
+      const hook = (await import("../codex-hook.ts")).refreshCodexHook(cafeHome(), [process.execPath, join(here, "..", "bin", "codex-hook.mjs")]);
+      if (hook === "updated") running.daemon.log("updated the cafe Codex session hook");
+    } catch (err) {
+      running.daemon.log(`could not update the cafe Codex session hook: ${(err as Error).message}`);
+    }
     const stop = async () => {
       await running.stop();
       process.exit(0);
