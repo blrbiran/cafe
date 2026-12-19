@@ -40,6 +40,14 @@ describe("first-run hints", () => {
     const agents = await cafe("agents");
     expect(agents.status, agents.stderr).toBe(0);
     expect(agents.stdout).toBe(`no agents yet\nnext: ${START_AGENT_NEXT}\n`);
+    // Round 165 walkthrough: right after a start the agents this daemon runs are still coming up.
+    const real = d.daemon.supervisor;
+    d.daemon.supervisor = { list: () => [{ dir: "/repos/shop", member: undefined, state: "running" }] } as never;
+    const starting = await cafe("agents");
+    expect(starting.stdout).toBe("no agent is online yet: shop is still starting\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)\n");
+    d.daemon.supervisor = { list: () => [{ dir: "/repos/shop", state: "failed", lastError: "x" }] } as never;
+    expect((await cafe("agents")).stdout).toContain("no agents: the agent this daemon runs failed to start\nnext: cafe barista list");
+    d.daemon.supervisor = real;
     const ask = await cafe("ask", "where do the tests live?");
     expect(ask.status).toBe(1);
     expect(ask.stderr).toMatch(/^cafe: no_online_barista: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);

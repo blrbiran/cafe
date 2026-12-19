@@ -113,3 +113,32 @@ describe("undoing the hub", () => {
     expect(plain.daemon.expectsRoot()).toBe(false);
   }, 30_000);
 });
+
+// Round 165 walkthrough: `cafe daemon stop` then `cafe agents` started the daemon again, said
+// "no agents yet" and sent the person to `cafe init`. A person's stop holds until they start it.
+describe("cafe daemon stop holds", () => {
+  it("commands that only need a daemon say it is stopped instead of starting it; cafe daemon start clears it", async () => {
+    const home = await scratch();
+    expect(cafe(home, "daemon", "start").status).toBe(0);
+    expect(cafe(home, "daemon", "stop").status).toBe(0);
+    const port = parse(readFileSync(join(home, "config.yml"), "utf8")).port;
+    for (let i = 0; i < 50 && await fetch(`http://127.0.0.1:${port}/api/health`).then(() => true, () => false); i++) await new Promise((r) => setTimeout(r, 100));
+    for (const args of [["agents"], ["ask", "--to", "x", "hi"], ["barista", "list"]]) {
+      const r = cafe(home, ...args);
+      expect(r.status, args.join(" ")).toBe(1);
+      expect(r.stderr).toContain("the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
+    }
+    expect(await fetch(`http://127.0.0.1:${port}/api/health`).then(() => true, () => false)).toBe(false);
+    const started = cafe(home, "daemon", "start");
+    expect(started.status).toBe(0);
+    expect(started.stderr).toBe("");
+    expect(cafe(home, "agents").status).toBe(0);
+  }, 60_000);
+
+  it("a command that starts a daemon on the way says so", async () => {
+    const home = await scratch();
+    const r = cafe(home, "agents");
+    expect(r.status).toBe(0);
+    expect(r.stderr).toMatch(/^cafe: the daemon was not running, so it was started \(http:\/\/127\.0\.0\.1:\d+\)\n$/);
+  }, 60_000);
+});

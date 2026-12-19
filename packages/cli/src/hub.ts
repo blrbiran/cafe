@@ -31,7 +31,7 @@ export async function restartDaemon(): Promise<void> {
     await shutdown();
     await waitStopped();
   }
-  await ensureDaemon({ root: loadConfig().mode === "root" });
+  await ensureDaemon({ root: loadConfig().mode === "root", explicit: true });
 }
 
 export type BecameRoot = { becameRoot: boolean; restarted: boolean; inProgress?: number };
@@ -55,7 +55,7 @@ export async function becomeRoot(opts: { implicit: boolean }): Promise<BecameRoo
   const already = config.mode === "root";
   if (!already) setConfigValue("mode", "root");
   if (!running) {
-    await ensureDaemon({ root: true });
+    await ensureDaemon({ root: true, explicit: true });
     return { becameRoot: !already, restarted: false };
   }
   // A restart re-delivers what was in progress; say how much, so it is not a surprise.

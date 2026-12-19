@@ -4,7 +4,7 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
-import { cafeHome, loadConfig, saveRuntimeConfig } from "./config.ts";
+import { cafeHome, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
@@ -116,6 +116,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
   const releaseLease = acquireWriterLease(home);
   if (!releaseLease) throw busy();
+  // A running daemon is not stopped, whoever started it (see stoppedMarker).
+  rmSync(stoppedMarker(home), { force: true });
   const opened: StartupResources = {};
   let releasePid: (() => void) | undefined;
   let stopping: Promise<void> | undefined;

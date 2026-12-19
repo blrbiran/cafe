@@ -238,6 +238,15 @@ export function usesHub(config: Pick<CafeConfig, "mode" | "root" | "security">):
   return config.mode !== "root" && !!(config.root || config.security.tls.rootHostId);
 }
 
+/**
+ * Round 165: `cafe daemon stop` leaves this file, so commands that only need a daemon (cafe ask,
+ * cafe agents, an editor's cafe extension) do not start the one a person just stopped. The daemon
+ * removes it when it starts, however it was started (cafe daemon start, restart, login autostart).
+ */
+export function stoppedMarker(home = cafeHome()): string {
+  return join(home, "daemon.stopped");
+}
+
 export function configInitialized(home = cafeHome()): boolean {
   return existsSync(configPath(home));
 }

@@ -1,9 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -53,12 +53,14 @@ daemon
   .command("start")
   .description("start the daemon in the background if not running")
   .option("--root", "run as the Root Daemon (also persisted to config)")
+  // An editor extension starting cafe on the way: it does not override a person's `cafe daemon stop`.
+  .addOption(new Option("--auto").hideHelp())
   .action(async (o) => {
     // Never report another CAFE_HOME's daemon on this port as "running" (#88).
     if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
     // Round 165: a running plain daemon is restarted into the role, not left as it was.
     const hub = o.root ? await import("../hub.ts") : undefined;
-    const role = hub ? await hub.becomeRoot({ implicit: false }) : (await ensureDaemon(), undefined);
+    const role = hub ? await hub.becomeRoot({ implicit: false }) : (await ensureDaemon({ explicit: !o.auto }), undefined);
     const h = await api("/api/health");
     const line = `cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`;
     const roleLine = role && hub?.becameRootLine(role);
@@ -68,8 +70,14 @@ daemon
   .command("stop")
   .description("stop the background daemon")
   .action(async () => {
-    if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
+    // Round 165: stopped means stopped until a person starts it (or logs in again with autostart).
+    const markStopped = () => { if (!process.env.CAFE_DAEMON) writeFileSync(stoppedMarker(), `${new Date().toISOString()}\n`); };
+    if (!(await ownDaemonRunning())) {
+      markStopped();
+      return out("cafe daemon is not running", { running: false });
+    }
     await api("/api/shutdown", { method: "POST" });
+    markStopped();
     out("cafe daemon stopping", { stopping: true });
   });
 daemon

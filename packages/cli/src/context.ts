@@ -7,7 +7,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -245,7 +245,9 @@ async function assertOwnDaemon(target: string): Promise<void> {
   const checking = ownershipChecks.get(key);
   if (checking) return checking;
   const check = probeHealth(target).then((h) => {
-    if (!h) throw new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${target}.\nnext: check 'cafe daemon status'`);
+    if (!h) throw existsSync(stoppedMarker(home))
+      ? new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start")
+      : new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${target}.\nnext: check 'cafe daemon status'`);
     assertHealthIsMine(h, home, target);
   }).finally(() => { ownershipChecks.delete(key); });
   ownershipChecks.set(key, check);
@@ -362,8 +364,21 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
 }
 
 /** Start the local daemon in the background if it is not running (lock in the daemon prevents duplicates). */
-export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void> {
+/**
+ * A daemon for this command. Starting one on the way is a convenience, so it is said, and it never
+ * overrides a person's `cafe daemon stop` (stoppedMarker); `explicit`: the person asked for a daemon
+ * (cafe daemon start / restart, becoming the hub).
+ */
+export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } = {}): Promise<void> {
   if (await healthy()) return;
+  if (!opts.explicit && !process.env.CAFE_DAEMON && lastHealthCode === "ECONNREFUSED" && existsSync(stoppedMarker(cafeHome()))) {
+    throw new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
+  }
+  await startLocalDaemon(opts);
+  if (!opts.explicit) process.stderr.write(`cafe: the daemon was not running, so it was started (${base()})\n`);
+}
+
+async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
   // blocks loopback, a reset, a timeout) means one may well be running: starting a second one would
