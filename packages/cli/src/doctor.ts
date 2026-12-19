@@ -10,7 +10,7 @@ import { cafeHome, homeId, loadConfig, usesHub } from "../../daemon/src/config.t
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
-import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
+import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
@@ -168,7 +168,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   const piUsed = existsSync(join(userHome, ".pi")) || runtimesHere.has("pi") || runtimesHere.has("omp");
   checks.push(piExtensionCheck(piExtensionState(userHome, source), source, piUsed));
   const omp = ompExtensionState(source);
-  if (omp.available && !omp.installed) checks.push({ name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" });
+  const ompUsed = existsSync(join(userHome, ".omp")) || runtimesHere.has("omp");
+  const ompCheck = ompExtensionCheck(omp, ompUsed);
+  if (ompCheck) checks.push(ompCheck);
   // #222: a terminal started before the current extension file behaves like the old build. The
   // status line already reports build time; the doctor must also flag a running member that is
   // older than the file, so "my member runs an old playbook" has a visible cause and a next step.
@@ -361,6 +363,13 @@ export function piExtensionCheck(pi: PiExtensionState, source: string, used = tr
   if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
   if (!used) return { name: "extension", level: "ok", detail: "pi is not set up on this account (optional: only for pi members)", next: "cafe extension install --agent pi" };
   return { name: "extension", level: "warn", detail: `pi: not installed (${source})`, next: "cafe extension install --agent pi" };
+}
+
+/** Same rule as pi (Round 164): a missing omp extension is a warning only where omp is used. */
+export function ompExtensionCheck(omp: OmpExtensionState, used: boolean): DoctorCheck | undefined {
+  if (!omp.available || omp.installed) return undefined;
+  if (!used) return { name: "omp", level: "ok", detail: "omp is not set up on this account (optional: only for omp members)", next: "cafe extension install --agent omp" };
+  return { name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" };
 }
 
 /** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */

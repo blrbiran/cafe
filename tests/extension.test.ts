@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { describePiInstall, installPiExtension, ompExtensionCommand, piExtensionState, removePiExtension, summarizeProcessError } from "../packages/cli/src/extension.ts";
-import { piExtensionCheck } from "../packages/cli/src/doctor.ts";
+import { ompExtensionCheck, piExtensionCheck } from "../packages/cli/src/doctor.ts";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -160,6 +160,14 @@ describe("pi extension via extensions[] and packages[] (#314)", () => {
     expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source)).toMatchObject({ level: "warn", detail: `pi: not installed (${f.source})` });
     // Round 164: an account without pi only learns it is optional.
     expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source, false)).toMatchObject({ level: "ok", detail: "pi is not set up on this account (optional: only for pi members)" });
+  });
+
+  it("a missing omp extension warns only where omp is used (Round 166)", () => {
+    const missing = { available: true, installed: false, detail: "not listed by omp plugin list" };
+    expect(ompExtensionCheck(missing, true)).toMatchObject({ level: "warn", detail: "omp: not listed by omp plugin list", next: "cafe extension install --agent omp" });
+    expect(ompExtensionCheck(missing, false)).toMatchObject({ level: "ok", detail: "omp is not set up on this account (optional: only for omp members)" });
+    expect(ompExtensionCheck({ available: true, installed: true, detail: "listed by omp plugin list" }, true)).toBeUndefined();
+    expect(ompExtensionCheck({ available: false, installed: false, detail: "omp not found on PATH" }, true)).toBeUndefined();
   });
 
   it("install never adds a second copy when the package form is present", () => {

@@ -10,7 +10,7 @@
 
 **机器 A** 是提问用的笔记本。**机器 B** 是工作站，运行中心节点和答题 agent，也存放要问的仓库。
 
-两台机器都用新的 Cafe Home（Cafe Home 是 cafe 存放状态的目录：`~/.cafe`，或 `CAFE_HOME` 指定的路径）。在各自相同版本的 Cafe 源码目录运行 `npm ci` 和 `npm link --workspace @cafe/cli`，再确认 `cafe --version`。下面用的是源码 **0.2.0** 的一次性邀请。npm **0.1.5** 请参阅[该版本的 TLS 连接说明](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md#地址与访问)。
+两台机器都用新的 Cafe Home（Cafe Home 是 cafe 存放状态的目录：`~/.cafe`，或 `CAFE_HOME` 指定的路径）。两台都安装同一个 Cafe（`npm install -g @blrbiran/cafe`），确认 `cafe --version` 打印的版本相同且不低于 0.2.0：版本不同的机器连不上，下面的一次性邀请需要 0.2.0。
 
 ### 机器 B · 启动中心节点和 agent
 
