@@ -94,6 +94,9 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
         expect(d).toMatchObject({ unavailable: true, started: false });
       }],
       [{ text: "", error: "error", started: false }, (d) => expect(d?.reason).toBe("its session stopped with an error (no message; see its terminal)")],
+      // Claude Code's classification of the API error says who acts: the terminal, or nobody (it may clear).
+      [{ text: "model no-such not found", error: "error", kind: "model_not_found", started: false }, (d) => expect(d?.reason).toBe("its session stopped with an API error (model_not_found) that needs someone at its terminal; it last showed: model no-such not found")],
+      [{ text: "", error: "error", kind: "overloaded", started: false }, (d) => expect(d?.reason).toBe("its session stopped with an API error (overloaded) that may clear on its own")],
       // An older plugin sends no `started`: its error text is not proof that anything ran.
       [{ text: "boom", error: "error" }, (d) => expect(d).toMatchObject({ unavailable: true, started: false })],
     ];

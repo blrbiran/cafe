@@ -63,6 +63,10 @@ Not done: a symlink to the install's `claude-plugin/` (cannot be verified to loa
 - Web i18n parity covers the reworded keys.
 - Real run: a Claude Code Barista started with an invalid model name (no tokens spent), asked through `cafe ask`: the asker sees the session's words and "nothing was done".
 
+## Implementation finding (real run)
+
+The real run settled I4: for an API error, `turn.complete`'s `answer` is empty; Claude Code shows the message in the terminal but does not put it there. The plugin therefore also observes `classic.StopFailure` (main loop only), which fires before `turn.complete` and carries Claude Code's class of the error (`model_not_found`, `overloaded`, …) and its text. `/done` sends `kind` with that text, and session-host says whether the class may clear on its own (`rate_limit`, `overloaded`, `server_error`, as Claude Code's types document) or needs someone at the member's terminal. Verified on Claude Code 2.1.353 with `--model no-such-model-161`: the asker read "its session stopped with an API error (model_not_found) that needs someone at its terminal; it last showed: There's an issue with the selected model (no-such-model-161) … Run /model to pick a different model. (nothing was done: send it again or to someone else)". A normal turn that ran `echo hi` still answered.
+
 ## Review record
 
 rev.1 → rev.2, independent subagent review, verdict "approve after changes". Adopted:

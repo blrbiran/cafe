@@ -49,6 +49,7 @@ function fakeHost(on: any, opts: { refuse?: string[] } = {}) {
   on('turn.start', (_: unknown, e: unknown) => e)
   on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
   on('tool.call', () => ({ result: 'ok' }))
+  on('classic.StopFailure', () => ({}))
 
   const feed = async (msg: Record<string, unknown>) => {
     lines.push(JSON.stringify(msg))
@@ -110,6 +111,19 @@ test('an error turn that ran no tool says nothing was done and passes on what th
   await $.turn.complete({ turnId: 'tE1', answer: MODEL_ERROR, isAborted: false, reason: 'error', durationMs: 5 } as any)
   await settle()
   expect(host.posts.at(-1)).toEqual({ path: '/done', body: { orderId: 'E1', text: MODEL_ERROR, aborted: false, error: 'error', started: false } })
+  host.close()
+})
+
+test('an API error that ended the turn passes on its kind and text', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+  await order(host, $, 'K1', 'tK1')
+  await $.classic.StopFailure({ error: 'model_not_found', error_details: MODEL_ERROR } as any)
+  await $.turn.complete({ turnId: 'tK1', answer: '', isAborted: false, reason: 'error', durationMs: 5 } as any)
+  await settle()
+  expect(host.posts.at(-1)).toEqual({ path: '/done', body: { orderId: 'K1', text: MODEL_ERROR, aborted: false, error: 'error', kind: 'model_not_found', started: false } })
   host.close()
 })
 
