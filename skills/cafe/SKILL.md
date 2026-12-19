@@ -112,8 +112,8 @@ cafe daemon status        # host, root online?, router (llm|rules), agent and th
 cafe threads [--status failed]
 cafe thread <threadId>    # full event log: routed → delivered → acked → replied/declined → closed
 cafe thread <threadId> --order <orderId>   # one Order's whole replies and result reports
-cafe thread <threadId> --abandon-copy      # a copy of an offline Host's open Order: set it aside here (never cancels it there)
-cafe threads --owned-by <host> --abandon-copies [--yes]   # the same for every copy that Host owns (dry run without --yes)
+cafe abandon-copy <threadId>             # a copy of an offline Host's open Order: set it aside here (never cancels it there)
+cafe abandon-copy --owned-by <host> [--yes]   # the same for every copy that Host owns (dry run without --yes)
 cafe tail                 # every event across the network (add --json, --host, --type, --thread; heartbeats hidden)
 cafe inbox                # questions waiting for your answer, then the conversations you started
 cafe barista list         # headless Baristas supervised by this daemon

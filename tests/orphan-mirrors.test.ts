@@ -67,7 +67,7 @@ describe("copies of another Host's open Order (v4-20)", () => {
     expect(working.some((t) => t.threadId === res.threadId)).toBe(false);
     const doctor = root.daemon.doctor().checks.find((c) => c.name === "mirrors");
     expect(doctor?.level).toBe("warn");
-    expect(doctor?.next).toContain("--owned-by mchild --abandon-copies");
+    expect(doctor?.next).toContain("cafe abandon-copy --owned-by mchild");
   });
 
   it("sets a waiting copy aside locally, refuses everything else, and deletes it on request", async () => {

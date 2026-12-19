@@ -31,7 +31,9 @@ Commands:
   prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
   threads [options]                                    list recent threads
   inbox [options]                                      questions waiting for your answer, then the conversations this client started
-  thread [options] <threadId>                          show a page of a thread's event log, download an attachment, or delete a finished Thread
+  thread [options] <threadId>                          show a page of a thread's event log, or download an attachment
+  delete <threadId>                                    delete a finished Thread, or a copy you set aside (and its search index, sessions, artifacts)
+  abandon-copy [options] [threadId]                    set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)
   connect [options] <host:port>                        join another machine's Root: saves mode, root and token
   web [options]                                        open the web UI linked to you (the same person as this cafe), or print a link for another device
   host                                                 this Host's display name and aliases (internal ids and Addresses stay stable)
@@ -341,9 +343,10 @@ Options:
                               its result report
   --report-wait <s>           after delegated work has finished, how long to
                               wait for the result report (default: 120)
-  --as <name>                 customer name shown to others (default: "cli")
-  --origin <kind>             human (default) or agent: who actually asked
-                              (default: "human")
+  --as <name>                 customer name shown to others (default: cli, or
+                              codex / claude-code inside those agents)
+  --origin <kind>             human or agent: who actually asked (default: agent
+                              inside Codex or Claude Code, else human)
   --via <address>             with --origin agent: the Agent relaying the
                               request
   --attach <file>             attach a file (repeatable; uploaded before the
@@ -567,10 +570,6 @@ Options:
   --status <status>
   --channel <name>   only this channel
   --limit <n>        (default: 30)
-  --owned-by <host>  with --abandon-copies: the Host that owns the open Orders
-  --abandon-copies   set aside this Host's copies of <host>'s open Orders that
-                     wait on it (dry run unless --yes)
-  --yes              with --abandon-copies: apply
   -h, --help         display help for command
 
 === cafe inbox
@@ -587,8 +586,7 @@ Options:
 === cafe thread
 Usage: cafe thread [options] <threadId>
 
-show a page of a thread's event log, download an attachment, or delete a
-finished Thread
+show a page of a thread's event log, or download an attachment
 
 Options:
   --before <eventId>            show events older than this event
@@ -599,16 +597,35 @@ Options:
   --children-cursor <threadId>  with --children: fetch the next page of linked
                                 tasks
   --order <orderId>             show this exact Order's replies and task result
-  --out <dir>                   download directory (default: ".")
-  --rm                          delete this finished Thread, or a copy you set
-                                aside (and its search index, sessions,
-                                artifacts)
-  --abandon-copy                set aside this Host's copy of another Host's
-                                open Order whose owner has been away (local
-                                only; never cancels it there)
+  --out <dir>                   download directory; an existing file is never
+                                replaced (default: ".")
   --heartbeat                   include old persisted heartbeat events (hidden
                                 by default)
   -h, --help                    display help for command
+
+=== cafe delete
+Usage: cafe delete [options] <threadId>
+
+delete a finished Thread, or a copy you set aside (and its search index,
+sessions, artifacts)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe abandon-copy
+Usage: cafe abandon-copy [options] [threadId]
+
+set aside this Host's copy of another Host's open Order whose owner has been
+away (local only; never cancels it there)
+
+Arguments:
+  threadId           one copy
+
+Options:
+  --owned-by <host>  instead: every copy of this Host's open Orders that waits
+                     on it (dry run unless --yes)
+  --yes              with --owned-by: apply
+  -h, --help         display help for command
 
 === cafe connect
 Usage: cafe connect [options] <host:port>

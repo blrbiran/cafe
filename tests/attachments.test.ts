@@ -139,7 +139,7 @@ describe("attachments", () => {
     const check = d.daemon.doctor().checks.find((c) => c.name === "artifacts");
     expect(check?.detail).toContain("01LOSTFILETHREAD");
     expect(check?.next).not.toContain("--download");
-    expect(check?.next).toContain("cafe thread 01LOSTFILETHREAD --rm");
+    expect(check?.next).toContain("cafe delete 01LOSTFILETHREAD");
   });
 
   it("hands a locally uploaded file to the Barista and serves it back", async () => {
@@ -288,6 +288,12 @@ describe("attachments", () => {
     const got = await cli(d.home, d.addr, "thread", threadId!, "--download", received!.id!, "--out", outDir);
     expect(got.status, got.stderr).toBe(0);
     expect(readFileSync(join(outDir, "serial.log"), "utf8")).toBe("cli attachment");
+    // Round 160: a download creates a file and never replaces one (an agent sandbox allows it by prefix).
+    writeFileSync(join(outDir, "serial.log"), "mine");
+    const again = await cli(d.home, d.addr, "thread", threadId!, "--download", received!.id!, "--out", outDir);
+    expect(again.status).toBe(1);
+    expect(again.stderr).toContain(`file exists: ${join(outDir, "serial.log")}`);
+    expect(readFileSync(join(outDir, "serial.log"), "utf8")).toBe("mine");
   });
 });
 describe("pendingPulls give up (#186)", () => {

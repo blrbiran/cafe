@@ -6,7 +6,7 @@ import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
@@ -18,7 +18,7 @@ import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, taskStopLines } from "../thread-row.ts";
-import { cancelLinkedWorkLines, formatApiError } from "../errors.ts";
+import { CliError, cancelLinkedWorkLines, formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
@@ -26,6 +26,11 @@ import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, time } from "../context.ts";
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
+/** Round 160: a flag that moved to its own command fails and names it (one release; spec §3.3). */
+function moved(command: string): CliError {
+  return new CliError("moved", `moved: use \`${command}\``);
+}
+
 function stamped(line: string, at: number): string {
   const heading = /^\n## [^\n]*/.exec(line);
   return heading ? `${heading[0]}  · ${clock(at)}${line.slice(heading[0].length)}` : `${clock(at)}  ${line}`;
@@ -311,22 +316,13 @@ program
   .option("--status <status>")
   .option("--channel <name>", "only this channel")
   .option("--limit <n>", "", Number, 30)
-  .option("--owned-by <host>", "with --abandon-copies: the Host that owns the open Orders")
-  .option("--abandon-copies", "set aside this Host's copies of <host>'s open Orders that wait on it (dry run unless --yes)")
-  .option("--yes", "with --abandon-copies: apply")
+  // Round 160: Customer commands only read, so an agent sandbox can allow them by prefix (spec §3.3).
+  .addOption(new Option("--owned-by <host>").hideHelp())
+  .addOption(new Option("--abandon-copies").hideHelp())
+  .addOption(new Option("--yes").hideHelp())
   .action(async (o) => {
+    if (o.abandonCopies || o.ownedBy || o.yes) throw moved("cafe abandon-copy --owned-by <host> [--yes]");
     await ensureDaemon();
-    if (o.abandonCopies || o.ownedBy) {
-      // v4-20: a retired machine's open Orders stay open here forever; set the copies aside.
-      if (!o.abandonCopies || !o.ownedBy) throw new Error("use --owned-by <host> together with --abandon-copies");
-      const r = await api<{ host: string; threads: string[]; applied: boolean }>("/api/mirrors/abandon", { method: "POST", body: JSON.stringify({ host: o.ownedBy, yes: !!o.yes }) });
-      const head = r.threads.length === 0
-        ? `no copies here wait on ${r.host} (a copy qualifies once its owner has been away for a day, or was removed)`
-        : r.applied
-          ? `set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders on this Host (nothing was cancelled on ${r.host}; they come back if it reports again)`
-          : `would set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders (dry run; add --yes)`;
-      return out([head, ...r.threads.map((id) => `  ${id}`)].join("\n"), r);
-    }
     const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
     const list = await api<ThreadMeta[]>(`/api/threads?${q}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
@@ -370,7 +366,7 @@ program
 
 program
   .command("thread")
-  .description("show a page of a thread's event log, download an attachment, or delete a finished Thread")
+  .description("show a page of a thread's event log, or download an attachment")
   .argument("<threadId>")
   .option("--before <eventId>", "show events older than this event")
   .option("--limit <n>", "events per page", Number)
@@ -378,21 +374,15 @@ program
   .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
   .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
   .option("--order <orderId>", "show this exact Order's replies and task result")
-  .option("--out <dir>", "download directory", ".")
-  .option("--rm", "delete this finished Thread, or a copy you set aside (and its search index, sessions, artifacts)")
-  .option("--abandon-copy", "set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)")
+  .option("--out <dir>", "download directory; an existing file is never replaced", ".")
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
+  .addOption(new Option("--rm").hideHelp())
+  .addOption(new Option("--abandon-copy").hideHelp())
   .action(async (id: string, o) => {
-    if (o.order && (o.rm || o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
-      throw new Error("--order cannot be combined with --rm, --download, --children, --before, --limit, or --heartbeat");
-    }
-    if (o.abandonCopy) {
-      const r = await api<{ threadId: string; owner: string; at: number }>(`/api/threads/${encodeURIComponent(id)}/abandon-copy`, { method: "POST", body: "{}" });
-      return out(`set aside this copy of ${r.owner}'s Order (thread ${r.threadId}); it no longer counts as in progress here. Nothing was cancelled on ${r.owner}; if it reports again, the copy shows its real state. Delete it with: cafe thread ${r.threadId} --rm`, r);
-    }
-    if (o.rm) {
-      const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
-      return out(`deleted thread ${res.threadId} (${res.bytes} bytes)`, res);
+    if (o.rm) throw moved(`cafe delete ${id}`);
+    if (o.abandonCopy) throw moved(`cafe abandon-copy ${id}`);
+    if (o.order && (o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
+      throw new Error("--order cannot be combined with --download, --children, --before, --limit, or --heartbeat");
     }
     if (o.download) {
       const headers: Record<string, string> = {};
@@ -410,7 +400,13 @@ program
       const dir = resolve(o.out);
       mkdirSync(dir, { recursive: true });
       const path = join(dir, basename(name));
-      writeFileSync(path, bytes);
+      // Round 160: a download creates a file; it never replaces one (spec §3.3).
+      try {
+        writeFileSync(path, bytes, { flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new CliError("file_exists", `file exists: ${path}; it was not replaced. Choose another --out`);
+        throw err;
+      }
       out(`downloaded ${path} (${bytes.length} bytes${sha ? `, sha256 ${sha}` : ""})`, { path, size: bytes.length, sha256: sha });
       return;
     }
@@ -516,7 +512,7 @@ program
       ...(answerHint ? [`  ${answerHint}`] : []),
       ...(questions ? [questions] : []),
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
-      ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
+      ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe abandon-copy ${id}` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(delegation ? [delegation.replace("<id>", id)] : []),
       // #426: a stopped task reads as the list and the Web read it; its task status would mislead.
@@ -541,6 +537,40 @@ program
       ...(pending ? [pendingResultNote(id, orderId)] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);
+  });
+
+program
+  .command("delete")
+  .description("delete a finished Thread, or a copy you set aside (and its search index, sessions, artifacts)")
+  .argument("<threadId>")
+  .action(async (id: string) => {
+    await ensureDaemon();
+    const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
+    out(`deleted thread ${res.threadId} (${res.bytes} bytes)`, res);
+  });
+
+program
+  .command("abandon-copy")
+  .description("set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)")
+  .argument("[threadId]", "one copy")
+  .option("--owned-by <host>", "instead: every copy of this Host's open Orders that waits on it (dry run unless --yes)")
+  .option("--yes", "with --owned-by: apply")
+  .action(async (id: string | undefined, o: { ownedBy?: string; yes?: boolean }) => {
+    if (!id === !o.ownedBy) throw new Error("give a <threadId>, or --owned-by <host>");
+    if (o.yes && !o.ownedBy) throw new Error("--yes goes with --owned-by");
+    await ensureDaemon();
+    if (id) {
+      const r = await api<{ threadId: string; owner: string; at: number }>(`/api/threads/${encodeURIComponent(id)}/abandon-copy`, { method: "POST", body: "{}" });
+      return out(`set aside this copy of ${r.owner}'s Order (thread ${r.threadId}); it no longer counts as in progress here. Nothing was cancelled on ${r.owner}; if it reports again, the copy shows its real state. Delete it with: cafe delete ${r.threadId}`, r);
+    }
+    // v4-20: a retired machine's open Orders stay open here forever; set the copies aside.
+    const r = await api<{ host: string; threads: string[]; applied: boolean }>("/api/mirrors/abandon", { method: "POST", body: JSON.stringify({ host: o.ownedBy, yes: !!o.yes }) });
+    const head = r.threads.length === 0
+      ? `no copies here wait on ${r.host} (a copy qualifies once its owner has been away for a day, or was removed)`
+      : r.applied
+        ? `set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders on this Host (nothing was cancelled on ${r.host}; they come back if it reports again)`
+        : `would set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders (dry run; add --yes)`;
+    out([head, ...r.threads.map((t) => `  ${t}`)].join("\n"), r);
   });
 
 program

@@ -57,6 +57,6 @@ describe("health view (#319 v6 P1.4)", () => {
     const now = 1_800_000_000_000;
     const check = machineChecks(snap({ now, waitingCopies: [{ owner: "pc2", since: now - 5 * 3_600_000 }] })).find((c) => c.name === "mirrors")!;
     expect(check.detail).toContain("5 h");
-    expect(check.next).toContain("--owned-by pc2 --abandon-copies");
+    expect(check.next).toContain("cafe abandon-copy --owned-by pc2");
   });
 });
