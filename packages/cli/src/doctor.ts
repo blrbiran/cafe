@@ -34,6 +34,8 @@ export interface DoctorCheck {
   level: "ok" | "warn" | "fail";
   detail: string;
   next?: string;
+  /** An optional runtime that is not installed (`ok`, but not usable). */
+  missing?: true;
 }
 
 export interface DoctorOptions {
@@ -194,9 +196,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   ] as const) {
     checks.push(runtimeVersionCheck(bin, flag, spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 }), runtimesHere.includes(bin)));
   }
-  const agentCli = checks.some((c) => (c.name === "codex" || c.name === "claude") && !/is not installed/.test(c.detail));
+  // Answered `--version`: an optional runtime that is absent is `ok` too, so the level alone does not say it.
+  const installed = (bin: string) => checks.some((c) => c.name === bin && c.level === "ok" && !c.missing);
+  const agentCli = installed("codex") || installed("claude");
   // Round 162: whether Codex sessions join cafe by themselves (optional), and whether the hook still runs.
-  if (checks.some((c) => c.name === "codex" && c.level === "ok")) {
+  if (installed("codex")) {
     const hook = codexHookState(opts.home ?? cafeHome(), opts.env ?? process.env);
     checks.push({ name: "codex-join", level: hook.state === "broken" ? "warn" : "ok", detail: hook.detail, ...(hook.state === "installed" ? {} : { next: "cafe codex install" }) });
   }
@@ -379,9 +383,9 @@ export function doctorSummary(checks: Array<{ level: string }>): string {
  * doctor said "claude not on PATH" — a wrong diagnosis. Only ENOENT means missing.
  */
 /** `used`: an Agent on this Host runs on this runtime, so a missing binary breaks it. */
-export function runtimeVersionCheck(bin: string, flag: string, r: { error?: Error; status: number | null; stdout?: string | null; stderr?: string | null }, used = true): { name: string; level: "ok" | "warn"; detail: string; next?: string } {
+export function runtimeVersionCheck(bin: string, flag: string, r: { error?: Error; status: number | null; stdout?: string | null; stderr?: string | null }, used = true): DoctorCheck & { level: "ok" | "warn" } {
   const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ENOENT" && !used) return { name: bin, level: "ok", detail: `${bin} is not installed (optional: only for ${flag})`, next: `install ${bin} and sign in` };
+  if (code === "ENOENT" && !used) return { name: bin, level: "ok", detail: `${bin} is not installed (optional: only for ${flag})`, next: `install ${bin} and sign in`, missing: true };
   if (code === "ENOENT") return { name: bin, level: "warn", detail: `${bin} not on PATH (an Agent here runs ${flag})`, next: `install ${bin} and sign in` };
   if (code === "ETIMEDOUT") return { name: bin, level: "warn", detail: `${bin} --version did not answer within 3 s (the machine may be busy)`, next: "run cafe doctor again" };
   if (r.error || r.status !== 0) return { name: bin, level: "warn", detail: `${bin} --version failed (${r.error?.message ?? `exit ${r.status}`})`, next: `run ${bin} --version to see why` };

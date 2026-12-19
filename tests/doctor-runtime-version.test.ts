@@ -9,7 +9,7 @@ describe("doctor runtime version line (r48)", () => {
   });
   it("calls a runtime this Home does not use optional, not a warning (Round 164)", () => {
     expect(runtimeVersionCheck("codex", "--agent codex", { error: err("ENOENT"), status: null }, false))
-      .toMatchObject({ level: "ok", detail: "codex is not installed (optional: only for --agent codex)", next: "install codex and sign in" });
+      .toMatchObject({ level: "ok", detail: "codex is not installed (optional: only for --agent codex)", next: "install codex and sign in", missing: true });
   });
   it("says slow, not missing, on a timeout", () => {
     const line = runtimeVersionCheck("claude", "--agent claude", { error: err("ETIMEDOUT"), status: null });
