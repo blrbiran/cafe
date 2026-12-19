@@ -142,3 +142,12 @@ describe("cafe daemon stop holds", () => {
     expect(r.stderr).toMatch(/^cafe: the daemon was not running, so it was started \(http:\/\/127\.0\.0\.1:\d+\)\n$/);
   }, 60_000);
 });
+
+describe("cafe config set of a restart-only key", () => {
+  it("says restart required only while this Home's own daemon runs", async () => {
+    const home = await scratch();
+    expect(cafe(home, "config", "set", "mode", "daemon").stdout).toContain("(saved; takes effect when the daemon starts)");
+    expect(cafe(home, "daemon", "start").status).toBe(0);
+    expect(cafe(home, "config", "set", "port", "47999").stdout).toContain("(saved; restart required: cafe daemon restart)");
+  }, 60_000);
+});
