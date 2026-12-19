@@ -422,10 +422,10 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
   return { reenabled };
 }
 
-/** Install under the job lock and check ownership before stopping a process or changing files. */
 /** `reenabled`: launchd had the label disabled and the install lifted it. */
 export type InstallResult = { reenabled: boolean };
 
+/** Install under the job lock and check ownership before stopping a process or changing files. */
 export async function installManagedService(f: ServiceFile, hooks: InstallHooks, opts: ServiceJobOptions = {}): Promise<InstallResult> {
   const job = jobFor(f, opts)!;
   const { locked, release } = lockServiceJob(job, opts);
