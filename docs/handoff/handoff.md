@@ -257,6 +257,14 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   actors (the replicated clarification check compares actors). Agents and MCP clients stay separate
   Customers. Pair codes are minted only with the operator credential plus the CLI key, and the Web
   redeems only after a click. The Web shows Answer/Cancel/Stop only from the daemon's per-viewer facts.
+- **The person controls this Home's work (Round 159, #431, spec rev.3 §4.6).** The person is the
+  Home's CLI key (`<home>/order-owner.key`, read by `HomePerson`) plus devices linked to it. They may
+  cancel, stop and answer for any work that began on this Home, whoever's client started it (MCP, an
+  unlinked browser, an agent): `controls()` for cancel/stop/viewer, `isHomePerson()` in
+  `clarificationOwner`/`answerClarification`. Replace and the inbox's own conversations stay on
+  `ownerMatches`. Only the Home key mints pair codes; `linked` means linked to the Home person. The
+  owner accepted that a linked remote device (phone over HTTPS) gets this power. MCP keeps its own
+  key for ask/cancel; never unify it with the CLI key (that would make every MCP client the person).
 - **Runtime dialogs (round 58).** A headless supervisor steer never counts as human takeover. The
   headless RPC handler responds to blocking UI requests, including omp `form`. The owner approved
   omp's built-in `ask` as the sole tool-based waiting signal in a terminal. Pi custom dialog events
@@ -270,6 +278,73 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 159 — #431：本机的人能取消、停止、回答本机所有工作（one person 规格 rev.3 §4.6）
+
+**起因。** 台账新条目 #431 报告：Web 根据 `from.id` 是否以 `cli:` 开头来猜原因，把同 Home 另一把凭据（另一个浏览器、MCP 等）发起的会话说成「由 agent 或 MCP 发起，只有它能操作」；未关联的浏览器会被提示「运行 cafe web 关联」，可关联后仍然不能操作。查证发现问题范围更大：
+- 所有不带 peer 的 HTTP 调用（CLI、Web、MCP）都拿到 `cli:` 开头的 ID，Web 无法区分是谁发起的。
+- MCP 发起的会话里，成员的澄清问题只有 MCP key 能答，而 MCP 没有回答工具，问题会一直挂着。
+
+**用户决定（本轮）。** 不只改文案，而是改权限模型：本机的人（本机 CLI key 和关联到它的设备）可以取消、停止本机发起的所有工作。用户接受这个取舍：关联过的远程设备（通过 HTTPS 的手机）也拥有这项权限。
+
+**设计。** [规格 rev.3 §4.6](../superpowers/specs/2026-12-19-cafe-one-person-design.md)（末尾有评审记录：0 CRITICAL / 3 IMPORTANT / 3 MINOR，全部采纳）· [计划](../superpowers/plans/2026-12-19-cafe-home-person.md)
+- `packages/daemon/src/home-person.ts` 读取 `<home>/order-owner.key`，检查与 CLI 一致：必须是普通文件、权限 0600、内容为 64 位十六进制。结果按 (ino, size, mtime) 缓存，每次判断只需一次 `lstat`。文件缺失或权限过松时，视为「还没有本人」，此时只有 owner 能操作。
+- daemon 新增 `controls(order, key)`：调用方满足 `ownsCancellation`，或者工作在本机发起且 `isHomePerson(ownerPerson(key))` 为真，就算有控制权。它用于：
+  - cancel（含 `!peer` 检查和 stale 建议）；
+  - `stopTask`；
+  - `viewerOf`。
+- 回答（评审 I2）：`clarificationOwner(meta, only)` 和 `answerClarification` 也接受本人。因此 MCP 会话里的问题会进入本人的 inbox 和「我的」页。
+- 以下两项不变，仍走 `ownerMatches`：
+  - 替换（`ask --thread` 替换已有 Order）；
+  - inbox 里的「我发起的对话」。
+- 事件记录：
+  - 本人取消或停止别人的工作时，`order.cancelled.by` 记为「the person at <host>」，`stopTask.requestedBy` 记为 `"person"`，重启后重放结果一致。
+  - actor 仍是调用方自己的 human principal；已存的 owner 摘要不改。
+  - 复制侧不比较取消和停止的 actor（评审已核实）。
+- 「一个 Home 一个人」由构造保证（评审 I1）：
+  - `mintPairCode` 只接受本机 CLI key 对应的人。
+  - `GET /api/owner` 的 `linked` 只对关联到本人的设备为真。
+  - 指向其它 key 的旧关联读作「未关联」，用本机生成的码兑换时会被替换；已经指向本人的关联仍然不会被改绑。
+- Web：
+  - `viewerReason` 只剩 `https | elsewhere | link` 三种，删掉 `other` 和对 `from.id` 的猜测。
+  - 已关联的浏览器打开本机会话时，不再显示原因行。
+  - `link` 文案改为「关联后能回答你的问题，并取消或停止这台机器上的任务」。
+- 顺带补上 Round 158 留下的两项测试：
+  - 远程明文 HTTP：读详情时忽略 key，取消时返回 403 `tls_required`（`tests/thread-viewer.test.ts`，要求本机有非回环网卡）。
+  - 任务根在另一台 Host 时，`viewer` 返回 `{cancel:true, stop:false, stopHost}`（`tests/cross-home-stop.test.ts`）。
+- 文档：更新了 GLOSSARY 的 owner 条目和网络指南（中英两版）。
+
+**验证。**
+- 先写 `tests/home-person.test.ts`，确认变红后再实现，实现后变绿。
+- 反向验证：去掉 `clarificationOwner` 里的本人分支，测试变红。
+- 完整回归一次：419 个文件、2877 个测试全部通过，真失败 0、偶发失败 0，日志里没有 Unhandled。
+- typecheck、Web check 和 build、`routing:eval` 74/74、`test:release` 全部通过。
+- 合并推送后重启了本机 Root，旧 Home 正常启动。在真实 Home 上实测：
+  - 用 MCP key 发起一个会话；
+  - CLI key 拿到的 `viewer` 是 `{cancel:true, stop:true}`；
+  - 未关联的浏览器拿到 `{cancel:false, stop:false}`，尝试取消返回 `not_order_owner`；
+  - CLI key 取消成功，`order.cancelled.by` 为「the person at birandeMacBook-Pro」。
+  - 探针会话已删除。
+- `daemon.stdout.log` 自 12-18 起没有新内容。
+- 没跑多 Host 压测和写页闸门：本轮不碰复制、存储和 schema。
+
+**给台账维护者的建议。**
+
+```text
+#431｜建议按已修关闭，判据按 owner Round 159 的决定改写。新判据：1）本机的人（本机 CLI 的 order-owner.key，或用 cafe web 关联到它的浏览器或手机）可以取消、停止本机发起的任何会话，不论由哪个客户端发起（MCP、未关联的浏览器、agent）；也能回答这些会话里成员提出的澄清问题（MCP 没有回答工具，问题会进入本人的「我的」页和 cafe inbox）。被取消的工作会看到 cancelled by the person at <host>。2）未关联的浏览器和 MCP key 仍然不能取消、停止或回答本人的会话，也不能操作彼此的会话（返回 not_order_owner / not_owner）；替换（ask --thread 替换）仍只限原请求人。3）Web 不再出现「由 agent 或 MCP 发起，只有它能操作」。原因只剩三种：需要 https、属于另一台机器（包括任务根在另一台机器）、运行 cafe web 关联本浏览器。已关联的浏览器打开本机会话时不显示原因行，直接给出取消和停止按钮。4）只有本机 CLI key 能生成关联码；关联到其它 key 的旧关联在 Settings 里显示为未关联，用 cafe web 重新关联会替换它。复测步骤：用 cafe mcp（或用 curl 把 ~/.cafe/mcp-owner.key 作为 x-cafe-order-owner）发起一个会一直占住的会话；不加 --operator 执行 cafe cancel <thread>，应成功；在未关联的浏览器里打开它，应显示「运行 cafe web 关联」且没有取消按钮，点关联后出现取消和停止；手机用 cafe web --link 关联后同样能停止；让成员在 MCP 发起的会话里 escalate 一个问题，「我的」页应出现该问题并且能回答。证据：tests/home-person.test.ts、owner-pair.test.ts、thread-viewer.test.ts、cross-home-stop.test.ts、web-viewer-reason.test.tsx；规格 docs/superpowers/specs/2026-12-19-cafe-one-person-design.md rev.3 §4.6。
+#376｜维持「部分解决 P0」，等测试者在 ssh1 复测（本轮复制部分零改动）。复测：升级到当前 main 并重启（先备份 ~/.cafe/cafe.db 和 -wal 文件），/api/health 的 replication.recentRejections 应为空，skipped 里没有 bad_identity，4 个旧 Thread 的 order.routed 全部到齐。
+#386｜维持「部分解决 P2」，等隔离的原生作业环境；本轮 service 和 config 零改动。
+#409｜维持「部分解决 P2」。本轮没有跑真实一轮：它需要受看护的仓库窗口和 owner 指定的费用上限，不适合在无人看护时自行启动；指南零改动。
+不做｜「我的」页按频道筛选。「我的」是跨频道的个人视图，等你回答的问题不应该因为切了频道就看不见；每行已经带频道链接，筛选收益小，不做。
+台账文件｜cafe_dogfooding/issue-20261119.archive.md 仍然缺失，已关闭条目的正文读不到；请测试者找回并提交。
+```
+
+**下一步 / 等人。**
+- 测试者复测 #431，特别是：手机用 `cafe web --link` 关联后停止 MCP 任务；「我的」页出现 MCP 会话里的问题。
+- #376：等测试者在 ssh1 复测。
+- #386、#409、#335：外部条件不变。#409 需要 owner 指定受看护的仓库和费用上限后再跑一轮。
+- Discord 真机端到端测试需要 bot token。
+- 可能的后续（本轮未做）：给 MCP 加 `cafe_answer` 工具，让发起问题的 agent 自己也能回答（现在由本人在 Web 或 CLI 回答）。有真实需求再做。
 
 ### Round 158 — 一个 Home 一个人：Web 只给能用的操作、「我的」页、`cafe web` 关联设备
 
