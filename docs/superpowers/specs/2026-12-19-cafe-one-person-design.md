@@ -30,11 +30,11 @@ Goals
    do; the Web only renders it (one predicate per action, shared with the action itself).
 2. One person on a Home is one owner: the CLI and every browser or phone that person links act on
    the same Orders, answer the same questions, and see the same inbox.
+3. The Web gets the "mine" view: questions waiting for this person at the top of the feed, and a
+   "Mine" filter listing the conversations this person started.
 4. (rev.3, §4.6) The person controls this Home's work: from the CLI or any linked device they can
    cancel or stop anything that started on this Home, whoever's client started it. Answering stays
    with whoever asked.
-3. The Web gets the "mine" view: questions waiting for this person at the top of the feed, and a
-   "Mine" filter listing the conversations this person started.
 
 Non-goals
 - A multi-person account system, roles, or a device management UI beyond "unlink this browser".
