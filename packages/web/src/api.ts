@@ -1,7 +1,7 @@
 import type { AgentRecord, Attachment, CancelResult, ConnectorStatusRow, DaemonRecord, RoutingDecision, RoutingHint, TaskStopView, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { JoinHint } from "./join.ts";
-import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
+import { authHeaders, authState, bootToken, takeTokenFromUrl, tokenStore } from "./auth.ts";
 
 /** AgentRecord as /api/agents returns it: roster members carry `inRoster` (#140). */
 export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: string; currentThreads?: string[]; memberDirMismatch?: boolean };
@@ -22,6 +22,17 @@ if (boot.cleanUrl) history.replaceState(history.state, "", boot.cleanUrl);
 export const token: string | undefined = boot.token;
 /** Spec 2026-12-19 one person §4.2: a one-use pair code this page was opened with (`cafe web`); used only after the person confirms. */
 export const bootPair: string | undefined = "pair" in boot ? boot.pair : undefined;
+/**
+ * Round 160 (new-user walkthrough): a `cafe web` link pasted into a tab that is already open only
+ * changes the hash, so the boot path above never saw its pair code (or token) and the link was
+ * silently ignored. Reload once: the next load takes it through the same path as a fresh open.
+ */
+if (typeof window !== "undefined") {
+  window.addEventListener("hashchange", () => {
+    const later = takeTokenFromUrl(location.href);
+    if (later.pair || later.token) location.reload();
+  });
+}
 
 /** Save a token typed into the prompt and start over with it. */
 export function useToken(value: string): void {
