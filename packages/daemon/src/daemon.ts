@@ -8756,13 +8756,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #401 cross-Home: only the creator's own delete is a fact other Homes act on; a mirror's is local.
     const withdraw = !setAside && meta.from.host === this.host;
     const beforeDelete = setAside ? undefined : () => {
-      const observation = observeDeleteDependencies(this.store, meta);
+      const observation = observeDeleteDependencies(this.store, meta, (question) => this.clarificationState(question).state === "awaiting");
       if (observation.kind === "incomplete") {
         throw new RpcError("dependency_unverified", "some linked work could not be verified here; the Thread was kept");
       }
       if (observation.kind === "dependent") {
         const { threadId: child, orderId, kind } = observation.witness;
-        const state = kind === "clarification" ? "is waiting for an answer" : "is still active";
+        const question = kind === "clarification" ? this.store.threads.get(child) : undefined;
+        const state = kind === "clarification"
+          ? `is a question waiting for your answer${question?.parentThreadId ? ` (answer it with \`cafe answer ${question.parentThreadId} ${child} '<answer>'\`, then delete)` : ""}`
+          : "is still active";
         throw new RpcError("thread_has_dependents", `Thread ${child}, Order ${orderId} ${state}; the Thread was kept`);
       }
       if (withdraw) this.queueWithdrawal(meta);

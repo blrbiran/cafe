@@ -96,7 +96,12 @@ export function retainDependencyThreads(store: Store, candidates: ThreadMeta[], 
 }
 
 /** Only retained, exact local evidence, observed inside the caller's delete transaction. */
-export function observeDeleteDependencies(store: Store, root: ThreadMeta): Observation {
+/**
+ * `answerable` (Round 160): a question nobody can answer any more (its asker is gone) does not keep
+ * the person from deleting; it used to block the delete with no way forward (cancel says stale,
+ * answering is refused). Deleting the parent then makes it `parent_deleted`, which is final.
+ */
+export function observeDeleteDependencies(store: Store, root: ThreadMeta, answerable: (question: ThreadMeta) => boolean = () => true): Observation {
   let budget = MAX_CHECKS;
   let incomplete = false;
   const queue: Array<{ threadId: string; parent?: Pair }> = [{ threadId: root.threadId }];
@@ -110,7 +115,7 @@ export function observeDeleteDependencies(store: Store, root: ThreadMeta): Obser
       continue;
     }
     const clarification = pendingQuestion(store, meta);
-    if (clarification?.kind === "dependent") return clarification;
+    if (clarification?.kind === "dependent" && (clarification.witness.kind !== "clarification" || answerable(meta))) return clarification;
     incomplete ||= clarification?.kind === "incomplete";
     if (index > 0 && isOpenStatus(meta.status)) {
       return { kind: "dependent", witness: { threadId: meta.threadId, orderId: meta.orderId, kind: "work" } };
@@ -176,7 +181,7 @@ export function observeDeleteDependencies(store: Store, root: ThreadMeta): Obser
     const question = store.threads.get(id);
     if (!question?.clarification || !linksToRoot({ threadId: id, orderId: question.clarification.orderId })) continue;
     const observation = pendingQuestion(store, question);
-    if (observation?.kind === "dependent") return observation;
+    if (observation?.kind === "dependent" && (observation.witness.kind !== "clarification" || answerable(question))) return observation;
     incomplete ||= observation?.kind === "incomplete";
   }
   let cursor: { createdAt: number; threadId: string } | undefined;

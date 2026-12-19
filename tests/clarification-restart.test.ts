@@ -273,6 +273,36 @@ it.each([
   }
 });
 
+// Round 160 (new-user walkthrough): a member asked, then went away for good. Nobody could answer the
+// question, yet deleting refused ("is waiting for an answer") and cancel said stale: no way forward.
+it("a question whose asker is gone no longer blocks the person's delete; an answerable one says how to answer", async () => {
+  const d = await startDaemon("clarification-asker-gone", { mode: "root" });
+  cleanup.push(d.stop);
+  const owner = randomBytes(32).toString("hex");
+  const post = (path: string, data: unknown) => fetch(`http://${d.addr}${path}`, {
+    method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner }, body: JSON.stringify(data),
+  });
+  const member = await barista(d.addr, identity("dev"), async (h) => {
+    await h.ack();
+    await member.client.ask({ body: "which syntax?", escalate: true, parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+    await h.reply("asked");
+  });
+  const parent = await (await post("/api/orders", { body: "check parser", to: "dev" })).json() as { threadId: string; orderId: string };
+  await waitFor(() => d.daemon.thread(parent.threadId)?.meta.status === "done", 6000);
+  const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as import("@cafe/protocol").ThreadMeta[];
+  const question = (await children()).find((c) => c.clarification)!;
+  const kept = await fetch(`http://${d.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+  expect(kept.status).toBe(400);
+  expect((await kept.json() as { message: string }).message).toContain(`cafe answer ${parent.threadId} ${question.threadId}`);
+
+  member.client.close();
+  await waitFor(async () => (await children()).find((c) => c.threadId === question.threadId)?.clarification?.state === "expired", 6000);
+  const removed = await fetch(`http://${d.addr}/api/threads/${parent.threadId}`, { method: "DELETE" });
+  expect(removed.status, await removed.clone().text()).toBe(200);
+  const after = (await (await fetch(`http://${d.addr}/api/threads/${question.threadId}?limit=1`)).json()).meta.clarification;
+  expect({ state: after.state, expiredReason: after.expiredReason }).toEqual({ state: "expired", expiredReason: "parent_deleted" });
+});
+
 // #294: cancelling the parent made its clarification permanently unanswerable, yet every view kept
 // offering `cafe answer`. The list must say so (one predicate with the answer path), and a late
 // reply on the cancelled Order is recorded but marked as arriving after the cancel.
