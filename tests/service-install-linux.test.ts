@@ -75,7 +75,6 @@ function fixture(options: { prior?: boolean; fault?: "reload" | "enable-before" 
     return fail(`unexpected systemd command: ${cmd.join(" ")}`);
   };
   const install = () => installManagedService(next, {
-    root: true,
     verifyRunning: async (expected) => {
       if (expected !== undefined) matchedPids.push(expected);
       const found = pid > 0 && (expected === undefined || expected === pid);
@@ -123,7 +122,7 @@ it("keeps a candidate that may have written data before the failed start returne
   const f = fixture({ fault: "start" });
   await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required", message: expect.stringContaining("start not confirmed") });
   expect(f.file()).toBe(f.next.content);
-  expect(readFileSync(f.config, "utf8")).toContain("mode: root");
+  expect(readFileSync(f.config, "utf8")).toBe(f.oldConfig);
   expect(readFileSync(join(f.home, "candidate-wrote"), "utf8")).toBe("retained");
   expect(f.commands).not.toContain("disable");
 });
@@ -133,7 +132,7 @@ it("keeps a candidate observed running even when it exits before compensation", 
   await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required" });
   expect(f.pid()).toBe(0);
   expect(f.file()).toBe(f.next.content);
-  expect(readFileSync(f.config, "utf8")).toContain("mode: root");
+  expect(readFileSync(f.config, "utf8")).toBe(f.oldConfig);
   expect(readFileSync(join(f.home, "candidate-wrote"), "utf8")).toBe("retained");
   expect(f.commands).not.toContain("disable");
 });
@@ -146,12 +145,12 @@ it("does not certify a restored unit whose PID changed after Health", async () =
   expect(f.matchedPids).toEqual([17, 42]);
 });
 
-it("does not compensate over an independent config edit", async () => {
+it("neither checks nor undoes a config edit made during the install (#386: config is not part of it)", async () => {
   const f = fixture({ fault: "edited" });
-  await expect(f.install()).rejects.toMatchObject({ code: "service_install_recovery_required", message: expect.stringContaining("current contents were kept") });
+  await expect(f.install()).rejects.toMatchObject({ code: "service_install_failed", message: expect.stringContaining("enable refused") });
   expect(readFileSync(f.config, "utf8")).toContain("# concurrent edit");
-  expect(f.file()).toBe(f.next.content);
-  expect(f.commands).not.toContain("disable");
+  expect(f.file()).toBeUndefined();
+  expect(f.enabled()).toBe("not-found");
 });
 
 it("does not change the Home when an inactive unit already has a queued job", async () => {

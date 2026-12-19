@@ -173,7 +173,7 @@ daemon
 daemon
   .command("install")
   .description("start the daemon at login and restart it if it crashes (launchd on macOS, systemd --user on Linux)")
-  .option("--root", "run as the Root Daemon (persisted to config)")
+  .option("--root", "make this machine the Root (saved to config.yml, kept even if autostart does not install)")
   .option("--dry-run", "print the service file and commands without installing")
   .action(async (o) => {
     // After a controlled update, `current` is the release the service should run;
@@ -186,33 +186,45 @@ daemon
       cafeHome: cafeHome(),
       path: (await import("../service.ts")).servicePath(process.env.PATH),
     });
+    // #386: the role lives in config.yml only. `--root` sets it the way `daemon start --root` does, once
+    // every ownership check has passed; the install transaction never touches config and never undoes it.
+    const toRoot = o.root === true && loadConfig(f.cafeHome).mode !== "root";
     if (o.dryRun) {
       await assertNotForeign(f.cafeHome, "local-preview");
       const observation = (await import("../service.ts")).assertServiceInstallable(f);
       if (observation.kind === "owned") {
         return out(`# ${f.file}\n${f.content}\n# existing job: use cafe daemon install to recheck and replace it`, { ...f, load: [] });
       }
-      return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
+      const role = toRoot ? "# first: set mode: root in config.yml (kept even if the install fails)\n" : "";
+      return out(`${role}# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, { ...f, setsRoot: toRoot });
     }
-    // #319 v20 B2: ownership is checked under the job lock before config or shutdown. A service
+    // #319 v20 B2: ownership is checked under the job lock before the role, shutdown or the definition. A service
     // job that belongs to another Home, or cannot be read back, stops the command here.
     const localPort = loadConfig(f.cafeHome).port;
     const localBase = `http://127.0.0.1:${localPort}`;
     const runningHere = (expectedPid?: number) => assertNotForeign(f.cafeHome, "local-preview", localPort, expectedPid);
-    await (await import("../service.ts")).installManagedService(f, {
-      verifyRunning: runningHere,
-      shutdown: async () => {
-        const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
-        if (!response.ok) throw new Error(`could not stop the local daemon: HTTP ${response.status}`);
-      },
-      waitStopped: async () => {
-        for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-        await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
-      },
-      root: o.root,
-    });
+    let roleSaved = false;
+    const roleNote = "this machine is now the Root (mode: root saved in config.yml); cafe daemon start runs it as the Root";
+    try {
+      await (await import("../service.ts")).installManagedService(f, {
+        verifyRunning: runningHere,
+        shutdown: async () => {
+          const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
+          if (!response.ok) throw new Error(`could not stop the local daemon: HTTP ${response.status}`);
+        },
+        waitStopped: async () => {
+          for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
+          await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
+        },
+        prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
+      });
+    } catch (error) {
+      if (roleSaved && error instanceof Error) error.message += `\nAutostart was not installed, but ${roleNote}.`;
+      throw error;
+    }
     for (let i = 0; i < 50 && !(await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-    out(`installed ${f.file}; daemon ${(await runningHere()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
+    const role = roleSaved ? `; ${roleNote}` : "";
+    out(`installed ${f.file}; daemon ${(await runningHere()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}${role}`, { file: f.file, setsRoot: roleSaved });
   });
 daemon
   .command("uninstall")

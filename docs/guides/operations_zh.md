@@ -26,7 +26,7 @@ retention:
 
 `cafe root set <addr>` 和 `cafe config set <k> <v>` 会同时更新文件；`cafe root set` 还会更新正在运行的连接。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
 
-同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
+同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
 
 ### 备份数据库
 
