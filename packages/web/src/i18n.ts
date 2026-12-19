@@ -643,6 +643,7 @@ const zh = {
   // router labels
   router: { rules: "关键词匹配", llm: "模型判断", explicit: "指定", followup: "追问给原回答者" } as Record<string, string>,
   askEveryone: "按你的要求广播给了所有 agent。",
+  whyNoAgent: "还没有在线的 agent。要启动一个：在项目目录运行 cafe init --yes，再运行 cafe barista start（加 --agent codex 或 --agent claude 改用它们）。",
   whyRules: "问题里的关键词和它声明的职责、标签匹配（关键词匹配）。",
   whyExplicit: "提问时指定了它（指定）。",
   whyFollowup: "这是追问，发给之前回答过的 agent（追问给原回答者）。",
@@ -1328,6 +1329,7 @@ const en: Dict = {
 
   router: { rules: "keyword match", llm: "model decision", explicit: "chosen by the asker", followup: "follow-up to the earlier answerer" },
   askEveryone: "Broadcast to every agent, as requested.",
+  whyNoAgent: "No agent is online yet. To start one, run cafe init --yes and then cafe barista start in the project's directory (add --agent codex or --agent claude to use those).",
   whyRules: "Keywords in the question match its stated responsibility and tags (keyword match).",
   whyExplicit: "The asker chose it (chosen by the asker).",
   whyFollowup: "This is a follow-up, so it goes to the agents that answered before.",

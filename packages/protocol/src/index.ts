@@ -914,8 +914,16 @@ export function orderDeliveryFailure(result: {
   if (decision?.targets?.length !== 0 || decision.needsHuman) return undefined;
   const code = decision.failure ?? (decision.noOwner ? "no_owner" : "failed");
   const reference = `Thread ${threadId}, Order ${orderId}`;
-  return { code, threadId, orderId, reference, message: `Not delivered (${code}): ${decision.reason} (${reference})` };
+  // Round 160: the caller shows `code` itself; the message says what happened and, when there is a
+  // generic one, what to do next (a first run hit "no eligible baristas" with no way forward).
+  const next = code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
+    : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
+    : undefined;
+  return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }
+
+/** Round 160: how a person gets a first agent that can answer (the README quick start, in one line). */
+export const START_AGENT_NEXT = "to start one for a project, run `cafe init --yes` and then `cafe barista start` in its directory (add --agent codex or --agent claude to use those)";
 
 /** Recent outcomes of one Barista identity (`name@host`), an auxiliary routing signal. */
 export const RoutingHint = z.object({

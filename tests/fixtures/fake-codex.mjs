@@ -64,6 +64,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id: m.id, result: { userAgent: "fake-codex", platformOs: "test" } });
     case "initialized":
       return;
+    case "account/read":
+      // Round 160: FAKE_CODEX_AUTH=none plays a Codex that is not signed in; =old plays one without account/read.
+      if (process.env.FAKE_CODEX_AUTH === "old") return send({ id: m.id, error: { code: -32601, message: "unknown account/read" } });
+      return send({ id: m.id, result: process.env.FAKE_CODEX_AUTH === "none" ? { account: null, requiresOpenaiAuth: true } : { account: { type: "apiKey" }, requiresOpenaiAuth: true } });
     case "thread/start": {
       const id = randomUUID();
       writeFileSync(threadFile(id), JSON.stringify({ turns: [], params: p }));

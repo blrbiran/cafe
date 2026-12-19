@@ -471,7 +471,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                   </div>
                   {why && (
                     <div className="text-sm text-muted">
-                      {t.why}
+                      {targets.length ? t.why : null}
                       {why}
                     </div>
                   )}

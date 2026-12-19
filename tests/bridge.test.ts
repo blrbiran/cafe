@@ -192,3 +192,30 @@ describe("supervised native barista", () => {
     expect(readState(root.home, "baristas.json")).toMatchObject([{ dir, agent: "codex" }]);
   }, 30_000);
 });
+
+// Round 160 new-user walkthrough: a Codex that is not signed in registered and then declined the
+// first question ~20 s later with a raw 401. It must fail to start, with the fix.
+describe("codex barista preflight", () => {
+  it("refuses to register when Codex is not signed in, and is not judged by a Codex without account/read", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cafe-codex-auth-"));
+    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const dir = join(tmp, "work");
+    mkdirSync(dir);
+    mkdirSync(join(tmp, "state"));
+    writeFileSync(join(dir, ".cafe"), "name: signedout\ndescription: answers questions\n");
+    process.env.FAKE_CODEX_STATE = join(tmp, "state");
+    cleanup.push(() => { delete process.env.FAKE_CODEX_STATE; delete process.env.FAKE_CODEX_AUTH; });
+    const root = await startDaemon("auth-root", { mode: "root" });
+    cleanup.push(root.stop);
+
+    process.env.FAKE_CODEX_AUTH = "none";
+    await expect(runBridge({ agent: "codex", dir, daemon: root.addr, bin: BIN.codex, log: () => {} }))
+      .rejects.toThrow(/Codex is not signed in[\s\S]*next: run `codex login`/);
+    expect(root.daemon.registry.all().some((r) => r.name === "signedout")).toBe(false);
+
+    process.env.FAKE_CODEX_AUTH = "old";
+    const b = await runBridge({ agent: "codex", dir, daemon: root.addr, bin: BIN.codex, log: () => {} });
+    cleanup.push(b.stop);
+    expect(root.daemon.registry.all().some((r) => r.name === "signedout")).toBe(true);
+  });
+});

@@ -142,7 +142,8 @@ program
       const failure = orderDeliveryFailure(res);
       if (failure) {
         const alternatives = res.decision?.alternatives;
-        const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\`` : "";
+        const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\``
+          : failure.next ? `\nnext: ${failure.next}` : "";
         throw new CliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
           alternatives === undefined ? undefined : { alternatives });
       }
@@ -159,6 +160,7 @@ program
         ...(o.timeout > 0 ? { timeoutMs: o.timeout } : {}),
         ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         ...(caller.handBackOnQuestion ? { handBackOnQuestion: true } : {}),
+        askedHere: true,
         ...(warnings.length ? { warnings } : {}),
         waitReport: o.waitReport !== false,
         reportGraceMs: o.reportWait,

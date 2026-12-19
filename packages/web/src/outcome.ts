@@ -201,11 +201,14 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
 /** Plain-language "why this agent" from a routing decision. */
 export function whyText(
   t: Dict,
-  d: { router?: string; mode?: string; reason?: string; targets?: string[]; demoted?: string[]; llmError?: string } | undefined,
+  d: { router?: string; mode?: string; reason?: string; targets?: string[]; demoted?: string[]; llmError?: string; failure?: string } | undefined,
   agents: Record<string, AgentRecord> = {},
   meta?: ThreadMeta,
 ): string | undefined {
   if (!d?.router) return undefined;
+  // Round 160 (new-user walkthrough): nothing was chosen, so there is no "why this agent" — an empty
+  // network used to read "broadcast to every agent, as requested". Say what to do instead.
+  if (d.targets && !d.targets.length) return d.failure === "no_online_barista" ? t.whyNoAgent : undefined;
   if (d.mode === "broadcast") return d.llmError ? `${t.whyLlmDown}${t.askEveryone}` : t.askEveryone;
   switch (d.router) {
     case "llm":

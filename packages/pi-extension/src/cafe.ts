@@ -1849,7 +1849,7 @@ export default function cafe(pi: ExtensionAPI) {
               await refreshRegistry(c);
               const res = await c.ask({ body: rest });
               const failure = orderDeliveryFailure(res);
-              if (failure) return notify(failure.message, "error");
+              if (failure) return notify(`${failure.message}${failure.next ? `\nnext: ${failure.next}` : ""}`, "error");
               track(res.threadId, { orderId: res.orderId });
               notify(`Order ${res.orderId} sent to ${res.decision.targets.map(addrOf).join(", ") || "nobody"} (thread ${res.threadId}). Replies arrive as cafe-reply messages.`);
               break;
@@ -2018,7 +2018,7 @@ export default function cafe(pi: ExtensionAPI) {
             ...(!parentThreadId && !params.escalate && managedStarts() && workingOn() ? { taskProvenance: workingOn() } : {}),
           });
           const failure = orderDeliveryFailure(res);
-          if (failure) throw Object.assign(new Error(failure.message), failure);
+          if (failure) throw Object.assign(new Error(`${failure.message}${failure.next ? ` Next: ${failure.next}.` : ""}`), failure);
           return res;
         } catch (err) {
           const code = (err as { code?: string })?.code;

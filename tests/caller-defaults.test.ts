@@ -53,6 +53,8 @@ describe("cafe ask inside an agent host", () => {
     expect(agent.code, agent.out).toBe(0);
     expect(agent.ms).toBeLessThan(10_000);
     expect(agent.out).toMatch(/cafe wait \S+/);
+    // Its own relay claim is not news to the asker (a reader of `cafe wait` still sees it).
+    expect(agent.out).not.toContain("claimed relay");
     const threads = () => fetch(`http://${d.addr}/api/threads?limit=10`, { headers: { authorization: "Bearer t0k" } }).then((r) => r.json()) as Promise<Array<{ status: string; summary: string; origin?: string; from: { address: string } }>>;
     const first = (await threads()).find((t) => t.summary.includes("probe from claude"))!;
     expect(first.origin).toBe("agent");

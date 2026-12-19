@@ -65,7 +65,7 @@ export class AppServer {
         const p = this.pending.get(msg.id);
         this.pending.delete(msg.id);
         if (!p) return;
-        if (msg.error) p.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+        if (msg.error) p.reject(Object.assign(new Error(msg.error.message ?? JSON.stringify(msg.error)), { code: msg.error.code }));
         else p.resolve(msg.result);
       }
     });
@@ -144,6 +144,26 @@ export class CodexEngine implements Engine {
     })();
     this.ready.catch(() => {});
     return this.ready;
+  }
+
+  /**
+   * Round 160 (new-user walkthrough): a Codex that is not signed in used to register fine and then
+   * decline the first question ~20 s later with a raw "401 Unauthorized". Ask the app-server whether
+   * it has an account before registering, so `cafe barista start` fails at once with the fix. An
+   * app-server without `account/read` (older Codex) is not judged.
+   */
+  async preflight(): Promise<void> {
+    const server = await this.start();
+    let account: { account?: unknown; requiresOpenaiAuth?: boolean };
+    try {
+      account = await server.request<{ account?: unknown; requiresOpenaiAuth?: boolean }>("account/read", {});
+    } catch (err) {
+      if ((err as { code?: number }).code === -32601) return;
+      throw err;
+    }
+    if (account.requiresOpenaiAuth && !account.account) {
+      throw new Error(`Codex is not signed in for this user (HOME=${process.env.HOME ?? "?"}), so it cannot answer.\nnext: run \`codex login\`, then start the Barista again`);
+    }
   }
 
   private threadParams(): Json {
