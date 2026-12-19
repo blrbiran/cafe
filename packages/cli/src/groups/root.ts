@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Command } from "commander";
 import { cafeHome, homeId, loadConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts";
+import { describeFetchError } from "../../../daemon/src/net-errors.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
@@ -127,7 +128,12 @@ root
       const info: any = await res.json();
       out(`root ${c.root} online (${info.host}${info.isRoot ? ", root" : ""}${info.version ? `, cafe ${info.version}` : ""})`, info);
     } catch (err) {
-      throw new Error(`root ${c.root}: ${(err as Error).message}`);
+      // Round 164: undici's "fetch failed" hid whether the Root is stopped, asleep or unreachable.
+      const why = describeFetchError(err, c.root);
+      const next = why.code === "ECONNREFUSED" ? "\nnext: the Root machine answers but its cafe daemon is not listening: start it there (cafe daemon start); `cafe root show` on the Root prints the address to use"
+        : why.code === "ETIMEDOUT" || why.code === "EHOSTUNREACH" || why.code === "ENETUNREACH" ? "\nnext: check that the Root machine is on, awake and on a network this machine can reach"
+        : "";
+      throw new Error(`root ${c.root}: ${why.error}${next}`);
     }
   });
 }

@@ -1400,6 +1400,17 @@ describe("config get", () => {
 
   // #256: without an invitation there is no certificate, so writing mode/root/token would leave a
   // config that looks configured but can never connect. Fail before any write.
+  // Round 164: "fetch failed" did not say whether the Root is stopped or unreachable.
+  it("root test says the Root's daemon is not listening, and what to do", () => {
+    const h = home();
+    writeFileSync(join(h, "config.yml"), "port: 47821\nroot: 127.0.0.1:47822\ntoken: t\nsecurity:\n  mode: plaintext\n");
+    const r = cafe(h, "root", "test");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("root 127.0.0.1:47822: connection refused (ECONNREFUSED)");
+    expect(r.stderr).toContain("next: the Root machine answers but its cafe daemon is not listening: start it there (cafe daemon start)");
+    expect(r.stderr).not.toContain("fetch failed");
+  });
+
   it("connect without an invitation refuses an unenrolled machine", () => {
     const h = home();
     const original = "port: 47821\n";
