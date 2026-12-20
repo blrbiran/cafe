@@ -109,6 +109,8 @@ Commands:
   check            running version vs the latest published version
   apply [options]  stage a release, drain, switch current, start and
                    health-check; rolls back on failure
+  follow           install the release this machine's hub runs (a machine that
+                   joined its hub with an invitation)
   rollback         switch back to the last-known-good release and restart
   help [command]   display help for command
 
@@ -141,6 +143,15 @@ Options:
                        absent)
   --timeout <s>        drain timeout in seconds (default: 30)
   -h, --help           display help for command
+
+=== cafe update follow
+Usage: cafe update follow [options]
+
+install the release this machine's hub runs (a machine that joined its hub with
+an invitation)
+
+Options:
+  -h, --help  display help for command
 
 === cafe update rollback
 Usage: cafe update rollback [options]

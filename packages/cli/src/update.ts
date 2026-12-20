@@ -27,7 +27,8 @@ type UpdateHealth = { version?: string; pid?: number; draining?: boolean; homeId
 
 export interface UpdateLogEntry {
   at: number;
-  action: "apply" | "rollback";
+  /** Round 171: `follow` is an apply of the hub's release (`cafe update follow`). */
+  action: "apply" | "rollback" | "follow";
   ok: boolean;
   from?: string;
   to?: string;
@@ -403,6 +404,13 @@ export interface ApplyOptions {
   expectedEndpoint?: string;
   file: string;
   sha256?: string;
+  /**
+   * Round 171 (#27): the protocol the release must speak. Default: this cafe's own, so `update apply`
+   * never crosses a protocol change; `cafe update follow` passes the hub's (the network's) protocol.
+   */
+  protocol?: number;
+  /** How the log records it (`follow` for the hub's release). */
+  action?: "apply" | "follow";
   drainTimeoutMs?: number;
   healthTimeoutMs?: number;
   /** Tests isolate the service job; production uses the OS account's real job. */
@@ -433,7 +441,7 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
 
 type StagedUpdate = { to: string; warning: string | undefined; artifact: PreparedRelease };
 
-function stageUpdate({ home, file, sha256 }: ApplyOptions): StagedUpdate {
+function stageUpdate({ home, file, sha256, protocol = PROTOCOL_VERSION }: ApplyOptions): StagedUpdate {
   let warning: string | undefined;
   const scratch = createMaintenanceScratch(home, "cafe-release-");
   try {
@@ -481,11 +489,11 @@ function stageUpdate({ home, file, sha256 }: ApplyOptions): StagedUpdate {
     if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
     // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
     // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
-    if (stagedProtocol !== PROTOCOL_VERSION) {
-      throw new Error(
-        `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
-          `Follow the coordinated upgrade guide before restarting any Host. See ${PROTOCOL_UPGRADE_GUIDE} in the chosen release.`,
-      );
+    if (stagedProtocol !== protocol) {
+      throw new Error(protocol === PROTOCOL_VERSION
+        ? `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update apply\` will not install it. ` +
+          `On a machine that uses a hub, cafe update follow installs the hub's release; see ${PROTOCOL_UPGRADE_GUIDE}.`
+        : `protocol_mismatch: the release speaks protocol ${stagedProtocol}, but its hub said ${protocol}; it was not installed`);
     }
     return { to, warning, artifact: prepareReleaseTree(unpacked, join(releasesDir(home), to), identity) };
   } finally {
@@ -537,7 +545,7 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   if (hr.ok) {
     const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
-    writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
+    writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: opts.action ?? "apply", ok: true, from, to }) });
     return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
   }
 
@@ -551,7 +559,7 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
       await switchRollback(home, endpoint, to, back, jobLock);
     } catch (error) {
       const refusal = (error as Error).message;
-      writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
+      writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: opts.action ?? "apply", ok: false, from, to, error: hr.error }) });
       // A refusal normally comes before anything is stopped; if the candidate was already stopped,
       // start it again (best effort) so the Home is not left without a daemon.
       const running = !!(await health(base, homeId(home)));
@@ -566,12 +574,12 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
       lastGood: state.lastGood ?? back,
       previousGood: state.previousGood,
       updatedAt: Date.now(),
-      log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
+      log: logEntry(state, { at: Date.now(), action: opts.action ?? "apply", ok: false, from, to, error: hr.error }),
     });
     const rollbackWarning = [backup ? `database backup kept at ${backup} (an older release cannot open a migrated database; restore this copy to go back)` : "", old.ok ? "" : `rollback health: ${old.error}`].filter(Boolean).join("; ");
     return { ok: false, from, to, switched: true, health: hr, rolledBack: old.ok, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
   }
-  writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
+  writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: opts.action ?? "apply", ok: false, from, to, error: hr.error }) });
   return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
 }
 
@@ -601,7 +609,7 @@ async function rollbackLocked(opts: RollbackOptions, endpoint: UpdateEndpoint, j
   // applies and same-version reinstalls, but never cross the previous successful rollback.
   const lastRollback = state.log.findLastIndex((entry) => entry.action === "rollback" && entry.ok);
   const earlierApply = state.log.slice(lastRollback + 1).findLast((entry) =>
-    entry.action === "apply" && entry.ok && entry.to === state.current && entry.from !== entry.to);
+    (entry.action === "apply" || entry.action === "follow") && entry.ok && entry.to === state.current && entry.from !== entry.to);
   const from = earlierApply?.from;
   const legacyPrevious = from && /^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(from)
     && existsSync(join(releasesDir(home), from)) ? from : undefined;

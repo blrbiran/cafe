@@ -8,7 +8,7 @@ import { MAX_DRAIN_MS } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
 import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
-import { out } from "../context.ts";
+import { cafeVersion, out } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
 export function registerUpdate(program: Command): void {
@@ -72,6 +72,29 @@ update
     } finally {
       if (tmp) rmSync(tmp, { recursive: true, force: true });
     }
+  });
+update
+  .command("follow")
+  .description("install the release this machine's hub runs (a machine that joined its hub with an invitation)")
+  .action(async () => {
+    const home = cafeHome();
+    const updater = await import("../update.ts");
+    const expectedEndpoint = updater.resolveUpdateEndpoint(home, true);
+    const running = (await updater.updateStatus(home)).running?.version ?? cafeVersion();
+    const r = await (await import("../update-follow.ts")).followHub(home, running, { expectedEndpoint });
+    if (!r.followed) return out(`this machine already runs its hub's release (cafe ${r.running})`, r);
+    const a = r.result;
+    out(
+      [
+        `follow ${a.ok ? "ok" : "FAILED"}: ${a.from ?? "?"} → ${a.to} (the hub's release, protocol ${r.release.protocolVersion})`,
+        `health: ${a.health.ok ? a.health.version : a.health.error}`,
+        ...(a.backup ? [`database backup before the update: ${a.backup}`] : []),
+        ...(a.warning ? [a.warning] : []),
+        ...(a.ok ? ["restart the pi, oh-my-pi and Claude Code sessions on this machine to load it; new ones load it by themselves"] : []),
+      ].join("\n"),
+      r,
+    );
+    if (!a.ok) process.exitCode = 1;
   });
 update
   .command("rollback")

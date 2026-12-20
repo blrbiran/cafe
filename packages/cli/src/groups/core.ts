@@ -729,7 +729,8 @@ program
     const next = await applyNext();
     out(
       enrolledHostId
-        ? `joined the network as ${loadConfig().host} through the Root at ${clean}\n${next}`
+        // Round 171 (#27): joining a hub means running its release; say so once, where it is chosen.
+        ? `joined the network as ${loadConfig().host} through the Root at ${clean}\nthis machine runs its hub's cafe release: when the hub moves to a newer one, cafe update follow installs it here\n${next}`
         : `saved root ${clean}${pin ? ` with CA pin ${pin}` : ""}\n${next}`,
       { mode: "daemon", root: clean, restartRequired: true, ...(pin ? { caFingerprint: pin } : {}), ...(enrolledHostId ? { hostId: enrolledHostId, rootHostId: enrolledRootId } : {}) },
     );

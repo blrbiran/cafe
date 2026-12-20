@@ -2,11 +2,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { request } from "node:https";
 import { request as httpRequest } from "node:http";
-import { checkServerIdentity, setDefaultCACertificates, getCACertificates } from "node:tls";
-import { X509Certificate } from "node:crypto";
+import { setDefaultCACertificates, getCACertificates } from "node:tls";
 import { ensureCaAsync, tlsPaths } from "./store.ts";
 import { enrollFingerprint, type TlsConfig } from "./trust.ts";
-import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, type CertPair } from "./certs.ts";
+import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, pinnedServerIdentity, type CertPair } from "./certs.ts";
 
 /**
  * Trust bootstrap for a Daemon starting under `security.mode: tls` (v4-6 §3.3).
@@ -287,13 +286,7 @@ function postTlsJson(addr: string, caPem: string, path: string, payload: string,
         method: "POST",
         ca: caPem,
         agent: false,
-        ...(rootHostId ? { checkServerIdentity: (name, cert) => {
-          const error = checkServerIdentity(name, cert);
-          if (error) return error;
-          const identity = hostIdFromCertificate(new X509Certificate(cert.raw).toString());
-          if (identity !== rootHostId) return new Error("TLS server is not the pinned Root Host");
-          return undefined;
-        } } : {}),
+        ...(rootHostId ? { checkServerIdentity: pinnedServerIdentity(rootHostId) } : {}),
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload), ...headers },
       },
       (res) => {

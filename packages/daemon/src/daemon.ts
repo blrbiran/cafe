@@ -45,9 +45,9 @@ import {
   verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
-import { checkServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
+import type { TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
-import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
+import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, pinnedServerIdentity, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
@@ -1466,20 +1466,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.tlsContext?.network) return {};
     const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.hosts.getHostIdentityByHost(host)?.hostId : undefined);
     if (!expected) throw new RpcError("host_auth_required", "no authenticated Host binding; reconnect to an enrolled Root first");
-    const check = (name: string, peerCert: PeerCertificate): Error | undefined => {
-      const error = checkServerIdentity(name, peerCert);
-      if (error) return error;
-      const certificate = new X509Certificate(peerCert.raw);
-      const enrolledId = hostIdFromCertificate(certificate.toString());
-      if (enrolledId !== expected) return new RpcError("bad_identity", "server certificate has a different Host ID");
-      if (host !== undefined) {
-        const binding = this.trustBinding(expected);
-        if (binding?.state !== "enrolled" || binding.host !== host || binding.keyFingerprint !== keyFingerprintOf(certificate.toString())) {
-          return new RpcError("bad_identity", "server certificate does not match the current Root binding");
+    const check = pinnedServerIdentity(expected, {
+      error: (message) => new RpcError("bad_identity", message),
+      then: (certificate) => {
+        if (host !== undefined) {
+          const binding = this.trustBinding(expected);
+          if (binding?.state !== "enrolled" || binding.host !== host || binding.keyFingerprint !== keyFingerprintOf(certificate.toString())) {
+            return new RpcError("bad_identity", "server certificate does not match the current Root binding");
+          }
         }
-      }
-      verified(certificate);
-    };
+        verified(certificate);
+        return undefined;
+      },
+    });
     return {
       ...this.tlsContext.current(), ca: this.tlsContext.ca, agent: new HttpsAgent({ maxCachedSessions: 0 }),
       checkServerIdentity: check as unknown as import("ws").ClientOptions["checkServerIdentity"],
