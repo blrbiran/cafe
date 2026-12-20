@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { canonicalPathOrMissing } from "../../daemon/src/team-paths.ts";
@@ -18,10 +18,21 @@ export function createMaintenanceScratch(home: string, prefix: string): string {
   throw new Error("no temporary directory outside Cafe Home is configured");
 }
 
+/** How many maintenance locks this process holds (its own update must not wait for itself). */
+let heldHere = 0;
+
 /** Serialize cooperating Home mutations independently of the daemon's lifetime lease. */
 export function acquireMaintenanceLock(home: string): () => void {
-  const release = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
-  if (!release) throw new Error(`update_busy: another Home maintenance operation is in progress for ${home}`);
+  const held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  if (!held) throw new Error(`update_busy: another Home maintenance operation is in progress for ${home}`);
+  heldHere++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    heldHere--;
+    held();
+  };
   try {
     const legacy = join(realpathSync(home), "update.lock");
     try {
@@ -35,6 +46,19 @@ export function acquireMaintenanceLock(home: string): () => void {
     release();
     throw error;
   }
+}
+
+/**
+ * Round 171 (#27 review C4/N1): true while ANOTHER process holds this Home's maintenance lock (an
+ * update, a follow, a connector install). A daemon starter waits for it instead of bringing the old
+ * daemon back in the middle of an update. Never true for this process's own lock.
+ */
+export function maintenanceHeld(home: string): boolean {
+  if (heldHere > 0 || !existsSync(join(home, "maintenance-lock.db"))) return false;
+  const release = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  if (!release) return true;
+  release();
+  return false;
 }
 
 /** True while no process holds the daemon writer lease for this Home. */
