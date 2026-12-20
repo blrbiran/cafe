@@ -1,7 +1,5 @@
 import {
   armFromState as reduceArmFromState,
-  collectionGraceAt,
-  dueCollectionCutoff,
   reduceOrder,
   type OrderContext,
   type OrderEffect,
@@ -33,7 +31,7 @@ export interface ShellTracking {
   timers: Map<string, ReturnType<typeof setTimeout>>;
   /** The deadline timer currently armed for `state.deadlineAt` (re-armed only when it moves). */
   deadline?: ReturnType<typeof setTimeout>;
-  /** The grace timer currently armed for `state.graceAt`; only policy routes resume it. */
+  /** The grace timer currently armed for `state.graceAt` (never re-armed on replay). */
   grace?: ReturnType<typeof setTimeout>;
   /** The deadline/grace values those timers were armed for, so a reconcile only re-arms on change. */
   armedDeadlineAt?: number;
@@ -76,24 +74,7 @@ export class OrderShell<T extends ShellTracking> {
   }
 
   /** The one live entry point. The reducer owns every transition; the shell executes the effects. */
-  input(t: T, input: OrderInput): void {
-    if (t.state.collectionPolicy && input.kind === "timer") {
-      this.advanceCollection(t);
-      if (input.timer === "grace" || input.timer === "deadline") return;
-    }
-    this.apply(t, input, Date.now());
-  }
-
-  advanceCollection(t: T, now = Date.now()): void {
-    if (!t.state.collectionPolicy) return;
-    let timer = dueCollectionCutoff(t.state, now);
-    while (timer) {
-      this.apply(t, { kind: "timer", timer }, now);
-      timer = dueCollectionCutoff(t.state, now);
-    }
-  }
-
-  private apply(t: T, input: OrderInput, now: number): void {
+  input(t: T, input: OrderInput, now = Date.now()): void {
     this.deps.active(t);
     let reduced: ReturnType<typeof reduceOrder>;
     try {
@@ -151,17 +132,13 @@ export class OrderShell<T extends ShellTracking> {
   /** Re-arm the deadline/grace timers only when the reducer moved their moment. */
   syncTimers(t: T): void {
     if (t.armedDeadlineAt !== t.state.deadlineAt) this.armDeadline(t);
-    const graceAt = collectionGraceAt(t.state);
+    const graceAt = t.state.graceAt;
     if (t.armedGraceAt !== graceAt) {
       if (t.grace) clearTimeout(t.grace);
       t.grace = undefined;
       t.armedGraceAt = graceAt;
       if (graceAt !== undefined && t.state.status === "open") {
-        t.grace = setTimeout(() => {
-          if (t.state.collectionPolicy) t.armedGraceAt = undefined;
-          this.input(t, { kind: "timer", timer: "grace" });
-          if (t.state.collectionPolicy && t.state.status === "open") this.syncTimers(t);
-        }, Math.max(0, graceAt - Date.now()));
+        t.grace = setTimeout(() => this.input(t, { kind: "timer", timer: "grace" }), Math.max(0, graceAt - Date.now()));
         t.grace.unref?.();
       }
     }
@@ -172,11 +149,7 @@ export class OrderShell<T extends ShellTracking> {
     t.deadline = undefined;
     t.armedDeadlineAt = t.state.deadlineAt;
     if (t.state.status !== "open" || t.state.deadlineAt === undefined) return;
-    t.deadline = setTimeout(() => {
-      if (t.state.collectionPolicy) t.armedDeadlineAt = undefined;
-      this.input(t, { kind: "timer", timer: "deadline" });
-      if (t.state.collectionPolicy && t.state.status === "open") this.syncTimers(t);
-    }, Math.max(0, t.state.deadlineAt - Date.now()));
+    t.deadline = setTimeout(() => this.input(t, { kind: "timer", timer: "deadline" }), Math.max(0, t.state.deadlineAt - Date.now()));
     t.deadline.unref?.();
   }
 
@@ -213,8 +186,7 @@ export class OrderShell<T extends ShellTracking> {
   }
 
   /**
-   * Lease every target the final state says is still live. The daemon has already reconciled
-   * negotiated collection cutoffs; legacy grace is not recovered.
+   * Lease every target the final state says is still live. Grace is deliberately not re-armed.
    */
   armFromState(t: T): void {
     const leases = reduceArmFromState(t.state);

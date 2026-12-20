@@ -27,7 +27,7 @@ export { CafeConfig, CONFIG_KEYS, cafeHome, configKeyPath, isConfigKey, configAp
 export { Registry } from "./registry.ts";
 export { LlmRouter, RulesRouter, listRouterModels, type CompleteFn, type Router } from "./router.ts";
 export { startServer, type ServerHandle } from "./server.ts";
-export { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "./store.ts";
+export { SCHEMA_VERSION, Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";
@@ -90,8 +90,6 @@ export interface RunOptions {
   /** Bind address for the plaintext and TLS listeners (default `0.0.0.0`); fixtures pass loopback. */
   bind?: string;
   timing?: DaemonOptions["timing"];
-  /** #332: accept the local collection policy (tests and collection checks). */
-  localCollection?: boolean;
   log?: (m: string) => void;
   /** Do not manage headless Baristas (tests). */
   noSupervisor?: boolean;
@@ -160,7 +158,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const log = opts.log ?? ((m: string) => logFile!(m));
   const daemon = opened.daemon = new Daemon({
     config, mode, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
-    localCollection: opts.localCollection,
     recoveringOrders: true,
     onFatal: opts.onFatal,
   });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import { MAX_TIMER_MS, orderDeliveryFailure, type CollectionPolicy, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { MAX_TIMER_MS, orderDeliveryFailure, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
@@ -77,9 +77,6 @@ program
     await ensureDaemon();
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
     const health = await requireProtocol();
-    // Round 169: whether local collection applies is the daemon's decision (`localCollection`); the
-    // CLI always says what it wants, and a daemon with it off ignores the field.
-    const localCollection = collect === "any";
     let replaceOrderId: string | undefined;
     if (o.replace) {
       if (!o.thread) throw new Error("--replace requires --thread");
@@ -126,7 +123,6 @@ program
     const deferred = {
       ...(parentOrderId ? { parentOrderId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
-      ...(localCollection ? { collection: "local-collection-v1" } : {}),
       ...(replaceOrderId ? { replaceOrderId } : {}),
       ...(attachments.length ? { attachments } : {}),
     };
@@ -135,7 +131,7 @@ program
       payload = JSON.stringify({ ...request, ...deferred });
       checkAskJsonSize(payload);
     }
-    const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number }>("/api/orders", {
+    const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision }>("/api/orders", {
       method: "POST", headers, redirect: "error", body: payload,
     });
     const receipt: AskReceipt | undefined = jsonOut() && res.threadId && res.orderId ? {
@@ -159,9 +155,6 @@ program
           alternatives === undefined ? undefined : { alternatives });
       }
       if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, { ...res, ...receipt, ...(warnings.length ? { warnings } : {}) });
-      if (res.collectionPolicy?.version === "local-collection-v1") {
-        warnings.push("After the first answer, Cafe may keep waiting for members who acknowledged the question, until the deadline.");
-      }
       if (!jsonOut()) console.log(`thread ${res.threadId} (order ${res.orderId})`);
       const status = await follow(res.threadId, {
         orderId: res.orderId,

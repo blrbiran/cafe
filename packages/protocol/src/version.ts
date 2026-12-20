@@ -4,7 +4,7 @@
  * bumps it, and every connection (Host link, CLI/Web request, agent client) is refused on another one.
  * There is no feature negotiation inside a protocol.
  */
-export const PROTOCOL_VERSION = 8;
+export const PROTOCOL_VERSION = 9;
 export const DEFAULT_PORT = 4777;
 
 export const PROTOCOL_UPGRADE_GUIDE = "docs/guides/operations.md#upgrading-across-protocol-versions";
