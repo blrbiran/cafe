@@ -406,6 +406,10 @@ export class Store {
     });
     try {
       this.initialize();
+      // Round 167: the ladder ends at 12, so an existing Home never ran `stateSchema()` for a state map
+      // added later (the Round 150 crash). The daemon creates any that are missing on every open; every
+      // statement is `IF NOT EXISTS`, and an empty map without a writer floor is what a fresh Home has.
+      if (this.migrate) this.db.exec(stateSchema());
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;

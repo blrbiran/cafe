@@ -2,10 +2,10 @@ import { workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findCafeFile, loadAgentIdentity, loadIdentity } from "@cafe/protocol/cafe-file";
+import { findCafeFile, loadAgentIdentity, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
@@ -102,6 +102,8 @@ export interface WorkerInfo {
   joinedThread?: string;
   /** pi, omp, codex or claude. */
   agent: string;
+  /** Set when the worker may edit files. */
+  access?: "workspace-write";
   slot: number;
   pid?: number;
   restarts: number;
@@ -124,6 +126,58 @@ export interface WorkerInfo {
   logRotated?: boolean;
   /** Last observed response, and count for this process launch; not an Order outcome. */
   dialogCancellations?: { at: number; count: number };
+}
+
+/**
+ * Round 167 (#461): how a plain agent last ran, written when a person stops it and kept after the stop,
+ * keyed by the realpath of its `.cafe` (spec 2026-12-20 remembered agents §7).
+ */
+export interface RememberedAgent {
+  /** Where it last ran. */
+  dir: string;
+  agent?: "codex" | "claude";
+  bin?: "omp";
+  access?: "workspace-write";
+  model?: string;
+  tui?: true;
+}
+
+/** A remembered agent with nothing running for its `.cafe` (`GET /api/baristas/stopped`). */
+export interface StoppedAgent {
+  dir: string;
+  /** The `.cafe` name; absent when the file cannot be read right now. */
+  name?: string;
+  /** pi, omp, codex or claude. */
+  agent: string;
+  access?: "workspace-write";
+  model?: string;
+  tui?: true;
+}
+
+/** pi, omp, codex or claude: the runtime a remembered configuration names. */
+export function rememberedRuntime(r: Pick<RememberedAgent, "agent" | "bin">): "pi" | "omp" | "codex" | "claude" {
+  return r.agent ?? (r.bin === "omp" ? "omp" : "pi");
+}
+
+/**
+ * #461 (spec 2026-12-20 remembered agents §7.6): the options a plain start runs with. The runtime
+ * defaults to the one this agent last ran with; with no option at all it starts exactly as last time.
+ * The result is validated like any explicit request.
+ */
+export function resumeOptions<T extends { agent?: unknown; access?: unknown; model?: unknown; tui?: unknown; thread?: unknown }>(given: T, last: RememberedAgent | undefined): T {
+  if (!last || given.agent !== undefined) return given;
+  const none = given.access === undefined && given.model === undefined && given.tui === undefined && given.thread === undefined;
+  return { ...given, agent: rememberedRuntime(last), ...(none ? { access: last.access, model: last.model, tui: last.tui } : {}) };
+}
+
+function rememberOf(spec: BaristaSpec): RememberedAgent {
+  return {
+    dir: spec.dir,
+    ...(spec.agent ? { agent: spec.agent } : spec.bin === "omp" ? { bin: "omp" as const } : {}),
+    ...(spec.access === "workspace-write" ? { access: "workspace-write" as const } : {}),
+    ...(spec.model ? { model: spec.model } : {}),
+    ...(spec.tui ? { tui: true as const } : {}),
+  };
 }
 
 /** One live worker group as persisted in `baristas.runtime.json`. */
@@ -1543,10 +1597,46 @@ export class Supervisor {
     const ws = this.workers.filter((w) => !w.rosterDir && (w.spec.dir === target || (!!cafe && !!w.spec.session && this.cafeFileOf(w.spec.dir) === cafe)));
     // Round 162: a person stopping a joined session's member keeps that session out (a new session joins).
     for (const w of ws) if (w.spec.session && w.spec.thread) this.stoppedSessions.add(w.spec.thread);
+    // #461: a stop pauses the agent; how it ran is kept for the next `cafe barista start` (one writer).
+    const remembered = ws.flatMap((w) => {
+      const key = w.spec.session ? undefined : this.cafeFileOf(w.spec.dir);
+      return key ? [[key, rememberOf(w.spec)] as const] : [];
+    });
+    if (remembered.length) this.persistQuietly("agent memory", () => { for (const [key, value] of remembered) this.store.state.put("barista_last", key, value); });
     for (const w of ws) this.kill(w);
     this.workers = this.workers.filter((w) => !ws.includes(w));
     this.save();
     return ws.length;
+  }
+
+  /** #461: how the agent of `dir`'s `.cafe` last ran, if a person stopped it here before. */
+  remembered(dir: string): RememberedAgent | undefined {
+    const key = this.cafeFileOf(resolve(dir));
+    return key ? this.store.state.get<RememberedAgent>("barista_last", key) : undefined;
+  }
+
+  /**
+   * #461: remembered agents with nothing running for their `.cafe`. An entry whose `.cafe` is gone
+   * (ENOENT) is forgotten here; one that cannot be read right now is kept and listed without a name.
+   */
+  stoppedAgents(): StoppedAgent[] {
+    const running = new Set(this.workers.filter((w) => !w.rosterDir).map((w) => this.cafeFileOf(w.spec.dir)));
+    const out: StoppedAgent[] = [];
+    const gone: string[] = [];
+    for (const [key, r] of Object.entries(this.store.state.map<RememberedAgent>("barista_last"))) {
+      if (running.has(key)) continue;
+      let name: string | undefined;
+      try {
+        statSync(key);
+        name = readCafeFile(key).name;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") { gone.push(key); continue; }
+        // Unreadable or mid-edit right now: listed without a name, never forgotten.
+      }
+      out.push({ dir: r.dir, ...(name ? { name } : {}), agent: rememberedRuntime(r), ...(r.access ? { access: r.access } : {}), ...(r.model ? { model: r.model } : {}), ...(r.tui ? { tui: r.tui } : {}) });
+    }
+    if (gone.length) this.persistQuietly("agent memory", () => { for (const key of gone) this.store.state.delete("barista_last", key); });
+    return out;
   }
 
   /** Round 162: Codex threads whose joined member a person stopped (`cafe barista stop`); for the daemon's life. */
@@ -1670,6 +1760,7 @@ export class Supervisor {
       ...(w.rosterDir ? { rosterDir: w.rosterDir } : {}),
       ...(w.spec.session && w.spec.thread ? { joinedThread: w.spec.thread } : {}),
       agent: w.spec.agent ?? (w.spec.bin ?? this.piBin).split(/[\\/]/).pop()!,
+      ...(w.spec.access === "workspace-write" ? { access: "workspace-write" as const } : {}),
       slot: w.slot,
       pid: w.child?.pid,
       restarts: w.restarts,

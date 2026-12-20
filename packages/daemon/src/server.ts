@@ -17,6 +17,7 @@ import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
+import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
@@ -1356,7 +1357,7 @@ const ROUTES: Route[] = [
       const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync", "dryRun"]);
       const extra = Object.keys(body).filter((k) => !allowed.has(k));
       if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
-      const { dir, agent, access, model, tui, thread, member, teamDir, team } = body;
+      const { dir, thread, member, teamDir, team } = body;
       if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || (body.members === undefined && body.team === undefined))) {
         throw new RpcError("bad_request", "dryRun requires a team sync");
       }
@@ -1442,6 +1443,10 @@ const ROUTES: Route[] = [
       // started with any argv by any page that reached this API; `cafe barista start --agent` is the
       // supported path and it never needed more than these fields.
       if (typeof dir !== "string" || !dir) throw new RpcError("bad_request", "dir is required");
+      // #461 (spec 2026-12-20 remembered agents §7.6): the runtime defaults to the one this agent last
+      // ran with; with no option at all it starts exactly as last time. Then the one validation below.
+      // No await from here to sup.start: a stop cannot interleave with the lookup.
+      const { agent, access, model, tui } = resumeOptions({ agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, sup?.remembered(dir));
       if (agent !== undefined && !AGENT_NAMES.some((name) => name === agent)) throw new RpcError("bad_request", `agent must be one of ${AGENT_NAMES.join(", ")}`);
       if (access !== undefined && access !== "read-only" && access !== "workspace-write") throw new RpcError("bad_request", "access must be read-only or workspace-write");
       if (access === "workspace-write" && !isLoopback(req)) throw new RpcError("operator_required", "start a write-enabled worker from the local Host");
@@ -1466,6 +1471,11 @@ const ROUTES: Route[] = [
       });
       return send(res, 200, { stopped: sup!.stop(dir) });
     }
+  } },
+  // #461: agents a person stopped, with how they last ran (an older daemon answers 404: none).
+  { method: "GET", path: "/api/baristas/stopped", handler: async ({ daemon, res }) => {
+    if (!daemon.supervisor) throw new RpcError("unavailable", "barista supervisor disabled");
+    return send(res, 200, daemon.supervisor.stoppedAgents());
   } },
   // Round 162: a Codex TUI session started or ended (its hook, via `cafe codex session`); spec 2026-12-19
   // codex session join §3.3. Local only: it starts nothing `/api/baristas` could not.
