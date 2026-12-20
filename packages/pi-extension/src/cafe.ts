@@ -352,6 +352,8 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
       return `☕ ${label} from ${speaker} (threadId ${env.threadId}):\n\n${reply.text}`;
     }
     case "order.declined":
+      // A grace skip is not a refusal: the member never acknowledged before the question closed.
+      if (ev.skipped) return `☕ ${addr(ev.agentId)} had not picked up the question when it closed (threadId ${env.threadId})`;
       return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}${declineStartedNote(ev)}`;
     case "order.reported":
       // v4-22: a result that arrived after the Order this session asked had closed.
@@ -813,17 +815,24 @@ export default function cafe(pi: ExtensionAPI) {
     else pi.sendMessage(reply, { triggerTurn, deliverAs: "followUp" });
   }
 
-  /** v4-22: show a report on an Order this session asked; true when the event was handled. */
+  /**
+   * v4-22: show a report on an Order this session asked; true when the event was handled. #332
+   * (Round 170): a member's answer that arrives after the Order closed `done` (it had not answered
+   * when the first answer closed the question) reaches the asker the same way.
+   */
   function onReport(env: ThreadEnvelope): boolean {
     pruneAwaitingReports();
     const entry = awaitingReports.get(env.orderId);
     if (!entry || entry.threadId !== env.threadId) return false;
     if (entry.seen.has(env.eventId)) return true;
     entry.seen.add(env.eventId);
-    const full = describeThreadEvent(env, addrOf);
+    const late = env.event.type !== "order.reported" ? orderReplyView(env.event) : undefined;
+    const full = late
+      ? `☕ A later answer from ${addrOf(late.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}); it arrived after the question closed:\n\n${late.text}`
+      : describeThreadEvent(env, addrOf);
     if (!full) return true;
     const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
-    const report = { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}), ...(!entry.woke ? { wake: true } : {}) } };
+    const report = { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: env.event.type, tier: "answer", ...(content !== full ? { fullText: full } : {}), ...(!entry.woke ? { wake: true } : {}) } };
     if (!entry.woke) sendWake(report, { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: a result for Thread ${env.threadId} belongs to a stopped task; nothing new was started`);
     else pi.sendMessage(report, { triggerTurn: false, deliverAs: "followUp" });
     entry.woke = true;
@@ -833,7 +842,7 @@ export default function cafe(pi: ExtensionAPI) {
   function onThreadEvent(env: ThreadEnvelope): void {
     // v4-22: a report runs first — before the delegation branch, the `asked` lookup (a follow-up may
     // hold the Thread's newer Order) and the `early` buffer (where it used to vanish).
-    if (env.event.type === "order.reported" && onReport(env)) return;
+    if ((env.event.type === "order.reported" || (orderReplyView(env.event)?.final && awaitingReports.has(env.orderId))) && onReport(env)) return;
     // v4-22: remember a `done` close of an Order this session asked, whichever path it is on (plain,
     // wait mode, collect, or a delegated child), so a later report can reach this session.
     if (env.event.type === "order.closed" && env.event.status === "done" &&
@@ -1478,7 +1487,7 @@ export default function cafe(pi: ExtensionAPI) {
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {
           void c.resumeOrderResults(entry.threadId, orderId).then((events) => {
-            for (const event of events) if (event.event.type === "order.reported") onThreadEvent(event);
+            for (const event of events) if (event.event.type === "order.reported" || orderReplyView(event.event)?.final) onThreadEvent(event);
           }).catch(() => {});
         }
         // Round 97 (v13 D6): every Order still awaited — a plain or `wait: true` ask too, not only

@@ -195,7 +195,9 @@ describe("cafe doctor", () => {
 
     const r = await doctor(cwd, home, addr, userHome);
     expect(r.stdout).toContain("protocol_mismatch: oldbox (cafe 0.1.5) speaks protocol 1");
-    expect(r.stdout).toContain("docs/guides/operations.md#upgrading-across-protocol-versions");
+    // #472: this machine's daemon on an older protocol is fixed by restarting it, as `cafe status` and
+    // `cafe daemon status` say; a coordinated upgrade is the advice for another machine's daemon.
+    expect(r.stdout).toContain("next: this machine's daemon still runs an older build: cafe daemon restart");
   });
 
   // #262: the CLI used to forward only tls/tls-links/barista/root from /api/doctor and drop every

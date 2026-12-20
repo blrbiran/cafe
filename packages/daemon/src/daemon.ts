@@ -88,7 +88,6 @@ import {
   isAbortableOrderPrompt,
   type CancelResult,
   type CancelWaiting,
-  type CollectionPolicy,
   type Attachment,
   type EventActor,
   HostIdentity,
@@ -196,11 +195,6 @@ export interface DaemonOptions {
   home: string;
   /** cafe release, exchanged in `initialize` (default "dev"). */
   version?: string;
-  /**
-   * #332: accept the local collection policy (`collect: "any"` with a grace window). Off until the
-   * installed-package gate passes; tests and the collection checks turn it on. The daemon alone decides.
-   */
-  localCollection?: boolean;
   /** Override the router (tests inject a fake LLM). */
   router?: Router;
   /** Build the LLM router for a configured model (tests inject a fake). */
@@ -320,9 +314,7 @@ const KNOWN_ORDERS_MAX = () => cacheLimit("CAFE_KNOWN_ORDERS_MAX", 10_000);
 const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
-const LOCAL_COLLECTION_POLICY = "local-collection-v1" as const;
-
-type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number };
+type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
@@ -509,8 +501,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   hostId: string;
   rootHostId?: string;
   readonly version: string;
-  /** #332: whether this daemon accepts the local collection policy (`DaemonOptions.localCollection`). */
-  readonly localCollection: boolean;
   private router: Router;
   private routerFactory?: (model: string) => Promise<Router>;
   /** An explicitly injected router (tests) is not replaced by rules when no model is configured. */
@@ -654,7 +644,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.recoveringOrders = opts.recoveringOrders ?? false;
     this.config = opts.config;
     this.version = opts.version ?? "dev";
-    this.localCollection = opts.localCollection === true;
     this.isRoot = (opts.mode ?? opts.config.mode) === "root";
     // Round 102: a Root's remote records come only from live child links, never from a cache.
     this.remoteRoutesFresh = this.isRoot;
@@ -2034,27 +2023,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
-  private recordedCollectionPolicy(file: string, orderId: string): CollectionPolicy | undefined {
-    const created = this.facts.creation(file, orderId);
-    if (!created || created.host !== this.host) return undefined;
-    const carried = eventRoute(created.event);
-    if (carried) return carried.collectionPolicy;
-    const routed = this.store.readNewestEvent(file,
-      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.routed' ORDER BY +seq DESC LIMIT 1", orderId);
-    return routed?.host === this.host ? eventRoute(routed.event)?.collectionPolicy : undefined;
-  }
-
-  private collectionCanReceive(t: Tracking, agentId: string, assignmentId: string | undefined): boolean {
-    this.orders.advanceCollection(t);
-    const assignment = t.assignments.get(agentId)?.assignment;
-    const phase = t.state.targets.get(agentId);
-    return t.state.status === "open" && !!assignment && assignment.assignmentId === assignmentId &&
-      assignment.targetHostId === this.assignmentTargetHostId(this.host) && (phase === "pending" || phase === "acked");
-  }
-
   private assignmentIsActive(order: Order, assignmentId: string, targetHostId: string, deadlineAt?: number): boolean {
     const tracking = this.tracking.get(order.orderId);
-    if (tracking) this.orders.advanceCollection(tracking);
     if (order.from.host !== this.host || tracking?.state.status !== "open" || (tracking.state.deadlineAt !== undefined && Date.now() >= tracking.state.deadlineAt)) return false;
     const assignment = [...tracking.assignments.values()].find(({ assignment }) => assignment.assignmentId === assignmentId)?.assignment;
     if (!assignment || assignment.targetHostId !== targetHostId ||
@@ -2188,23 +2158,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     const interim = event.type === "order.replied" && !event.final;
     if (closed && interim) throw new RpcError("order_closed", "that Order is closed; interim progress was not recorded");
-    const needsHistoricalFence = this.recoveringOrders || (event.type === "order.replied" && event.final);
-    const policy = order.from.host === this.host && (tracking
-      ? tracking.state.collectionPolicy
-      : needsHistoricalFence && this.recordedCollectionPolicy(meta!.file, order.orderId));
-    if (policy) {
-      if (this.recoveringOrders) throw new RpcError("not_ready", "the daemon is recovering Orders; retry shortly");
-      if (!tracking || !this.collectionCanReceive(tracking, agentId, delivery.assignmentId)) {
-        if (interim) throw new RpcError("order_inactive", "the delivery is no longer active; interim progress was not recorded");
-        if ((event.type === "order.replied" && event.final) || event.type === "order.declined") {
-          this.clearActiveOrder(agentId, p.threadId, p.orderId);
-        }
-        return {};
-      }
-      const phase = tracking.state.targets.get(agentId);
-      if (event.type === "order.acked" && phase === "acked") return {};
-      if (event.type === "order.heartbeat" && phase === "pending") event = { type: "order.acked", agentId };
-    }
     if (closed && !(event.type === "order.replied" && event.final)) return {};
     if (tracking?.state.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) {
       if (interim) throw new RpcError("order_inactive", "the delivery is no longer active; interim progress was not recorded");
@@ -2216,7 +2169,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (event.type === "order.replied" && event.attachments?.length) {
       accepted = { ...event, attachments: this.artifacts.commit(event.attachments, p.threadId) };
     }
-    const assignmentId = p.assignmentId ?? (policy || this.tlsContext?.network ? delivery.assignmentId : undefined);
+    const assignmentId = p.assignmentId ?? (this.tlsContext?.network ? delivery.assignmentId : undefined);
     if (assignmentId && (accepted.type === "order.acked" || accepted.type === "order.heartbeat" || accepted.type === "order.replied" || accepted.type === "order.declined")) {
       accepted = { ...accepted, assignmentId };
     }
@@ -3950,8 +3903,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
-    let replacementPolicy: CollectionPolicy | undefined;
-    const negotiateCollection = p.collection === LOCAL_COLLECTION_POLICY && this.localCollection;
     const assertReplacementCaller = () => {
       this.assertOrderAdmission();
       // #410: a stop that committed during the routing await wins.
@@ -4012,10 +3963,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (peer) this.subscribe(order.threadId, peer);
       const references = prepared.map(({ assignment }) => assignment);
-      if (negotiateCollection) replacementPolicy = this.localCollectionPolicy(order, acceptedReplacement, references);
       const replacement = this.emitEvent(order, {
         type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
-        ...(replacementPolicy ? { collectionPolicy: replacementPolicy } : {}),
       }, { actor });
       created = replacement;
       for (const assignment of references) {
@@ -4029,7 +3978,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // assignments (one event instead of created + routed + one assigned per target). Otherwise the
       // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
       known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, prior, p.broadcast ?? false);
-      carried = known ? this.carryRoute(order, known, { negotiateCollection }) : undefined;
+      carried = known ? this.carryRoute(order, known) : undefined;
       created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
       for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
     }
@@ -4063,10 +4012,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.state.status !== "open") return result;
     const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
     const delayedRoute = !acceptedReplacement && !known
-      ? this.carryRoute(order, decision, { assign: Date.now() < deadlineAt, deadlineAt, negotiateCollection })
+      ? this.carryRoute(order, decision, { assign: Date.now() < deadlineAt, deadlineAt })
       : undefined;
-    const collectionPolicy = replacementPolicy ?? carried?.fields.collectionPolicy ?? delayedRoute?.fields.collectionPolicy;
-    const effectiveResult = collectionPolicy ? { ...result, collectionPolicy, deadlineAt } : result;
     // The route (with its private per-target variants) is seeded here; the event that goes on the
     // wire carries only the public decision. A replacement, or a creation whose route was known,
     // carries its route itself; only a route the router decided is a separate `order.routed`.
@@ -4079,7 +4026,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       targets: known ? t.state.targets : new Map([...decision.targets].map((id) => [id, "pending" as const])),
       hardDeadlineAt,
       deadlineAt,
-      ...(collectionPolicy ? { collectionPolicy } : {}),
     };
     t.armedDeadlineAt = undefined;
     if (delayedRoute) {
@@ -4088,21 +4034,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (needsHuman) {
       this.orderInput(t, { kind: "command", command: "finish", status: "done" });
-      return effectiveResult;
+      return result;
     }
     if (decision.targets.length === 0) {
       this.emitEvent(order, { type: "order.failed", reason: decision.noOwner ? decision.reason : decision.failure ?? "no barista available" });
       this.orderInput(t, { kind: "command", command: "finish", status: "failed" });
-      return effectiveResult;
+      return result;
     }
     if (Date.now() >= deadlineAt) {
       this.orderInput(t, { kind: "timer", timer: "deadline" });
-      return effectiveResult;
+      return result;
     }
     // Route time consumes the same idle/hard lifetime as execution and recovery (#181).
     this.armDeadline(t);
     for (const id of decision.targets) this.dispatch(t, id);
-    return effectiveResult;
+    return result;
   }
 
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */
@@ -4129,7 +4075,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const { threadId, orderId, parentOrderId, from } = order;
     const route = eventRoute(question.event);
     if (!parentOrderId || order.turn !== 1 || order.clarificationRecipient ||
-        route?.decision.targets.length || route?.collectionPolicy || eventAssignments(question.event).length || !publicRoute(question.event)) return;
+        route?.decision.targets.length || eventAssignments(question.event).length || !publicRoute(question.event)) return;
     this.store.flushBeforeDurableWrite();
     this.store.ensureLogOpen();
     const committed = this.store.transaction(() => {
@@ -5020,24 +4966,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return routeDeadlines(order, decision, this.orders.context().timing);
   }
 
-  private localCollectionPolicy(order: Order, decision: RoutingDecision, assignments: OrderAssignmentReference[]): CollectionPolicy | undefined {
-    if (order.kind !== "order" || order.collect !== "any" || decision.mode === "unicast" || order.variants || decision.variants ||
-        (this.expectsRoot() || this.rootOnline && !this.isRoot)) return undefined;
-    const targets = new Set(decision.targets);
-    if (targets.size < 2 || assignments.length !== targets.size) return undefined;
-    if (!assignments.every(({ targetAgentId, targetHostId }) => targets.delete(targetAgentId) &&
-        this.agents.has(targetAgentId) && this.assignmentTargetHostId(this.host) === targetHostId &&
-        this.forTarget(order, targetAgentId, undefined) === order)) return undefined;
-    return { version: LOCAL_COLLECTION_POLICY, graceMs: this.timing.graceMs };
-  }
-
   /**
    * Round 98 (#319 v14 L9): the route and initial assignments one event carries. Private parts (the
    * per-target variants, a per-target payload) go to `ownerDelivery` first, as the replacement path
    * does; the event carries the public decision and references. A target without a Host binding gets
    * no assignment here; `dispatch` then fails it as it always has.
    */
-  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number; negotiateCollection?: boolean } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[]; collectionPolicy?: CollectionPolicy }; references: OrderAssignmentReference[]; discard(): void } {
+  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[] }; references: OrderAssignmentReference[]; discard(): void } {
     const { variants, ...publicDecision } = decision;
     const deadlineAt = opts.deadlineAt ?? this.routeDeadlines(order, decision).deadlineAt;
     const assign = opts.assign ?? true;
@@ -5056,9 +4991,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (variants) this.store.ownerDelivery.remove("variants", order.orderId, order.threadId);
       for (const { assignmentId } of references) this.store.ownerDelivery.remove("assignment", assignmentId, order.threadId);
     };
-    const collectionPolicy = opts.negotiateCollection ? this.localCollectionPolicy(order, decision, references) : undefined;
     return {
-      fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}), ...(collectionPolicy ? { collectionPolicy } : {}) },
+      fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}) },
       references, discard,
     };
   }
@@ -5102,10 +5036,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #410: recovery or a retry never hands a stopped task's Order to an Agent.
     if (!this.taskAdmits(t.order)) return;
     if (this.stopped) return;
-    if (t.state.collectionPolicy) {
-      const assignment = t.assignments.get(agentId)?.assignment;
-      if (!this.collectionCanReceive(t, agentId, assignment?.assignmentId) || t.state.targets.get(agentId) !== "pending") return;
-    }
     if (t.state.status !== "open") return;
     this.orderInput(t, { kind: "command", command: "dispatch-start", agentId });
     if (t.state.status !== "open") return;
@@ -5215,8 +5145,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (targetOrder.clarificationRecipient && (rec.host !== targetOrder.clarificationRecipient.host || agentId !== targetOrder.clarificationRecipient.id)) {
       return this.relayFailure(targetOrder, agentId, "clarification requester unavailable");
     }
-    const localCollection = eventRoute(assignment.assignmentEvent.event)?.collectionPolicy;
-    if (localCollection && rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
     if (this.isRoot) {
       if (rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
       const child = this.children.get(rec.host);
@@ -5713,9 +5641,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const hardDeadline = deadlineAt ?? (order.deadlineMs === undefined ? undefined : order.createdAt + order.deadlineMs);
     if (hardDeadline !== undefined && Date.now() >= hardDeadline) return false;
     const tracking = this.tracking.get(order.orderId);
-    if (tracking?.state.collectionPolicy) {
-      return this.collectionCanReceive(tracking, agentId, tracking.assignments.get(agentId)?.assignment.assignmentId);
-    }
     return tracking ? tracking.state.status === "open" : !this.closingEvent(order.threadId, order.orderId);
   }
 
@@ -6598,9 +6523,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const ids = this.registry.resolve(this.normalizeAddress(p.agent)).filter((id) => t.state.targets.has(id));
     if (ids.length !== 1) throw new RpcError("bad_request", `${p.agent} must identify one target of this Order`);
     const targetId = ids[0]!;
-    if (t.state.collectionPolicy && !this.collectionCanReceive(t, targetId, t.assignments.get(targetId)?.assignment.assignmentId)) {
-      throw new RpcError("target_already_final", "the target is no longer collecting replies");
-    }
     if (t.state.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
     if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
     const attachments = p.attachments?.length ? this.artifacts.commit(p.attachments, threadId) : undefined;
@@ -7349,22 +7271,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { kind: "staged" };
       }
     }
-    const collecting = this.tracking.get(env.orderId);
-    if (collecting?.state.collectionPolicy && collecting.order.threadId === env.threadId &&
-        (event.type === "order.acked" || event.type === "order.heartbeat" || event.type === "order.replied")) {
-      const envIsLocal = env.host === this.host && (!this.tlsContext?.network || env.eventHostId === this.hostId);
-      if (!envIsLocal || !this.collectionCanReceive(collecting, event.agentId, event.assignmentId)) return { kind: "consumed" };
-    }
     if (event.type === "order.replied" && event.final && this.hasFinalOverride(env.threadId, env.orderId, event.agentId)) {
       env = { ...env, event: { ...event, auditOnly: true } };
     }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
     if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "consumed" };
-    if (!collecting && event.type === "order.replied" && event.final && !event.awaitingOwner && env.host === this.host) {
-      const file = this.metaOf(env.threadId)?.file;
-      if (file && this.recordedCollectionPolicy(file, env.orderId)) return { kind: "consumed" };
-    }
     const tracking = this.tracking.get(env.orderId);
     const targetAlreadyFailed = !opts.skipTrack && tracking?.state.status === "open" && "agentId" in event &&
       typeof event.agentId === "string" && tracking.state.targets.get(event.agentId) === "failed";
@@ -7500,7 +7412,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.store.inTransaction && !this.store.inGroup) throw new InvariantError("publication_in_transaction", `publication inside an open transaction: ${env.eventId}`);
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
-    if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
+    if (event.type === "order.replied") this.acceptAgentFinal(env);
     this.replayAfterRecordedEvent(env, opts);
   }
 
@@ -7573,15 +7485,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private acceptAgentFinal(t: Tracking, env: ThreadEnvelope): void {
+  /**
+   * #319 v17 §3.B (protocol 6): the owner accepts an agent's authenticated final; the answer stays in
+   * its own reply row and this event names it. #332 (Round 170): one rule, open or closed — a final
+   * from a target that holds the Order's assignment is the target's answer, the first one accepted.
+   * After a close (grace, deadline, cancel, replacement) it is accepted and shown as late, the same
+   * as plaintext operation always did. An operator override already marked the reply `auditOnly`.
+   *
+   * It runs from `consumeRecordedEvent` synchronously after the reply's write, so both rows commit in
+   * the same group; recovery runs it again for open Orders.
+   */
+  private acceptAgentFinal(env: ThreadEnvelope): void {
     const reply = env.event;
-    if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly || !reply.assignmentId ||
-        t.state.status !== "open" || t.order.from.host !== this.host) return;
-    if (t.state.collectionPolicy && !this.collectionCanReceive(t, reply.agentId, reply.assignmentId)) return;
-    const state = t.state.targets.get(reply.agentId);
-    if (!state || state === "done" || this.missingAssignmentEvidence(env)) return;
-    // #319 v17 §3.B (protocol 6): the accepted answer stays in its own reply row; this event names it.
-    this.emitEvent(t.order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
+    if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly || !reply.assignmentId) return;
+    const order = this.tracking.get(env.orderId)?.order ?? this.findParentOrder(env.orderId, env.threadId);
+    if (!order || order.threadId !== env.threadId || order.from.host !== this.host) return;
+    const meta = this.metaOf(env.threadId);
+    if (!meta || this.facts.accepted(meta.file, env.orderId, reply.agentId) || this.missingAssignmentEvidence(env)) return;
+    this.emitEvent(order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
   }
 
   /** `noTopic`: count the outcome but do not tie it to the Order's keywords (operational declines). */
@@ -8005,7 +7926,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(skippedAssignments.size ? { skippedAssignments: new Set([...skippedAssignments].filter((id) => !assignments.has(id))) } : {}),
         state: initialOrderState(order, {
           ...(decision ? { decision, targets: [...decision.targets, ...assignments.keys()] } : {}),
-          ...(routed?.collectionPolicy && routedDeadlineAt !== undefined ? { collectionPolicy: routed.collectionPolicy } : {}),
           ...(routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)?.assignment.deadlineAt
             ? { deadlineAt: routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)!.assignment.deadlineAt! }
             : {}),
@@ -8031,20 +7951,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Fold-time emits are historical: the journal already holds them. Only the terminal states
       // finalizeReplay had to mint are executed.
       this.runOrderEffects(t, replay.effects.filter((effect) => effect.kind === "emit" || effect.kind === "close" || effect.kind === "clear"));
-      if (t.state.collectionPolicy && t.state.status === "open") {
-        // Ready owner decisions are durable evidence. Fold them before applying overdue cutoffs;
-        // an undecided raw reply, by contrast, must pass today's admission check.
-        this.replayAssignmentEvents(order.threadId);
-      }
       for (const env of events) {
-        if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(t, env);
+        if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(env);
         if (env.event.type === "order.final-accepted") this.recordOutcome(env, env.event.agentId, "answered");
       }
-      if (t.state.collectionPolicy) {
-        this.orders.advanceCollection(t);
-        if (t.state.status === "open") this.orders.syncTimers(t);
-      }
-      if (!t.state.collectionPolicy || t.state.status === "open") this.armFromState(t);
+      this.armFromState(t);
       }
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };

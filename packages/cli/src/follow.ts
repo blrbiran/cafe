@@ -450,11 +450,15 @@ async function followStream(
       : undefined;
     // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
     // Older daemons only project the latest turn in the Thread detail.
-    const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
+    // #332: a `done` close may leave members that had not answered yet (the Thread's `unanswered`).
+    const taskDetail = closed && selectedOrder && (!opts.orderId || !result || status === "done")
       ? await read<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
       : undefined;
     const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
-    return { linked, pending, result, taskStatus };
+    const unanswered = taskDetail?.meta.orderId === selectedOrder
+      ? (taskDetail?.meta.targetStates ?? []).filter((s) => s.state === "unanswered").map((s) => s.address ?? agents.get(s.agentId)?.address ?? s.agentId)
+      : [];
+    return { linked, pending, result, taskStatus, unanswered };
   };
   let snap = await snapshot();
   if (signal.aborted) return "working";
@@ -503,12 +507,13 @@ async function followStream(
   const { pending, result, taskStatus } = snap;
   const reports = (result?.reports ?? []).map(({ agentId, text }) => ({ from: agents.get(agentId)?.address ?? agentId, text }));
   const replies = selectedOrder ? repliesByOrder.get(selectedOrder) ?? [] : [...repliesByOrder.values()].flat();
+  const { unanswered } = snap;
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
     ? taskStatus
     : pending.length ? "working" : status;
   if (deps.jsonOut) writeResult(deps, opts, {
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
-    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(unanswered.length ? { unanswered } : {}), ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
@@ -522,6 +527,7 @@ async function followStream(
     const partial = failureGapNote(result?.failuresPartial);
     if (partial) deps.log(partial);
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
+    for (const address of unanswered) deps.log(`… ${address} had not answered when this question closed; if it answers, the answer is added to the Thread: cafe thread ${threadId}`);
     for (const line of linkedTaskEvidenceLines(result)) deps.log(line);
     // #336: the terminal status is unchanged; a positive close-time count is appended as historical
     // evidence. It never becomes "still running" or a promise that a result will arrive.

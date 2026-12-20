@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
-import { protocolMismatch } from "@cafe/protocol/version";
+import { protocolAdvice } from "./protocol-advice.ts";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
@@ -97,9 +97,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     checks.push({ name: "daemon", level: "ok", detail: `${daemonInfo.host}${daemonInfo.isRoot ? " (root)" : ""} at ${opts.base}${daemonInfo.version ? `, cafe ${daemonInfo.version}` : ""}` });
     // Round 94 (#319 v10 B1), Round 169: a Daemon of another protocol cannot work with this CLI at all;
     // say so and how to upgrade. One protocol per network: there is no feature list to compare.
-    const mismatch = protocolMismatch(daemonInfo);
+    const mismatch = protocolAdvice(daemonInfo, isLoopbackAddr(opts.base));
     if (mismatch) {
-      checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "check the CLI and daemon versions, then plan a coordinated upgrade" });
+      checks.push({ name: "protocol", level: "fail", detail: `protocol_mismatch: ${mismatch.message}`, next: mismatch.next });
     } else {
       checks.push({ name: "protocol", level: "ok", detail: `protocol ${PROTOCOL_VERSION}, the same as this CLI` });
     }

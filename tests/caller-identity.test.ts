@@ -129,12 +129,10 @@ describe("HTTP caller identity and idempotency", () => {
   it.each([
     { first: {}, changed: { collect: "any" } },
     { first: { collect: "any" }, changed: {} },
-    { first: { collect: "any" }, changed: { collect: "any", collection: "local-collection-v1" } },
-    { first: { collect: "any", collection: "local-collection-v1" }, changed: { collect: "any" } },
   ])("keeps collection intent distinct for keyed HTTP retries ($first)", async ({ first, changed }) => {
     const d = await startDaemon("collect-idempotency");
     cleanups.push(d.stop);
-    const post = (options: { collect?: string; collection?: string }) => fetch(`http://${d.addr}/api/orders`, {
+    const post = (options: { collect?: string }) => fetch(`http://${d.addr}/api/orders`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-cafe-order-owner": "c".repeat(64) },
       body: JSON.stringify({ body: "collect test", idempotencyKey: "same-key", ...options }),

@@ -82,6 +82,8 @@ export interface OrderFacts {
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last `order.overridden` that marks `final` for this agent. */
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
+  /** The owner's acceptance of this agent's final for the Order (`order.final-accepted`), if any. */
+  accepted(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined;
   /** The latest appended child closure for this exact parent Order. */
@@ -205,6 +207,12 @@ export class SqlOrderFacts implements OrderFacts {
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {
     return this.newest(file,
       "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.overridden' AND final = 1 AND target_agent_id = ? ORDER BY seq DESC LIMIT 1",
+      orderId, agentId);
+  }
+
+  accepted(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.final-accepted' AND agent_id = ? ORDER BY seq DESC LIMIT 1",
       orderId, agentId);
   }
 

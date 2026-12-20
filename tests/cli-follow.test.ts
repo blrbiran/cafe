@@ -517,3 +517,29 @@ describe("follow() says a relay is unverified by the one shared rule (#450)", ()
     expect(await run({ origin: "agent" })).toEqual(["claimed relay (unverified): claude-code@probe"]);
   });
 });
+
+// #332 (Round 170): grace ends the wait at the first answer; a member that acknowledged and had not
+// answered is `unanswered` in the Thread (one projection), and follow says so instead of "skipped".
+describe("follow() names members that had not answered when the question closed", () => {
+  const events = [
+    { eventId: "E1", threadId: "T9", orderId: "O9", event: { type: "order.replied" as const, agentId: "fast", text: "quick", final: true } },
+    { eventId: "E2", threadId: "T9", orderId: "O9", event: { type: "order.closed" as const, status: "done" as const } },
+  ];
+  const api = async <T>(path: string) => (path === "/api/agents"
+    ? [{ agentId: "fast", address: "fast@pc" }, { agentId: "slow", address: "slow@pc" }]
+    : path.includes("/result") ? { reports: [] } : path.includes("?parent=") ? []
+    : { meta: { orderId: "O9", targetStates: [{ agentId: "fast", state: "replied" }, { agentId: "slow", state: "unanswered" }] } }) as T;
+
+  it("prints a line for each, pointing at the Thread", async () => {
+    const d = deps({ stream: scriptedStream(events), api });
+    expect(await follow("T9", { orderId: "O9", waitReport: false }, d)).toBe("done");
+    expect(d.lines).toContain("… slow@pc had not answered when this question closed; if it answers, the answer is added to the Thread: cafe thread T9");
+    expect(d.lines.join("\n")).not.toMatch(/fast@pc had not answered/);
+  });
+
+  it("lists them as unanswered in JSON", async () => {
+    const d = deps({ stream: scriptedStream(events), api, jsonOut: true });
+    await follow("T9", { orderId: "O9", waitReport: false }, d);
+    expect(JSON.parse(d.lines.at(-1)!)).toMatchObject({ status: "done", unanswered: ["slow@pc"] });
+  });
+});

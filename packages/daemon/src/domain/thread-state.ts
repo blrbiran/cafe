@@ -27,6 +27,8 @@ const CONTENT_ACTIVITY_EVENTS = new Set<string>([
   "subthread.closed",
   "order.routed",
 ]);
+const LATE_ANSWER_UPGRADES: ReadonlySet<string> = new Set(["pending", "acked", "unanswered", "skipped"]);
+
 export function isContentActivity(event: ThreadEventBody): boolean {
   return CONTENT_ACTIVITY_EVENTS.has(event.type);
 }
@@ -200,6 +202,9 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         // millisecond cannot tell it apart (the last answer closes the turn in the same callback).
         pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}), ...(meta.closedAt !== undefined ? { late: true } : {}) }, MAX_META_REPLIES);
         if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
+        // #332 (Round 170): a member that had not answered when the turn closed answers late; it
+        // replied. A decided state (declined, failed, overridden) is not rewritten.
+        else if (LATE_ANSWER_UPGRADES.has(meta.targetStates?.find((x) => x.agentId === reply.agentId)?.state ?? "pending")) setTargetState(reply.agentId, "replied");
       }
       break;
     }
@@ -215,6 +220,10 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     case "order.closed":
       meta.status = ev.status;
       meta.closedAt = env.at;
+      // #332 (Round 170): the one place that says "had not answered when this closed". A `done`
+      // close ends the wait at the first answer (plus grace); a member that acknowledged and is
+      // still without a final is unanswered, not skipped. Its answer may still arrive (see above).
+      if (ev.status === "done") for (const entry of meta.targetStates ?? []) if (entry.state === "acked") entry.state = "unanswered";
       if (ev.status !== "done") meta.resultPending = undefined;
       break;
     case "subthread.closed": {

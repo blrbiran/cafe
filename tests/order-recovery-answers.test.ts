@@ -35,6 +35,9 @@ const INTENDED_CHANGES: Record<string, Record<string, Record<string, unknown>>> 
   // Round 102 (#319, recovery-delivery spec R1/R3): a replacement that was never handed off no longer
   // holds a 30 s polling timer; it waits in the route table and is dispatched when its Agent is back.
   "replaced-undelivered": { "t-replaced:o2": { timers: [] } },
+  // Round 170 (#332 review M1): the grace boundary is the first final's journal time plus graceMs, a
+  // durable fact; recovery re-arms it, so a restart neither drops nor extends the window.
+  "multicast-grace-not-rearmed": { "t-grace:o1": { graceTimer: true } },
 };
 
 describe("order recovery answers (Phase 3 control arm)", () => {

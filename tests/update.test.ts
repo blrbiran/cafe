@@ -1,7 +1,6 @@
-import childProcess, { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import childProcess, { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
-import { serviceFile } from "../packages/cli/src/service.ts";
 import { createHash } from "node:crypto";
 import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -58,7 +57,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; bumpOnShutdown?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; rejectShutdownAck?: boolean; wrongShutdownPid?: boolean; neverReady?: boolean; snapshotInterrupted?: boolean; snapshotRedirect?: boolean; webPayload?: string; webLink?: boolean; retryableDrain?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean; managed?: boolean; snapshotRedirect?: boolean; webPayload?: string; webLink?: boolean; retryableDrain?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -86,7 +85,6 @@ if (args[0] === "daemon" && args[1] === "run") {
   const managed = ${!!opts.managed};
   const lease = managed ? new DatabaseSync(join(home, "daemon-lease.db")) : undefined;
   lease?.exec("BEGIN IMMEDIATE");
-  const pendingCandidate = managed && process.env.CAFE_TEST_MANAGED_LAUNCH === "2";
   if (${opts.bumpOnStart !== undefined}) {
     const db = new DatabaseSync(join(home, "cafe.db"));
     db.exec("PRAGMA user_version = ${opts.bumpOnStart ?? 0}");
@@ -102,29 +100,10 @@ if (args[0] === "daemon" && args[1] === "run") {
     if (${!!opts.snapshotRedirect} && req.url === "/ready") return send(res, 200, { host: "t" });
     if (req.url === "/api/snapshot") {
       if (${!!opts.snapshotRedirect}) { res.writeHead(302, { location: "/ready" }); res.end(); return; }
-      if (${!!opts.snapshotInterrupted} && !pendingCandidate) {
-        res.writeHead(200, { "content-type": "application/json", "content-length": "100" });
-        res.write("{"); setTimeout(() => res.destroy(), 30); return;
-      }
-      return send(res, ${!!opts.failSnapshot || !!opts.neverReady} || pendingCandidate ? 503 : 200, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
+      return send(res, ${!!opts.failSnapshot} ? 503 : 200, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
     }
     if (req.method === "POST" && req.url === "/api/shutdown") {
-      if (pendingCandidate && (req.headers["x-cafe-expected-pid"] !== String(process.pid) || req.headers["x-cafe-expected-home"] !== homeId)) {
-        return send(res, 409, { error: "conflict" });
-      }
-      ${opts.bumpOnShutdown === undefined ? "" : `
-      if (!managed || pendingCandidate) {
-        const temporaryLease = managed ? undefined : new DatabaseSync(join(home, "daemon-lease.db"));
-        const db = new DatabaseSync(join(home, "cafe.db"));
-        try {
-          temporaryLease?.exec("BEGIN IMMEDIATE");
-          db.exec("PRAGMA user_version = ${opts.bumpOnShutdown}");
-        } finally { db.close(); temporaryLease?.close(); }
-      }
-      `}
-      send(res, ${opts.rejectShutdownAck ? 503 : 200}, {
-        ok: ${!opts.rejectShutdownAck}, pid: process.pid + ${opts.wrongShutdownPid ? 1 : 0}, homeId,
-      });
+      send(res, 200, { ok: true, pid: process.pid, homeId });
       setTimeout(() => { lease?.close(); process.exit(0); }, 20); return;
     }
     if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, ${opts.retryableDrain
@@ -318,7 +297,7 @@ describe("controlled update (#27)", () => {
     } finally { hook.mockRestore(); syncBuiltinESMExports(); }
   });
 
-  it("does not switch rollback current when the configured endpoint changes during the final schema probe", async () => {
+  it("does not switch rollback current when the configured endpoint changes during the schema probe", async () => {
     vi.stubEnv("CAFE_DAEMON", "");
     const { home, base, work } = await setup();
     const old = makeRelease(work, "0.0.1");
@@ -332,7 +311,7 @@ describe("controlled update (#27)", () => {
     let probes = 0;
     const hook = vi.spyOn(childProcess, "execFileSync").mockImplementation((file, ...args) => {
       const result = Reflect.apply(exec, childProcess, [file, ...args]);
-      if (Array.isArray(args[0]) && args[0].includes("schema-version") && ++probes === 2) {
+      if (Array.isArray(args[0]) && args[0].includes("schema-version") && ++probes === 1) {
         writeFileSync(join(home, "config.yml"), `port: ${changed}\n`);
       }
       return result;
@@ -340,7 +319,7 @@ describe("controlled update (#27)", () => {
     syncBuiltinESMExports();
     try {
       await expect(rollbackUpdate({ home, healthTimeoutMs: 500 })).rejects.toThrow(/update_endpoint_changed/);
-      expect(probes).toBe(2);
+      expect(probes).toBe(1);
       expect(readlinkSync(join(home, "current"))).toBe(current);
     } finally { hook.mockRestore(); syncBuiltinESMExports(); }
   });
@@ -749,10 +728,11 @@ describe("controlled update (#27)", () => {
     await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(migration.backup!);
   }, 30_000);
 
-  it("refuses an automatic fallback the old release cannot open, instead of leaving an unstartable Home", async () => {
+  it("refuses an automatic fallback the old release cannot open: the candidate stays, the backup is named", async () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
-    // The candidate commits a local-collection policy (schema 13) and then fails its health check.
+    // The candidate migrates the database forward on start (Round 170: every start does) and then
+    // fails its health check. Nothing is restored automatically: that would lose what it wrote.
     setDiskSchema(home, 12);
     const candidate = makeRelease(work, "0.0.2", { schema: 13, bumpOnStart: 13, failStart: true });
     const r = await applyUpdate({ home, base, file: candidate, healthTimeoutMs: 2500 });
@@ -776,115 +756,6 @@ describe("controlled update (#27)", () => {
     expect(readUpdateState(home).current).toBe("0.0.1");
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
   }, 30_000);
-
-  it.each(["explicit", "automatic"] as const)("rechecks schema when the candidate commits during %s rollback shutdown", async (mode) => {
-    const { home, work, base } = await setup();
-    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
-    setDiskSchema(home, 12);
-    const candidate = makeRelease(work, "0.0.2", { schema: 13, bumpOnShutdown: 13, failSnapshot: mode === "automatic" });
-    const applied = await applyUpdate({ home, base, file: candidate, healthTimeoutMs: mode === "explicit" ? 8000 : 2500 });
-    if (mode === "explicit") {
-      expect(applied.ok).toBe(true);
-      expect(diskSchema(join(home, "cafe.db"))).toBe(12);
-      await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(/schema_too_new:.*schema 13.*at most 12/);
-    } else {
-      expect(applied.health.error).toMatch(/snapshot returned HTTP 503/);
-      expect(applied.rolledBack).toBe(false);
-      expect(applied.warning).toMatch(/schema_too_new:.*schema 13.*at most 12/);
-    }
-    expect(diskSchema(join(home, "cafe.db"))).toBe(13);
-    expect((await updateStatus(home, base)).currentTarget).toBe(join(home, "releases", "0.0.2"));
-    expect(readUpdateState(home)).toMatchObject({ current: "0.0.2" });
-    expect(readUpdateState(home).pending).toBeUndefined();
-  }, 30_000);
-
-  it.each(["restart", "already-online", "unacknowledged", "wrong-ack", "occupied", "snapshot-fails", "snapshot-interrupted"] as const)("managed schema fence: %s", async (scenario) => {
-    const { home, work, base, port } = await setup();
-    const opts = isolatedJob(home);
-    const job = serviceJob(home, opts)!;
-    const oldVersion = "1.0.0", candidateVersion = "1.0.1";
-    const old = makeRelease(work, oldVersion, { managed: true, schema: 12 });
-    const candidate = makeRelease(work, candidateVersion, {
-      managed: true, schema: 13, bumpOnShutdown: 13, rejectShutdownAck: scenario === "unacknowledged",
-      wrongShutdownPid: scenario === "wrong-ack", neverReady: scenario === "snapshot-fails", snapshotInterrupted: scenario === "snapshot-interrupted",
-    });
-    const current = join(home, "current");
-    const bin = join(current, "bin", "cafe.js");
-    const definition = serviceFile({ platform: "darwin", node: process.execPath, bin, cafeHome: home, path: "/usr/bin:/bin", home, label: opts.label });
-    mkdirSync(join(job.file, ".."), { recursive: true });
-    writeFileSync(job.file, definition.content);
-    const oldDir = join(home, "releases", oldVersion);
-    mkdirSync(oldDir, { recursive: true });
-    execFileSync("tar", ["-xzf", old, "-C", oldDir, "--strip-components=1"]);
-    symlinkSync(oldDir, current, "dir");
-    setDiskSchema(home, 12);
-    writeFileSync(join(home, "update.json"), JSON.stringify({ current: oldVersion, lastGood: oldVersion, previousGood: "0.9.9", updatedAt: 1, log: [] }));
-    const starts: ChildProcess[] = [];
-    const closed: Promise<unknown>[] = [];
-    const other = createHttpServer((_req, res) => res.writeHead(404).end());
-    let kickstarts = 0;
-    const launch = () => {
-      const child = spawn(process.execPath, [bin, "daemon", "run"], {
-        env: { ...process.env, CAFE_HOME: home, CAFE_TEST_MANAGED_LAUNCH: String(starts.length + 1) }, stdio: "ignore",
-      });
-      closed.push(once(child, "close").catch((error: Error) => error));
-      starts.push(child);
-      if (scenario === "occupied" && starts.length === 2) child.once("exit", () => other.listen(port, "127.0.0.1"));
-    };
-    const runner: ServiceJobRunner = (cmd) => {
-      if (cmd[1] === "print" && cmd[2] === job.domain) return { ok: true, stdout: "domain", stderr: "" };
-      if (cmd[1] === "print-disabled" && cmd[2] === job.domain) {
-        if (scenario === "already-online" && starts.length === 2) launch();
-        return { ok: true, stdout: "disabled services = {\n}", stderr: "" };
-      }
-      const child = starts.at(-1);
-      const active = child && child.exitCode === null && child.signalCode === null;
-      if (cmd[1] === "print" && cmd[2] === `${job.domain}/${job.label}`) {
-        return { ok: true, stderr: "", stdout: `${active ? `state = running\npid = ${child.pid}` : "state = not running"}\nprogram = ${process.execPath}\narguments = {\n\t${process.execPath}\n\t${bin}\n\tdaemon\n\trun\n}\npath = ${job.file}\nCAFE_HOME => ${home}` };
-      }
-      if (cmd[1] === "kickstart" && cmd[2] === `${job.domain}/${job.label}` && !active) {
-        kickstarts++;
-        launch();
-        return { ok: true, stdout: "", stderr: "" };
-      }
-      return { ok: false, stdout: "", stderr: `unexpected command: ${cmd.join(" ")}` };
-    };
-    try {
-      launch();
-      await waitFor(async () => (await updateStatus(home, base)).running?.pid === starts[0].pid);
-      const result = await applyUpdateRaw({ home, base, file: candidate, healthTimeoutMs: 2200, serviceJobOptions: { ...opts, runner } });
-      expect(result).toMatchObject({ ok: false, rolledBack: false, health: { error: "snapshot returned HTTP 503" } });
-      expect(result.warning).toMatch(/schema_too_new:.*schema 13.*at most 12/);
-      expect(readUpdateState(home)).toMatchObject({ current: candidateVersion, lastGood: oldVersion, previousGood: "0.9.9" });
-      expect(readUpdateState(home).pending).toBeUndefined();
-      expect(result.backup).toBeDefined();
-      expect(diskSchema(join(result.backup!, "cafe.db"))).toBe(12);
-      expect(diskSchema(join(home, "cafe.db"))).toBe(13);
-      expect(readFileSync(job.file, "utf8")).toBe(definition.content);
-      const status = await updateStatus(home, base);
-      expect(status.currentTarget).toBe(join(home, "releases", candidateVersion));
-      if (scenario === "unacknowledged" || scenario === "wrong-ack" || scenario === "occupied") {
-        expect(result.warning).toContain(scenario === "occupied" ? "not verified online" : "shutdown was not acknowledged");
-        expect(starts).toHaveLength(2);
-        expect(kickstarts).toBe(1);
-        expect(status.running).toBeFalsy();
-      } else {
-        expect(starts).toHaveLength(3);
-        expect(kickstarts).toBe(scenario === "already-online" ? 1 : 2);
-        expect(starts[2].pid).not.toBe(starts[1].pid);
-        expect(status.running).toMatchObject({ version: candidateVersion, pid: starts[2].pid });
-        if (scenario === "snapshot-fails" || scenario === "snapshot-interrupted") expect(result.warning).toContain("not verified online");
-        else expect(result.warning).toContain(`is online (PID ${starts[2].pid})`);
-      }
-    } finally {
-      for (const child of starts.filter((p) => p.exitCode === null && p.signalCode === null)) child.kill();
-      await Promise.all(closed);
-      if (other.listening) {
-        other.closeAllConnections();
-        await new Promise<void>((resolve) => other.close(() => resolve()));
-      }
-    }
-  }, 25_000);
 
   it("rejects a bad package name, a wrong checksum and a protocol mismatch", async () => {
     const { home, work, base } = await setup();

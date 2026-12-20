@@ -16,13 +16,17 @@ it.each([
   expect(allowsEventAfterClose({ event, at: 1 }, { at: 2 }, false)).toBe(allowed);
 });
 
+// #332 (Round 170): the Host that wrote the close may accept a final after it (a member that had not
+// answered when the question closed); time and replay no longer matter, identity does.
 it.each([
   [9, "owner", "owner", true, true],
   [10, "owner", "owner", true, true],
-  [11, "owner", "owner", true, false],
+  [11, "owner", "owner", true, true],
   [9, "other", "owner", true, false],
   [9, undefined, undefined, true, false],
-  [9, "owner", "owner", false, false],
+  [9, "owner", "owner", false, true],
+  [11, "owner", "owner", false, true],
+  [11, "other", "owner", false, false],
 ] as const)("checks final acceptance at %s from %s for close by %s (authenticated: %s)", (at, emitter, owner, authenticated, allowed) => {
   expect(allowsEventAfterClose({ event: finalAccepted, at, eventHostId: emitter }, { at: 10, eventHostId: owner }, authenticated)).toBe(allowed);
 });

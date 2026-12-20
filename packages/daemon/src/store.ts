@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type Order, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type Order, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -32,13 +32,6 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
-/** The minimum schema for a Home containing a committed local-collection policy. */
-const LOCAL_COLLECTION_SCHEMA = 13;
-/**
- * #410: the minimum schema for a Home that has stopped a task. A release below it could resume a
- * stopped task's work, so the first stop raises the floor in its own transaction.
- */
-export const TASK_STOP_SCHEMA = 14;
 /** #410: one stopped task (never pruned; one small row per stopped task). */
 export type TaskStopRecord = {
   threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true;
@@ -53,10 +46,13 @@ export type TaskStopRecord = {
 export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[]; queuedAt: number };
 /** #401: an Order its creator Home deleted, as that Home told this one. */
 export type WithdrawnOrder = { host: string; at: number };
-/** The highest schema this release can open (`PRAGMA user_version` ceiling). */
-export const SCHEMA_VERSION = TASK_STOP_SCHEMA;
-/** The schema reached by daemon startup before any local-collection policy commits. */
-export const OPEN_SCHEMA_VERSION = 12;
+/**
+ * The schema this release writes and the highest it opens (`PRAGMA user_version`). Round 170: the
+ * schema only moves forward; the daemon brings every Home here on open. 13 and 14 were lazy fences
+ * (a collection policy, the first task stop) with no tables of their own; they stay as numbers
+ * because Homes already sit at 14.
+ */
+export const SCHEMA_VERSION = 14;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -406,9 +402,9 @@ export class Store {
     });
     try {
       this.initialize();
-      // Round 167: the ladder ends at 12, so an existing Home never ran `stateSchema()` for a state map
-      // added later (the Round 150 crash). The daemon creates any that are missing on every open; every
-      // statement is `IF NOT EXISTS`, and an empty map without a writer floor is what a fresh Home has.
+      // Round 167: a state map added after a Home's last ladder step would never be created by the
+      // ladder (the Round 150 crash). The daemon creates any that are missing on every open; every
+      // statement is `IF NOT EXISTS`.
       if (this.migrate) this.db.exec(stateSchema());
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
@@ -559,9 +555,7 @@ export class Store {
     this.schemaRun.to = seen;
     // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
     // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
-    // #332: the daemon's ladder target is OPEN_SCHEMA_VERSION (12), not the readable ceiling (13):
-    // level 13 is a fence written only by a committing policy event, never by a plain open.
-    const target = this.migrate ? OPEN_SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
+    const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
     if (seen >= target) return;
     // The daemon, the CLI and a Connector may open the database at once: the steps and the version
     // they reach are one transaction, and the version is read again once the write lock is held.
@@ -583,6 +577,8 @@ export class Store {
       if (this.migrate && version < 10) this.schemaV10();
       if (this.migrate && version < 11) this.schemaV11();
       if (this.migrate && version < 12) this.schemaV12();
+      // 13 and 14 have no steps (they were fences; the state maps they guarded are created on every
+      // daemon open by `stateSchema()`).
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
@@ -1785,14 +1781,6 @@ export class Store {
     }
     const receiving = this.receiving;
     this.journal.push(receiving?.eventId === env.eventId ? { rowid, threadId, originHost, originSeq, json, at: env.at, via: receiving.via } : { rowid, threadId, originHost, originSeq, json, at: env.at });
-    // #332: the collection fence rides the same transaction as the row that commits the policy, so
-    // an older release (ceiling 12) refuses this Home from then on. It is read out of SQLite rather
-    // than a memory flag, so a savepoint/transaction rollback reverts both together; only a rare
-    // policy carrier pays the read. A malformed marker does not fence (the consumers reject it too).
-    if ("collectionPolicy" in env.event && eventRoute(env.event)?.collectionPolicy &&
-        (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < LOCAL_COLLECTION_SCHEMA) {
-      this.db.exec(`PRAGMA user_version = ${LOCAL_COLLECTION_SCHEMA}`);
-    }
     // #319 v18 §3.B.3: an event that carries its sender's position (a relay) still raises this
     // Thread's high-water mark for that origin, or a later locally-numbered event would reuse it.
     if (originSeq !== null) {
@@ -2577,9 +2565,8 @@ export class Store {
    */
   schemaStatus(): { version: number; from: number; migrated: boolean; target: number } {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    // #332: `version` is what is on disk (12 or the 13 fence); `target` is the ladder a normal open
-    // of this Store would reach (12 for the daemon, 4 for a shared open).
-    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: this.migrate ? OPEN_SCHEMA_VERSION : SHARED_SCHEMA_VERSION };
+    // `target` is the ladder a normal open of this Store reaches (SCHEMA_VERSION for the daemon, 4 for a shared open).
+    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION };
   }
 
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/metrics`.
@@ -3104,14 +3091,11 @@ export class Store {
     return pending;
   }
 
-  /**
-   * #410: record a task stop and, the first time, raise the writer floor in the same transaction so
-   * an older release refuses this Home from then on. Returns the stored record (the first one wins).
-   */
+  /** #410: record a task stop. Returns the stored record (the first one wins). */
   recordTaskStop(key: string, record: TaskStopRecord): TaskStopRecord {
     let stored = record;
     this.durably(() => {
-      this.fencedTable("task_stops");
+      this.ensureStateTable("task_stops");
       const prior = this.state.get<TaskStopRecord>("task_stops", key);
       if (prior) { stored = prior; return; }
       this.state.put("task_stops", key, record);
@@ -3120,16 +3104,11 @@ export class Store {
   }
 
   /**
-   * #410/#401: the stop-era tables exist empty once the daemon opened the Home (Round 167 creates any
-   * missing map on open; the schema ladder ends at 12, 14 is a fence, not a step). The first write
-   * raises the writer floor in the caller's transaction, so an older release never opens a Home whose
-   * stop or withdrawal it would ignore; an empty table needs no floor.
+   * #410/#401: the daemon creates these maps on every open; a Store opened without `migrate` (a CLI
+   * or a Connector on a Home the daemon never opened) may not have them, so a write creates its own.
    */
-  private fencedTable(table: "task_stops" | "withdrawn_orders" | "withdrawal_outbox", fence = true): void {
+  private ensureStateTable(table: "task_stops" | "withdrawn_orders" | "withdrawal_outbox"): void {
     this.db.exec(`CREATE TABLE IF NOT EXISTS state_${table} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
-    if (!fence) return;
-    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version < TASK_STOP_SCHEMA) this.db.exec(`PRAGMA user_version = ${TASK_STOP_SCHEMA}`);
   }
 
   private hasTable(table: string): boolean {
@@ -3158,7 +3137,7 @@ export class Store {
   recordWithdrawn(entries: ReadonlyArray<{ key: string; record: WithdrawnOrder }>): void {
     if (!entries.length) return;
     this.durably(() => {
-      this.fencedTable("withdrawn_orders");
+      this.ensureStateTable("withdrawn_orders");
       for (const { key, record } of entries) if (!this.state.get("withdrawn_orders", key)) this.state.put("withdrawn_orders", key, record);
     });
   }
@@ -3167,12 +3146,9 @@ export class Store {
     return this.hasTable("withdrawn_orders") ? this.state.map<WithdrawnOrder>("withdrawn_orders") : {};
   }
 
-  /**
-   * #401: queue a deletion for other Homes; call inside the deleting transaction. No writer floor: an
-   * ordinary delete must not lock out a downgrade, and an older release only stops resending.
-   */
+  /** #401: queue a deletion for other Homes; call inside the deleting transaction. */
   queueWithdrawal(entry: WithdrawalOutbox): void {
-    this.fencedTable("withdrawal_outbox", false);
+    this.ensureStateTable("withdrawal_outbox");
     this.state.put("withdrawal_outbox", entry.threadId, entry);
   }
 

@@ -22,7 +22,9 @@ export function allowsEventAfterClose(
     case "order.replied":
       return event.final;
     case "order.final-accepted":
-      return authenticatedReplay && eventHostId !== undefined && close.eventHostId === eventHostId && at <= close.at;
+      // #332 (Round 170): the owner (the Host that wrote the close) accepts a late final after its
+      // close as well; a replica takes the owner's acceptance on the same identity.
+      return eventHostId !== undefined && close.eventHostId === eventHostId;
     case "order.delivered":
       return authenticatedReplay && !!event.assignmentId;
     default:

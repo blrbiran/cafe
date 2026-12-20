@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { Order, RoutingDecision, ThreadMeta } from "@cafe/protocol";
-import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 
 const prefix = `pending-clarification:v0:${"a".repeat(64)}:`;
 const upper = `${prefix.slice(0, -1)};`; // BINARY collation: next ASCII byte after the colon.
@@ -52,24 +52,24 @@ function boundedRead(db: DatabaseSync) {
   return { plan: detail, firstPageVisits: first.length, secondPageVisits: second.length };
 }
 
-function commitCollectionFence(store: Store) {
+function appendFixtureEvent(store: Store) {
   store.armLog();
   store.ensureLogOpen();
   const order: Order = {
-    orderId: "collection", threadId: "collection", kind: "order", channel: "default", from: child.from,
+    orderId: "fixture", threadId: "fixture", kind: "order", channel: "default", from: child.from,
     body: "fixture", chain: [], depth: 0, createdAt: 200, turn: 1, history: [],
   };
   const decision: RoutingDecision = { targets: ["a", "b"], mode: "multicast", reason: "fixture", router: "rules", candidates: [], fanout: 2 };
   store.appendEvent(store.threadFile(order.threadId, 200), {
-    threadId: order.threadId, orderId: order.orderId, host: child.from.host, eventId: "collection-created", at: 200,
-    event: { type: "order.created", order, decision, collectionPolicy: { version: "local-collection-v1", graceMs: 40 } },
+    threadId: order.threadId, orderId: order.orderId, host: child.from.host, eventId: "fixture-created", at: 200,
+    event: { type: "order.created", order, decision },
   });
 }
 
 const home = mkdtempSync(join(tmpdir(), "cafe-inbox-index-proof-"));
 try {
   const probe = withStore(home, (store, db) => {
-    assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
+    assert.equal(store.schemaStatus().version, SCHEMA_VERSION);
     store.transaction(() => {
       for (let n = 0; n < 64; n++) store.setKv(key(String(n).padStart(4, "0")), { threadId: child.threadId, publicationOrderId: child.orderId });
       // Both unrelated regular Orders and another owner's pending questions greatly outnumber this owner.
@@ -98,17 +98,17 @@ try {
       event: { type: "order.created", order: missed } });
     assert.deepEqual(store.loadPendingQuestions().map((meta) => meta.threadId), [child.threadId]);
     assert.equal(store.dependencyCreation(missed.threadId, missed.orderId)?.needsHuman, true);
-    assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
+    assert.equal(store.schemaStatus().version, SCHEMA_VERSION);
     return result;
   });
 
   // This process models an index-unaware writer with the actual production Store. It is not a
   // predecessor-package check. Retention removes the source but has no rule for prospective keys.
   withStore(home, (store, db) => {
-    assert.equal(store.schemaStatus().version, OPEN_SCHEMA_VERSION);
+    assert.equal(store.schemaStatus().version, SCHEMA_VERSION);
     // An index-unaware writer can delete a middle Thread without changing the log identity or
     // maximum rowid. A matching append watermark cannot certify candidate rebuild coverage.
-    commitCollectionFence(store);
+    appendFixtureEvent(store);
     const watermark = () => ({ logId: store.getKv<string>("logId"),
       rowid: db.prepare("SELECT MAX(rowid) AS id FROM events").get()?.id });
     const before = watermark();
@@ -125,10 +125,10 @@ try {
   });
   withStore(home, (store, db) => {
     assert.equal(store.schemaStatus().version, SCHEMA_VERSION);
-    assert.ok(store.getKv(key("0000"))); // Opening 13 does not magically establish coverage either.
+    assert.ok(store.getKv(key("0000"))); // Reopening does not magically establish coverage either.
     assert.deepEqual(boundedRead(db), probe);
   });
-  console.log(JSON.stringify({ ...probe, unrelatedKeys: 32768, schemaOpen: OPEN_SCHEMA_VERSION, schemaFenced: SCHEMA_VERSION,
+  console.log(JSON.stringify({ ...probe, unrelatedKeys: 32768, schema: SCHEMA_VERSION,
     rollbackRestoresCandidate: true, projectionUnawareDeleteLeavesStaleCandidate: true,
     appendWatermarkUnchangedByDelete: true, metadataSeedMissesRetainedPublication: true }, null, 2));
 } finally {
