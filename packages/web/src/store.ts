@@ -41,8 +41,6 @@ export interface State {
   webStale?: boolean;
   /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
   pageStale?: { loaded: string; served: string };
-  /** Features the serving Daemon advertises (v4-12). */
-  features?: string[];
   /** The open Thread detail, kept live while open. */
   detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean };
   /** Latest update of a linked task while its parent is open, including across channels. */
@@ -176,7 +174,6 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     rootRefusal: rootOnline ? undefined : s.rootRefusal,
     router: s.router,
     registryVersion: s.registryVersion,
-    features: s.features,
     agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
     daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],

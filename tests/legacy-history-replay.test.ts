@@ -81,7 +81,7 @@ it("writes one creation per Order: a scaffold synthetic creation is the same one
   expect(second.fromRoot(other)).toMatchObject({ kind: "rejected", code: "event_conflict" });
   const health = priv(second.d.daemon).replicationHealth();
   expect(health.skipped).toEqual({ event_conflict: 1 });
-  expect(health.recentRejections).toEqual([expect.objectContaining({ threadId: created.threadId, eventId: other.eventId, code: "event_conflict", from: "legacy-root" })]);
+  expect(health.refusals.recent).toEqual([expect.objectContaining({ threadId: created.threadId, eventId: other.eventId, code: "event_conflict", from: "legacy-root" })]);
   expect(second.d.daemon.store.readEvents(second.d.daemon.metaOf(created.threadId)!.file).filter((e) => e.event.type === "order.created")).toHaveLength(1);
 });
 
@@ -95,7 +95,7 @@ it("refuses a Root-attested transition whose Order has no creation here, and kee
   expect(fromRoot({ ...closed, eventId: "01JNOCREATION0000000000000", orderId: "no-such-order" })).toMatchObject({ kind: "rejected", code: "bad_identity" });
   // A malformed close is refused although it is Root-attested.
   expect(fromRoot({ ...closed, eventId: "01JBADSTATUS00000000000000", event: { ...closed.event, status: "working" } } as ThreadEnvelope)).toMatchObject({ kind: "rejected" });
-  const reasons = priv(d.daemon).replicationHealth().recentRejections.map((r: { message: string }) => r.message).join("\n");
+  const reasons = priv(d.daemon).replicationHealth().refusals.recent.map((r: { message: string }) => r.message).join("\n");
   expect(reasons).toMatch(/no creation of this Order here/);
 });
 
@@ -107,7 +107,7 @@ it("keeps every check for a Root log entry that carries an eventHostId", async (
   expect(fromRoot({ ...created, eventHostId: ROOT_ID }).kind).not.toBe("rejected");
   // The creation names a Host; a transition from a different one is not the owner's.
   expect(fromRoot({ ...closed, eventHostId: "01JZZZZZZZZZZZZZZZZZZZZZZZ" })).toMatchObject({ kind: "rejected", code: "bad_identity" });
-  expect(priv(d.daemon).replicationHealth().recentRejections.at(-1)).toMatchObject({ type: "order.closed", code: "bad_identity", message: expect.stringContaining("recorded Order owner") });
+  expect(priv(d.daemon).replicationHealth().refusals.recent.at(-1)).toMatchObject({ type: "order.closed", code: "bad_identity", message: expect.stringContaining("recorded Order owner") });
 });
 
 it("§3.3: accepts subthread.closed from the recorded owner of its Order over a link, refuses it from another Host", async () => {

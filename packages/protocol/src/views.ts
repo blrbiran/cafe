@@ -26,8 +26,6 @@ export interface SnapshotView {
   agents: AgentRecord[];
   daemons: DaemonRecord[];
   threads: ThreadMeta[];
-  /** Features the serving Daemon advertises (v4-12); absent = an older build (support unconfirmed). */
-  features?: string[];
   /** The daemon's in-memory web UI is older than the build on disk; restart it. */
   webStale?: boolean;
   /** #266: the entry script of the web build this daemon serves (`/index-<hash>.js`). */

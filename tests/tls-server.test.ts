@@ -6,7 +6,7 @@ import { generateCa } from "../packages/daemon/src/tls/certs.ts";
 import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 import { once } from "node:events";
 import WebSocket from "ws";
-import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
+import { Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 
 /**
@@ -59,7 +59,6 @@ describe("TLS listener", () => {
       await expect(host.request(Methods.initialize, {
         kind,
         protocolVersion: PROTOCOL_VERSION,
-        features: CURRENT_FEATURES,
         host: "unenrolled",
         hostAuthVersion: 1,
         rootHostId: d.daemon.hostId,

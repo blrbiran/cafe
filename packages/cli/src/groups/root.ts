@@ -112,8 +112,7 @@ root
     const tls = readTlsConfig(c);
     // #459: one classification (hubLink) and doctor's wording for it (rootCheck). Without a running
     // daemon the configuration says what this machine is meant to be; only a configured hub is probed.
-    // An older daemon does not say whether it expects a hub (rootExpected): the configuration does.
-    const link = hubLink(own ? { rootExpected: usesHub(c), ...own } : { isRoot: c.mode === "root", root: c.root, rootHostId: tls.rootHostId, rootExpected: usesHub(c) });
+    const link = hubLink(own ? own : { isRoot: c.mode === "root", root: c.root, rootHostId: tls.rootHostId, rootExpected: usesHub(c) });
     if (link.kind === "refused") {
       throw new Error(`root ${link.hub ?? c.root ?? "(the hub)"} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }

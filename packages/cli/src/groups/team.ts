@@ -10,7 +10,6 @@ import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
-import { CliError } from "../errors.ts";
 
 import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
 
@@ -32,7 +31,7 @@ const rosterAtFromCwd = (dir: string) => {
   if (warning) console.error(warning);
   return { rosterDir: found.rosterDir, team: found.team, ignored: found.ignored };
 };
-/** v4-31: this Host's running teams, best effort (an older or stopped daemon gives none). */
+/** v4-31: this Host's running teams, best effort (a stopped daemon gives none). */
 const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((r) => (Array.isArray(r) ? r : [])).catch(() => [] as SyncedRoster[]);
 /**
  * v4-31 (#302): find the roster for a team command. An explicit --dir is used as given. Otherwise the
@@ -78,18 +77,9 @@ const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterD
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;
 
-/**
- * #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk.
- * A daemon from before this change refuses the `members` field, so retry once with the older
- * roster-shaped `team` body (same selection).
- */
-async function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }, legacy: Record<string, unknown>): Promise<unknown> {
-  try {
-    return await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
-  } catch (err) {
-    if (!/unknown field\(s\): members/.test((err as Error).message)) throw err;
-    return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...legacy }) });
-  }
+/** #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk. */
+function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }): Promise<unknown> {
+  return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
 }
 
 const team = program.command("team").description("agent teams declared in .cafe (v4-11)");
@@ -187,7 +177,7 @@ team
     // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
     const publish = selected;
     if (publish.length) {
-      await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) }, { team: { ...spec, members: publish } });
+      await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) });
     }
     const requested = new Set(missingHeadless.map((m) => m.name));
     const launched = requested.size
@@ -407,7 +397,7 @@ team
       const local = syncedRosterAt(explicit, synced);
       rosterDir = resolve(explicit);
       const members = local?.members ?? (names.length && existsSync(join(rosterDir, ".cafe")) ? rosterAt(rosterDir).team.members : undefined);
-      // Explicit single-member stops also work against older daemons after the roster file is gone.
+      // Explicit single-member stops also work after the roster file is gone.
       if (!members && names.length > 1) throw new Error("cannot validate member names without a saved roster; stop one member at a time or stop the whole team");
       known = members?.map((member) => member.name) ?? names;
     } else {
@@ -456,7 +446,7 @@ team
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
     if (!o.dryRun) await ensureDaemon();
-    const health = await requireProtocol();
+    await requireProtocol();
     const rosterPath = o.teamDir ?? o.dir;
     let rosterDir = resolve(rosterPath ?? process.cwd());
     const safetyOnly = rosterPath === undefined;
@@ -469,12 +459,6 @@ team
       if (o.dryRun) {
         const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/baristas", {
           method: "POST", body: JSON.stringify({ dir: rosterDir, members: spec.members.map((member) => member.name), sync: true, dryRun: true }),
-        }).catch((error: unknown) => {
-          // Older daemons reject unknown fields before applying the roster. Never retry without dryRun.
-          if (error instanceof CliError && error.code === "bad_request" && /^unknown field\(s\): dryRun;/.test(error.message)) {
-            throw new Error(`${health.host} does not support team sync previews yet. Upgrade cafe on that Host and restart its daemon (cafe daemon restart).`);
-          }
-          throw error;
         });
         const lines = [
           ["would stop", plan.stopped], ["would restart", plan.restarted], ["would start", plan.started], ["stays stopped", plan.staysStopped],
@@ -487,7 +471,7 @@ team
       // v4-31 (#301): say before applying which running members the file no longer names.
       const leaving = selected.running?.file.state === "differs" ? selected.running.file.onlyRunning : [];
       if (leaving.length) console.error(`this sync stops ${leaving.join(", ")}: not in the .cafe file`);
-      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as {
+      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }) as {
         publishPending?: boolean; desired?: string[]; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
       };
       const desired = result.desired ? new Set(result.desired) : undefined;

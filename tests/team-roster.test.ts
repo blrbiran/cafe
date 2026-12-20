@@ -54,7 +54,7 @@ team:
     const post = (sync: boolean) => fetch(`http://${d.addr}/api/baristas`, {
       method: "POST",
       headers: { authorization: "Bearer t0k", "content-type": "application/json" },
-      body: JSON.stringify({ dir, team: { members: [{ name: "mon" }] }, sync }),
+      body: JSON.stringify({ dir, members: ["mon"], sync }),
     });
     const sync = await post(true);
     expect(await sync.json()).toMatchObject({ published: true, team: "repo" });

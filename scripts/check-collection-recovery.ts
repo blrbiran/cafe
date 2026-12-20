@@ -76,8 +76,7 @@ try {
   await until(() => owner.daemon.thread(before.threadId)?.meta.status === "done" ? true : undefined);
   const backup = join(sandbox, "before-policy.db");
   assert.equal((await backupDatabase(ownerHome, backup)).schemaVersion, 12);
-  const baseFeatures = owner.daemon.features.bind(owner.daemon);
-  owner.daemon.features = () => [...baseFeatures(), "local-collection-v1"];
+  (owner.daemon as { localCollection: boolean }).localCollection = true;
   const customer = new CafeClient({ daemon: addr });
   cleanup.push(() => customer.close());
   await customer.connect();

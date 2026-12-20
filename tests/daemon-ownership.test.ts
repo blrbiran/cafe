@@ -1,3 +1,4 @@
+import { PROTOCOL_VERSION } from "@cafe/protocol";
 // #88: `cafe daemon stop|restart` must only stop the daemon that belongs to this CAFE_HOME.
 // A decoy HTTP server stands in for "some other daemon on the port"; no real daemon is
 // started here, because /api/shutdown on an in-process daemon would SIGTERM the test worker.
@@ -27,7 +28,7 @@ async function decoy(health: Record<string, unknown>): Promise<Decoy> {
     authHeaders.push(req.headers.authorization);
     res.writeHead(200, { "content-type": "application/json" });
     const url = req.url ?? "";
-    const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", ...health }
+    const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", protocolVersion: PROTOCOL_VERSION, ...health }
       : url === "/api/snapshot" ? { threads: [], agents: [], daemons: [], webStale: false }
       : url === "/api/config" ? { pending: [] }
       : url === "/api/agents" ? []

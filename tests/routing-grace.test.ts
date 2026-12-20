@@ -10,8 +10,9 @@ import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, w
 
 const cleanup = useCleanup();
 
-function enableCollection(daemon: { features(): readonly string[] }) {
-  vi.spyOn(daemon, "features").mockReturnValue([...daemon.features(), "local-collection-v1"]);
+/** #332: the daemon option that accepts the local collection policy (off by default). */
+function enableCollection(daemon: { localCollection: boolean }) {
+  (daemon as { localCollection: boolean }).localCollection = true;
 }
 
 describe("fan-out wait policy (#39)", () => {
@@ -55,7 +56,7 @@ describe("fan-out wait policy (#39)", () => {
     const d = await startDaemon("collect-ingress", { mode: "root", timing: { ...FAST, graceMs } });
     cleanup.push(d.stop);
     // #332 stays behind the installed-package release gate.
-    expect(d.daemon.features()).not.toContain("local-collection-v1");
+    expect(d.daemon.localCollection).toBe(false);
     let acknowledgeSlow!: () => void;
     let releaseSlow!: () => void;
     const slowAck = new Promise<void>((resolve) => { acknowledgeSlow = resolve; });

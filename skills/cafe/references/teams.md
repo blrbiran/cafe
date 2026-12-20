@@ -57,10 +57,8 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
 - Channels are **not permissions**. The Web shows channel chips and a Teams page;
   the composer always names its destination (`→ #channel`), defaulting to the
   team's orchestrator in a team channel.
-- **Mixed releases fail honestly:** a Daemon advertises features on
-  `initialize`, `/api/health` and `/api/snapshot`. A newer client talking to an
-  older Daemon **refuses before creating an Order** when it asks for a channel,
-  `escalate`, `collect: all`, a team target or team identity; observer
-  registration is refused on the same rule, and `cafe team` preflights before
-  touching a worker. After upgrading, restart the daemon (`cafe daemon restart`)
-  and the session; `cafe doctor` reports a daemon without the current features.
+- **One release per network:** every machine runs the same cafe release. A
+  daemon refuses a connection on another protocol, and the CLI refuses to talk
+  to a daemon on another protocol before sending anything (`protocol_mismatch`).
+  After upgrading, restart the daemon (`cafe daemon restart`) and every agent
+  session; `cafe doctor` shows the protocol check.

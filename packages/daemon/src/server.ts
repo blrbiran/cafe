@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -635,7 +635,7 @@ const ROUTES: Route[] = [
       rootExpected: daemon.expectsRoot(),
       ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen, ...(daemon.rootRefusal ? { rootRefusal: daemon.rootRefusal } : {}) }),
     };
-    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
+    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, ...(daemon.localCollection ? { localCollection: true } : {}), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
   // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`
   // answers whole-table questions (event totals, replication lag); a liveness probe that polls every
@@ -1354,16 +1354,15 @@ const ROUTES: Route[] = [
       const body = await readJsonObject(req);
       // Unknown fields are refused, not ignored: `bin`/`args` used to start any local executable,
       // and silently ignoring them would start the default pi instead (#65).
-      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync", "dryRun"]);
+      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "members", "sync", "dryRun"]);
       const extra = Object.keys(body).filter((k) => !allowed.has(k));
       if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
-      const { dir, thread, member, teamDir, team } = body;
-      if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || (body.members === undefined && body.team === undefined))) {
+      const { dir, thread, member, teamDir } = body;
+      if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || body.members === undefined)) {
         throw new RpcError("bad_request", "dryRun requires a team sync");
       }
-      // #189: `members` (names) says who to start; the roster itself is always read from disk. `team`
-      // is the older, roster-shaped form of the same selection, kept for an older CLI.
-      if (body.members !== undefined || body.team !== undefined) {
+      // #189: `members` (names) says who to start; the roster itself is always read from disk.
+      if (body.members !== undefined) {
         // A full roster from `cafe team start`. The body only selects member NAMES: the roster on
         // disk is authoritative for the channel, agent and bin, so a network caller cannot choose
         // which executable this Host runs (#65; v4-11 review).
@@ -1385,10 +1384,10 @@ const ROUTES: Route[] = [
             }
             throw new RpcError("bad_request", (err as Error).message);
           }
-          if (body.members !== undefined && (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n))) {
+          if (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n)) {
             throw new RpcError("bad_request", "members must be a non-empty list of roster names");
           }
-          const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
+          const names: string[] = body.members as string[];
           const known = doc.team.members.map((m) => m.name);
           const unknown = names.filter((n) => !known.includes(n));
           if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);

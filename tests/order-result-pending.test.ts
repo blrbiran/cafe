@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { runCafe } from "./cli-runner.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { restartableRoot } from "./harness/pair.ts";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
@@ -172,15 +172,6 @@ describe("explicit result-pending marker (#304)", () => {
     await untilClosed(c, order.threadId, order.orderId);
     const request = { threadId: order.threadId, orderId: order.orderId, text: "cancellation came first" };
     await expect(dev.defer(request)).rejects.toMatchObject({ code: "order_closed" });
-    const previous = vi.spyOn(d.daemon, "features").mockReturnValue([]);
-    const old = new CafeClient({ daemon: d.addr });
-    cleanup.push(() => old.close());
-    try {
-      await old.connect();
-      await expect(old.defer(request)).rejects.toMatchObject({ code: "defer_unsupported" });
-    } finally {
-      previous.mockRestore();
-    }
     expect(await d.daemon.orderResult(order.threadId, order.orderId)).not.toHaveProperty("resultPending");
   });
 

@@ -2,16 +2,13 @@ import { isLoopbackAddr } from "./urls.ts";
 import * as nodeTls from "node:tls";
 import { daemonWsUrl } from "./urls.ts";
 import {
-  CURRENT_FEATURES,
   DEFAULT_PORT,
-  ORDER_START_FEATURE,
   type TaskGrant,
   type TaskStopView,
   HEARTBEAT_INTERVAL_MS,
   Methods,
   PROTOCOL_VERSION,
   type AgentIdentity,
-  type Feature,
   type AgentRecord,
   type AgentStatus,
   type WaitingFor,
@@ -161,18 +158,12 @@ export class CafeClient {
   private seenSince = new Set<string>();
   /** Process-local revision guard; registration is the reconnect catch-up. */
   private teamRosterRevision?: number;
-  /** The playbook/roster from `agent/register` (v4-13); absent on an older daemon. */
+  /** The playbook/roster from `agent/register` (v4-13); absent for a member of no team. */
   private _teamContext?: TeamContext;
   /** Identity of the last playbook card sent; a re-register with the same one is silent. */
   private teamContextKey?: string;
   private teamContextListeners = new Set<Listener<TeamContext>>();
   private rosterListeners = new Set<Listener<TeamRosterUpdate>>();
-  /** What the connected Daemon advertises (v4-12); undefined = it did not say. */
-  private daemonFeatures?: string[];
-  private daemonVersion?: string;
-  private daemonHost?: string;
-  /** Feature support proven by the registration echo when the Daemon advertises nothing. */
-  private echoed = new Set<string>();
   private warnings: string[] = [];
   private warningListeners = new Set<Listener<string>>();
   /** Recent events, so a listener attached after a fast thread closed can still read it. */
@@ -188,18 +179,7 @@ export class CafeClient {
     return !!this.peer && !this.peer.isClosed;
   }
 
-  /** Features the connected Daemon advertises; undefined means it did not advertise any (v4-12). */
-  get features(): string[] | undefined {
-    return this.daemonFeatures;
-  }
-
-  /** `true`/`false` when known (advertised or proven by the registration echo); undefined otherwise. */
-  supports(feature: string): boolean | undefined {
-    if (this.daemonFeatures) return this.daemonFeatures.includes(feature);
-    return this.echoed.has(feature) ? true : undefined;
-  }
-
-  /** A mixed-release warning raised on this connection (v4-12); not an error. */
+  /** A warning raised on this connection; not an error. */
   onWarning(fn: Listener<string>): () => void {
     this.warningListeners.add(fn);
     return () => this.warningListeners.delete(fn);
@@ -215,22 +195,6 @@ export class CafeClient {
     for (const fn of this.warningListeners) fn(text);
   }
 
-  private who(): string {
-    return `daemon ${this.daemonHost ?? this.opts.daemon} (cafe ${this.daemonVersion ?? "unknown"})`;
-  }
-
-  /** Actionable copy: restart if the capable build is already installed, otherwise upgrade there. */
-  private upgradeHint(what: string): string {
-    return `${what}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first, then restart.`;
-  }
-
-  private warnIgnored(feature: Feature, effect: string): void {
-    const state = this.supports(feature);
-    if (state === true) return;
-    const claim = state === false ? "does not support" : "does not advertise";
-    this.warn(this.upgradeHint(`${this.who()} ${claim} ${feature}; ${effect}`));
-  }
-
   /**
    * #410: this session asks before every start and wake (`orderStart`) and keeps its unsettled
    * grants; `source` is read after each (re)registration so the daemon learns them again.
@@ -243,11 +207,6 @@ export class CafeClient {
   onTaskStopped(fn: Listener<{ grantIds: string[]; threadId?: string; orderId?: string }>): () => void {
     this.taskStoppedListeners.add(fn);
     return () => this.taskStoppedListeners.delete(fn);
-  }
-
-  /** #410: whether this connection uses start grants (the daemon advertises them). */
-  get usesTaskGrants(): boolean {
-    return !!this.grantSource && this.supports(ORDER_START_FEATURE) === true;
   }
 
   /** #410: ask before a start or wake. Throws when the daemon cannot answer (do not start then). */
@@ -420,8 +379,6 @@ export class CafeClient {
       this.seenSince.clear();
       this._teamContext = undefined;
       this.teamRosterRevision = undefined;
-      this.echoed.clear();
-      this.daemonFeatures = undefined;
       // #257: a reconnect re-runs acceptQueuedAssignment from the durable queue; the in-process
       // dedupe for the previous connection must not make an already-dispatched assignment look new
       // (or hide a recoverable one). Redelivery of a dispatched row is prevented by queue.isClaimed.
@@ -498,7 +455,7 @@ export class CafeClient {
       // #276 (v4-18): the Daemon closes a socket that stops answering pings, but a client whose own
       // side is half-open (a laptop that slept through the close) never hears it: the global
       // WebSocket cannot see pings, and an idle client never writes. After a quiet spell it asks the
-      // Daemon anything — every Daemon answers, even an older one (`unknown_method`) — and treats
+      // Daemon anything — every Daemon answers — and treats
       // silence as a dead link, which runs the ordinary reconnect.
       let lastInbound = Date.now();
       ws.addEventListener("message", (e) => {
@@ -525,38 +482,17 @@ export class CafeClient {
       ws.addEventListener("open", async () => {
         try {
           if (!current()) throw new Error("cafe connection closed");
-          const hello = await peer.request<{ host?: string; cafeVersion?: string; features?: string[] }>(Methods.initialize, {
+          await peer.request(Methods.initialize, {
             protocolVersion: PROTOCOL_VERSION,
             kind: "agent",
             token: this.opts.token,
             cafeVersion: this.opts.cafeVersion,
-            features: [...CURRENT_FEATURES],
           });
           if (!current()) throw new Error("cafe connection closed");
-          this.daemonFeatures = Array.isArray(hello.features) ? hello.features : undefined;
-          this.daemonVersion = hello.cafeVersion;
-          this.daemonHost = hello.host;
           this.peer = peer;
           // Keep the same agentId across reconnects so in-flight Orders stay attributable.
           const identity = this.identity ? { ...this.identity, resumeAgentId: this.record?.agentId ?? this.resumeState?.agentId ?? this.identity.resumeAgentId } : undefined;
           if (identity) {
-            // A confirmed-incapable Daemon is refused before publishing the identity (v4-12 D3).
-            if (identity.observer && this.supports("digests") === false) {
-              throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} does not support digests; observer registration was refused`));
-            }
-            // v4-13: a team member against a daemon that would treat `to: <team>` as a multicast
-            // or strip the team front-door semantics must not connect as a member.
-            if (identity.team && this.supports("team-sessions") !== true) {
-              // Same cleanup as the observer refusal: never look connected after a refused identity.
-              this.peer = undefined;
-              peer.closed();
-              try {
-                ws.close();
-              } catch {
-                // already closing
-              }
-              throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} does not support team-sessions; team registration was refused`));
-            }
             const registered = await peer.request<AgentRecord & { teamContext?: TeamContext; resumeRefused?: "not_issued_here" }>(Methods.agentRegister, {
               ...identity, resumeProof: this.resumeProof,
               ...(process.env.CAFE_HEADLESS === "1" ? { supervisedSession: true } : {}),
@@ -590,7 +526,7 @@ export class CafeClient {
             }
             this.setTeamContext(registered.teamContext);
             // #410: tell the daemon which runs of ours may still be going (it forgets on restart).
-            if (this.grantSource && this.supports(ORDER_START_FEATURE) === true) {
+            if (this.grantSource) {
               void peer.request<{ stopped?: string[] }>(Methods.taskGrants, { grants: this.grantSource() }).then((r) => {
                 if (r?.stopped?.length) for (const fn of this.taskStoppedListeners) fn({ grantIds: r.stopped });
               }).catch((err: unknown) => this.warn(`could not report running Cafe work: ${(err as Error).message}`));
@@ -600,29 +536,6 @@ export class CafeClient {
             if ((this.lastStatus && this.lastStatus !== registered.status) || this.lastWaitingFor) {
               void peer.request(Methods.agentStatus, this.statusParams(this.lastStatus ?? registered.status)).catch(() => {});
             }
-            // With no advertisement, the echo still proves support: an old Daemon strips these.
-            const lost: string[] = [];
-            if (identity.observer && this.record.observer) this.echoed.add("digests");
-            if (identity.observer && !this.record.observer) lost.push("observer");
-            if (identity.team && this.record.team) this.echoed.add("teams");
-            if (identity.team && !this.record.team) lost.push("team");
-            if (identity.channels?.length && this.record.channels?.length) this.echoed.add("channels");
-            if (identity.channels?.length && !this.record.channels?.length) lost.push("channels");
-            if (identity.duty && !this.record.duty) lost.push("duty");
-            if (lost.includes("observer")) {
-              // Never stay connected as a routable Barista when the caller asked to observe. The
-              // close below removes the record; the local filter (v4-12 D5) kept it off the network.
-              this.record = undefined;
-              this.peer = undefined;
-              peer.closed();
-              try {
-                ws.close();
-              } catch {
-                // already closing
-              }
-              throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} ignored observer: true; observer registration was refused`));
-            }
-            if (lost.length) this.warn(this.upgradeHint(`${this.who()} did not keep ${lost.join(", ")} on the registration; this session is an ordinary Barista`));
           }
           // The backoff restarts only once the whole registration succeeded: a refused registration
           // used to reset it at `initialize` and then retry every 500 ms forever.
@@ -642,9 +555,9 @@ export class CafeClient {
           const code = (err as RpcError)?.code;
           retryOnConnect = isRegistrationTransition(code) && this.connecting;
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
-          // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
+          // be a live previous connection the daemon has not dropped yet; keep retrying (with backoff).
           // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
-          // Counted over time, not attempts: an older daemon keeps a stale socket for up to a minute.
+          // Counted over time, not attempts: a stale socket can take up to a minute to go.
           if (code === "bad_identity" && /did not restore/.test((err as Error).message)) {
             this.restoreMisses++;
             this.firstMissAt ??= Date.now();
@@ -858,27 +771,10 @@ export class CafeClient {
   /** Create an Order as a Customer; Thread events arrive via onThreadEvent. */
   async ask(params: Partial<CreateOrderParams> & { body: string }): Promise<{ orderId: string; threadId: string; decision: RoutingDecision }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    // v4-13: a field the daemon cannot honour is refused BEFORE an Order exists. A silent
-    // downgrade (an escalation that becomes a normal ask, a team message that broadcasts) is
-    // worse than an error because the sender believes the wrong semantics succeeded.
-    const need = (feature: Feature, used: boolean, effect: string): void => {
-      if (!used || this.supports(feature) === true) return;
-      throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} does not support ${feature}; ${effect}`));
-    };
-    need("escalate", params.escalate === true, "the clarification would become a normal routed ask");
-    need("collect", params.collect === "all", "the thread may close on the first answer instead of waiting for every target");
-    need("channels", !!params.channel && params.channel !== "default", `channel #${params.channel} would be ignored`);
-    const ownTeam = !!params.to && (params.to === this.identity?.team || params.to === this.record?.team);
-    need("team-sessions", ownTeam, `to: ${params.to} would reach every member instead of the orchestrator`);
     const res = await this.peer.request<{ orderId: string; threadId: string; decision: RoutingDecision }>(Methods.orderCreate, { kind: "order", ...params }, 120_000);
     this.askedOrders.delete(res.threadId);
     this.askedOrders.set(res.threadId, res.orderId);
     if (this.askedOrders.size > 1024) this.askedOrders.delete(this.askedOrders.keys().next().value!);
-    if (params.escalate) {
-      // The daemon advertised escalate; if the decision still did not reach the parent, say so.
-      const reachedParent = res.decision.router === "explicit" && /escalate/i.test(res.decision.reason);
-      if (!reachedParent) this.warnIgnored("escalate", "the question became a normal routed ask instead of a sub-Thread to the parent");
-    }
     return res;
   }
 
@@ -888,12 +784,9 @@ export class CafeClient {
 
   /**
    * Round 120 (#304): declare that this accepted Order has no result yet; the Order closes done but
-   * its result reads as pending until `report()` delivers it. Requires `explicit-defer-v1`.
+   * its result reads as pending until `report()` delivers it.
    */
   async defer(params: { threadId: string; orderId: string; text: string }): Promise<void> {
-    if (!this.features?.includes("explicit-defer-v1")) {
-      throw new RpcError("defer_unsupported", "this daemon does not support marking a result as pending");
-    }
     await this.req(Methods.orderDefer, params);
   }
 
@@ -910,7 +803,7 @@ export class CafeClient {
     replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
-    /** E4 (#350): linked child outcomes, unresolved first; absent on older daemons. */
+    /** E4 (#350): linked child outcomes, unresolved first; absent when there are none. */
     children?: ChildFact[];
     childrenPartial?: true;
   }> {

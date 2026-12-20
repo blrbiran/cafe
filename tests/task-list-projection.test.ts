@@ -114,7 +114,6 @@ it("chooses the local Order scope after the Root response but preserves the requ
   const { daemon } = child;
   const peer = new Peer({ send() {}, close() {} });
   daemon["uplink"] = peer;
-  daemon["rootFeatures"] = ["team-child-view"];
   let release!: (rows: unknown[]) => void;
   const response = new Promise<unknown[]>((resolve) => { release = resolve; });
   const request = vi.spyOn(peer, "request").mockReturnValue(response);

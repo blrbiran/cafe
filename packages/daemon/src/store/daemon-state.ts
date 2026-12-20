@@ -12,7 +12,7 @@ import type { SqliteDb } from "./core.ts";
  * Statements only: callers run them inside `Store.durably`, which commits before it returns.
  */
 export const STATE_LISTS = ["barista_specs", "team_write_scopes", "team_path_grants"] as const;
-export const STATE_MAPS = ["barista_runtime", "team_sync", "team_relocated_roots", "team_rosters", "task_stops", "withdrawal_outbox", "withdrawn_orders", "owner_links", "barista_last"] as const;
+export const STATE_MAPS = ["barista_runtime", "team_sync", "team_relocated_roots", "team_rosters", "task_stops", "withdrawal_outbox", "withdrawn_orders", "owner_links", "barista_last", "replication_refusals"] as const;
 export type StateList = (typeof STATE_LISTS)[number];
 export type StateMap = (typeof STATE_MAPS)[number];
 
@@ -120,6 +120,12 @@ export class DaemonState {
   delete(table: StateMap, key: string): void {
     this.epoch++;
     this.db.prepare(`DELETE FROM state_${table} WHERE key = ?`).run(key);
+  }
+
+  /** Keep only the newest `keep` rows of a map (insertion order); the keys that went. */
+  trimMap(table: StateMap, keep: number): string[] {
+    this.epoch++;
+    return (this.db.prepare(`DELETE FROM state_${table} WHERE rowid IN (SELECT rowid FROM state_${table} ORDER BY rowid DESC LIMIT -1 OFFSET ?) RETURNING CAST(key AS BLOB) AS key`).all(keep) as { key: Uint8Array }[]).map((r) => textOf(r.key));
   }
 
   /** Make the map equal `next`: rewrite the values that changed, delete the keys that went. */

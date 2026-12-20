@@ -1,3 +1,6 @@
+// #332 gate (Round 169): the candidate must run with the local collection policy on. That is the daemon
+// option `localCollection` (health shows `localCollection: true`); no CLI flag or config sets it yet,
+// so this check needs a candidate build that passes it when the policy is ready to ship.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -31,7 +34,7 @@ const token = randomUUID();
 const jsonHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json", "x-cafe-order-owner": randomBytes(32).toString("hex") };
 const exact = ({ threadId, orderId }: { threadId: string; orderId: string }) => `/api/threads/${threadId}/result?orderId=${orderId}`;
 type Result = { status: string; replies: { text: string }[] };
-type Health = { version: string; pid: number; homeId: string; schema: { version: number }; features: string[] };
+type Health = { version: string; pid: number; homeId: string; schema: { version: number }; localCollection?: boolean };
 
 function packageFixture(file: string, hash: string, ceiling: number) {
   file = resolve(file);
@@ -346,7 +349,8 @@ try {
             const health = await managedHealth(f, job, candidate.version, bin);
             assert.equal(health.pid, observed.pid);
             assert.equal(health.schema.version, 12);
-            assert(health.features.includes("local-collection-v1"));
+            // #332: the candidate must run with the local collection policy on (`localCollection` in health).
+            assert.equal(health.localCollection, true);
             ready = race ? await responders(f, true, 0, proxyLife.signal) : undefined;
             const collection = early ? await answer(f, true, proxyLife.signal) : undefined;
             proxyLife.signal.throwIfAborted();

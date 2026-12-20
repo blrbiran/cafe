@@ -21,7 +21,7 @@ const monWrite = "{ name: mon, duty: monitor, dir: notes, observer: true, access
 const monRead = "{ name: mon, duty: monitor, dir: notes, observer: true, access: read-only, bin: omp, description: \"Watches.\" }";
 const dev2 = "{ name: dev2, duty: developer, mode: tui, dir: dev2 }";
 
-it("explains that an older daemon cannot preview a sync and never retries the write (#318)", async () => {
+it("never retries a refused sync preview as a real sync (#318)", async () => {
   const home = tempDir(cleanup, "cafe-sync-preview-");
   writeFileSync(join(home, ".cafe"), roster([orch, monWrite]));
   mkdirSync(join(home, "notes"));
@@ -30,7 +30,7 @@ it("explains that an older daemon cannot preview a sync and never retries the wr
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "GET" && req.url === "/api/health") {
-      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", protocolVersion: PROTOCOL_VERSION, features: ["teams", "team-sessions"] }));
+      return res.end(JSON.stringify({ ok: true, host: "stub", version: "0.2.0", protocolVersion: PROTOCOL_VERSION }));
     }
     if (req.method === "GET" && req.url === "/api/team-rosters") return res.end("[]");
     if (req.method !== "GET") {
@@ -53,8 +53,7 @@ it("explains that an older daemon cannot preview a sync and never retries the wr
 
   const result = await run(home, home, `127.0.0.1:${address.port}`, "team", "sync", "--dir", home, "--dry-run");
   expect(result.status, result.stderr).toBe(1);
-  expect(result.stderr).toMatch(/older-host.*does not support.*sync preview/i);
-  expect(result.stderr).toMatch(/upgrade.*restart/i);
+  expect(result.stderr).toContain("dryRun");
   expect(posted).toEqual([{ method: "POST", url: "/api/baristas", body: expect.objectContaining({ sync: true, dryRun: true }) }]);
 }, 20_000);
 

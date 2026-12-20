@@ -3,7 +3,7 @@ import { isOpenStatus as openStatus } from "./status.ts";
 export { linkedChildOutcome } from "./status.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
-export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
+export { DEFAULT_PORT, onlineVersions, PROTOCOL_VERSION, protocolMismatch } from "./version.ts";
 
 /** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
 export const MAX_HTTP_JSON_BYTES = 1024 * 1024;
@@ -343,18 +343,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "Your job as orchestrator:",
       "- Split the task. Assign each part to one member at a time with to: \"<member>\".",
       ...roster.flatMap((m) => m.duty && m.dutyAliases?.length ? [`- Job phrases for ${m.duty}: ${m.dutyAliases.join(", ")}.`] : []),
-      // #200: only name a parameter the member's tool schema actually has. A process started before
-      // the capability existed otherwise follows instructions it cannot execute (seen on live omp
-      // TUI members: "unknown flag --parent", then two wasted turns).
-      ...(self.toolFeatures
-        ? (self.toolFeatures.includes("delegate")
-          ? ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation."]
-          : ["- This process's cafe_ask has no delegate option (older build): assign work by telling the member directly, and restart the member to gain delegate."])
-        : ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. If cafe_ask has no delegate option, this process runs an older build: check whether the cafe_ask tool lists a delegate parameter, and restart it before relying on multi-step delegation."]),
+      "- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation.",
       "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
-      ...(self.toolFeatures && !self.toolFeatures.includes("delegate")
-        ? ["- Multi-step work needs delegate, which this process lacks: restart the member to gain it. Until then, send each step as an explicit order with to: \"<member>\" and report what was done with cafe_reply({ finalResult: true })."]
-        : ["- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true })."]),
+      "- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true }).",
       // #176: "unless it is small" was not decidable. The rule below is: a model can apply it and a
       // person can check it afterwards (`cafe thread` says "delegated N" or "finished it alone").
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
@@ -672,8 +663,6 @@ export const DaemonRecord = z.object({
   lastSeenAt: z.number(),
   /** cafe release running on that Host (absent: older than this field). */
   version: z.string().optional(),
-  /** Features that Host's Daemon supports (v4-12); absent = an older release. */
-  features: z.array(z.string()).optional(),
   /** Its last connection was refused (#89: plaintext link to a TLS Root); cleared when it joins. */
   refused: z.object({ reason: z.literal("plaintext"), at: z.number() }).optional(),
   /** Set by the Root: an enrolled certificate admits this Host, so removing it revokes it (TLS). */
@@ -1795,7 +1784,7 @@ export const InitializeParams = z.object({
   host: z.string().optional(),
   /** Stable Root-assigned Host identity, authenticated by the TLS peer certificate. */
   hostId: z.string().optional(),
-  /** Version of the Host certificate identity protocol; absent on older Daemons. */
+  /** Version of the Host certificate identity protocol; a Host hello without 1 is refused (`host_auth_required`). */
   hostAuthVersion: z.number().int().optional(),
   /** The Root identity a child has pinned locally for this network. */
   rootHostId: z.string().optional(),
@@ -1807,8 +1796,6 @@ export const InitializeParams = z.object({
   registryVersion: z.number().int().optional(),
   /** cafe release of the connecting side, for mismatch messages and the Network view. */
   cafeVersion: z.string().optional(),
-  /** Features the connecting side supports (v4-12); absent = an older release. */
-  features: z.array(z.string()).optional(),
 });
 export type InitializeParams = z.infer<typeof InitializeParams>;
 

@@ -5,12 +5,13 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
-import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
+import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
 import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
+import type { RefusalSummary } from "../../daemon/src/replication-refusals.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
@@ -30,6 +31,25 @@ export function proxyHint(env: Record<string, string | undefined> = process.env,
   if (!set.length) return undefined;
   return `cafe does not use a system proxy (${set.join(", ")} is set), so it dials the Root directly; if the Root is only reachable through the proxy, cafe cannot connect`;
 }
+/**
+ * Round 169: events other machines sent that this daemon refused are history this Home does not
+ * have. The daemon keeps them across restarts (`replication.refusals` in /api/health) until the same
+ * event is stored after all; nothing to say when there are none.
+ */
+export function replicationCheck(replication: { refusals?: RefusalSummary } | undefined): DoctorCheck | undefined {
+  const refusals = replication?.refusals;
+  if (!refusals?.count) return undefined;
+  const latest = refusals.recent.at(-1);
+  const codes = Object.entries(refusals.byCode).map(([code, n]) => `${code} ${n}`).join(", ");
+  const what = latest ? `; latest: ${latest.type ?? "an event"}${latest.from ? ` from ${latest.from}` : ""}: ${latest.message}` : "";
+  return {
+    name: "replication",
+    level: "warn",
+    detail: `${refusals.count} ${refusals.count === 1 ? "event from another machine was" : "events from other machines were"} refused, so this Home is missing that history (${codes})${what}`,
+    next: "run the same cafe version on every machine and restart their daemons; if this stays, send cafe doctor --json to the cafe developers",
+  };
+}
+
 export interface DoctorCheck {
   name: string;
   level: "ok" | "warn" | "fail";
@@ -75,20 +95,16 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       return { ok: false, checks };
     }
     checks.push({ name: "daemon", level: "ok", detail: `${daemonInfo.host}${daemonInfo.isRoot ? " (root)" : ""} at ${opts.base}${daemonInfo.version ? `, cafe ${daemonInfo.version}` : ""}` });
-    // Round 94 (#319 v10 B1): a Daemon of another protocol cannot work with this CLI at all; say so
-    // and how to upgrade, instead of the softer "does not advertise features" a protocol-1 build got.
+    // Round 94 (#319 v10 B1), Round 169: a Daemon of another protocol cannot work with this CLI at all;
+    // say so and how to upgrade. One protocol per network: there is no feature list to compare.
     const mismatch = protocolMismatch(daemonInfo);
     if (mismatch) {
       checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "check the CLI and daemon versions, then plan a coordinated upgrade" });
-    } else if (Array.isArray(daemonInfo.features)) {
-      // v4-12: a Daemon that does not advertise the current feature set is older than this CLI.
-      const missing = missingFeatures(daemonInfo.features, [...CURRENT_FEATURES]);
-      checks.push(
-        missing.length
-          ? { name: "features", level: "warn", detail: `${daemonInfo.host} (cafe ${daemonInfo.version ?? "unknown"}) does not advertise ${missing.join(", ")}`, next: `restart the daemon on ${daemonInfo.host} (cafe daemon restart) after upgrading it` }
-          : { name: "features", level: "ok", detail: `${daemonInfo.features.length} feature(s) advertised` },
-      );
+    } else {
+      checks.push({ name: "protocol", level: "ok", detail: `protocol ${PROTOCOL_VERSION}, the same as this CLI` });
     }
+    const replication = replicationCheck(daemonInfo.replication);
+    if (replication) checks.push(replication);
   } catch (err) {
     // Round 166: a daemon this Home's person stopped is a state they chose, not a fault; one that is
     // simply not running is said plainly ("fetch failed" read like a crash).
@@ -332,7 +348,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
         }
       }
     } catch {
-      // An older daemon without /api/doctor: nothing more to add.
+      // Best effort: the daemon did not answer /api/doctor, so there is nothing more to add.
     }
   }
 

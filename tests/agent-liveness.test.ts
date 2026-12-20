@@ -77,7 +77,7 @@ describe("agent liveness (#276)", () => {
       const n = ++connections;
       const peer = new Peer(ws);
       ws.on("error", () => {});
-      peer.on(Methods.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, cafeVersion: "test", host: "stub", features: [] }));
+      peer.on(Methods.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, cafeVersion: "test", host: "stub" }));
       ws.on("message", (data) => {
         const text = data.toString();
         // Connection 1 goes silent after the handshake: it never answers anything again.

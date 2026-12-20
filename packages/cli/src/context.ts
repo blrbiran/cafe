@@ -13,7 +13,7 @@ import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
-import { protocolMismatch, type Feature } from "@cafe/protocol/version";
+import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";
@@ -58,6 +58,8 @@ export function base(): string {
 }
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
+/** Requests that must work across a protocol bump: the health probe itself and stopping the old daemon. */
+const PROTOCOL_EXEMPT = new Set(["/api/health", "/api/shutdown"]);
 export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
   init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
@@ -67,6 +69,9 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   // explicit CAFE_DAEMON says the caller chose the target.
   const endpoint = new URL(base());
   if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
+  // Round 169: one protocol for the whole network; every request but the probe and the stop that an
+  // upgrade needs is refused before it is sent to a daemon on another protocol (checked once per process).
+  if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
     const config = loadConfig();
@@ -83,7 +88,7 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   return (await remoteRequest)(path, init);
 }
 
-/** #461: agents a person stopped on this daemon, with how they last ran; none from an older daemon (404). */
+/** #461: agents a person stopped on this daemon, with how they last ran (best effort: none on a failure). */
 export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
@@ -168,29 +173,20 @@ export function localOperatorKey(): string {
 let lastHealthCode: string | undefined;
 let lastHealthError: string | undefined;
 
-export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number; features?: string[] };
-
-/**
- * A mixed-release note (v4-12). `undefined` means the feature is advertised. When the list is
- * absent, say "does not advertise" — an older build may still support it (support unconfirmed).
- */
-export function featureWarning(h: DaemonHealth, feature: string, effect: string): string | undefined {
-  if (Array.isArray(h.features) && h.features.includes(feature)) return undefined;
-  const claim = Array.isArray(h.features) ? "does not support" : "does not advertise";
-  return `${h.host} (cafe ${h.version ?? "unknown"}) ${claim} ${feature}; ${effect}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first.`;
-}
+export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number };
 
 let protocolChecked: Promise<DaemonHealth> | undefined;
 
 /**
- * Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before any write. Checked once per
- * process; it replaces the per-feature checks for the early capabilities (teams, channels,
- * escalate, collect, team-sessions), which every protocol-2 daemon has.
+ * Refuse a daemon on another protocol (#319 v10 B1; Round 169: one release per network). Checked
+ * once per process: `daemonRequest()` runs it before every request but the health probe and
+ * shutdown, and a command that changes local files first calls it up front so it fails before them.
  */
 export function requireProtocol(): Promise<DaemonHealth> {
   protocolChecked ??= api<DaemonHealth>("/api/health").then((h) => {
     const mismatch = protocolMismatch(h);
-    if (mismatch) throw new Error(mismatch);
+    // Round 169: on this machine the usual cause is a daemon still running the previous build.
+    if (mismatch) throw new Error(isLocalDaemon() ? `${mismatch}\nnext: this machine's daemon still runs another build: cafe daemon restart` : mismatch);
     return h;
   }, (err: unknown) => {
     // An unreachable daemon is not an answer; the next call asks again.
@@ -198,14 +194,6 @@ export function requireProtocol(): Promise<DaemonHealth> {
     throw err;
   });
   return protocolChecked;
-}
-
-/** v4-13: refuse a field the daemon cannot honour before creating an Order (never a silent downgrade). */
-export async function requireFeature(feature: Feature, used: boolean, effect: string): Promise<void> {
-  if (!used) return;
-  const h = await api<DaemonHealth>("/api/health");
-  if (Array.isArray(h.features) && h.features.includes(feature)) return;
-  throw new Error(featureWarning(h, feature, effect));
 }
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;
@@ -694,7 +682,7 @@ export function versionLines(daemons: DaemonRecord[]): string[] {
   if (onlineVersions(daemons).length <= 1) return [];
   return [
     "warning:   machines run different cafe versions; install the same release everywhere",
-    ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown (older than 0.1.0)"}`),
+    ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown"}`),
   ];
 }
 

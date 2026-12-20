@@ -19,15 +19,13 @@ describe("Host and caller authorization protocol", () => {
     });
   });
 
-  it("only advertises the implemented authorization capabilities", () => {
-    expect(protocol.CURRENT_FEATURES).toContain("host-auth-v1");
-    expect(protocol.FEATURES).toContain("caller-auth-v1");
-    expect(protocol.CURRENT_FEATURES).not.toContain("caller-auth-v1");
-    expect(protocol.PROTOCOL_VERSION).toBe(7);
+  it("speaks protocol 8 and negotiates no features (Round 169)", () => {
+    expect(protocol.PROTOCOL_VERSION).toBe(8);
+    expect(protocol).not.toHaveProperty("FEATURES");
+    expect(protocol).not.toHaveProperty("CURRENT_FEATURES");
   });
 
   it("protocol 6 keeps the v16 log-shipping shape: no ordered-replication flag and no pull methods (#319 v16 §4.11)", () => {
-    expect(protocol.FEATURES as readonly string[]).not.toContain("ordered-replication-v1");
     const methods = Object.values(protocol.Methods) as string[];
     for (const gone of ["thread/events-since", "thread/replication-state", "thread/replication-hint"]) expect(methods).not.toContain(gone);
     expect(methods).toEqual(expect.arrayContaining(["log/page", "log/append", "log/prior"]));
