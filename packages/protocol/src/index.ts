@@ -1598,6 +1598,19 @@ export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines">
   return out;
 }
 
+/**
+ * #451: the one rule for naming an agent on a Thread: its live address when it is online, else the
+ * address the Thread recorded for it (`recordedAddresses`), else nothing. The recorded map is built
+ * once per lookup function, on first need.
+ */
+export function addressOn(
+  meta: Parameters<typeof recordedAddresses>[0],
+  live: (agentId: string) => string | undefined,
+): (agentId: string) => string | undefined {
+  let recorded: Map<string, string> | undefined;
+  return (agentId) => live(agentId) ?? (recorded ??= recordedAddresses(meta)).get(agentId);
+}
+
 /** Round 97: at most this many closed children are remembered per turn. */
 export const MAX_CLOSED_CHILDREN = 64;
 

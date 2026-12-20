@@ -106,6 +106,7 @@ import {
   type ThreadEventBody,
   eventAssignments,
   eventRoute,
+  addressOn,
   recordedAddresses,
   type ThreadMeta,
   TeamRecord,
@@ -775,7 +776,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.rebuildWithoutRowid();
       if (this.isRoot) this.store.dropRegistryCache();
       this.store.startJournal();
-      const decided = this.store.finishFollowupProjection((meta) => redecideFollowupOutcome(this.store, meta, (agentId) => this.followupAddress(meta, agentId)));
+      const decided = this.store.finishFollowupProjection((meta) => redecideFollowupOutcome(this.store, meta, (agentId) => this.addressOn(meta, agentId)));
       if (decided) this.log(`follow-up outcomes decided again from events for ${decided} failed Thread(s)`);
       this.mirrors = new Mirrors({
         store: this.store,
@@ -3579,10 +3580,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  /** r56: a decliner's address from the registry, else as the Thread recorded it (a removed member). */
-  private declinerAddress(agentId: string, meta: ThreadMeta): { address?: string } {
-    const address = this.registry.get(agentId)?.address ?? recordedAddresses(meta).get(agentId);
-    return address ? { address } : {};
+  /**
+   * r56/#451: an agent's address on a Thread — the registry's, else as the Thread recorded it (a removed
+   * member, an answerer gone offline before a follow-up; review I2).
+   */
+  private addressOn(meta: ThreadMeta, agentId: string): string | undefined {
+    return addressOn(meta, (id) => this.registry.get(id)?.address)(agentId);
   }
 
   private unregister(agentId: string): void {
@@ -6753,13 +6756,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  /**
-   * The address shown with a follow-up's earlier answer. An empty-route follow-up usually means that
-   * answerer is gone from the registry, so the Thread's own record of it is the fallback (review I2).
-   */
-  private followupAddress(meta: ThreadMeta, agentId: string): string | undefined {
-    return this.registry.get(agentId)?.address ?? recordedAddresses(meta).get(agentId);
-  }
 
   /** Write Thread metadata, keeping the write counters for /api/health. */
   private writeMeta(meta: ThreadMeta): void {
@@ -7456,7 +7452,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // Round 96 (#319 v12 A1): decided on a failed close from `events`, cleared when the row
         // leaves that failed Order; any other event costs nothing here.
         try {
-          const next = nextFollowupOutcome(this.store, meta, env, (agentId) => this.followupAddress(meta!, agentId));
+          const next = nextFollowupOutcome(this.store, meta, env, (agentId) => this.addressOn(meta!, agentId));
           if (next) {
             meta = next;
             this.metas.set(meta.threadId, meta);
@@ -9134,7 +9130,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       children: () => this.views.localTaskChildren(threadId, orderId),
       ...(childVisible ? { childVisible } : {}),
       replyAddress: (agentId) => this.registry.get(agentId)?.address,
-      declineAddress: (agentId, authorized) => this.declinerAddress(agentId, authorized),
+      declineAddress: (agentId, authorized) => { const address = this.addressOn(authorized, agentId); return address ? { address } : {}; },
     });
   }
 

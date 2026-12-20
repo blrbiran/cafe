@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { shellWord } from "../shell.ts";
 import { Command } from "commander";
-import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
@@ -491,11 +491,11 @@ program
     if (o.heartbeat) query.set("heartbeat", "1");
     const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
-    const recorded = recordedAddresses(t.meta);
+    const address = addressOn(t.meta, (agentId) => agents.get(agentId)?.address);
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
     const targets = t.meta.targetStates?.length
-      ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
+      ? `targets: ${t.meta.targetStates.map((s) => `${address(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
     // #414: the children are what was asked for, so a refusal (an unknown cursor) is an error,
     // never an empty page. Only decorations (names, health) may fall back quietly.
@@ -523,7 +523,7 @@ program
     const repeatsOrderStatus = delegatedChildren === 0 && taskStatus === status && (status === "failed" || status === "cancelled");
     const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
     const history = t.events.map((event) => {
-      const line = describe(event, agents, lateIds.has(event.eventId), recorded);
+      const line = describe(event, agents, lateIds.has(event.eventId), address);
       return line && stamped(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, event.at);
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);

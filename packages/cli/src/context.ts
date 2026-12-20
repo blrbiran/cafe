@@ -561,10 +561,10 @@ function routedLine(decision: RoutingDecision, who: (id?: string) => string): st
   return `→ routed (${decision.router}, ${decision.mode}) to ${decision.targets.map(who).join(", ") || "nobody"}: ${decision.reason}`;
 }
 
-export function describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string, AgentRecord>, afterCancel = false, recorded?: Map<string, string>): string | undefined {
+export function describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string, AgentRecord>, afterCancel = false, addressOf: (agentId: string) => string | undefined = (id) => agents.get(id)?.address): string | undefined {
   const late = afterCancel ? AFTER_CANCEL : "";
-  // r56: an Agent gone from the registry (e.g. removed from a roster) reads by its recorded address.
-  const who = (id?: string) => (id ? (agents.get(id)?.address ?? recorded?.get(id) ?? id) : "?");
+  // r56: an Agent gone from the registry (e.g. removed from a roster) reads by its recorded address (`addressOn`).
+  const who = (id?: string) => (id ? (addressOf(id) ?? id) : "?");
   const e = env.event;
   switch (e.type) {
     case "order.routed":

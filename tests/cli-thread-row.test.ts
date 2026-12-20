@@ -58,4 +58,20 @@ describe("cafe threads target column", () => {
     expect(silent).toContain("→ an agent no longer online");
     expect(silent).not.toContain("01AGENT");
   });
+
+  // #451: an agent that never replied (offline, removed) is still named by the address its target
+  // state, decline or earlier turn recorded — the same rule as `cafe thread` and the Web.
+  it.each([
+    ["targetStates", { targetStates: [{ agentId: "01AGENT", state: "acked", address: "dev#1@lab" }] }],
+    ["declines", { declines: [{ agentId: "01AGENT", address: "dev#1@lab", reason: "busy", at: 1 }] }],
+    ["earlierAddresses", { earlierAddresses: [{ agentId: "01AGENT", address: "dev#1@lab" }] }],
+  ])("names an offline target from %s", (_source, recorded) => {
+    const base = { threadId: "T1", status: "done", kind: "order", createdAt: 1, closedAt: 2, from: { id: "cli:x", address: "cli@mac", host: "mac" }, summary: "q", targets: ["01AGENT"], replies: [] };
+    expect(formatThreadRow({ ...base, ...recorded } as never, new Map())).toContain("→ dev#1@lab ");
+  });
+
+  it("prefers the online address over a recorded one", () => {
+    const base = { threadId: "T1", status: "done", kind: "order", createdAt: 1, closedAt: 2, from: { id: "cli:x", address: "cli@mac", host: "mac" }, summary: "q", targets: ["01AGENT"], replies: [], targetStates: [{ agentId: "01AGENT", state: "acked", address: "dev#1@old" }] };
+    expect(formatThreadRow(base as never, new Map([["01AGENT", { address: "dev#1@new" } as never]]))).toContain("→ dev#1@new ");
+  });
 });
