@@ -59,9 +59,14 @@ export function base(): string {
 }
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
-/** Requests that must work across a protocol bump: the health probe itself and stopping the old daemon. */
-const PROTOCOL_EXEMPT = new Set(["/api/health", "/api/shutdown"]);
-export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
+/**
+ * The request that must work across a protocol bump: stopping the old daemon. `/api/health` is the
+ * protocol probe itself (`probe: true`, only `checkProtocol` and `healthy`); every other health read
+ * waits for this process's protocol check, which may restart this machine's daemon, but is never
+ * refused by it (Round 171, walkthrough P2-1: a read sent in parallel showed the replaced daemon).
+ */
+const PROTOCOL_EXEMPT = new Set(["/api/shutdown"]);
+export async function daemonRequest(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<Response> {
   init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
   // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
@@ -72,7 +77,9 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
   // Round 169: one protocol for the whole network; every request but the probe and the stop that an
   // upgrade needs is refused before it is sent to a daemon on another protocol (checked once per process).
-  if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
+  if (path === "/api/health") {
+    if (!opts.probe) await requireProtocol().catch(() => undefined);
+  } else if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
     const config = loadConfig();
@@ -94,11 +101,11 @@ export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
 
-export async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T = any>(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<T> {
   const headers = new Headers({ "content-type": "application/json" });
   if (process.env.CAFE_TOKEN) headers.set("authorization", `Bearer ${process.env.CAFE_TOKEN}`);
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-  const res = await daemonRequest(path, { ...init, headers });
+  const res = await daemonRequest(path, { ...init, headers }, opts);
   const body = await res.json().catch(() => ({} as { error?: unknown; message?: unknown }));
   if (!res.ok) {
     // #383: keep the daemon's code in its own field so `--json` consumers can branch on it.
@@ -204,7 +211,7 @@ let restartTried = false;
 
 async function checkProtocol(): Promise<DaemonHealth> {
   const local = isLocalDaemon();
-  let h = await api<DaemonHealth>("/api/health");
+  let h = await api<DaemonHealth>("/api/health", {}, { probe: true });
   let advice = protocolAdvice(h, local);
   if (advice?.restartFixes && !restartTried && restartsOldDaemon()) {
     restartTried = true;
@@ -214,7 +221,7 @@ async function checkProtocol(): Promise<DaemonHealth> {
     } catch (error) {
       throw new CliError("protocol_mismatch", `${advice.message}; restarting this machine's daemon failed: ${(error as Error).message}\nnext: cafe daemon restart`);
     }
-    h = await api<DaemonHealth>("/api/health");
+    h = await api<DaemonHealth>("/api/health", {}, { probe: true });
     advice = protocolAdvice(h, local);
     // Restarted, still the old protocol: the autostart job runs another install of cafe.
     if (advice?.restartFixes) {
@@ -292,7 +299,7 @@ export async function healthy(): Promise<boolean> {
       // stopped one refuses at once, so the wider budget costs nothing when nothing is listening.
       signal: AbortSignal.timeout(isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000),
       ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
-    });
+    }, { probe: true });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
     lastHealthError = r.ok ? undefined : `HTTP ${r.status}`;
     if (r.ok && !process.env.CAFE_DAEMON) {
