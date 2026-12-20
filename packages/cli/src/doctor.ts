@@ -192,12 +192,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   ]);
   const userHome = opts.userHome ?? homedir();
   const source = opts.source ?? defaultExtensionPath();
-  const piUsed = existsSync(join(userHome, ".pi")) || runtimesHere.has("pi") || runtimesHere.has("omp");
-  checks.push(piExtensionCheck(piExtensionState(userHome, source), source, piUsed));
+  checks.push(piExtensionCheck(piExtensionState(userHome, source), terminalMembers(rosters, "pi")));
   // omp creates ~/.omp/natives the first time anything runs it (this check included); only a real
   // omp session makes ~/.omp/agent. An unused omp is not asked at all: no process, no row.
-  const ompUsed = existsSync(join(userHome, ".omp", "agent")) || runtimesHere.has("omp");
-  const ompCheck = ompUsed ? ompExtensionCheck(ompExtensionState(source)) : undefined;
+  const ompNeeded = terminalMembers(rosters, "omp");
+  const ompUsed = existsSync(join(userHome, ".omp", "agent")) || runtimesHere.has("omp") || ompNeeded.length > 0;
+  const ompCheck = ompUsed ? ompExtensionCheck(ompExtensionState(source), ompNeeded) : undefined;
   if (ompCheck) checks.push(ompCheck);
   // #222: a terminal started before the current extension file behaves like the old build. The
   // status line already reports build time; the doctor must also flag a running member that is
@@ -237,7 +237,6 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   }
   // Answered `--version`: an optional runtime that is absent is `ok` too, so the level alone does not say it.
   const installed = (bin: string) => checks.some((c) => c.name === bin && c.level === "ok" && !c.missing);
-  const agentCli = installed("codex") || installed("claude");
   // Round 162: whether Codex sessions join cafe by themselves (optional), and whether the hook still runs.
   if (installed("codex")) {
     const hook = codexHookState(opts.home ?? cafeHome(), opts.env ?? process.env);
@@ -245,12 +244,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   }
 
   const skillLinks = [join(userHome, ".claude/skills/cafe"), join(userHome, ".agents/skills/cafe")].filter((p) => existsSync(p));
+  // Walkthrough P2-5: the skill lets the Claude Code / Codex sessions a person opens ask through cafe;
+  // headless Baristas answer without it. Missing is optional, like the pi extension.
   checks.push(
     skillLinks.length
       ? { name: "skill", level: "ok", detail: skillLinks.join(", ") }
-      : agentCli
-        ? { name: "skill", level: "warn", detail: "the cafe skill is not linked for Claude Code / Codex", next: "cafe skill install" }
-        : { name: "skill", level: "ok", detail: "the cafe skill is not linked (optional: for Claude Code / Codex, neither is installed)", next: "cafe skill install" },
+      : { name: "skill", level: "ok", detail: "the cafe skill is not installed (optional: lets the Claude Code / Codex sessions you open ask through cafe)", next: "cafe skill install" },
   );
   // Round 160: agents use cafe through the CLI; the retired MCP registration and a missing Codex rule need `cafe skill install`.
   const env = opts.env ?? process.env;
@@ -383,21 +382,40 @@ export function teamRosterChecks(rosters: Array<Pick<SyncedRoster, "rosterDir" |
 }
 
 /**
- * #314: pi loads cafe from `extensions[]` and/or `packages[]`; say which. #313: an install still
- * naming the old entry file (src/index.ts) is a warning with the command that migrates it. `used`: pi is
- * set up for this account (~/.pi) or this Host runs a pi/omp Agent; otherwise a missing one is optional.
+ * Walkthrough P2-5: the daemon hands its headless pi/omp Baristas the extension itself (`-e`), so the
+ * installed one only matters for sessions a person opens in a terminal. Missing is optional (`ok`),
+ * unless a running team has terminal (`mode: tui`) members on that runtime: they cannot join without it.
  */
-export function piExtensionCheck(pi: PiExtensionState, source: string, used = true): DoctorCheck {
-  if (pi.installed && !pi.legacyEntry) return { name: "extension", level: "ok", detail: `pi: installed via ${pi.via.join(" and ")} in ${pi.settingsPath}` };
-  if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
-  if (!used) return { name: "extension", level: "ok", detail: "pi is not set up on this account (optional: only for pi members)", next: "cafe extension install --agent pi" };
-  return { name: "extension", level: "warn", detail: `pi: not installed (${source})`, next: "cafe extension install --agent pi" };
+const OPTIONAL_EXTENSION = "optional: lets pi sessions you open in a terminal join cafe";
+
+/** `team/member` for every terminal member of this Host's running teams that runs `runtime`. */
+export function terminalMembers(rosters: Array<Pick<SyncedRoster, "team" | "rosterDir" | "agent" | "members">>, runtime: "pi" | "omp"): string[] {
+  return rosters.flatMap((r) => r.members.filter((m) => {
+    const agent = m.agent ?? r.agent ?? "pi";
+    const runs = agent === "codex" || agent === "claude" ? agent : m.bin === "omp" || agent === "omp" ? "omp" : "pi";
+    return m.mode === "tui" && runs === runtime;
+  }).map((m) => `${r.team ?? r.rosterDir}/${m.name}`));
 }
 
-/** Where omp is used (Round 164 rule, as for pi): a missing cafe extension is a warning. */
-export function ompExtensionCheck(omp: OmpExtensionState): DoctorCheck | undefined {
+const neededBy = (members: string[]) => `; the terminal member${members.length === 1 ? "" : "s"} ${members.slice(0, 4).join(", ")}${members.length > 4 ? ", …" : ""} cannot join without it`;
+
+/**
+ * #314: pi loads cafe from `extensions[]` and/or `packages[]`; say which. #313: an install still
+ * naming the old entry file (src/index.ts) is a warning with the command that migrates it.
+ * `needed`: terminal members that run pi (see `terminalMembers`).
+ */
+export function piExtensionCheck(pi: PiExtensionState, needed: string[] = []): DoctorCheck {
+  if (pi.installed && !pi.legacyEntry) return { name: "extension", level: "ok", detail: `pi: installed via ${pi.via.join(" and ")} in ${pi.settingsPath}` };
+  if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
+  if (needed.length) return { name: "extension", level: "warn", detail: `the cafe extension for pi is not installed${neededBy(needed)}`, next: "cafe extension install --agent pi" };
+  return { name: "extension", level: "ok", detail: `the cafe extension for pi is not installed (${OPTIONAL_EXTENSION})`, next: "cafe extension install --agent pi" };
+}
+
+/** The same rule for omp; asked only where omp is used, so an unused omp gets no row (Round 166). */
+export function ompExtensionCheck(omp: OmpExtensionState, needed: string[] = []): DoctorCheck | undefined {
   if (!omp.available || omp.installed) return undefined;
-  return { name: "omp", level: "warn", detail: `omp: the cafe extension is not installed (${omp.detail})`, next: "cafe extension install --agent omp" };
+  if (needed.length) return { name: "omp", level: "warn", detail: `the cafe extension for omp is not installed (${omp.detail})${neededBy(needed)}`, next: "cafe extension install --agent omp" };
+  return { name: "omp", level: "ok", detail: `the cafe extension for omp is not installed (${OPTIONAL_EXTENSION.replace("pi sessions", "omp sessions")})`, next: "cafe extension install --agent omp" };
 }
 
 /** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */

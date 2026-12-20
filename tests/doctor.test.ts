@@ -79,12 +79,15 @@ describe("cafe doctor", () => {
     { name: "a registered codex Agent here", agents: [{ host: "test-box", agent: "codex" }], baristas: [], warn: ["codex"] },
     { name: "a supervised codex Barista that failed to register", agents: [], baristas: [{ agent: "codex", running: false, state: "failed" }], warn: ["codex"] },
     { name: "a codex Agent on another Host", agents: [{ host: "other-box", agent: "codex" }], baristas: [], warn: [] },
-    { name: "a supervised pi Barista", agents: [], baristas: [{ agent: "pi" }], warn: ["extension"] },
-  ])("warns only about runtimes this Host uses: $name", async ({ agents, baristas, warn }) => {
+    // Walkthrough P2-5: the daemon hands a headless pi Barista the extension; only terminal members need it installed.
+    { name: "a supervised pi Barista", agents: [], baristas: [{ agent: "pi" }], warn: [] },
+    { name: "a running team with a terminal pi member", agents: [], baristas: [],
+      rosters: [{ rosterDir: "/lab", team: "lab", members: [{ name: "orch", mode: "tui" }], file: { state: "matches" } }], warn: ["extension"] },
+  ])("warns only about runtimes this Host uses: $name", async ({ agents, baristas, warn, rosters = [] }) => {
     const home = tempDir(cleanup, "cafe-doc-runtimes-");
     const responses: Record<string, unknown> = {
       "/api/health": { host: "test-box", homeId: homeId(home), isRoot: true, protocolVersion: PROTOCOL_VERSION },
-      "/api/team-rosters": [], "/api/agents": agents, "/api/baristas": baristas, "/api/doctor": { checks: [] },
+      "/api/team-rosters": rosters, "/api/agents": agents, "/api/baristas": baristas, "/api/doctor": { checks: [] },
     };
     const fetchImpl = vi.fn<typeof fetch>(async (input) => Response.json(responses[new URL(String(input)).pathname]));
     vi.stubEnv("PATH", "");

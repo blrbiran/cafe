@@ -237,7 +237,9 @@ export function agentHostProblems(p: Omit<HostPaths, "skillSrc">): Array<{ name:
   const codex = codexHome(p.env, p.userHome);
   if (codex) {
     const state = codexRuleState(codex);
-    if (state === "missing" || state === "stale") {
+    // Walkthrough P2-5: the rule serves the skill (Codex sessions running cafe); without the skill for
+    // Codex a missing rule changes nothing, and the doctor's optional skill line already says how to add both.
+    if (state === "stale" || (state === "missing" && lstatSafe(skillLinkTargets(p.userHome)[1]!))) {
       problems.push({ name: "rule", detail: `Codex rule ${state === "missing" ? "missing" : "out of date"} (${codexRulePath(codex)}): Codex's sandbox cannot reach the cafe daemon without it` });
     }
   }
