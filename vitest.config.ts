@@ -29,7 +29,7 @@ delete process.env.CLAUDECODE;
 const PROCESS_TESTS = [
   "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-defaults", "cli-follow-timeout", "first-run-hints", "cli-init", "cli",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
-"lan-https", "maintenance-lock", "maintenance-wait", "release-route", "mcp-retired", "runtime-probe", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
+"lan-https", "maintenance-lock", "maintenance-wait", "release-route", "release-contract", "mcp-retired", "runtime-probe", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",
 ].map((name) => `tests/${name}.test.ts`);
 
