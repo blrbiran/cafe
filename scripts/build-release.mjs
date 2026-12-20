@@ -16,21 +16,34 @@
 //   claude-plugin/         the cafe Claude Code plugin (a mod), installed by `cafe claude install`
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
+import { releaseTreeIdentity } from "../packages/cli/src/update-artifact.ts";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const out = join(root, "release");
+const arg = (name) => {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+};
+// Round 171 (#27): `--out <dir>` builds elsewhere (a hub building the release it serves); `--build-id`
+// stamps `<version>+<id8>` so two builds of one version are two releases (a publish never stamps).
+const out = resolve(arg("--out") ?? join(root, "release"));
+const buildId = process.argv.includes("--build-id");
 const rootPkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const NAME = process.env.CAFE_PACKAGE_NAME ?? "@blrbiran/cafe";
 const repository = "https://github.com/blrbiran/cafe";
 
-if (!process.argv.includes("--skip-web")) execFileSync("npm", ["run", "build:web"], { cwd: root, stdio: "inherit" });
-if (!existsSync(join(root, "packages/web/dist/index.html"))) throw new Error("packages/web/dist is missing; run npm run build:web");
+const skipWeb = process.argv.includes("--skip-web");
+if (skipWeb && !existsSync(join(root, "packages/web/dist/index.html"))) throw new Error("packages/web/dist is missing; run npm run build:web");
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "dist", "proc"), { recursive: true });
+// The web is built straight into the release (Round 171 review N2): never into packages/web/dist, which
+// a running daemon of this checkout may be serving. --skip-web copies the existing build instead.
+if (skipWeb) cpSync(join(root, "packages/web/dist"), join(out, "web"), { recursive: true });
+else execFileSync("npm", ["run", "build", "--workspace", "@cafe/web", "--", "--outDir", join(out, "web"), "--emptyOutDir"], { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
 
 // Optional native add-ons of `ws`; it works without them.
 const optionalNative = ["bufferutil", "utf-8-validate"];
@@ -52,6 +65,14 @@ await build({
   outfile: join(out, "dist/cli.js"),
   // Only needed when router.model is set; loaded lazily from the optional dependency.
   external: [...optionalNative, "@earendil-works/pi-coding-agent"],
+});
+
+// Round 171 (#27): the launcher the release's bin/cafe.js runs first (a Home's newer healthy release wins).
+await build({
+  ...common,
+  entryPoints: [join(root, "packages/cli/src/launch.ts")],
+  outfile: join(out, "dist/launch.js"),
+  banner: undefined,
 });
 
 await build({
@@ -107,7 +128,6 @@ writeFileSync(
     2,
   ) + "\n",
 );
-cpSync(join(root, "packages/web/dist"), join(out, "web"), { recursive: true });
 cpSync(join(root, "skills/cafe"), join(out, "skills/cafe"), { recursive: true });
 for (const part of [".claude-plugin/plugin.json", "hooks"]) cpSync(join(root, "claude-plugin", part), join(out, "claude-plugin", part), { recursive: true });
 // The source READMEs work on any branch or tag. npm renders them outside the Git tree,
@@ -132,6 +152,7 @@ cpSync(join(root, "packages/cli/bin/codex-hook.mjs"), join(out, "bin/codex-hook.
 writeFileSync(
   join(out, "bin/cafe.js"),
   `#!/usr/bin/env node
+import { fileURLToPath } from "node:url";
 import { checkNode } from "./node-check.mjs";
 checkNode();
 // Silence node:sqlite's ExperimentalWarning; keep other warnings.
@@ -139,7 +160,11 @@ process.removeAllListeners("warning");
 process.on("warning", (w) => {
   if (w.name !== "ExperimentalWarning") console.warn(w);
 });
-await import("../dist/cli.js");
+// Round 171 (#27): this Home's newer, healthy release runs instead (a child that followed its hub).
+const { launchTarget } = await import("../dist/launch.js");
+const target = launchTarget(fileURLToPath(import.meta.url));
+if (target) await import(target);
+else await import("../dist/cli.js");
 `,
   { mode: 0o755 },
 );
@@ -160,6 +185,13 @@ const pkg = {
   ...(rootPkg.license ? { license: rootPkg.license } : {}),
   keywords: ["agents", "pi", "claude-code", "codex", "multi-agent", "routing"],
   publishConfig: { access: "public" },
+  // Round 171 (#27, the cross-version contract): the protocol this release speaks, read by an older
+  // launcher and updater without running it.
+  cafe: { protocol: PROTOCOL_VERSION },
 };
 writeFileSync(join(out, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
-console.log(`release/ ready: ${pkg.name}@${pkg.version}`);
+if (buildId) {
+  pkg.version = `${rootPkg.version}+${releaseTreeIdentity(out).slice(0, 8)}`;
+  writeFileSync(join(out, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+}
+console.log(`${out} ready: ${pkg.name}@${pkg.version}`);
