@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
@@ -109,11 +109,16 @@ daemon
   });
 daemon
   .command("backup")
-  .requiredOption("--to <file>", "new output file; an existing file is never replaced")
+  .option("--to <file>", "new output file (default: <CAFE_HOME>/backups/<version>-<time>.db); an existing file is never replaced")
   .description("back up the local Cafe database without stopping the daemon")
-  .action(async ({ to }: { to: string }) => {
+  .action(async ({ to }: { to?: string }) => {
     const { backupDatabase } = await import("../database-backup.ts");
-    const result = await backupDatabase(cafeHome(), to);
+    // Round 171 (walkthrough P2-6): the upgrade recipe says "back up each Home"; a default file makes
+    // that one command, named by the release that wrote it and the time, so it never collides.
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+    const file = to ?? join(cafeHome(), "backups", `${cafeVersion()}-${stamp}.db`);
+    if (!to) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const result = await backupDatabase(cafeHome(), file);
     out(`backed up local database (schema ${result.schemaVersion}) to ${result.file}`, result);
   });
 daemon

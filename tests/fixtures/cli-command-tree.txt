@@ -230,7 +230,9 @@ Usage: cafe daemon backup [options]
 back up the local Cafe database without stopping the daemon
 
 Options:
-  --to <file>  new output file; an existing file is never replaced
+  --to <file>  new output file (default:
+               <CAFE_HOME>/backups/<version>-<time>.db); an existing file is
+               never replaced
   -h, --help   display help for command
 
 === cafe daemon renew-cert

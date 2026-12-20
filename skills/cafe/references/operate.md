@@ -35,6 +35,8 @@ cafe root show                                        # the Root this Host uses 
 cafe host forget <host>                       # Root only: remove an offline machine and its agents (it reappears if it reconnects)
 cafe host invite                                       # create a one-use invitation for the new Host; the machine that invites becomes the hub
 cafe connect 192.168.1.10:4778 --token <t> --invite <code> --ca-fingerprint <pin>  # on the new Host, then cafe daemon restart
+cafe update follow                                    # on a machine that joined a hub: install the release the hub runs (after the hub upgrades)
+cafe daemon backup                                    # snapshot this Home's database into <CAFE_HOME>/backups (the daemon keeps running)
 cafe daemon renew-cert [--san <name>]                 # reissue this Host's TLS leaf for every local address (+ extra names), keeps the key, no restart
                                                       # a TLS hub refuses plaintext Daemon links: `cafe doctor` shows them under tls-links
 cafe config set router.model anthropic/claude-haiku-4-5  # LLM routing via pi auth; unset = keyword rules
