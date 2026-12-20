@@ -1523,6 +1523,45 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.isRoot ? this.store.hosts.getHostIdentity(hostId) : this.rootBindings.get(hostId);
   }
 
+  /**
+   * Round 171: the one test that a verified client certificate (`tls.authorized` already checked by
+   * the listener) is another Host enrolled in this network: an enrolled binding whose key matches,
+   * not this Host. `initialize` adds its own hello checks on top; the hub's release download and its
+   * memory of refused machines use it as is.
+   */
+  enrolledBinding(certificate: X509Certificate | undefined): { id: string; binding: HostIdentity } | undefined {
+    if (!certificate || !this.tlsContext?.network) return undefined;
+    const pem = certificate.toString();
+    const id = hostIdFromCertificate(pem);
+    const binding = id ? this.trustBinding(id) : undefined;
+    if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(pem) || id === this.hostId) return undefined;
+    return { id, binding };
+  }
+
+  /**
+   * Machines this one refused for running another protocol (Round 171, walkthrough P2-2), keyed by the
+   * enrolled binding's host on TLS (a token alone cannot name another machine), for the machines check.
+   * Cleared by that machine's next successful handshake; forgotten after `refusedForgetMs`.
+   */
+  private refusedProtocol = new Map<string, { version?: string; protocolVersion: number; at: number }>();
+
+  private noteProtocolRefusal(p: InitializeParams, certificate: X509Certificate | undefined): void {
+    if (p.kind !== "daemon" && p.kind !== "peer") return;
+    const host = this.tlsContext ? this.enrolledBinding(certificate)?.binding.host : p.host;
+    if (!host || (this.refusedProtocol.size >= 256 && !this.refusedProtocol.has(host))) return;
+    this.refusedProtocol.set(host, { protocolVersion: p.protocolVersion, at: Date.now(), ...(p.cafeVersion ? { version: p.cafeVersion } : {}) });
+  }
+
+  private protocolRefusalOf(host: string, now: number): { version?: string; protocolVersion: number } | undefined {
+    const r = this.refusedProtocol.get(host);
+    if (!r) return undefined;
+    if (now - r.at >= this.timing.refusedForgetMs) {
+      this.refusedProtocol.delete(host);
+      return undefined;
+    }
+    return { protocolVersion: r.protocolVersion, ...(r.version ? { version: r.version } : {}) };
+  }
+
   private installRootBindings(raw: unknown): void {
     if (!Array.isArray(raw)) throw new RpcError("host_auth_required", "Root did not supply Host identity bindings");
     const bindings = new Map<string, HostIdentity>();
@@ -1579,24 +1618,29 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const p = InitializeParams.parse(raw);
       const hostLink = p.kind === "daemon" || p.kind === "peer";
       if (!local && p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
-      if (p.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage(p));
+      if (p.protocolVersion !== PROTOCOL_VERSION) {
+        this.noteProtocolRefusal(p, certificate);
+        throw new RpcError("protocol_mismatch", this.mismatchMessage(p));
+      }
       if (hostLink && this.tlsContext) {
         if (!secure) this.refusePlaintextLink(p);
         if (!certificate || !this.tlsContext.network || p.hostAuthVersion !== 1) {
           throw new RpcError("host_auth_required", "Host links require an enrolled certificate. Upgrade cafe and enroll with a Root invitation.");
         }
-        const id = hostIdFromCertificate(certificate.toString());
-        const binding = id ? this.trustBinding(id) : undefined;
-        if (binding?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(binding.host));
-        if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(certificate.toString()) ||
-            p.hostId !== id || p.host !== binding.host || p.rootHostId !== this.rootHostId || id === this.hostId) {
+        const presented = hostIdFromCertificate(certificate.toString());
+        const known = presented ? this.trustBinding(presented) : undefined;
+        if (known?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(known.host));
+        const enrolled = this.enrolledBinding(certificate);
+        if (!enrolled || p.hostId !== enrolled.id || p.host !== enrolled.binding.host || p.rootHostId !== this.rootHostId) {
           throw new RpcError("bad_identity", "Host identity does not match the enrolled certificate binding");
         }
+        const { id, binding } = enrolled;
         if (p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
         this.bindHostCertificate(peer, certificate, id);
         this.refusedPlaintext.delete(binding.host);
       }
       peer.meta.kind = p.kind;
+      if (hostLink && p.host) this.refusedProtocol.delete(p.host);
       // Bind the agent RPC surface only after a successful handshake (token + protocol). Binding it
       // on accept let any network socket that could open /ws create Orders or register a Barista
       // before initialize (v4-11 review).
@@ -8872,7 +8916,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } catch {
       // no log yet
     }
-    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => ({ displayName: d.displayName, host: d.host }));
+    const now = Date.now();
+    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => {
+      const refused = this.protocolRefusalOf(d.host, now);
+      return { displayName: d.displayName, host: d.host, ...(refused ? { refused } : {}) };
+    });
     const snapshot: DoctorSnapshot = {
       host: this.host,
       isRoot: this.isRoot,
