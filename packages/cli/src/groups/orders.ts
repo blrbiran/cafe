@@ -5,7 +5,8 @@ import { MAX_TIMER_MS, orderDeliveryFailure, type CollectionPolicy, type Routing
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
+import { startAgentNext } from "../start-next.ts";
 import { AskSubmittedError, CliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
@@ -142,8 +143,15 @@ program
       const failure = orderDeliveryFailure(res);
       if (failure) {
         const alternatives = res.decision?.alternatives;
+        // #458/#461: an agent that is only stopped, or this directory's own `.cafe`, gives a step that works
+        // here (never `cafe init --yes` where a `.cafe` exists); the generic step stays the fallback.
+        // A Root that is down is the cause (its own step); otherwise look here.
+        const local = !res.decision?.hubOffline && (failure.code === "no_online_barista" || failure.code === "unknown_team")
+          ? await startAgentNext(stoppedAgents, { target: o.to }) : undefined;
+        // A name nobody knows keeps "did you mean" and the generic step, unless it is a stopped agent's.
+        const usable = local && (failure.code === "no_online_barista" || local.stopped) ? local.next : undefined;
         const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\``
-          : failure.next ? `\nnext: ${failure.next}` : "";
+          : usable ?? failure.next ? `\nnext: ${usable ?? failure.next}` : "";
         throw new CliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
           alternatives === undefined ? undefined : { alternatives });
       }

@@ -1,5 +1,5 @@
 import { clock } from "./clock.ts";
-import { clarificationProgress, isOpenStatus, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
+import { addressOn, clarificationProgress, isOpenStatus, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
 
@@ -37,13 +37,14 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
   const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
-  // Round 165: an agent that has since gone offline is named by the address its reply recorded, not its internal ID.
-  const known = (id: string) => agents.get(id)?.address ?? t.replies?.find((r) => r.agentId === id && r.address)?.address ?? "an agent no longer online";
+  // Round 165/#451: an agent that has since gone offline is named by the address the Thread recorded, never its internal ID.
+  const address = addressOn({ ...t, replies: t.replies ?? [], declines: t.declines ?? [] }, (id) => agents.get(id)?.address);
+  const known = (id: string) => address(id) ?? "an agent no longer online";
   // Round 166: no target on a closed Thread means nobody got it; on an open one routing has not chosen yet.
   const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";

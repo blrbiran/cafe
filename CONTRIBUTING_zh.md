@@ -51,7 +51,7 @@ cafe doctor
 
 换 Node 版本（或移动仓库）后，`cafe daemon install`、`cafe skill install`、`cafe claude install` 记录的绝对路径会失效，需要重跑。容器或 NAT 里要把 `advertise` 设成 Root 能访问的地址。正在运行的 pi / omp 会话要重启宿主才会加载新扩展。
 
-发布由维护者操作。需要改版本号时运行 `npm version <x.y.z>`。如果版本号已经设置，确认 `v<x.y.z>` 指向已审核的发布提交，且该提交包含指南；缺少 tag 时在该提交上创建。运行 `npm run gate:release`：其中 `test:release` 打包、装进临时目录并做无模型冒烟测试，一次在全新 Home 上，一次在 npm 上更早的最新版本建好的 Home 上（这一步要从 npm 下载，需要联网），用户实际做的升级也一并验证。`main` 的 README 描述 `main`，安装的是 npm 上的最新版本，所以哪一轮改了用户看得到的行为，就在那一轮发布；文档不同时描述两个版本。`main` 领先 npm 期间，README 在 `<!-- until-published -->` 标记之间放一句说明（发布包里不会带上），`npm publish` 之后立刻删掉。发布包里的 README 指向该 tag；推送 tag 并确认链接可打开后，再执行 `npm publish ./release`。见 [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md)。
+发布由维护者操作。需要改版本号时运行 `npm version <x.y.z>`。如果版本号已经设置，确认 `v<x.y.z>` 指向已审核的发布提交，且该提交包含指南；缺少 tag 时在该提交上创建。运行 `npm run gate:release`：其中 `test:release` 打包、装进临时目录并做无模型冒烟测试，一次在全新 Home 上，一次在 npm 上更早的最新版本建好的 Home 上（这一步要从 npm 下载，需要联网），用户实际做的升级也一并验证。`main` 的 README 描述 `main`，安装的是 npm 上的最新版本，所以哪一轮改了用户看得到的行为，就在那一轮发布；文档不同时描述两个版本。`main` 领先 npm 期间，README、网络指南和站点在 `<!-- until-published -->` 标记之间放一句说明（发布包里不会带上）。要在发布提交本身里、打标签之前删掉所有这类说明：发布包里的 README 链接到该标签下的指南，留在那里的说明会一直说这个版本还没发布（用 `git grep -n until-published` 找）。发布包里的 README 指向该 tag；推送 tag 并确认链接可打开后，再执行 `npm publish ./release`。见 [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md)。
 
 ## 包结构
 

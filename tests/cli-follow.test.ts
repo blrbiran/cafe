@@ -496,3 +496,24 @@ describe("follow() shows a member's question while the Order is still running (#
     await run;
   });
 });
+
+// #450: `cafe wait`/`follow` judged a relay on its own and called the person's own agent "unverified",
+// against the Web, the exact result and the wait header. They all use relayUnverified() now.
+describe("follow() says a relay is unverified by the one shared rule (#450)", () => {
+  const closed = scriptedStream([{ threadId: "T", orderId: "O", event: { type: "order.closed", status: "done" } }]);
+  const run = async (meta: Record<string, unknown>) => {
+    const d = deps({
+      stream: closed,
+      api: async <T>(path: string) => (path === "/api/agents" ? ([] as T) : ({ meta: { orderId: "O", status: "working", from: { address: "claude-code@probe" }, ...meta } } as T)),
+    });
+    await follow("T", { orderId: "O" }, d).catch(() => undefined);
+    return d.lines.filter((l) => l.includes("relay"));
+  };
+  it("stays quiet for the Home's own person and for a verified agent", async () => {
+    expect(await run({ origin: "agent", personSent: true })).toEqual([]);
+    expect(await run({ origin: "agent", provenanceVerified: true })).toEqual([]);
+  });
+  it("still warns about an agent nobody vouches for", async () => {
+    expect(await run({ origin: "agent" })).toEqual(["claimed relay (unverified): claude-code@probe"]);
+  });
+});

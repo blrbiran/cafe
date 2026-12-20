@@ -61,7 +61,19 @@ describe("first-run hints", () => {
     cleanup.push(() => rmSync(repo, { recursive: true, force: true }));
     writeFileSync(join(repo, ".cafe"), "name: project-agent\ndescription: answers\nrole: barista\n");
     cwd = repo;
-    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start project-agent, this directory's agent, with the runtime it used: cafe barista start --agent codex (or --agent claude, pi, omp)\n");
+    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start project-agent, this directory's agent: cafe barista start --agent codex (or --agent claude, pi, omp)\n");
+    // #458: `cafe ask` gives the same step (text and --json), never the `cafe init --yes` that fails here.
+    const here = await cafe("ask", "--to", "project-agent", "hi");
+    expect(here.stderr).toContain("next: start project-agent, this directory's agent: cafe barista start --agent codex");
+    expect(here.stderr).not.toContain("cafe init");
+    const json = JSON.parse((await cafe("ask", "--json", "--to", "project-agent", "hi")).stdout) as { error: string; next: string };
+    expect(json).toMatchObject({ error: "no_online_barista", next: "start project-agent, this directory's agent: cafe barista start --agent codex (or --agent claude, pi, omp)" });
+    // A team roster's directory starts the team; an asker's directory is not told to init itself.
+    writeFileSync(join(repo, ".cafe"), "name: lab\nrole: barista\nteam:\n  channel: lab\n  members:\n    - name: dev\n      duty: orchestrator\n      dir: .\n");
+    expect((await cafe("agents")).stdout).toBe("no agents yet\nnext: start the team: cafe team start\n");
+    expect((await cafe("ask", "--to", "dev", "hi")).stderr).toContain("next: start the team: cafe team start");
+    writeFileSync(join(repo, ".cafe"), "name: me\nrole: customer\n");
+    expect((await cafe("agents")).stdout).toContain("next: this directory asks as me; agents run in their own project directories");
     cwd = home;
     // Round 164 review: a Home with no Root is never told the Root is the problem.
     const elsewhere = await cafe("ask", "--to", "helper#1@workstation", "hi");
@@ -95,7 +107,8 @@ describe("a child whose Root is unreachable", () => {
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), `port: ${d.server.port}\nhost: cli\ntoken: t0k\n`);
     const cafe = (...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
-      const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+      // Run outside any .cafe: the next step depends on the directory (#458).
+      const p = spawn(process.execPath, [BIN, ...args], { cwd: home, env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
       let stdout = "";
       let stderr = "";
       p.stdout.on("data", (c) => (stdout += c));

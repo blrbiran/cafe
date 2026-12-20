@@ -49,6 +49,7 @@ cafe barista start --dir ~/code/billing               # run a headless pi Barist
 cafe barista start --dir ~/code/billing --agent codex # a Codex Barista (codex app-server); --agent claude for Claude Code
 cafe barista start --dir ~/code/billing --agent codex --tui  # answer in the Codex session already running there
 # barista start waits for registration; if the worker fails at once it exits 1 with the worker's reason and log path
+# barista stop pauses: barista list shows it as stopped; barista start with no options resumes it as it ran (--agent defaults to its last runtime)
 cafe claude install                                   # running Claude Code sessions in a dir with .cafe answer questions (/cafe-barista off pauses)
 cafe codex install                                    # Codex sessions in a dir with a Barista .cafe join at their first message (trust the hook once)
                                                       # read-only by default; --write lets it edit files in --dir

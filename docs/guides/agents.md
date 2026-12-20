@@ -72,6 +72,8 @@ cafe barista start --dir ~/code/billing --agent omp
 
 `barista start` waits briefly for registration and prints the address when it is ready. If it reports `not registered yet`, check `cafe barista list` and `cafe agents` before sending an Order. If it fails at once (a missing executable, no Codex session for `--tui`, a broken `.cafe`), the command fails with the worker's own message and its log path and leaves nothing running. A worker that fails three quick starts in a row stops retrying; `cafe barista list` shows it as `failed` with the reason, and running `barista start` again replaces it.
 
+`cafe barista stop --dir <dir>` pauses an agent; it does not forget it. `cafe barista list` shows it as `stopped` with how it ran, and `cafe barista start` in that directory (or `--dir` there) with no options brings it back exactly as it ran: the same runtime, write access and model. `--agent` defaults to the runtime it last ran with; once you pass any option, the options are exactly what you pass (so `--model m` alone starts it read-only; add `--write` to keep write access), and `--agent` chooses another runtime. `cafe agents` with nobody online points at a stopped agent, from any directory.
+
 For runtime differences, see the [oh-my-pi integration](../specs/v2-6-oh-my-pi.md).
 
 ### Codex / Claude Code (supervised by Cafe)

@@ -5,11 +5,10 @@ import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { shellWord } from "../shell.ts";
+import { basename, join, resolve } from "node:path";
+import { startAgentNext } from "../start-next.ts";
 import { Command } from "commander";
-import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
@@ -25,7 +24,7 @@ import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
-import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, time } from "../context.ts";
+import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, stoppedAgents, time } from "../context.ts";
 
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
@@ -184,28 +183,10 @@ program
       const coming = workers.filter((w) => w.state !== "failed");
       if (coming.length) return out(`no agent is online yet: ${coming.map((w) => w.member ?? basename(w.dir)).join(", ")} ${coming.length === 1 ? "is" : "are"} running but not registered yet\nnext: run cafe agents again in a few seconds (cafe barista list shows how they are doing)`, list);
       if (workers.length) return out(`no agents: the ${workers.length === 1 ? "agent" : `${workers.length} agents`} this daemon runs failed to start\nnext: cafe barista list`, list);
-      return out(`no agents yet\nnext: ${startHereNext() ?? START_AGENT_NEXT}`, list);
+      return out(`no agents yet\nnext: ${(await startAgentNext(stoppedAgents))?.next ?? START_AGENT_NEXT}`, list);
     }
     out([...lines, ...(hub ? [hub] : [])].join("\n"), list);
   });
-
-/**
- * Round 166: where this directory already has an agent's `.cafe` (it answered before, then was stopped),
- * the next step is to start that agent, not to create one.
- */
-function startHereNext(): string | undefined {
-  try {
-    const file = findCafeFile(process.cwd());
-    if (!file) return undefined;
-    const doc = readCafeFile(file);
-    if (doc.role !== "barista" || doc.team) return undefined;
-    const dir = dirname(file);
-    // `cafe barista start` alone runs pi; a stopped agent is not remembered, so name the runtime.
-    return `start ${doc.name}, this directory's agent, with the runtime it used: cafe barista start${dir === resolve(process.cwd()) ? "" : ` --dir ${shellWord(dir)}`} --agent codex (or --agent claude, pi, omp)`;
-  } catch {
-    return undefined;
-  }
-}
 
 /** Short "what runs it" column for `cafe agents`: the agent kind (pi, omp, codex, claude, command), `·tui` when
  * someone is using it in a terminal (`·bg` when that session runs in the background with no terminal),
@@ -491,11 +472,11 @@ program
     if (o.heartbeat) query.set("heartbeat", "1");
     const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
-    const recorded = recordedAddresses(t.meta);
+    const address = addressOn(t.meta, (agentId) => agents.get(agentId)?.address);
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
     const targets = t.meta.targetStates?.length
-      ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
+      ? `targets: ${t.meta.targetStates.map((s) => `${address(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
     // #414: the children are what was asked for, so a refusal (an unknown cursor) is an error,
     // never an empty page. Only decorations (names, health) may fall back quietly.
@@ -523,7 +504,7 @@ program
     const repeatsOrderStatus = delegatedChildren === 0 && taskStatus === status && (status === "failed" || status === "cancelled");
     const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
     const history = t.events.map((event) => {
-      const line = describe(event, agents, lateIds.has(event.eventId), recorded);
+      const line = describe(event, agents, lateIds.has(event.eventId), address);
       return line && stamped(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, event.at);
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);

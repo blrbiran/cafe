@@ -1,4 +1,4 @@
-import { clarificationProgress, isOpenStatus, orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, isOpenStatus, orderReplyView, relayUnverified, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
@@ -354,7 +354,7 @@ async function followStream(
   state.currentOrderId = targetOrderId;
   const observed = detail?.meta.orderId === targetOrderId ? detail.meta.status : undefined;
   state.observedOrderStatus = observed && isOpenStatus(observed) ? "open" : observed;
-  if (!deps.jsonOut && !opts.quiet && !opts.askedHere && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
+  if (!deps.jsonOut && !opts.quiet && !opts.askedHere && detail && relayUnverified(detail.meta)) {
     deps.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
   }
   // #119: surface caller-side warnings (e.g. a typo channel being created) in plain text, not only in --json.

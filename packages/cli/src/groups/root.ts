@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command } from "commander";
-import { cafeHome, homeId, loadConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, homeId, loadConfig, setConfigValue, usesHub } from "../../../daemon/src/config.ts";
+import { rootCheck } from "../../../daemon/src/health.ts";
 import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts";
 import { describeFetchError } from "../../../daemon/src/net-errors.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -108,16 +109,28 @@ root
     // a machine the hub has removed (the API takes the shared token), contradicting doctor. Read it
     // before needing `root`: an encrypted child may know its hub only by the pinned ID (usesHub).
     const own = await ownDaemonRunning().catch(() => false) ? await api<HubLinkInput>("/api/health").catch(() => undefined) : undefined;
-    const link = own && hubLink(own);
-    if (link?.kind === "refused") {
+    const tls = readTlsConfig(c);
+    // #459: one classification (hubLink) and doctor's wording for it (rootCheck). Without a running
+    // daemon the configuration says what this machine is meant to be; only a configured hub is probed.
+    // An older daemon does not say whether it expects a hub (rootExpected): the configuration does.
+    const link = hubLink(own ? { rootExpected: usesHub(c), ...own } : { isRoot: c.mode === "root", root: c.root, rootHostId: tls.rootHostId, rootExpected: usesHub(c) });
+    if (link.kind === "refused") {
       throw new Error(`root ${link.hub ?? c.root ?? "(the hub)"} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }
-    if (link?.kind === "online") {
+    if (link.kind === "online") {
       const hub = link.hub ?? c.root ?? "(the hub)";
       return out(`root ${hub} online (this machine's daemon is connected to it)`, { root: hub, online: true, via: "daemon" });
     }
-    if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
-    const tls = readTlsConfig(c);
+    if (link.kind === "self" || link.kind === "local") {
+      const detail = `${rootCheck(link).detail}${own ? "" : link.kind === "self" ? " (its daemon is not running; cafe daemon start)" : ""}`;
+      return out(detail, { hub: link.kind === "self" ? "self" : "none", ok: true, detail });
+    }
+    if (!c.root) {
+      // An encrypted child may know its hub only by the pinned Host ID: its daemon finds the address.
+      throw new Error(own
+        ? `${rootCheck(link).detail}; this machine knows its hub only by Host ID ${tls.rootHostId ?? "(unknown)"}\nnext: cafe doctor`
+        : `this Home's daemon is not running, and its hub is known only by Host ID ${tls.rootHostId ?? "(unknown)"}; the daemon finds its address\nnext: cafe daemon start, then cafe root test`);
+    }
     try {
       // A TLS Root is reached over https; the CA is applied so the probe verifies rather than skips.
       let ca: string | undefined;

@@ -930,7 +930,7 @@ export function orderDeliveryFailure(result: {
     : code === "no_online_barista" ? `see who is online with \`cafe agents\`; ${START_AGENT_NEXT}`
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
     // Round 165: a mistyped name is the commonest first-run miss; the code stays for scripts.
-    : code === "unknown_team" ? "`cafe agents` lists who is online now; an agent you stopped comes back with `cafe barista start --agent <the runtime it used>` in its directory, then ask again with --to <name>"
+    : code === "unknown_team" ? "`cafe agents` lists who is online now; an agent you stopped comes back with `cafe barista start` in its directory (it runs as it last did), then ask again with --to <name>"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }
@@ -1596,6 +1596,19 @@ export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines">
   if (meta.followupOutcome) put(meta.followupOutcome.answer.agentId, meta.followupOutcome.answer.address);
   for (const e of meta.earlierAddresses ?? []) put(e.agentId, e.address);
   return out;
+}
+
+/**
+ * #451: the one rule for naming an agent on a Thread: its live address when it is online, else the
+ * address the Thread recorded for it (`recordedAddresses`), else nothing. The recorded map is built
+ * once per lookup function, on first need.
+ */
+export function addressOn(
+  meta: Parameters<typeof recordedAddresses>[0],
+  live: (agentId: string) => string | undefined,
+): (agentId: string) => string | undefined {
+  let recorded: Map<string, string> | undefined;
+  return (agentId) => live(agentId) ?? (recorded ??= recordedAddresses(meta)).get(agentId);
 }
 
 /** Round 97: at most this many closed children are remembered per turn. */

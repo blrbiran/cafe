@@ -4,7 +4,8 @@ import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
-import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, time } from "../context.ts";
+import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time } from "../context.ts";
+import { shellWord } from "../shell.ts";
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
 export function registerBarista(program: Command): void {
@@ -16,15 +17,16 @@ barista
   .option("--dir <dir>", "directory to run in (its .cafe defines identity)", process.cwd())
   .option("--member <name>", "start this roster member (reads the team .cafe)")
   .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
-  .option("--agent <name>", "pi (default), omp (oh-my-pi), codex (codex app-server) or claude (claude -p)")
-  .option("--write", "allow editing files in --dir (default: read-only)")
+  .option("--agent <name>", "pi, omp (oh-my-pi), codex (codex app-server) or claude (claude -p); default: what this agent last ran with, else pi")
+  .option("--write", "allow editing files in --dir (default: read-only; with no option at all, as last time)")
   .option("--model <model>", "codex / claude only: model to use")
   .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
   .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
   .action(async (o) => {
+    // #461: without --agent the daemon uses the runtime this agent last ran with (it checks --model/--tui then).
     const native = BRIDGED_AGENTS.includes(o.agent);
-    if (o.model && !native) throw new Error("--model is for --agent codex or claude");
-    if (o.tui && o.agent !== "codex") throw new Error("--tui is for --agent codex; for Claude Code run `cafe claude install`");
+    if (o.model && o.agent && !native) throw new Error("--model is for --agent codex or claude");
+    if (o.tui && o.agent && o.agent !== "codex") throw new Error("--tui is for --agent codex; for Claude Code run `cafe claude install`");
     if (o.thread && !o.tui) throw new Error("--thread needs --tui");
     if (o.tui && (o.write || o.model)) throw new Error("--tui uses the session's own model and permissions; drop --write / --model");
     // Starting an agent is a person asking for cafe to run, even after a `cafe daemon stop`.
@@ -44,15 +46,17 @@ barista
     const spec = {
       ...(o.agent ? { agent: o.agent } : {}),
       ...(o.write ? { access: "workspace-write" } : {}),
-      ...(native && o.model ? { model: o.model } : {}),
-      ...(native && o.tui ? { tui: true } : {}),
-      ...(native && o.thread ? { thread: o.thread } : {}),
+      ...(o.model ? { model: o.model } : {}),
+      ...(o.tui ? { tui: true } : {}),
+      ...(o.thread ? { thread: o.thread } : {}),
       ...(o.member ? { member: o.member } : {}),
       ...(o.teamDir ? { teamDir: resolve(o.teamDir) } : {}),
     };
     if (o.member) await requireProtocol();
-    const ws = await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
-    const how = o.tui ? " (answers in the running Codex session)" : native ? (o.write ? " (may edit files)" : " (read-only)") : "";
+    const ws = await api<WorkerInfo[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
+    // #461: say what actually started (the daemon may have resumed the remembered runtime and access).
+    const runtime = ws[0]?.agent ?? o.agent ?? "pi";
+    const how = o.tui ? " (answers in the running Codex session)" : ws[0]?.access === "workspace-write" || o.write ? " (may edit files)" : " (read-only)";
     // A member's cwd is the roster entry's dir, not --dir; that check belongs to `cafe team status`.
     if (o.member) {
       out(`started ${ws.length} worker(s) in ${dir}${how}`, ws);
@@ -62,11 +66,11 @@ barista
     const outcome = await awaitBarista(dir);
     if (outcome.failed) {
       await api(`/api/baristas?dir=${encodeURIComponent(dir)}`, { method: "DELETE" }).catch(() => {});
-      throw new Error(`the ${o.agent ?? "pi"} Barista in ${dir} could not start:\n${outcome.failed.lastError ?? "it exited at once"}\nlog: ${outcome.failed.log}`);
+      throw new Error(`the ${runtime} Barista in ${dir} could not start:\n${outcome.failed.lastError ?? "it exited at once"}\nlog: ${outcome.failed.log}${o.agent ? "" : `\nnext: \`cafe barista start\` without options tries ${runtime} again; pass --agent pi, omp, codex or claude to run it differently`}`);
     }
     const ready = outcome.agent ? `; registered as ${outcome.agent}` : "; not registered yet (check `cafe barista list` and `cafe agents`)";
     const warnings = Array.isArray(ws) ? ws.map((worker: { warning?: string }) => worker.warning).filter(Boolean) as string[] : [];
-    out(`started ${ws.length} ${o.agent ?? "pi"} worker(s) in ${dir}${how}${ready}${warnings.length ? `\nwarning: ${warnings.join("; ")}` : ""}`, ws);
+    out(`started ${ws.length} ${runtime} worker(s) in ${dir}${how}${ready}${warnings.length ? `\nwarning: ${warnings.join("; ")}` : ""}`, ws);
   });
 barista
   .command("stop")
@@ -79,7 +83,10 @@ barista
   .description("list supervised headless workers (not all agents; see `cafe agents`)")
   .action(async () => {
     const ws = await api<WorkerInfo[]>("/api/baristas");
-    if (ws.length) {
+    // #461: agents a person stopped are listed too, with the command that brings them back as they ran.
+    const stopped = await stoppedAgents();
+    const stoppedLines = stopped.map((s) => `stopped ${s.agent.padEnd(6)} ${s.name ?? "(unreadable .cafe)"} ${s.dir}${s.access === "workspace-write" ? " (may edit files)" : ""}\n    next: cafe barista start --dir ${shellWord(s.dir)}`);
+    if (ws.length || stopped.length) {
       const line = (w: WorkerInfo) => {
         // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".
         const state = `${w.state ?? (w.running ? "running" : "waiting")}${w.probeRetries ? ` (probe retry ${w.probeRetries}/${w.probeRetryLimit ?? "?"})` : ""}`;
@@ -90,7 +97,7 @@ barista
         const notice = observation ? `\n    ${headlessDialogCancellationText(w.member ?? `worker #${w.slot}`, observation.count)} (last at ${time(observation.at)})` : "";
         return head + notice + why;
       };
-      out(ws.map(line).join("\n"), ws);
+      out([...ws.map(line), ...stoppedLines].join("\n"), ws);
       return;
     }
     // A TUI / session-host Agent is registered directly, not supervised: say so instead of a bare (none).
