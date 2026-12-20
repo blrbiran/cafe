@@ -4,6 +4,105 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 168 — 一个 `.cafe` 一个 agent（#469 及同类问题）；最终答复就是结果（#348 解冻）
+
+**起因。** 台账新增 #469：子目录里启动的写权限 agent，从 `.cafe` 根目录恢复时，写作用域会被悄悄放大。按「从一开始就有这个需求会怎么设计」复核后发现，这只是同一类问题的一个表现：agent 的身份是 `.cafe`，但 supervisor 的启动、停止、等待上线都按**精确目录**找 worker。临时探针证实了三件事：
+- 同一个 `.cafe` 可以同时跑两个 worker（`proj` 和 `proj/src`，用的是同一个身份）；
+- 在 `proj` 执行 `cafe barista stop` 停不到 `src` 里的 agent；
+- 一个都没停到也打印 `stopped`。
+
+用户还要求不受之前裁定的限制，重新看 #348。多出来的那条 report 是 pi 扩展在人提问时补发的：用 `finalResult` 发完最终答复后无条件再发一条。它 11-26 加入时是标记任务完成的唯一手段；12-09 加入的 `finalReplyChildren` 已经能按事件顺序精确判断，所以现在它是多余的。它还有一个副作用：最终答复时子任务还开着的话，子任务结束后任务会误显示 done。
+
+用户批准：#469 按「一个 `.cafe` 一个 agent、`--dir` 只用来找 agent」改；#348 解冻，删掉自动 report；授权改判据、付费真跑、合并并推送 main。
+
+**做了什么（分支 round-168，已合并到 main）。** spec 在 `docs/superpowers/specs/2026-12-20-cafe-one-agent-per-cafe-design.md`（rev.2，独立评审和分支评审分别记在 §5、§6），plan 在 `docs/superpowers/plans/2026-12-20-cafe-one-agent-per-cafe.md`。
+- supervisor：
+  - 普通 worker 启动时记下 `.cafe` 的真实路径（`Worker.cafe`）。
+  - `start()`：同一个 `.cafe` 已有活着的 worker 就拒绝，提示「proj is already running in …/src」。如果占着的是 Codex 会话加入的 worker，会说明怎么释放。
+  - `stop(dir)`：按 key 或精确目录找。worker 运行中它的目录长出了自己的 `.cafe`，也照样停得掉。
+  - `stoppedAgents()` 和 `codexSession()` 比对启动时记下的 key，不再每次往上查目录。
+  - `save()` 按 agent key 保存。
+- 恢复：
+  - `resumeOptions()` 在不带任何运行参数时连目录一起恢复（`dir: last.dir`）；给了任何参数，就完全按给的参数在请求的目录启动。
+  - 因此记忆里的写权限只会和它自己的目录一起回来，写作用域按构造就不会移动或放大。
+  - 记忆的目录已经不存在、或那里有了自己的 `.cafe` 时，server 拒绝启动，提示带上参数；原来有写权限的，提示里会带 `--write`。
+  - 列表里还挂着的 worker（失败的那种）比 stop 时的记忆更新，`remembered()` 优先用它（分支评审 I1）。
+- CLI：
+  - `resumeCommand()` 是恢复命令唯一的来源，`cafe agents`、`cafe ask`、`cafe barista list` 共用。
+  - `barista stop` 一个都没停到时，显示 `no agent of <dir> is running` 和 `next: cafe barista list`；JSON 输出不变。
+  - `barista start` 等待并报告 daemon 实际启动的那个目录；和请求的目录不同时，多打一行说明怎么换目录。
+  - `--dir` 的帮助文字改为「定位 agent」。
+- Web：
+  - 设置抽屉启动 agent 时总是带上 `agent` 字段。这也顺带修好了 omp 的启动：以前发的是 `bin` 字段，会被服务器拒绝。
+  - `stopBarista` 的返回类型改为 number。
+- #348：
+  - pi 扩展不再在人提问的 `finalResult` 之后补发 report。所有最终答复都只发一次，工具返回 `Final reply sent.`。
+  - 「无法确认最终答复」的提示不再让 agent 把答复重发成 report。
+  - 历史数据不改写，也不加显示折叠。
+- 指南 `agents.md` / `agents_zh.md` 写明四点：一个 agent 就是它的 `.cafe`；恢复时回到上次的目录；有自己 `.cafe` 的子目录是另一个 agent；上次的目录不在或已被另一个 agent 占用时，启动会被拒绝。
+
+**行为变化（要让测试者知道）。**
+- 单独写 `--dir X` 不再表示「改到 X 运行」，而是「找到 X 所在项目的 agent」。要换目录，就同时给运行参数，例如 `--agent pi`。
+- 人提问时，agent 如果在委派的子任务还开着时就发了最终答复，`cafe ask` 现在会等子任务结束和它的报告（最多等 `--report-wait`）；以前会立刻返回。
+
+**评审。**
+- spec 独立评审：无 CRITICAL，5 条 IMPORTANT 全部采纳：
+  - 记忆的目录必须仍属于同一个 agent；
+  - 目录长出 `.cafe` 后仍能按精确目录停掉；
+  - Web 启动时带上 agent；
+  - 去掉让 agent 重发 report 的提示；
+  - `cafe ask` 的等待变化写进文档。
+- 分支评审：无 CRITICAL，1 条 IMPORTANT（失败的 worker 比旧记忆新）和 5 条 MINOR 全部采纳。
+- 没有采纳三条：
+  - 给 legacy 重复 spec 加额外提示：重复只可能由本轮修掉的 bug 产生，restore 日志里已经记了跳过。
+  - 非托管 TUI 会话和托管 worker 用同一个身份：那是人自己的会话，不归 supervisor 管。
+  - 跨 Host 专项测试：各 Host 的任务状态投影是同一份代码，完整回归里的跨 Home 测试已经覆盖。
+
+**门禁与走查。**
+
+`gate:release` 7 步全过，typecheck（根目录和 web）也通过：
+- 完整回归：431 个文件、2987 个测试通过，3 个跳过，0 失败。之前单独跑完整回归时有 1 个失败，是 CLI 帮助快照，因为帮助文字改了，已经更新。
+- multi-Host 压测、页闸门、routing eval、authority drill；
+- 发布冒烟、从 npm 0.1.5 升级的冒烟。
+
+发布包走查：用 `release:pack` 打的包装进草稿区的独立 prefix，独立 `CAFE_HOME`，端口 47920，TLS 47921。
+1. 在 `proj/src` 里用 `--agent codex --write` 启动。
+2. 在 `proj` 再执行一次 start，被拒绝：「proj is already running in …/src」。
+3. 提问，回答 PONG（Codex 付费 1 次）。
+4. 在 `proj` 执行 stop，停掉了 `src` 里的 agent。
+5. `barista list` 和 `cafe agents` 在项目里都给 `cafe barista start`，在别处都给 `--dir …/src`。
+6. 再 stop 一次，显示 `no agent of … is running`。
+7. 在 `proj` 不带参数 start：回到 `src`、仍然可写，并打印 note。
+8. pi agent 用 `cafe_reply finalResult` 回答（pi 付费 1 次）：工具返回 `Final reply sent.`，`cafe thread` 里只有一条答复，没有 result report。
+
+走查结束停掉了临时 daemon，没有残留进程。
+
+**下一步 / 等人。**
+- **发布 0.2.0（等 owner，未执行）**：本轮没有执行 `npm publish`。发布不能撤回，按惯例要等 owner 明确授权。步骤不变：
+  1. 在 main 上做一笔「发布提交」，删掉全部 `<!-- until-published -->` 段（用 `git grep -n until-published` 找）；
+  2. 打 `v0.2.0` 标签并推送；
+  3. `npm run gate:release`；
+  4. `npm publish ./release`；
+  5. `gh release create v0.2.0 --notes-file docs/releases/v0.2.0.md`。
+
+  建议在发布说明里补一句本轮的两个行为变化。
+- #409：等 owner 指定受看护的仓库和费用上限。建议：用一个可以丢弃的小仓库副本（例如 issuemd 的克隆），设一个小目标，上限约 20 次付费调用。
+- #376：等测试者在 ssh1 上复测。
+- 台账归档缺失：由测试者执行 `issuemd sync issue-20261119.md --archive-lost`。
+
+**给台账维护者的建议。**
+
+```text
+#469｜建议「已修」P2，并按根因扩大说明。问题不只在提示：agent 的身份是 .cafe，但 supervisor 的启动、停止、等待都按精确目录找 worker，所以同一个 .cafe 能同时跑两个 worker，在项目根执行 stop 停不到子目录里的 agent，一个都没停到也打印 stopped。现在一个 .cafe 只跑一个 agent，项目里任何目录都能找到它。不带任何参数的 cafe barista start 按上次原样恢复，包括上次的目录（在 src 里启动的回到 src，写作用域不会放大）；给了任何参数，就完全按给的参数在请求的目录启动；上次的目录已不存在或已有自己的 .cafe 时拒绝，并提示带上参数。cafe barista list、cafe agents、cafe ask 给同一条恢复命令：在项目里是 cafe barista start，在别处带 --dir <上次的目录>。cafe barista stop 一个都没停到时显示 no agent of <dir> is running。判据 1–4 满足。判据 5：没有改协议，也没有改 schema；--dir 改为「定位 agent」，单独写 --dir 不再表示换目录，要换目录请同时给运行参数。复测：在 proj/src 里 cafe barista start --agent codex --write → 在 proj 里再执行 cafe barista start（应被拒绝，并说明它在 src 里运行）→ 在 proj 里 cafe barista stop（应停掉 1 个）→ 在 proj 里 cafe barista list 和 cafe agents（next 都应是 cafe barista start）→ 在 proj 里不带参数 cafe barista start（应在 proj/src 启动、仍可写，并打印 note）→ 再跑 probes-20261220-r192 的两个探针。
+#348｜建议从「延后」改为「已修」P2（owner 本轮解冻）。根因在生产端：人提问时，pi 扩展用 finalResult 发完最终答复后，会无条件补发一条全文相同的 report。这条 report 在 11-26 是标记任务完成的唯一手段；12-09 起 daemon 已经按事件顺序（finalReplyChildren）精确判断，所以它已经多余。而且如果子任务还开着时就发了最终答复，它会让任务在子任务结束后误显示 done。现在删掉这条自动 report，所有最终答复只发一次；之后才结束的委派工作仍通过唤醒单独报告，期间任务显示 awaiting_report。这不是按正文去重；历史数据不改写，旧会话仍显示两遍。行为变化：最终答复时子任务还开着的话，cafe ask 会等子任务和它的报告（最多 --report-wait）。复测：向 pi agent 提问，让它用 cafe_reply finalResult 回答，cafe thread 里应只有一条答复、没有 (result report)，cafe ask --json 的 reports 应为空。
+#457｜维持「部分解决」P3。0.2.0 仍未发布，等 owner 授权。发布后按 README 从 npm 全新安装复测，main 上 git grep until-published 应无结果。
+#376｜维持「部分解决」P0。本轮没有改复制、存储写路径和 legacy 重放；改的是 supervisor 的 worker 归属和 pi 扩展的最终答复。仍等测试者在 ssh1 升级到当前 main 后现场对账。
+#409｜维持「部分解决」P2。team-goals 指南与规格没有改动；仍等 owner 指定受看护的仓库和费用上限。
+#461｜维持「已修」，补一句：Round 168 把「按上次原样」扩展到了目录（见 #469），复测步骤不变。
+复核（不改）｜#18、#27、#33、#39、#73、#299、#328、#329、#330、#332、#343、#346、#349、#378：本轮改动不碰它们的触发条件，维持。
+台账文件｜issue-20261119.archive.md 仍缺失。请测试者提交当前改动后执行 issuemd sync issue-20261119.md --archive-lost（先加 --dry-run 预览），之后 check --strict 应不再报 W278。
+```
+
 ### Round 167 — 测试者 6 条新问题：停掉的 agent 会被记住（#461/#458）；同一条规则只留一处（#450/#451/#459/#460）；网络指南补发布前说明（#457）
 
 **起因。** 台账在 Round 166 之后新增 6 条（#450、#451、#458、#459、#460、#461），#457 部分解决。逐条对照代码全部属实。共同根因：同一条规则在不同地方各写一份，或者一个本该持久的事实没有存（停掉就忘了运行时）。用户要求先想「从一开始就有这个需求会怎么设计」，再按整体最优做，并授权本轮改写判据、必要的付费真跑、合并并推送 origin main。
