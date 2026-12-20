@@ -76,6 +76,18 @@ describe("cafe threads target column", () => {
   });
 });
 
+// Walkthrough P3-2: every failed ask to a mistyped name used to read "→ nobody".
+describe("a question nobody got", () => {
+  const base = { threadId: "T1", kind: "order", createdAt: 1, closedAt: 2, from: { id: "cli:x", address: "cli@mac", host: "mac" }, summary: "q", targets: [], replies: [] };
+  it("names the address it was sent to", () => {
+    expect(formatThreadRow({ ...base, status: "failed", to: "nobody-here" } as never, new Map())).toContain("cli@mac → nobody-here (not delivered) ");
+  });
+  it("still says nobody when no name was asked for, and (choosing) while open", () => {
+    expect(formatThreadRow({ ...base, status: "failed" } as never, new Map())).toContain("→ nobody ");
+    expect(formatThreadRow({ ...base, status: "routing", closedAt: undefined, to: "x" } as never, new Map())).toContain("→ (choosing) ");
+  });
+});
+
 // Walkthrough P3-5: a follow-up opens with a blank line; its time used to sit alone on that line.
 describe("stamping one event line", () => {
   it("keeps a leading blank line first and stamps the text after it", () => {

@@ -1404,6 +1404,8 @@ export const ThreadMeta = z.object({
   /** Routing Decision of the latest Order. */
   reason: z.string().optional(),
   router: z.enum(["explicit", "followup", "llm", "rules"]).optional(),
+  /** Walkthrough P3-2: the address the latest Order was sent to (`to:`), so a list names who was asked even when nobody got it. */
+  to: z.string().optional(),
   /** Round 120 (#331): the delivered decision was cut down from what the model asked for. */
   routingDowngraded: z.literal(true).optional(),
   /**
