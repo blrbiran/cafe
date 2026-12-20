@@ -301,6 +301,53 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 167 — 测试者 6 条新问题：停掉的 agent 会被记住（#461/#458）；同一条规则只留一处（#450/#451/#459/#460）；网络指南补发布前说明（#457）
+
+**起因。** 台账在 Round 166 之后新增 6 条（#450、#451、#458、#459、#460、#461），#457 部分解决。逐条对照代码全部属实。共同根因：同一条规则在不同地方各写一份，或者一个本该持久的事实没有存（停掉就忘了运行时）。用户要求先想「从一开始就有这个需求会怎么设计」，再按整体最优做，并授权本轮改写判据、必要的付费真跑、合并并推送 origin main。
+
+**做了什么（分支 round-167，已合并到 main）。**
+- #461 停掉的 agent 会被记住（spec `docs/superpowers/specs/2026-12-20-cafe-remembered-agents-design.md`，独立评审 rev.2，plan 在 `docs/superpowers/plans/2026-12-20-cafe-remembered-agents.md`）：
+  - 模型和团队成员一致：`cafe barista stop` 是暂停。人停掉一个普通 agent 时，它怎么跑的（运行时、写权限、模型、TUI）写入新状态表 `barista_last`，key 是该 agent `.cafe` 的真实路径（和 Codex 会话加入用的 `cafeFileOf` 同一条规则），只有 `stop()` 一处写。升级前就在跑的 agent 第一次 stop 也会被记住。
+  - 不带参数的 `cafe barista start` 按上次原样启动；不写 `--agent` 时运行时默认为上次的；只要给了任何参数，就完全按给的参数（`--model m` 单独给会以只读启动）。解析结果和显式请求走同一套校验；远程调用恢复一个上次可写的 agent 会被拒绝并说明原因。
+  - `GET /api/baristas/stopped` 列出已停的 agent（旧 daemon 返回 404，CLI 当作没有），只在 `.cafe` 确实不存在（ENOENT）时清理记录。`cafe barista list` 显示 stopped 行和恢复命令；`--json` 形状不变（仍只有 worker）。
+  - 为什么单开一张表而不是在 `barista_specs` 里加 stopped 标记：老版本 daemon 启动时会拉起 `barista_specs` 里的每一条，回退版本就会把人停掉的 agent 偷偷启动。新表老版本看不到，回退后只是忘掉记忆（就是以前的行为）。
+  - 「新表到不了老 Home」这个坑从根上消掉了：daemon 的 Store 每次打开都跑一遍 `stateSchema()`（全部 `CREATE TABLE IF NOT EXISTS`）。带写入保护的表（task_stops 等）照旧由第一次写入抬高 writer floor；新增测试：老 Home 删掉表后重开会补回，空的 task_stops 不抬 floor，第一次 stop 才抬。
+- #458 一个「怎么让 agent 来回答」的函数 `startAgentNext()`（`packages/cli/src/start-next.ts`），`cafe agents`（没人在线）和 `cafe ask`（`no_online_barista`、`unknown_team`，文本和 `--json next`）共用。顺序：按名字或当前目录找到已停的 agent → 直接 `cafe barista start`（不需要 `--agent`）；当前目录 `.cafe` 是团队名册 → `cafe team start`；是提问方身份 → 说明 agent 在各自项目目录里；问的是别人的名字 → 让人去那个目录启动；什么都没有但停过一个 agent → 指向它（几个则指向 `cafe barista list`）。有 `.cafe` 的目录不再建议 `cafe init --yes`。Root 断开时保留「先查 Root」。
+- #450 `cafe wait/follow` 改用共用的 `relayUnverified()`。
+- #451 协议新增 `addressOn(meta, live)`：在线地址优先，否则用 Thread 记录的地址。CLI 列表行、`cafe thread` 详情、事件描述、daemon 的两个私有函数（合并为一个）和精确结果（`/result`、`cafe wait --order`，分支评审发现的漏处）都用它。
+- #459 `cafe root test` 先用 `hubLink()` 分类，措辞用 doctor 的 `rootCheck()`：本机是中心、单机、停掉的中心都退出码 0；只按 Host ID 固定中心且 daemon 停掉时提示先启动 daemon；旧 daemon 不报 `rootExpected` 时用配置补。
+- #460 未知命令和 Commander 解析错误的下一步也写进 message，`--json` 出口一处拆成 `next`（解析错误指向 `cafe <子命令> --help`），文本里 `next:` 总在最后一行。
+- #457 网络指南（中英）补 until-published 说明；CONTRIBUTING 改为「在发布提交里、打标签之前删掉所有说明」，因为打包后的 README 链接到标签下的指南，发布后再删会让标签上的指南永远说没发布。
+
+**评审。** spec 独立评审：无 CRITICAL，8 条 IMPORTANT 全部采纳（key 用 `.cafe` 真实路径、stop 唯一写入点、不在 `put()` 里自动建表而在打开时补表、单独路由、只在 ENOENT 时清理、`--agent` 默认沿用）。分支独立评审：无 CRITICAL，3 条 IMPORTANT 全部采纳（精确结果漏处、在别的目录也能看到已停 agent、新 CLI 配旧 daemon 时 root test 用配置），MINOR 采纳 5 条；不采纳：`barista list --json` 加 stopped（会改 JSON 形状）、`--to name@别的主机` 也比对主机（收益小）。
+
+**#348 复核（未改，等用户决定是否解冻）。** 本机真实数据复现：委派过子任务的会话（`01M8Y9M0PA3DYE07BVYB2STXGZ`）里，最终答复和随后的「(result report)」全文相同，`cafe thread` 显示两遍。它在 Round 113 冻结的「去重」范围里。建议：只做显示层、一条协议规则（report 文本与同一 Order 同一 agent 的最后一条最终答复相同时，显示为「结果报告：同上」），CLI 的 4 处渲染和 Web 共用；存储去重涉及复制事件和 taskReported 判断，继续冻结。
+
+**门禁与走查。** 完整门禁 `gate:release` 7 步全过：完整回归 430 个文件、2973 个测试通过（3 个跳过，0 失败）、multi-Host 压测、页闸门、routing eval、authority drill、全新 Home 冒烟、从 npm 0.1.5 升级的冒烟；`test:claude-plugin` 10/10；`build:web` 通过；typecheck 通过。第一次完整回归记 1 条不稳定（新测试假设可写 worker 立即停完，实际要等它退出才释放目录），已改为等它停完。发布包走查（`npm run release:pack` 装进草稿区 prefix，独立 `CAFE_HOME`，端口 47910/47911，3 次 Codex 付费）：`--agent codex` 启动并回答 → `barista stop` → `barista list` 显示 stopped 和恢复命令 → 项目目录和别的目录里 `cafe agents`、`cafe ask`（文本与 `--json`）都给「start proj again as it last ran (codex): cafe barista start…」，没有 `cafe init` → `daemon restart` 后记忆仍在 → 不带参数 `cafe barista start` 起的是 codex 并回答 → 从 Claude Code 环境提问（`personSent: true`）后 `cafe wait` 不再打印 claimed relay → 停掉后 `cafe threads` 仍显示 `proj#1@…` → 单机 `cafe root test` 返回 0「this machine only」→ `cafe --json nosuchcmd` 带 `next: cafe --help`、`--json barista lsit` 带 `next: cafe barista --help`。走查结束停掉了临时 daemon。
+
+**下一步 / 等人。**
+- **发布 0.2.0（owner，未执行）**：用户没有授权本轮 `npm publish`。顺序已改：在 main 上做一笔「发布提交」删掉 README.md、README_zh.md、docs/index.html、docs/guides/network.md、docs/guides/network_zh.md 里全部 `<!-- until-published -->` 段（`git grep -n until-published`）→ 对这笔提交打 `v0.2.0` 并推送 → `npm run gate:release`（或复用 `release/`）→ `npm publish ./release` → `gh release create v0.2.0 --notes-file docs/releases/v0.2.0.md`。发布后让测试者按新 README 从 npm 全新安装走一遍。
+- **#348 是否解冻**（用户决定）：见上面的复核和建议。
+- #409 受看护仓库和费用上限；#376 等测试者在 ssh1 复测；台账归档丢失由测试者执行 `issuemd sync issue-20261119.md --archive-lost`。
+- 可选（未做）：`barista list --json` 加 stopped（要改 JSON 形状）；`--to name@别的主机` 匹配已停 agent 时比对主机；人想永久移除一个已停 agent 时只能删目录或用别的参数覆盖（没有 forget 命令，按「默认优先、不加开关」）。
+
+**给台账维护者的建议。**
+
+```text
+#461｜建议「已修」P2。cafe barista stop 现在是暂停：人停掉一个 agent 时，它的运行时、写权限、模型和 TUI 记在 daemon 的新状态表里（key 是该 agent 的 .cafe 真实路径），daemon 重启后仍在；不带参数的 cafe barista start 按上次原样启动，不写 --agent 时默认沿用上次的运行时，显式参数优先；cafe barista list 显示 stopped 行和恢复命令；老 Home 打开时自动补表。复测：cafe barista start --agent codex → cafe barista stop → cafe daemon restart → cafe barista list（应有 stopped codex）→ 不带参数 cafe barista start（应起 codex 并能回答）。判据 1–4 均满足（判据 2 的老 Home：daemon 每次打开补建缺失的状态表，不抬高 schema 写者下限）。
+#458｜建议「已修」P2，并改写判据 3。cafe agents 和 cafe ask 共用一个下一步函数（文本和 --json next 一致）：已停的 agent（按 --to 名字或当前目录，不在那个目录也能找到）→ cafe barista start（不需要 --agent）；团队名册目录 → cafe team start；问别人的名字 → 去那个 agent 自己的目录启动；有 .cafe 的目录不再建议在当前目录执行 cafe init --yes；Root 断开时仍先让人查 Root。判据 3 建议改为：「.cafe 为团队名册时 next 指向 cafe team start；customer 身份说明 agent 在各自项目目录里运行，不建议在当前目录执行 cafe init」（customer 提示里会提到「在项目目录里 cafe init --yes 再 cafe barista start」，这是对另一个目录的指引）。复测：已有 .cafe 的目录里 cafe barista stop 后运行 cafe agents、cafe ask --to <名字> hi、cafe ask --json --to <名字> hi；再到别的目录各跑一次。
+#450｜建议「已修」P2。cafe wait / cafe follow 改用共用的 relayUnverified()：personSent 或已认证 Agent 不再打印 claimed relay (unverified)，陌生 key 仍打印；新增 CLI follow 测试覆盖三种情况。复测：重跑 probes-20261220-r190/cli-relay-probe.mjs，本人 key 的 cafe wait 不应再有该行。
+#451｜建议「已修」P2。协议新增 addressOn()（在线地址优先，否则 Thread 记录的地址：targetStates、replies、declines、followupOutcome、earlierAddresses），cafe threads / channel threads 的列表行、cafe thread 详情和 daemon 共用；分支评审还发现精确结果（/result、cafe wait --order）对离线回答者也丢地址，一并修复并加测试。复测：重跑 probes-20261220-r190/thread-row-probe.mjs，targetStates-only 应显示 dev#1@U-V6DYPJ6V-0002；无记录地址仍显示 an agent no longer online，不出现内部 ID。
+#459｜建议「已修」P2。cafe root test 先用 hubLink() 分类、用 doctor 的措辞：本机是中心节点（daemon 在跑或停掉但 mode: root）、单机都退出码 0；只按 Host ID 固定中心节点且 daemon 停掉时提示 cafe daemon start 后再测，不再报 no root configured；新 CLI 配还没重启的旧 daemon 时用配置判断。online / refused / 不可达的原有行为不变。复测：重跑 probes-20261220-r191/r191-probe.mjs 和 r191-probe2.mjs，以及真实 Root 上的 cafe root test。
+#460｜建议「已修」P3。未知命令的下一步和其他报错一样写在 message 里，--json 统一拆成 next；Commander 解析错误（拼错子命令、缺参数）也带 next: cafe <子命令> --help；文本输出里 next 总在最后一行。复测：cafe --json nosuchcmd 应为 {"error":"unknown_command","message":"unknown command 'nosuchcmd'","next":"cafe --help","suggestions":[]}；cafe --json barista lsit 的 next 为 cafe barista --help。
+#457｜维持「部分解决」P3，发布后关闭。network.md / network_zh.md 已补 until-published 说明；CONTRIBUTING 改为在发布提交里、打标签之前删掉所有说明（否则打包后 README 链接到的标签版指南会永远写着「还没发布」）。等 owner 发布 0.2.0 后复测：按 README 从 npm 全新安装，cafe --version 为 0.2.0，main 上 git grep until-published 无结果。
+#348｜维持「延后」，补复核证据。Round 167 在本机真实数据上复现：委派过子任务的会话 01M8Y9M0PA3DYE07BVYB2STXGZ 里，最终答复和随后的 (result report) 全文相同，cafe thread 显示两遍。属于 Round 113 冻结的去重范围，等 owner 决定是否解冻；建议只做显示层（报告与同一 Order 同一 agent 的最后一条最终答复相同时显示为「同上」）。
+#376｜维持「部分解决」P0。Round 167 复制、存储写路径和 legacy 重放零改动（新增的只有 barista_last 状态表和打开时补建状态表）；仍等测试者在 ssh1 升级到当前 main 后现场对账。
+#409｜维持「部分解决」P2。team-goals 指南与规格零改动；仍等 owner 指定受看护仓库和费用上限。
+复核（不改）｜#18、#27、#33、#39、#73、#299、#328、#329、#330、#332、#343、#346、#349、#378：本轮改动不碰它们的触发条件，维持。
+台账文件｜issue-20261119.archive.md 仍缺失，请测试者提交当前改动后执行 issuemd sync issue-20261119.md --archive-lost（先 --dry-run），之后 check --strict 应不再有 W278。
+```
+
 ### Round 166 — 发布候选：门禁验证从 0.1.5 升级；文档只描述 main；发布包走查修掉 root test 误报、离线名字报「unknown target」、skill 太长
 
 **起因。** 台账开放项只剩 #376（等 ssh1）和 #409（等 owner）。本质问题不是找不到缺陷，而是修复到不了用户：npm 上的 0.1.5 是 2026-11-25 发的，到本轮 main 已领先 1408 个提交，README 装的就是 0.1.5，Round 159–165 修的新手问题真实用户一个都没拿到；README 一边钉 0.1.5、一边说指南对应源码，是「两份事实」。上一轮的走查用的是链接到源码的全局 cafe，测的是没人在跑的东西。
@@ -5981,6 +6028,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - Web: maybe a routing-quality view (eval numbers are only in `tests/routing-eval.test.ts` and `cafe stats`).
 
 ## 8. Traps already found
+
+- **Round 167.** A state map added after the schema ladder (ends at 12) used to never reach existing Homes (Round 150's `no such table` crash loop); the daemon's Store now runs `stateSchema()` on every open, so a new `STATE_MAPS` entry is safe for the daemon. A CLI or Connector that opens an old Home before any daemon did can still miss it: keep reads tolerant there. Fenced tables (task_stops, withdrawn_orders) still raise the writer floor on their first write, never on creation. Tests that stop a write-enabled worker and start it again must wait: the directory stays reserved until the old worker has exited. A `cafe` run from this Claude Code shell records its asks as `claude-code` (`CLAUDECODE` is inherited).
 
 - **Round 166.** Every scratch `cafe` command needs its own `CAFE_HOME` (and a port off 4777/4778): one command without it reached the real Root and left a failed Thread there (deleted with `cafe delete`). Running `omp` once creates `~/.omp/natives`, so `~/.omp` existing proves nothing about omp use; `~/.omp/agent` does. Walk through releases with the packed tarball in a scratch prefix (`npm run release:pack`, `npm i -g --prefix`), not the linked checkout: the tarball is what people install.
 
