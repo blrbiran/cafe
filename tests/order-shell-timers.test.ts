@@ -9,8 +9,8 @@ import { restartableRoot } from "./harness/pair.ts";
  *
  * Every timer is armed by a shell method and cleared by another. Two lifecycle ends matter:
  * `stop()` must clear all of them (a leaked timer fires `orderInput` after the store closed), and
- * `recover()` must rebuild only what the folded state still asks for — `armFromState` deliberately
- * never re-arms grace, because grace is a live transition, not a durable fact.
+ * `recover()` must rebuild only what the folded state still asks for. Round 170: that includes the
+ * grace window — its boundary is the first final's journal time plus graceMs, a durable fact.
  *
  * Node marks a cleared timer's handle `_destroyed`; that is the assertion, not a wait for effects.
  */
@@ -82,33 +82,27 @@ describe("Order shell timer ownership (#319 v6 P1.5)", () => {
     expect(destroyed(t.grace)).toBe(true);
   }, 30_000);
 
-  it("recover() rebuilds the ack lease but never re-arms grace", async () => {
+  it("recover() re-arms the grace window at the boundary the journal gives", async () => {
     const { root, d, res, close } = await withGrace();
     const t = trackingOf(d, res.orderId)!;
-    expect(t.armedGraceAt).toBeGreaterThan(Date.now());
+    const boundary = t.armedGraceAt!;
+    expect(boundary).toBeGreaterThan(Date.now());
     close();
     await root.restart();
     const again = root.current();
     const restored = trackingOf(again, res.orderId);
-    expect(restored).toBeDefined();
-    // Grace is a live transition the journal cannot hold: replay must not arm it.
-    expect(restored!.grace).toBeUndefined();
-    expect(restored!.armedGraceAt).toBeUndefined();
-    // The ack lease of the still-pending target is rebuilt (it is a durable fact: the journal has
-    // the assignment) — recovery is not a general "no timers" rule.
-    expect(restored!.timers.size).toBeGreaterThanOrEqual(0);
-    expect(again.daemon.thread(res.threadId)?.meta.status).toBe("working");
+    // Same window as before the restart: neither dropped (the Order would wait for its deadline) nor
+    // restarted from now.
+    expect(restored?.armedGraceAt ?? again.daemon.thread(res.threadId)?.meta.closedAt).toBeDefined();
+    if (restored) expect(restored.armedGraceAt).toBe(boundary);
   }, 30_000);
 
-  it("a restart after the grace moment does not close the Order from a reconstructed timer", async () => {
+  it("a restart after the grace moment closes the Order and leaves the acknowledged member unanswered", async () => {
     const { root, res, close } = await withGrace();
     close();
     await root.restart();
     const again = root.current();
-    // Well past any grace window a naive re-arm would have kept short.
-    await new Promise((r) => setTimeout(r, 400));
-    // Not "closed by a timer nobody set live": the unanswered target is still waiting.
-    expect(again.daemon.thread(res.threadId)?.meta.status).toBe("working");
-    expect(trackingOf(again, res.orderId)?.grace).toBeUndefined();
+    await waitFor(() => again.daemon.thread(res.threadId)?.meta.status === "done", 5000);
+    expect(again.daemon.thread(res.threadId)!.meta.targetStates?.map((s) => s.state).sort()).toEqual(["replied", "unanswered"]);
   }, 30_000);
 });
