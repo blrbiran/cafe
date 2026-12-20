@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { cafeHome, configKeyPath, diffConfig, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
+import { cafeHome, configKeyPath, describeConfigChange, diffConfig, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
 
 import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
 import { CliError } from "../errors.ts";
@@ -58,8 +58,7 @@ config
       out("no differences: the running daemon uses config.yml", rows);
       return;
     }
-    const fmt = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
-    out(rows.map((r) => `${r.key}: ${fmt(r.file)} -> ${fmt(r.running)} (${r.mode})`).join("\n"), rows);
+    out(["running -> config.yml:", ...rows.map((r) => `  ${describeConfigChange(r)}`)].join("\n"), rows);
   });
 config
   .command("apply")

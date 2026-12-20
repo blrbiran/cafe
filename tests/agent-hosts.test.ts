@@ -140,7 +140,11 @@ describe("cafe skill install / uninstall and the doctor's view", () => {
     claudeConfig(home, { command: "/usr/bin/node", args: OURS_ARGS });
     const codex = runner({ command: "cafe", args: ["mcp"] });
     const paths = { skillSrc: src, userHome: home, env: {}, run: codex.run };
+    // Walkthrough P2-5: no skill for Codex yet, so a missing rule is not a problem of its own.
+    expect(agentHostProblems(paths).map((p) => p.name)).toEqual(["mcp", "mcp"]);
+    mkdirSync(join(home, ".agents/skills/cafe"), { recursive: true });
     expect(agentHostProblems(paths).map((p) => p.name)).toEqual(["mcp", "mcp", "rule"]);
+    rmSync(join(home, ".agents/skills/cafe"), { recursive: true });
     const dry = installSkill(paths, { dryRun: true });
     expect(dry.join("\n")).toMatch(/would write[\s\S]*claude: would remove[\s\S]*codex: would remove/);
     expect(codexRuleState(join(home, ".codex"))).toBe("missing");
@@ -172,6 +176,8 @@ describe("cafe doctor", () => {
     const { runDoctor } = await import("../packages/cli/src/doctor.ts");
     const home = temp();
     mkdirSync(join(home, ".codex"));
+    // The skill is linked for Codex, so the rule it needs is missing.
+    mkdirSync(join(home, ".agents/skills/cafe"), { recursive: true });
     claudeConfig(home, { command: "/usr/bin/node", args: OURS_ARGS });
     const fetchImpl = async () => { throw new Error("down"); };
     const { checks } = await runDoctor({ base: "http://127.0.0.1:1", home, userHome: home, cwd: home, fetchImpl, env: {}, run: runner().run });
@@ -180,5 +186,18 @@ describe("cafe doctor", () => {
       ["mcp", "warn", "cafe skill install"],
       ["rule", "warn", "cafe skill install"],
     ]);
+  });
+
+  // Walkthrough P2-5: a clean machine that only runs headless Baristas has nothing to warn about.
+  it("calls a missing skill, rule and pi extension optional (ok), not warnings", async () => {
+    const { runDoctor } = await import("../packages/cli/src/doctor.ts");
+    const home = temp();
+    mkdirSync(join(home, ".codex"));
+    mkdirSync(join(home, ".pi"));
+    const fetchImpl = async () => { throw new Error("down"); };
+    const { checks } = await runDoctor({ base: "http://127.0.0.1:1", home, userHome: home, cwd: home, fetchImpl, env: {}, run: runner().run, source: join(home, "ext.js") });
+    expect(checks.find((c) => c.name === "rule")).toBeUndefined();
+    expect(checks.find((c) => c.name === "skill")).toMatchObject({ level: "ok", detail: expect.stringContaining("optional"), next: "cafe skill install" });
+    expect(checks.find((c) => c.name === "extension")).toMatchObject({ level: "ok", detail: expect.stringMatching(/^the cafe extension for pi is not installed \(optional: lets pi sessions you open in a terminal join cafe\)$/) });
   });
 });

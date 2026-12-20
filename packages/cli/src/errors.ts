@@ -19,6 +19,13 @@ export class CliError extends Error {
   }
 }
 
+/**
+ * Walkthrough P3-1: a failure whose message is already the sentence a person should read (a delivery
+ * that reached nobody, a missing question). Text mode prints it without the `code: ` prefix other
+ * CliErrors get; `--json` still reports the code in `error`.
+ */
+export class PlainCliError extends CliError {}
+
 export const parseCancelLinkedWork = (value: unknown) => CancelLinkedWork.safeParse(value).data;
 
 export function cancelLinkedWorkLines(value: unknown): string[] {

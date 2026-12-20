@@ -124,6 +124,25 @@ describe("a stopped agent comes back as it ran (#461)", () => {
   });
 });
 
+// Walkthrough P2-4/P2-7: `cafe barista start` removes a Barista that could not start; the memory keeps why,
+// so `barista list`, `agents` and `ask` address the failure instead of repeating the same start.
+describe("a start that gave up", () => {
+  it("is remembered with its reason, and a missing executable reads as not found", async () => {
+    const home = tempDir(cleanup, "cafe-remember-home-");
+    const dir = tempDir(cleanup, "cafe-remember-");
+    writeFileSync(join(dir, ".cafe"), "name: project-agent\n");
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: "/nonexistent-cafe-bin/pi", extension: "/dev/null", graceMs: 100 });
+    cleanup.push(() => sup.shutdown());
+    sup.start({ dir });
+    await waitFor(() => sup.list()[0]?.state === "failed");
+    expect(sup.list()[0]!.lastError).toBe("pi was not found: no '/nonexistent-cafe-bin/pi' executable on the daemon's PATH");
+    sup.stop(dir);
+    expect(sup.stoppedAgents()).toEqual([expect.objectContaining({
+      name: "project-agent", agent: "pi", failure: { reason: "pi was not found: no '/nonexistent-cafe-bin/pi' executable on the daemon's PATH", code: "not_found" },
+    })]);
+  });
+});
+
 describe("a state map added after the ladder reaches an existing Home (Round 150 trap)", () => {
   it("the daemon's Store creates a missing map on open", () => {
     const home = tempDir(cleanup, "cafe-remember-home-");

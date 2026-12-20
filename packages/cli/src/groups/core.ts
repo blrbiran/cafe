@@ -18,7 +18,7 @@ import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/sr
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
-import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, taskStopLines } from "../thread-row.ts";
+import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
 import { CliError, cancelLinkedWorkLines, formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
@@ -28,11 +28,6 @@ import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensu
 
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
-function stamped(line: string, at: number): string {
-  const heading = /^\n## [^\n]*/.exec(line);
-  return heading ? `${heading[0]}  · ${clock(at)}${line.slice(heading[0].length)}` : `${clock(at)}  ${line}`;
-}
-
 function pendingResultNote(threadId: string, orderId: string): string {
   return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
 }
@@ -114,7 +109,7 @@ program
             continue;
           }
           const line = describe(env, agents);
-          if (line) console.log(`${time(env.at)} ${env.threadId.slice(-6)} ${line}`);
+          if (line) console.log(stampLine(line, `${time(env.at)} ${env.threadId.slice(-6)}`, " "));
         }
       }
       // The stream ended (daemon restart or network drop): reconnect with the last id.
@@ -210,7 +205,7 @@ const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full
 
 program
   .command("channel")
-  .description("channel-scoped views (v4-11)")
+  .description("channel-scoped views")
   .addCommand(
     new Command("list")
       .description("list channels with Thread counts and teams")
@@ -505,7 +500,7 @@ program
     const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
     const history = t.events.map((event) => {
       const line = describe(event, agents, lateIds.has(event.eventId), address);
-      return line && stamped(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, event.at);
+      return line && stampLine(pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line, clock(event.at));
     }).filter(Boolean);
     const clarification = clarificationLabel(t.meta);
     const answerHint = clarificationAnswerHint(t.meta);
@@ -687,6 +682,16 @@ program
           hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
           keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
         throw new Error("the Root returned a certificate without the matching Host identity or public key");
+      }
+      // Walkthrough P3-7/P2-3: running the same command again is answered with the same certificate.
+      // Then this machine already belongs to that network and nothing is written: rewriting config.yml
+      // would put back the address typed here over the one the hub has since announced.
+      if (enrolledRoot === saved.rootHostId && config.mode === "daemon" && config.host === enrolled.host && config.token === token &&
+          config.security.tls.caFingerprint === fingerprint && readLeaf(home, config.host)?.cert === enrolled.cert) {
+        const running = await ownDaemonRunning().catch(() => false);
+        out(`this machine already belongs to that network as ${config.host}; nothing to change${running ? "" : "\nnext: cafe daemon start"}`,
+          { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
+        return;
       }
       writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
       const caFile = config.security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;

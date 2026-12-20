@@ -5,7 +5,7 @@ import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
 import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time } from "../context.ts";
-import { cafeOf, resumeCommand } from "../start-next.ts";
+import { cafeOf, resumeCommand, startFailureStep } from "../start-next.ts";
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
 export function registerBarista(program: Command): void {
@@ -69,7 +69,11 @@ barista
     const outcome = await awaitBarista(ranIn);
     if (outcome.failed) {
       await api(`/api/baristas?dir=${encodeURIComponent(ranIn)}`, { method: "DELETE" }).catch(() => {});
-      throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${outcome.failed.lastError ?? "it exited at once"}\nlog: ${outcome.failed.log}${o.agent ? "" : `\nnext: \`cafe barista start\` without options tries ${runtime} again; pass --agent pi, omp, codex or claude to run it differently`}`);
+      // Walkthrough P2-4: the step addresses the failure (the same start would fail the same way).
+      const lastError = outcome.failed.lastError ?? "it exited at once";
+      const step = startFailureStep(runtime, { reason: lastError, ...(outcome.failed.probeCode ? { code: outcome.failed.probeCode } : {}) }, resumeCommand({ dir: ranIn, cafe: cafeOf(ranIn) ?? "" }, cafeOf()));
+      const said = lastError.split("\n").filter((line) => !line.startsWith("next: ")).join("\n");
+      throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${outcome.failed.log}\nnext: ${step.next}`);
     }
     const ready = outcome.agent ? `; registered as ${outcome.agent}` : "; not registered yet (check `cafe barista list` and `cafe agents`)";
     const warnings = Array.isArray(ws) ? ws.map((worker: { warning?: string }) => worker.warning).filter(Boolean) as string[] : [];
@@ -94,7 +98,11 @@ barista
     // #461: agents a person stopped are listed too, with the command that brings them back as they ran.
     const stopped = await stoppedAgents();
     const here = cafeOf();
-    const stoppedLines = stopped.map((s) => `stopped ${s.agent.padEnd(6)} ${s.name ?? "(unreadable .cafe)"} ${s.dir}${s.access === "workspace-write" ? " (may edit files)" : ""}\n    next: ${resumeCommand(s, here)}`);
+    // Walkthrough P2-7: one that gave up says why, and its step addresses that instead of repeating the start.
+    const stoppedLines = stopped.map((s) => {
+      const step = s.failure ? startFailureStep(s.agent, s.failure, resumeCommand(s, here)) : undefined;
+      return `stopped ${s.agent.padEnd(6)} ${s.name ?? "(unreadable .cafe)"} ${s.dir}${s.access === "workspace-write" ? " (may edit files)" : ""}${step ? `\n    could not start last time: ${step.why}` : ""}\n    next: ${step?.next ?? resumeCommand(s, here)}`;
+    });
     if (ws.length || stopped.length) {
       const line = (w: WorkerInfo) => {
         // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".

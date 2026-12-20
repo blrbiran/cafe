@@ -5,10 +5,10 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -17,7 +17,7 @@ import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { protocolAdvice, protocolRefusal } from "@cafe/protocol/protocol-advice";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
-import { CliError, parseCancelLinkedWork } from "./errors.ts";
+import { CliError, parseCancelLinkedWork, PlainCliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
 import { callerDefaults, daemonSpawnEnv } from "./caller.ts";
@@ -114,7 +114,9 @@ export async function api<T = any>(path: string, init: RequestInit = {}, opts: {
     const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
     const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
     const linkedWork = code === "stale_order" && path.endsWith("/cancel") ? parseCancelLinkedWork(body?.linkedWork) : undefined;
-    throw new CliError(code, withoutPrefix || code, issues, linkedWork);
+    // A refused delivery (nobody, or more than one, to give it to) reads as a sentence, without its code.
+    const Failure = SubOrderFailure.safeParse(code).success && withoutPrefix ? PlainCliError : CliError;
+    throw new Failure(code, withoutPrefix || code, issues, linkedWork);
   }
   return body as T;
 }
@@ -266,8 +268,7 @@ export function assertHealthIsMine(h: HomeHealth, home: string, target = base())
   if (h.homeId === homeId(home)) return;
   throw new CliError(
     "foreign_daemon",
-    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
-      `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
+    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\nnext: ${foreignDaemonStep(home)}`,
   );
 }
 
@@ -352,7 +353,7 @@ export function localDaemon(): boolean {
  * After `barista start`: wait until an Agent from `dir` registers, or a worker for it exits with an
  * error. A worker that fails at once is reported instead of being called "started" (#82).
  */
-export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string } }> {
+export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string; probeCode?: string } }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ws = await api<any[]>("/api/baristas").catch(() => []);

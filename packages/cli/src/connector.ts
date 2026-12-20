@@ -952,7 +952,7 @@ async function removeConnectorLocked(home: string, name: string, opts: { force?:
 type OutFn = (human: string, data: unknown) => void;
 
 export function addConnectorCommands(program: Command, out: OutFn, base: () => string): void {
-  const connector = program.command("connector").description("out-of-process Customer connectors (v4-3; Discord first)");
+  const connector = program.command("connector").description("connectors that let people ask from chat apps (Discord)");
 
   connector
     .command("install")
