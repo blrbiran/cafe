@@ -95,7 +95,7 @@ describe("cafe doctor", () => {
     const { checks } = await runDoctor({ base: "http://127.0.0.1:4777", home, userHome: home, cwd: home, fetchImpl });
     const byName = Object.fromEntries(checks.map((c) => [c.name, c]));
     for (const name of ["codex", "claude", "extension", "skill", "identity"]) {
-      expect(byName[name]?.level, `${name}: ${byName[name]?.detail}`).toBe(warn.includes(name) ? "warn" : "ok");
+      expect(byName[name]?.level, `${name}: ${byName[name]?.detail}`).toBe((warn as string[]).includes(name) ? "warn" : "ok");
     }
     expect(byName["codex-join"]).toBeUndefined();
     expect(byName.claude).toMatchObject({ missing: true });
