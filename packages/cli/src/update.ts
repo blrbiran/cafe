@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION, compareVersions } from "@cafe/protocol/version";
 import { DRAIN_RESPONSE_ALLOWANCE_MS, MAX_DRAIN_MS, MAX_HTTP_JSON_BYTES, MAX_TIMER_MS } from "@cafe/protocol";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
@@ -723,5 +723,21 @@ export async function checkUpdate(home: string) {
   } catch {
     latest = undefined;
   }
-  return { running: h?.version, latest, upToDate: !!latest && h?.version === latest };
+  return { running: h?.version, latest, upToDate: !!latest && !!h?.version && compareVersions(h.version, latest) >= 0 };
+}
+
+/**
+ * The text of `cafe update check` (Round 171, walkthrough P1-1). Never offers an older release, and
+ * never `cafe update apply`: almost every release changes the protocol, which `apply` cannot cross.
+ * A machine that uses a hub runs the hub's release, so its step is upgrading the hub.
+ */
+export function describeUpdateCheck(c: { running?: string; latest?: string }, opts: { usesHub: boolean }): string {
+  const lines = [`running: ${c.running ?? "not running"}`, `latest:  ${c.latest ?? "(npm unreachable)"}`];
+  if (!c.running || !c.latest) return lines.join("\n");
+  const order = compareVersions(c.running, c.latest);
+  if (order > 0) lines.push(`this machine runs a release newer than the latest on npm (${c.latest})`);
+  else if (order === 0) lines.push("up to date");
+  else if (opts.usesHub) lines.push(`${c.latest} is on npm; this machine runs its hub's release: upgrade the hub, and this machine follows it`);
+  else lines.push(`a newer release is on npm: npm install -g @blrbiran/cafe@${c.latest}, then run any cafe command (it restarts the daemon on the new release)`);
+  return lines.join("\n");
 }

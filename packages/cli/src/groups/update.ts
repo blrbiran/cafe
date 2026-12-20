@@ -6,7 +6,7 @@ import { Command, Option } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { MAX_DRAIN_MS } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
 import { out } from "../context.ts";
 
@@ -32,8 +32,9 @@ update
   .command("check")
   .description("running version vs the latest published version")
   .action(async () => {
-    const c = await (await import("../update.ts")).checkUpdate(cafeHome());
-    out(`running: ${c.running ?? "not running"}\nlatest:  ${c.latest ?? "(npm unreachable)"}\n${c.upToDate ? "up to date" : c.latest ? "an update is available: cafe update apply --version " + c.latest : ""}`, c);
+    const { checkUpdate, describeUpdateCheck } = await import("../update.ts");
+    const c = await checkUpdate(cafeHome());
+    out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()) }), c);
   });
 update
   .command("apply")
