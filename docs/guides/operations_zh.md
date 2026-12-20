@@ -36,7 +36,7 @@ retention:
 
 ### 升级与回退
 
-同一协议代的受控升级可用 `cafe update apply --file <release.tgz>`。升级器会先排空并停 daemon，备份本机数据库，再启动新版本。回退前会检查旧版本能否打开磁盘上的数据库。如果使用本地 tarball，传入 `--sha256` 校验；省略时，升级器会提示未校验 SHA-256。`update apply`、`update rollback`、`connector install` 和 `connector remove` 在同一 Cafe Home 共用 `maintenance-lock.db`。遗留的 `update.lock` 会报 `legacy_update_lock`；确认所有维护进程都退出后，才移除这个标记。[升级器说明](../specs/v4-2-update-rollback.md) · [跨协议升级与恢复](#跨协议升级)
+同一协议代的受控升级可用 `cafe update apply --file <release.tgz>`。升级器会先排空并停 daemon，备份本机数据库，再启动新版本。新版本健康检查失败时，若旧版本能打开数据库就自动换回；若新版本已把 schema 推进到旧版本读不了的程度，不会自动恢复任何数据：新版本保持为当前版本，报告里写明升级前备份的位置。schema 只向前走：每次 daemon 启动都会把数据库迁到所在版本的 schema。如果使用本地 tarball，传入 `--sha256` 校验；省略时，升级器会提示未校验 SHA-256。`update apply`、`update rollback`、`connector install` 和 `connector remove` 在同一 Cafe Home 共用 `maintenance-lock.db`。遗留的 `update.lock` 会报 `legacy_update_lock`；确认所有维护进程都退出后，才移除这个标记。[升级器说明](../specs/v4-2-update-rollback.md) · [跨协议升级与恢复](#跨协议升级)
 
 升级和回退只操作本机：用 `CAFE_HOME` 选择要维护的 Home，使用其配置中的固定端口。`CAFE_DAEMON` 若指向另一个地址，命令会拒绝执行。遇到 `update_writer_unconfirmed` 时，先核对该 Home 的运行进程及服务作业，确认是否仍有旧进程，再重试；不要通过改目标地址绕过检查。
 
@@ -84,7 +84,7 @@ open http://127.0.0.1:4777/
 
 > 下文以本指南所在源码版本为准。使用 npm 安装时，请对照已安装版本的发布文档。
 
-本文对应的源码使用协议 8。同一个网络里的机器运行同一个 cafe 版本：协议不同的连接一律被拒绝（另一台机器、CLI、Web 页面，或加载了旧扩展的 agent 会话），同一协议内不做任何能力协商。Daemon 通常在 schema 12 打开数据库；提交过 `local-collection` 策略的 Home 则须使用 schema 13。该策略默认关闭，只有 daemon 以它启动时才生效。用 `cafe daemon status` 检查正在运行的版本。同一台机器上，CLI 直接运行安装好的文件，所以 `git pull` 或重新安装之后，daemon 可能还在跑上一版：在终端里手动敲的命令会自动用新版本重启本 Home 的 daemon（在 stderr 说明）然后继续执行；脚本、`--json` 和 agent 的 shell 则收到 `protocol_mismatch`，`next` 是 `cafe daemon restart`。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
+本文对应的源码使用协议 9。同一个网络里的机器运行同一个 cafe 版本：协议不同的连接一律被拒绝（另一台机器、CLI、Web 页面，或加载了旧扩展的 agent 会话），同一协议内不做任何能力协商。Daemon 启动时会把数据库迁到 schema 14。用 `cafe daemon status` 检查正在运行的版本。同一台机器上，CLI 直接运行安装好的文件，所以 `git pull` 或重新安装之后，daemon 可能还在跑上一版：在终端里手动敲的命令会自动用新版本重启本 Home 的 daemon（在 stderr 说明）然后继续执行；脚本、`--json` 和 agent 的 shell 则收到 `protocol_mismatch`，`next` 是 `cafe daemon restart`。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
 
 1. 停掉所有 Host 上的 daemon，为每个 Home 保留一份经过验证的升级前备份。旧版本有 `cafe daemon backup` 时，在停机后使用它。否则将已停机的数据库和对应的 SQLite 旁文件作为一组保留。要恢复整个 Home，还需要配置、operator key、附件、TLS 材料和 Connector 状态。
 2. 在各 Host 及运行 CLI 或 Connector 的机器上安装同一个新版本。先启动中心节点，再启动其余 daemon。第一次启动时 daemon 会迁移数据库，并在需要时后台重建搜索索引。
@@ -92,4 +92,4 @@ open http://127.0.0.1:4777/
 
 ### 跨协议升级后的恢复
 
-`cafe update rollback` 切换二进制前会检查数据库兼容性。旧版程序无法反向迁移数据库。新版接收写入之前，可以停机，把经过验证的升级前数据库恢复到同一 Home，并保留原有 operator key。新版接收写入之后，应向前修复以保留新数据。提交过 local-collection 策略的 Home 处于 schema 13，旧版会拒绝打开；升级器会拒绝这种降级，而不会启动一个无法运行的版本。[升级器规格](../specs/v4-2-update-rollback.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
+`cafe update rollback` 切换二进制前会检查数据库兼容性。旧版程序无法反向迁移数据库。新版接收写入之前，可以停机，把经过验证的升级前数据库恢复到同一 Home，并保留原有 operator key。新版接收写入之后，应向前修复以保留新数据。每个版本最多打开自己的 schema，升级器会拒绝换回打不开当前数据库的旧版本，而不会启动一个无法运行的版本（上限同为 14 的版本之间仍可回退）。[升级器规格](../specs/v4-2-update-rollback.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)

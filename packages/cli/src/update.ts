@@ -13,7 +13,8 @@ import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, w
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
 import { assertReleaseIdentity, prepareReleaseTree, releaseTreeIdentity, type PreparedRelease } from "./update-artifact.ts";
-import { restoreOnline, witnessRecovery, type RecoveryWitness, type UpdateHealth } from "./update-managed-recovery.ts";
+
+type UpdateHealth = { version?: string; pid?: number; draining?: boolean; homeId?: string };
 
 /**
  * Controlled update / rollback (#27, v4-2). The updater runs in the CLI, not in
@@ -509,13 +510,6 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
   const before = await health(base, homeId(home));
   if (endpoint.verifyConfigured && !before) assertNoObservedWriter(home, jobLock);
   const from = before?.version ?? state.current;
-  let recovery: FallbackRecovery | undefined;
-  if (ensureRunning && jobLock?.job.platform === "darwin" && before?.pid && before.version && before.version !== to) {
-    const original = jobLock.inspect(home);
-    if (original.kind === "owned" && original.loaded && original.enabled && original.active && original.mainPid === before.pid) {
-      recovery = { job: jobLock, oldPid: before.pid, timeoutMs: healthTimeoutMs };
-    }
-  }
   let drained: ApplyResult["drained"];
   if (before) {
     endpoint.verifyConfigured?.();
@@ -547,15 +541,18 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
     return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
   }
 
-  // Health check failed: go back to the previous / last-known-good release.
+  // Health check failed: go back to the previous / last-known-good release when it can open this
+  // database (Round 170: the schema only moves forward, so that is the one static check). When it
+  // cannot, nothing is restored automatically: the candidate stays current and the report names the
+  // pre-update copy, whose use would lose what was written since (a person decides).
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
     try {
-      await switchRollback(home, endpoint, to, back, jobLock, started.ok ? recovery : undefined);
+      await switchRollback(home, endpoint, to, back, jobLock);
     } catch (error) {
       const refusal = (error as Error).message;
       writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
-      const message = [warning, refusal, `the candidate ${to} is still the current release; check the daemon status and recover forward if needed`].filter(Boolean).join("; ");
+      const message = [warning, refusal, `the candidate ${to} is still the current release and was left as its start left it; check the daemon status and recover forward`].filter(Boolean).join("; ");
       return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning: message };
     }
     const restarted = startRelease(home, back, jobLock, ensureRunning, endpoint);
@@ -623,64 +620,29 @@ async function rollbackLocked(opts: RollbackOptions, endpoint: UpdateEndpoint, j
   return { ok: hr.ok, from: before?.version, to: back, switched: true, health: hr, rolledBack: hr.ok };
 }
 
-type FallbackRecovery = { job: LockedServiceJob; oldPid: number; timeoutMs: number };
-
-async function switchRollback(home: string, endpoint: UpdateEndpoint, candidate: string, back: string, jobLock?: LockedServiceJob, recovery?: FallbackRecovery): Promise<UpdateHealth | undefined> {
+async function switchRollback(home: string, endpoint: UpdateEndpoint, candidate: string, back: string, jobLock?: LockedServiceJob): Promise<UpdateHealth | undefined> {
   const { base } = endpoint;
   endpoint.verifyConfigured?.();
   const releaseDir = join(releasesDir(home), back);
-  // Don't stop an answering candidate if the predecessor is already incompatible.
-  assertReleaseCanOpen(home, releaseDir, back, candidate);
-  const expectedHome = homeId(home);
-  const before = await health(base, expectedHome);
+  // Don't stop an answering candidate if the predecessor cannot open its database.
+  const { target } = assertReleaseCanOpen(home, releaseDir, back, candidate);
+  const before = await health(base, homeId(home));
   if (endpoint.verifyConfigured && !before) assertNoObservedWriter(home, jobLock);
-  let witness: RecoveryWitness | undefined;
-  if (recovery && before?.version === candidate && before.draining === false && before.pid && before.pid !== recovery.oldPid) {
-    try {
-      witness = witnessRecovery(home, candidate, recovery.job, before.pid);
-      if (witness) {
-        const local = `http://127.0.0.1:${witness.port}`;
-        if (base !== local && (endpoint.verifyConfigured || (await health(local, expectedHome))?.pid !== witness.pid)) witness = undefined;
-      }
-    } catch { /* No verified candidate observation: retain the existing rollback behavior. */ }
-  }
-  const stopTarget = before && endpoint.verifyConfigured ? await confirmStopTarget(endpoint, before) :
-    witness && { pid: witness.pid, homeId: expectedHome };
-  const acknowledged = before ? await stopDaemon(base, stopTarget) : false;
+  const stopTarget = before && endpoint.verifyConfigured ? await confirmStopTarget(endpoint, before) : undefined;
+  if (before) await stopDaemon(base, stopTarget);
   await waitDaemonLeaseFree(home);
   const release = acquireDaemonLease(home);
-  let refusal: SchemaTooNew;
-  let unverified: string | undefined;
   try {
     await assertConfiguredPublication(endpoint, home, jobLock);
-    assertReleaseCanOpen(home, releaseDir, back, candidate);
+    // The schema moves only when a daemon opens the database, so this repeats the first check on what
+    // is now quiescent (one file read; the predecessor's ceiling is already known).
+    assertReleaseCanOpen(home, releaseDir, back, candidate, target);
     endpoint.verifyConfigured?.();
     switchCurrent(home, back);
     return before;
-  } catch (error) {
-    if (!(error instanceof SchemaTooNew) || !witness || !recovery) throw error;
-    refusal = error;
-    if (!acknowledged) unverified = "shutdown was not acknowledged";
-    else {
-      try {
-        witness.verifySelection();
-        const ceiling = targetSchema(home, join(releasesDir(home), candidate));
-        if (ceiling === undefined || ceiling < refusal.schema) unverified = "cannot verify that the candidate can open the current database";
-      } catch (error) { unverified = (error as Error).message; }
-    }
   } finally {
     release();
   }
-  const result = unverified !== undefined ? { error: unverified } : await restoreOnline(witness, {
-    base, version: candidate, homeId: expectedHome, timeoutMs: recovery.timeoutMs,
-  }, (timeout) => health(base, undefined, timeout));
-  const recoveryNote = "pid" in result ? `candidate ${candidate} is online (PID ${result.pid})` : `candidate ${candidate} was not verified online: ${result.error}`;
-  throw new Error(`${refusal.message}; ${recoveryNote}`, { cause: refusal });
-}
-
-class SchemaTooNew extends Error {
-  readonly schema: number;
-  constructor(schema: number, message: string) { super(message); this.schema = schema; }
 }
 
 function diskSchema(file: string): number | undefined {
@@ -694,20 +656,18 @@ function diskSchema(file: string): number | undefined {
 }
 
 /**
- * #332: can `releaseDir` open this Home's database right now? Shared by the explicit rollback and the
- * automatic fallback so both refuse an incompatible downgrade the same way. Call it with the writer
- * quiescent (lease held): a schema read that races a policy commit would let an old release start on
- * a Home that then becomes 13.
+ * Can `releaseDir` open this Home's database? Shared by the explicit rollback and the automatic
+ * fallback so both refuse an incompatible downgrade the same way. `target`: the release's ceiling,
+ * when already probed (`cafe schema-version` of that release).
  */
-function assertReleaseCanOpen(home: string, releaseDir: string, release: string, migratedTo: string): { schema?: number; target?: number } {
+function assertReleaseCanOpen(home: string, releaseDir: string, release: string, migratedTo: string, target = targetSchema(home, releaseDir)): { schema?: number; target?: number } {
   const schema = diskSchema(join(home, "cafe.db"));
-  const target = targetSchema(home, releaseDir);
   if (schema !== undefined && target === undefined) {
     throw new Error(`schema_unknown: cannot verify that ${release} opens this database (schema ${schema}); no version was switched`);
   }
   if (schema !== undefined && target !== undefined && target < schema) {
     const backup = compatibleBackup(home, migratedTo, target);
-    throw new SchemaTooNew(schema,
+    throw new Error(
       `schema_too_new: this database is at schema ${schema} and release ${release} opens at most ${target}; an older release cannot open it. ` +
         (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
     );

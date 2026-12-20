@@ -100,7 +100,7 @@ export const defaultRunner: ServiceJobRunner = (cmd, budget) => {
 
 export type ServiceJobObservation =
   | { kind: "absent"; job: ServiceJobIdentity; detail: string }
-  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string; launchdIdle?: true }
+  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string }
   | { kind: "foreign"; job: ServiceJobIdentity; home?: string; detail: string }
   | {
     kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true;
@@ -112,7 +112,7 @@ type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; pa
 type Manager =
   | { kind: "failed"; detail: string }
   | { kind: "absent" }
-  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean; launchdIdle?: true; linux?: { fileState: string; running: boolean; queued: boolean; dropIns: boolean } };
+  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean; linux?: { fileState: string; running: boolean; queued: boolean; dropIns: boolean } };
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
@@ -314,8 +314,6 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner, forInsta
       active: /^\s*state = running/m.test(text) && !!pid,
       enabled: !/^\s*disabled = true/m.test(text),
       mainPid: pid && pid > 0 ? pid : undefined,
-      ...([...text.matchAll(/^\s*state = ([^\r\n]+)/gm)].map((m) => m[1].trim()).join(";") === "not running" &&
-        !/^\s*pid\s*=/m.test(text) ? { launchdIdle: true as const } : {}),
       drift: false,
     };
   }
@@ -466,7 +464,6 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
     kind: "owned", job, home: disk.home, detail: "the definition and the manager agree", loaded: true,
     enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid,
     node: manager.node ?? disk.node, path: manager.path ?? disk.path, bin: manager.bin ?? disk.bin,
-    ...(manager.launchdIdle ? { launchdIdle: true } : {}),
   };
 }
 
@@ -547,8 +544,6 @@ export interface LockedServiceJob {
   uninstall(cafeHome: string): boolean;
   /** Start the installed job; a launchd job that was booted out (not disabled) is bootstrapped again. */
   start(cafeHome: string): "started" | "absent";
-  /** For an unchanged Cafe-generated definition only. Never kicks a transitioning or active job. */
-  startIdleLaunchd(cafeHome: string, expected: FileImage, verifySelection: () => void, deadline: number): boolean;
   retarget(cafeHome: string, definition: { file: string; content: string }): "retargeted" | "absent";
 }
 
@@ -705,26 +700,6 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
         run(["launchctl", "bootstrap", job.domain, job.file]);
       }
       return "started";
-    },
-    startIdleLaunchd(cafeHome, expected, verifySelection, deadline) {
-      if (job.platform !== "darwin") throw new Error("expected a launchd recovery job");
-      const target = `${job.domain}/${job.label}`;
-      const using = beforeDeadline(deadline);
-      const idle = () => {
-        const state = requireOwned(cafeHome, using);
-        if (!state?.loaded) throw new Error("the launchd job is no longer loaded");
-        if (!state.enabled) throw new Error("the launchd job is disabled");
-        return state.launchdIdle === true;
-      };
-      if (!idle()) return false;
-      if (launchdDisabled(run(["launchctl", "print-disabled", job.domain], false, using).stdout, job.label)) {
-        throw new Error("the launchd job is disabled; no recovery start was requested");
-      }
-      if (!idle()) return false;
-      assertFileImage(job.file, expected);
-      verifySelection();
-      run(["launchctl", "kickstart", target], false, using);
-      return true;
     },
     retarget(cafeHome, definition) {
       if (definition.file !== job.file) throw new Error(`service_job_mismatch: ${definition.file} is not ${job.file}`);

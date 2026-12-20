@@ -1,6 +1,6 @@
 # Fan-out answers without a collection policy; a schema that only moves forward
 
-Round 170 · status: rev.1 (before independent review). Issues: #332 (deferred), #471 (open, P3). Owner rulings of Round 169 apply: one release per network, old versions unsupported, testers run `main` from Git.
+Round 170 · status: rev.2. The independent review (§7) found 2 CRITICAL and 6 IMPORTANT; all adopted. Where §7 differs from §2, §7 wins. Issues: #332 (deferred), #471 (open, P3). Owner rulings of Round 169 apply: one release per network, old versions unsupported, testers run `main` from Git.
 
 ## 1. Why
 
@@ -89,8 +89,8 @@ No data migration: no Home holds a policy event (the option was never settable).
 
 `applyUpdate` automatic fallback (candidate failed to start or failed health), with the candidate stopped and the writer lease held:
 1. If the live database's schema ≤ the previous release's ceiling (`cafe schema-version` of that release): switch back and start it on the live database. No data lost. (Most releases change no schema.)
-2. Else, if a pre-update backup exists and the live events log is unchanged since that backup (same `kv logId` and same `MAX(rowid)` of `events`): restore the backup (`cafe.db` and its `-wal`/`-shm`, copied to temporary names then renamed; live sidecars the backup lacks are removed), switch back, start. Nothing recorded is lost: the candidate wrote no events.
-3. Else: do not switch. Start the candidate again (the ordinary start path) and report: the new release recorded events after the update and the previous release cannot open its database; fix forward, or restore `backups/<to>-pre-update` by hand knowing those events are lost.
+2. ~~Restore the backup when the events log is unchanged~~ — dropped in rev.2 (§7 C1).
+3. Else: do not switch; the candidate stays current and the report names `backups/<to>-pre-update` (restoring it by hand loses what was written since).
 
 Manual `cafe update rollback`: one static check before anything is stopped: the target release's ceiling ≥ the live schema, else refuse and name the compatible backup (as today). No second check under the lease (no lazy fence can change the schema while the daemon runs).
 
@@ -120,3 +120,19 @@ B changes what a peer sees (an owner's `order.final-accepted` after `order.close
 
 - #332 → fixed (by A+B; policy deleted).
 - #471 → not needed (the gate it describes is deleted with the policy).
+
+## 7. Independent review (rev.1 → rev.2) and what was built
+
+- **C1 adopted: no automatic backup restore.** "Events unchanged" (kv `logId` + `MAX(rowid)`) does not prove a restore loses nothing: a Thread deletion, retention, principals a Connector writes through a `migrate:false` Store, state maps and kv all change without new events (`scripts/check-clarification-inbox-index.ts` already proves the watermark survives a delete), and a `migrate:false` process can hold the WAL during a file swap. E has two cases: the previous release can open the schema → switch back and start it; otherwise the candidate stays current as its start left it, and the report names `backups/<to>-pre-update` for a person to decide.
+- **C2 adopted as analysed.** `acceptAgentFinal` runs from `consumeRecordedEvent` synchronously after the reply's write; both writes join the same `store.group`, which commits once in a microtask, so the reply and its acceptance commit together. The only exception is a write issued while the group's after-commit queue drains (autocommit, one statement each); a late agent final does not arrive on that path (it comes from an RPC handler or a link receive). No partial index or startup sweep.
+- **I1/I2 adopted: one projection.** `thread-state.ts` turns `acked` into a new TargetState `unanswered` on an `order.closed` with status `done` only (a cancel or task stop does not). Wording is historical ("had not answered when this closed; if it answers, the answer is added"), never "still working". CLI follow reads the Thread's `targetStates` (`--json`: `unanswered`), the Web labels the state, `cafe thread` prints it.
+- **I3 adopted.** pi `onThreadEvent`: a final (`orderReplyView(...).final`) for an Order in `awaitingReports` wakes the asker once, as "A later answer from …". pi words a grace skip as "had not picked up the question when it closed" instead of "declined". The close text itself is unchanged.
+- **I4 adopted.** The `authenticatedReplay && at <= close.at` condition came from 4502c2dd (owner-event validation), not the policy. New rule: `order.final-accepted` after a close is allowed iff `eventHostId !== undefined && close.eventHostId === eventHostId` (the Host that closed it). Ingress identity and `missingAssignmentEvidence` still guard peers; agents cannot submit this event type.
+- **I5 adopted: one predicate.** Owned here, `final && awaitingOwner && !auditOnly && assignmentId`, assignment evidence present, and no earlier `order.final-accepted` for `(orderId, agentId)` (new `OrderFacts.accepted`, indexed by `events_order_type_seq`). No phase test. Applies after cancelled, failed and replaced closes too, as plaintext always did; an operator override still wins through `auditOnly`.
+- **I6 adopted.** A late final upgrades only `pending`/`acked`/`unanswered`/`skipped` to `replied`; `declined`/`failed`/`overridden` stay. Follow-ups keep going to those who answered before the close (`turnResponders` unchanged); a late answerer can be addressed by name.
+- **M1 adopted.** Recovery calls `syncTimers` after leasing, so a replayed grace window is re-armed (fires at once if it ended during the restart).
+- **M2 adopted.** `projectOrderResult` marks a final after the Order's close with `late: true`.
+- **M3 known.** A task stop cannot reach a member still working after a grace close (its active Order was cleared at close); unchanged from before.
+- **M4 adopted.** The rollback check runs before stopping and again under the writer lease, the second time reusing the probed ceiling (one file read).
+- **M5–M7 confirmed.** The plain start path works for a stopped launchd job; `update-managed-recovery.ts`, `startIdleLaunchd` and `launchdIdle` are deleted. A release with ceiling 14 (e.g. Round 169) can still be rolled back to.
+

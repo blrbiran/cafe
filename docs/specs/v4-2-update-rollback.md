@@ -107,7 +107,7 @@ cafe daemon restart                # 已有；升级 apply 内部复用它
 5. 记录 `pending`，停止 daemon（launchd/systemd 不会在手动 stop 后自动拉起）。
 6. 原子切换 `current`；启动 daemon；轮询 `/api/health`（带版本）最多 30s。
 7. 健康检查通过：`lastGood = 新版本`，清 `pending`，输出 `ok: true`。
-8. 失败：先验证目标 Home、写者已停止以及旧版可打开当前磁盘 schema，再尝试恢复旧 release。回退二进制不会撤销迁移，升级期间不删除旧 release。v21 B2 的持租约交接不属于本流程。
+8. 失败：旧版能打开当前磁盘 schema 时（停新版之前先查一次，停机持租约后再核一次）换回旧 release 并启动；不能打开时不自动恢复备份（会丢新版写入的数据），新版保持为 current，报告写明升级前备份位置。Round 170：schema 只向前走，没有惰性围栏，也不再有恢复见证（witness）流程。升级期间不删除旧 release。v21 B2 的持租约交接不属于本流程。
 
 ### 4. drain 的语义
 
