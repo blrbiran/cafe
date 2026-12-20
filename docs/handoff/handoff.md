@@ -130,12 +130,14 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **ADR-0008: loopback = the same system user.** The local Web may read the token and mint join commands; operator credential gates operations, not reading the token. No worker isolation on one machine; real isolation would be a new ADR (separate OS user/sandbox, or stop trusting loopback). **ADR-0009: `pending_events` is the causal buffer and stays** (gate `tests/causal-reorder.test.ts`); do not reopen its retirement without a new ADR.
 - **Round 93: one transaction per recorded event.** The SQLite commit is the commit point; the JSONL export is an after-commit action; the export watermark rides the next transaction (it may lag in memory, import heals a lost one). Do not add a standalone autocommit on the event path, do not publish inside a transaction, and do not set "landed" in-memory state (witness, `seen`) before the commit.
 - **Round 169: one release per network, no version compatibility (owner ruling).** There are essentially no users. Only the owner's Home and the tester's Homes matter, and the tester runs `main` from Git. All machines of a network upgrade together, and a connection on another protocol is refused.
-  - `PROTOCOL_VERSION` is 8. Any change the other side of a connection can observe bumps it.
+  - `PROTOCOL_VERSION` is 9 (Round 170). Any change the other side of a connection can observe bumps it.
   - There is no feature negotiation: no `features` lists and no "older daemon/CLI" fallbacks. Every CLI request except `/api/health` and `/api/shutdown` checks the protocol once per process in `daemonRequest()`.
   - For old *data*: migrate it once, then delete the code that reads the old form. This is stage 2; it waits until the tester's ssh1 Home is upgraded from schema v6 (see §5).
   - `toolFeatures` is not version negotiation. It marks a pi session that asks before starting work, and task stop reads it.
   - Host authentication requires `hostAuthVersion === 1`.
-  - Local collection is the daemon option `localCollection` (#332), off by default.
+  - Round 170: the local collection policy (`localCollection`, `collection` request field, route policy, schema-13 fence) is deleted; there is one fan-out grace rule (below).
+  - Round 170: on this machine a protocol mismatch is usually a daemon still on the previous build (the CLI runs the files on disk). `packages/cli/src/protocol-advice.ts` is the one rule for the message and next step; a person at a terminal on this Home's own older daemon gets it restarted once per command; scripts, `--json` and agent shells get `protocol_mismatch` with `next`.
+- **Round 170: the schema only moves forward.** The daemon ladders every Home to `SCHEMA_VERSION` (14) on open; there are no lazy fences (13/14 are no-op steps). A release opens at most its own schema. `cafe update` falls back to the previous release only when that release can open the database; otherwise nothing is restored automatically (the candidate stays, the report names `backups/<to>-pre-update`). Do not add a lazy fence or an automatic backup restore back.
 - **Round 94: protocol 2 (owner's flag day).** `PROTOCOL_VERSION` is 2 and `initialize` refuses every other protocol — Host links *and* Agent clients (a pi/omp TUI session that loaded the old extension must be restarted). Do not add compatibility branches back; the next breaking change bumps the protocol again. `Store.appendEvent` returns the seq it assigned: use it instead of `lastSeq()` around an append (an `order.replaced` projection still reads the last seq at projection time, because `finishTracking` appends nested events). Daemon sockets are `batchedFrames(ws)` (cork for one synchronous run). The leaf TOFU pin is gone: the CA fingerprint is the trust anchor and the Host ID + key binding recorded at enrolment is the per-peer check.
 - Terminology is fixed in `GLOSSARY.md`. Do not use "producer" or "consumer".
 - ADR-0001: the Root relays every Order while online and does not re-route. ADR-0002: Registry replication, routing at the origin. ADR-0003: JSONL + SQLite. **ADR-0004: direct links only while the Root is offline**, backfill on return. **ADR-0005: Codex / Claude Baristas are Bridges; read-only by default, never full access; Claude uses the local login with `--setting-sources user` (`--bare` with an API key); session mapping lives in the Daemon.** **ADR-0006: running Claude Code sessions join through a mod (not channels), automatically in a dir with a Barista `.cafe`, `/cafe off` pauses; running Codex sessions through `thread/queue/add` (`--tui`), and since Round 162 automatically through a Codex hook (`cafe codex install`: the daemon decides; only `originator: codex-tui` threads join; only session-joined members are rebound or ended; a manual Barista is never taken over; the hook command never changes because Codex keys trust by it); both use the session's own permissions (approvals stay with the person), and an Order not started within 120 s is withdrawn and declined as unavailable.**
@@ -157,6 +159,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **An address pin is proven before it is saved (v4-10 #103).** `setHostAddress` probes first; a failed probe is not written to `config.yml` and never hides the address of a Host that is online. An offline Host may still pre-set one (it is never broadcast while unverified).
 - **`barista --tui` never guesses a session (v4-10 #100).** One session in the directory is used and named; several → list them and require `--thread <id>`; a session with a running turn is skipped when choosing between several.
 - **A grace skip is not a decline (v4-10 #101).** `order.declined` may carry `skipped: true`; it stays in the log for audit but is not booked in outcomes or `meta.declines`.
+- **Grace never calls a working member skipped (Round 170, #332).** At grace a target that never acknowledged is skipped; an acknowledged one is released with no event. A `done` close turns `acked` into TargetState `unanswered` (one projection in `thread-state.ts`; CLI/Web/pi read it). A final from a target holding the assignment is accepted by the owner open or closed (`acceptAgentFinal`, one predicate, first acceptance per agent wins; TLS and plaintext behave the same) and shown as late; `allowsEventAfterClose` lets the closing Host's `order.final-accepted` follow its close. Recovery re-arms a replayed grace window.
 - **A sub-order is a sub-Thread (v4-11).** `escalate: true` (with `parentOrderId`) creates a NEW Thread linked by `parentThreadId`; never a second open Order in the parent Thread (`ThreadMeta` is a one-Order aggregate). `parentOrderId` alone keeps its legacy provenance meaning and must not be re-read as escalation. Explicit `to:` bypasses the chain (bounded by `MAX_ORDER_DEPTH`); an escalation never falls back to the router or an implicit broadcast.
 - **Channels are scopes, not permissions (v4-11).** `eligible()` filters by `channels` and excludes observers; an explicit `to:` may cross channels. A registered agent's fresh Order defaults to its home channel (`channels[0]`). One `.cafe` = one team; rosters replicate to the Root with a revision and persist in `teams.json`.
 - **`collect: all` has no grace (v4-11).** Deadline silences are `order.declined {skipped: true, reason: "deadline"}`, never declines; `ThreadMeta.targetStates` is the display truth.
@@ -311,121 +314,112 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 169 — 交接文档瘦身；复制拒绝持久化并在 doctor 显示；协议 8：一个网络一个版本，删掉功能协商（版本兼容 stage 1）；#409 真实一轮
+### Round 170 — 协议不符的提示收成一处并自动重启本机旧 daemon（#472）；删掉从未启用的收集策略，迟到答复在所有网络模式都会显示（#332/#471）；schema 只向前；协议 9
 
 **起因与裁定。**
-- 台账开放项只剩 #376（等 ssh1）、#409（等 owner 定仓库）、#457（等发布）。用户要求按「从头设计会怎样」重新看。
-- owner 本轮裁定：
-  - 基本没有用户，测试者跑的是 Git 上最新的 `main`。
-  - 旧版本可以不管，只需要照顾 owner 本机和测试者现有的 Home。
-  - 一个网络里的机器一起升级，协议不同就连不上，这是正常的。
-  - 0.2.0 发布不急，仍由 owner 决定。
-  - 本轮授权：改写判据、付费真跑、合并并推送 main。
+- 台账开放项：#376（等 ssh1）、#457（等发布）、新开 #471（P3）、#472（P2）。用户要求按「从一开始就有这个需求会怎么设计」重看，并允许重新审视旧裁定。
+- 我提的三项建议，owner 本轮全部同意：
+  1. #332：删掉从未启用的 local collection 策略。默认的 grace 只跳过从没确认的成员；已确认的成员不标 skipped，它晚到的答复照常显示。
+  2. schema 只向前迁，去掉 13/14 惰性围栏；回退靠旧版本能否打开当前 schema 来判断。
+  3. #472：本机 daemon 跑旧协议时，人在终端里敲的命令自动重启它，脚本、`--json` 和 agent 只给提示。
+- 本轮授权：改写判据、付费真跑、合并并推送 main。
 
-**做了什么（分支 round-169，已合并到 main）。**
-1. **handoff 瘦身。**
-   - §5 原有 106 个 Round 小节，共 1.07 MB，开场读不完。现在 §5 只留最新一轮，更早的移到 `docs/handoff/history.md`（新的在前，只追加；查用 grep，不要整篇读）。
-   - 每轮结束时，把上一轮移到 history.md 顶部；要长期遵守的规则写进 §4 或 §8。
-   - memory 里约 30 条 round-state 合并成 `cafe-round-history.md`，另有 `cafe-current-state.md` 记录本轮裁定。
-2. **复制拒绝持久化（#376 这一类）。**
-   - 收到别的 Host 的事件但被拒绝，以前只在内存里留最近 20 条，重启就没了，`cafe doctor` 也不提。
-   - 现在存进 `state_replication_refusals`：按 eventId 为键，保留最新 1000 条，内存里有镜像，poison 跳过也记录。
-   - 记录会在这些情况下自动消失：
-     - 同一事件之后成功落盘；
-     - 它的 Thread 在本机被删除或清理；
-     - 之后再收到它时被判为 `tombstoned`；
-     - 超过 `retention.days`。
-   - 每条拒绝记下来自哪种日志链接（mode）。只要还有未解决的拒绝，daemon 每次启动都会忘掉那种链接的读取位置，从头重读对端的日志：已有的行只花一次 key 读，被拒的事件通过已认证的链接交给当前版本重新判断。所以升级修好 bug 后重启就能自愈，不用人工对账。这把 #376 的一次性 `LEGACY_REPLAY_MARK` 推广成了通用机制，stage 2 删掉那个标记。
-   - `/api/health` 的 `replication.refusals`（含 count、byCode、recent）取代了 `recentRejections`。
-   - `cafe doctor` 多一项 `replication` 检查：有拒绝时报 warn，写明数量、错误码和最新的原因。
-3. **协议 8：一个网络一个版本（版本兼容 stage 1）。**
-   - spec：`docs/superpowers/specs/2026-12-20-cafe-drop-version-compat-design.md`，rev.2。独立评审提出 1 条 CRITICAL、8 条 IMPORTANT，全部采纳，记在 §7。
-   - plan：`docs/superpowers/plans/2026-12-20-cafe-drop-version-compat-stage1.md`。
-   - 删掉的功能协商：
-     - `FEATURES`/`CURRENT_FEATURES`/`missingFeatures`；
-     - initialize、Host hello、记录、health 和 snapshot 里的 `features`；
-     - `rootFeatures`/`rosterShared`；
-     - client 的 `supports`/`need`/`warnIgnored`，以及注册回显检查；
-     - `featureWarning`/`requireFeature`；
-     - doctor 的 features 检查，改为 ok 的 `protocol` 行；
-     - pi playbook 里「旧版本没有 delegate」的分支；
-     - pi 里「daemon 不发启动授权」的唤醒路径。
-   - CLI 的每个请求（`/api/health` 和 `/api/shutdown` 除外）都在 `daemonRequest()` 里检查协议，每个进程只查一次（评审 I1）。
-   - 本机协议不符时，提示 `cafe daemon restart`；`cafe daemon status` 先读 health，协议不符时也能给出结果和下一步，不会直接报错（分支评审 I1）。
-   - Host 认证改为 `hostAuthVersion === 1`，仍然 fail-closed（评审 I3）。
-   - local collection 改成 daemon 选项 `localCollection`，默认关（评审 I4）。
-   - 远程 `--replace` 直接拒绝，提示到持有 Thread 的机器上执行。
-   - `toolFeatures` 保留：task stop 要读它（评审 CRITICAL）。
-   - 删掉的旧版回退：
-     - POST `/api/baristas` 的 roster 形状 `team` 请求体；
-     - CLI 遇到「unknown field members」时的重试；
-     - children 返回纯数组时的处理；
-     - `root test` 在 daemon 不报 `rootExpected` 时的回退；
-     - `refusesForwards` 里的 `unknown_method`；
-     - Root 无人调用的非 Host 证书签发路径 `issue`。
-   - Web 的版本差异提示改为「要一起升级，协议不同的机器连不上」。operations 指南和 cafe skill 的 teams 参考已同步。
-4. **#409 真实一轮（付费）。**
-   - 在 teamlab（演示仓库）给 orch 发了一个 brief：在 `src/index.js` 加 `truncateText(s, max)`，按 grapheme 截断。
-   - 编号：Thread `01MA9Q8ZYANAP17PSGK0KRBJNT`，Order `01MA9Q8ZYB3GWG4DSN9BRZW8G7`。
-   - 过程：orch 委派给 dev，dev 提交候选 `598d1c0`；再派 rev 评审，评审 Thread `01MA9QA8H0H25ZEB3WX47XGJNZ`、Order `01MA9QA8H05X2REQ79TYA8TV3S`，结论 APPROVE。
-   - 结论回到原 Order，包含候选 SHA、评审编号、跑过和省略的检查（lint/build 没有配置）、blockers none，最后一行是 `lesson: none · proposed: none`。
-   - 我在干净检出上独立复跑，38/38 通过。mon 没有记录异常。
+**做了什么（分支 round-170 + round-170-impl，已合并到 main）。**
+1. **#472 协议不符的提示（`packages/cli/src/protocol-advice.ts`）。**
+   - 一条规则给出说明和下一步：
+     - 本机 daemon 协议更旧：`cafe daemon restart`；
+     - 本机 daemon 协议更新：这个 cafe 命令是旧的；
+     - 别的机器：所有机器跑同一版本。
+   - `requireProtocol`、`cafe daemon status` 和 `cafe doctor` 都只读这一条规则。
+   - `--json` 的错误码是 `protocol_mismatch`，`next` 是独立字段。
+   - 自动重启的条件：stdin 和 stderr 都是 TTY、没加 `--json`、没设 `CAFE_DAEMON`、不是 Codex/Claude Code（`callerDefaults`）。Cafe 自己的 worker 带 `CAFE_DAEMON`，pi 的 bash 工具不是 TTY，所以都不会触发。
+   - 每条命令最多重启一次。重启后协议仍是旧的，就提示「自启动任务跑的是另一份安装」，要在想用的那份 cafe 里执行 `cafe daemon install`。
+2. **#332 删掉 local collection 策略（spec `docs/superpowers/specs/2026-12-21-cafe-collection-and-forward-schema-design.md` rev.2）。**
+   - 删掉的部分：
+     - protocol 的 `CollectionPolicy`、事件上的 `collectionPolicy`、请求的 `collection` 字段；
+     - daemon 的 `localCollection` 选项和健康字段；
+     - 每个 `if (policy)` 分支，包括 dispatch、deliver、canDeliverLocal、agentEvent、recordEvent、acceptAgentFinal、replyAs 和 recover；
+     - order-core 和 shell 的策略分支；
+     - schema 13 的围栏写入；
+     - 4 个原生演练脚本和对应测试。
+   - 净删约 1500 行。没有数据要迁：这个选项从来设置不了，所以没有任何 Home 写过策略事件。
+3. **grace 的新规则。**
+   - 从没确认的成员照旧记为 skipped；已确认的成员不发任何事件，只是不再等它。
+   - `thread-state.ts` 在 `done` 关闭时，把 `acked` 改成新的 TargetState `unanswered`。这是唯一的投影：CLI follow 读它（`--json` 字段是 `unanswered`，文本是「had not answered when this question closed; if it answers, the answer is added to the Thread」），Web 标签显示「关闭时未回答」，`cafe thread` 也照此打印。
+   - 迟到的 final 会把 pending、acked、unanswered 或 skipped 升级为 replied。
+   - 恢复时按日志重新设定 grace，重启前后窗口一致。
+   - 跟进消息仍只发给关闭前答过的人。
+4. **迟到答复在所有网络模式都能看到（#332 真正丢数据的地方）。**
+   - 原来的问题：TLS 网络里，agent 的 final 要等 owner 发 `order.final-accepted` 才可见，而 owner 只接受仍在跟踪、还开着的 Order，所以关闭后到的答复存下来了，却永远看不到。
+   - 现在 `acceptAgentFinal` 只有一条判断，Order 开着还是关了都一样：Order 归本机所有、assignment 证据齐、这个 agent 在这个 Order 上还没有被接受过的 final（新的 `OrderFacts.accepted`，走 `events_order_type_seq` 索引）。
+   - `allowsEventAfterClose` 允许写下 close 的那台 Host 在关闭之后再发 `order.final-accepted`。
+   - 接受事件和答复在同一个 group 里提交。
+   - Order 结果给迟到的 final 标 `late`，被 replace 关掉的 Order 也一样。
+   - pi 的提问方会被迟到的答复唤醒一次（「A later answer from …」），重连追补时也包括迟到答复。pi 把 grace skip 说成「had not picked up the question」，不再说 declined。
+5. **schema 只向前。**
+   - daemon 打开时直接迁到 `SCHEMA_VERSION` 14：13 和 14 是空步骤，`OPEN_SCHEMA_VERSION`、`TASK_STOP_SCHEMA` 和 `fencedTable` 都删了。
+   - `cafe update` 的回退：旧版本能打开当前 schema 才换回（停机前查一次，持租约后用已知上限再核一次）；打不开就不自动恢复，新版本保持 current，报告写明升级前备份的位置。如果候选版本已经被停掉，就再启动它一次。
+   - 删掉 `update-managed-recovery.ts`（witness 和 `restoreOnline`）、`startIdleLaunchd`/`launchdIdle`，以及受管围栏的测试矩阵。
+6. **协议 9。** operations 指南（中英）、升级器规格、§4 和 §8 规则都已同步。
 
 **评审。**
-- spec 独立评审：1 条 CRITICAL、8 条 IMPORTANT，全部采纳（spec §7）。
-- 分支评审：没有 CRITICAL，4 条 IMPORTANT 全部采纳（spec §8）。
+- spec 独立评审：2 条 CRITICAL、6 条 IMPORTANT，全部采纳（spec §7）。
+  - C1：「事件日志没变」证明不了恢复备份不丢数据。删 Thread、retention、Connector 都不写事件；`migrate:false` 进程可能在换文件时还开着 WAL。所以删掉了「自动恢复备份」这条分支。
+  - C2：接受事件和答复的原子性由 group commit 保证。
+  - 其余：投影只做一处；用户看到的措辞写成「关闭时尚未回答」这种过去时；pi 的迟到唤醒；一条接受规则；重新设定 grace；结果标 `late`。
+- 分支评审：没有 CRITICAL，1 条 IMPORTANT、7 条 MINOR，全部采纳。
+  - IMPORTANT：自动重启失败后，同一进程里的重试循环会反复重启；现在每个进程只重启一次。
+  - MINOR：自启动任务指向另一份安装时的提示、replace 后的 `late`、pi 的中性措辞和重连追补、回退被拒后再启动候选版本、Web 用短标签、文档写明「在真实终端里跑命令的 agent 工具也可能触发重启」。
 
-**行为变化（要告诉测试者）。**
-- 协议 8：所有机器都要升级到同一 `main`，并重启 daemon、pi/omp/Claude 会话和 Web 页面。旧扩展的会话连接时会收到 `protocol_mismatch`。
-- CLI 对协议不同的 daemon 一律拒绝，包括 `cafe threads` 这类只读命令。
-- `/api/health` 没有 `features`/`rootFeatures` 了；复制拒绝改看 `replication.refusals` 或 `cafe doctor`。
-
-**门禁与走查。**
+**门禁与现场。**
 - `gate:release` 7 步全过：
-  - 完整回归：432 个文件、2980 个测试通过，3 个跳过；
-  - multi-Host 压测 191 s；
+  - 完整回归 2960 个通过、3 个跳过；
+  - multi-Host 压测 236 s；
   - 页闸门；
   - routing eval；
   - authority drill；
   - 发布冒烟；
-  - 从 npm 0.1.5 升级：0.1.5 的会话保留，agent 回来后在新版本上照常回答。
+  - 从 npm 0.1.5 升级。
+- 单独跑的 multi-Host 压测：分支 73 s、base 81 s，没有新增失败。
 - typecheck：根目录、web 和 scripts 都通过。
-- 分支评审修复之后又跑了一遍：完整回归 2984 个通过、3 个跳过、0 失败，multi-Host 压测和页闸门也都通过。
-- 之前单独跑完整回归时有 3 个失败，都是测试本身的问题，已修：
-  - 两条 playbook 断言针对的是已删的旧版本分支；
-  - 一个 ownership 测试替身的 health 没报协议版本。
-- 发布包走查：`release:pack` 打的包装进草稿区的独立 prefix，独立 `CAFE_HOME`，端口 47930，TLS 47931。
-  - `cafe doctor` 显示 `protocol 8, the same as this CLI`，没有 features 行；
-  - health 没有 `features`/`rootFeatures`，`replication.refusals` 为 0；
-  - 新 CLI 连本机仍在跑旧代码的协议 7 daemon，`cafe threads` 直接报 `protocol_mismatch`；
-  - 在 proj 里启动 headless pi，提问后回答 PONG（pi 付费 1 次），`reports` 为 0；
-  - 结束后停掉 worker 和临时 daemon，没有残留进程。
+- 首轮完整回归有 5 个失败，都是有意的行为变化，已改测试：
+  - 关闭后 owner 的接受事件现在允许；
+  - 恢复时重新设定 grace（`order-recovery-answers` 记为有意变化，写明理由）。
+- 本机现场，过程顺序如下：
+  1. 先 `cafe daemon backup` 到 `~/.cafe/backups/pre-round170.db`（schema 12）。
+  2. `cafe --json threads` 返回 `{"error":"protocol_mismatch",…,"next":"…cafe daemon restart"}`，没有重启。
+  3. 在 Claude Code 的 shell 里（`CLAUDECODE=1`）用 `script` 模拟终端，只给提示，没有重启，符合设计。
+  4. 去掉这个标记后再跑 `cafe threads`：stderr 打印一行「restarting it on this one (protocol 9)」，daemon 重启，命令继续输出列表。
+  5. `cafe daemon status` 显示 `schema: v14 (migrated from v12 on this start)`；doctor 全部通过；health 里 protocol 9、没有 `localCollection`、refusals 为 0；4 个 headless agent 都重新注册。
+  6. Web 已重建。
+- 付费真跑（pi 3 次）：在 TLS Root 上对 teamlab 广播「PONG <name>，rev 先 sleep 25」。
+  - 编号：Thread `01MAA5WT8M8QKRX23AXS9927CB`。
+  - `cafe ask --json` 返回 `status: done`，replies 是 orch 和 dev，`unanswered` 是 `["rev#1@birandeMacBook-Pro"]`。
+  - 25 s 后 rev 的 `PONG rev` 出现在 `cafe thread` 里，位于「— done」之后，`targets` 里三个都是 replied，没有任何 skipped 行。
+- 本轮的一个坑：在 worktree 里，`node_modules` 原本是指向主检出的符号链接。`rm` 有 `-i` 别名，链接没删掉，`npm ci` 就顺着链接清空了主检出的 `node_modules`。已在主检出重新 `npm ci`，没有用户数据受影响。已写进 §8。
 
 **下一步 / 等人。**
-- **版本兼容 stage 2（等 ssh1 升级）。** ssh1 还停在 schema v6（`047ece3`），#376 的复测就是把它升到当前 main。升级后请测试者执行 `sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"`，并跑 `cafe doctor`。确认所有 Home 都在 v12 之后，再做：
-  - 最低 schema 提到 12，用一份当前 schema 的 DDL 取代 v1–v12 阶梯，配一个和阶梯建库结果比对的等价测试（C10–C12）；
-  - 删掉 state-file 迁移（C13）、JSONL journal 导入（C14，要改写测试 fixture）、一次性投影和回填（C15–C18）、#376 重放标记和 legacy 历史接受（C19；明文模式仍写不带 `eventHostId` 的事件，那部分要按是否保留明文模式决定）、team-sync v1→v2（C22）、无证书 Host（C23）；
-  - 删掉 Web `norm()`（改为在 daemon 读路径上补默认值，或做迁移）、follow 的「只投影最新一轮」回退、Agents 页 hints 回退、v1 维护认证 `legacyOffer`、`update.lock` 和 `legacyPrevious`；
-  - C9：每台机器先跑一次 `cafe extension install` 和 `cafe claude install`，再删清理旧文件的代码；
-  - 同时处理 `gate:release` 里「从已发布版本升级」那一步（C24）：0.1.5 是协议 1、没有 schema 阶梯的版本，最低 schema 提高后这一步会失败。要么先发 0.2.0，要么这次发布去掉这一步。
-  - 未定项：C20（8 个 Thread 没有 `orderHost`，最新的是 12-01）和 C21（50 条带 text 的 `final-accepted`，最新的是 12-03）要先确认当前代码还会不会写出这种数据；schema 13/14 的 fence 和 `cafe update` 回退到旧版本，等 owner 决定。
-- 发布 0.2.0：不急，等 owner。
-- 台账归档 `issue-20261119.archive.md` 仍然缺失。由测试者执行 `--archive-lost`。
+- 版本兼容 stage 2：仍等 ssh1 从 schema v6 升级并完成 #376 复测，清单见 history.md 里的 Round 169。本轮已经去掉了围栏和 `OPEN_SCHEMA_VERSION`，stage 2 里「最低 schema 提到 12、用一份 DDL 取代阶梯」这一项不受影响。
+- 发布 0.2.0：仍由 owner 决定。
+- 分支 round-170 和 round-170-impl 删不删，等 owner 决定（round-169 也一样）。worktree `../cafe-r170` 已移除。
+- 已知未做（spec §7 M3）：grace 关闭之后仍在工作的成员，task stop 停不到它，和以前一样。
 
 **给台账维护者的建议。**
 
 ```text
-#376｜维持「部分解决」P0，复测方式简化。本轮把「收到但被拒绝的事件」持久化（state_replication_refusals，重启后仍在，同一事件之后落盘就自动消失），cafe doctor 新增 replication 检查：有拒绝时 warn，列出数量、错误码和最新原因。/api/health 里 replication.recentRejections 改名为 replication.refusals（count、byCode、recent）。之后只要还有未解决的拒绝，daemon 每次启动都会从头重读对应链接的日志，让当前版本重新判断，所以升级修好 bug 后重启就能自愈。复测：先备份 ~/.cafe/cafe.db 与 -wal，ssh1 升级到当前 main（协议 8，Root 和 ssh1 要一起升级，并重启各自的 daemon 和 agent 会话），等补齐完成后在 ssh1 跑 cafe doctor：不应出现 replication 警告；再看 4 个旧 Thread 的 order.routed 是否到齐。请顺便执行 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"，把输出贴回台账：这是删除旧数据兼容代码（stage 2）的前提。
-#409｜建议改为「已修」P2。真实一轮已在 teamlab 演示仓库完成（owner 授权付费）：brief 写明 verification targeted、要求 plan 列出跑与不跑的检查、stop 条件、authority、report 格式和 lesson 行。orch 委派 dev，候选 598d1c0，再派 rev 评审（Thread 01MA9QA8H0H25ZEB3WX47XGJNZ / Order 01MA9QA8H05X2REQ79TYA8TV3S，APPROVE，rev 在 detached 检出上自己跑了测试）。结论回到原 Order（Thread 01MA9Q8ZYANAP17PSGK0KRBJNT / Order 01MA9Q8ZYB3GWG4DSN9BRZW8G7）：候选 SHA、评审编号、跑过的检查（定向 10/10、全量 38/38）、省略项（仓库没有配置 lint/build）、blockers none，最后一行 lesson: none · proposed: none。独立在干净检出复跑 38/38。observer mon 没有异常可记。复测：cafe thread 01MA9Q8ZYANAP17PSGK0KRBJNT --children。
-#457｜维持「部分解决」P3。owner 裁定：目前基本没有用户、测试者跑 Git 最新 main，发布不急，仍由 owner 决定何时发布 0.2.0；发布后按原复测关闭。
-#346｜建议从「延后」改为「不是缺陷」（前提不存在）。strict relay 的异步预检已不存在：dispatch() 现在同步调用 commitAssignment()，await 之后的路径要么重新走 orderInput 由 reducer 判定，要么经过唯一的守卫 canDeliverLocal。不需要 stateVersion。
-#330｜维持「延后」，补一句进展：handoff 已拆分，handoff.md 从 1.2 MB 降到约 140 KB（§5 只留最新一轮），更早的轮次移到 docs/handoff/history.md；其余 docs 和台账归档仍延后。
-新行为（请测试者知悉，不是缺陷）｜协议升到 8：一个网络里的机器必须一起升级到同一 main，并重启 daemon、所有 pi/omp/Claude 会话和 Web 页面；旧扩展的会话连接时会收到 protocol_mismatch。CLI 对协议不同的 daemon 一律先拒绝，cafe threads 这类只读命令也一样。daemon 和 CLI 之间不再协商功能：/api/health 没有 features/rootFeatures，cafe doctor 的 features 行换成 protocol 行。远程 cafe ask --replace 直接提示到持有 Thread 的机器上执行。POST /api/baristas 只接受 members（名字列表），roster 形状的 team 字段会报 unknown field。
-复核（不改）｜#18、#27、#33、#39、#73、#299、#328、#329、#332、#343、#349、#378：本轮改动不碰它们的触发条件，维持。#332 补一句：local collection 现在是 daemon 选项 localCollection（默认关），不再是功能标记；启用条件不变。
-台账文件｜issue-20261119.archive.md 仍缺失（已关闭条目的正文和判据读不到）。请测试者提交当前改动后执行 issuemd sync issue-20261119.md --archive-lost（先加 --dry-run），之后把归档文件和台账一起提交。
+#472｜建议改为「已修」P2。协议不符的说明和下一步现在只有一条规则（packages/cli/src/protocol-advice.ts），requireProtocol、cafe daemon status、cafe doctor 都读它：--json 输出 error: "protocol_mismatch"，message 只写双方协议，next 是独立字段；本机 daemon 协议更旧时 next 是 cafe daemon restart（doctor 也一样），远端是「所有机器跑同一版本」，本机 daemon 更新时提示这个 cafe 命令是旧的。另外，人在终端里敲命令、对象是本 Home 自己的旧协议 daemon 时，CLI 会自动重启它（stderr 说明）然后继续执行；脚本、--json、Codex/Claude Code 和 Cafe 的 worker 只拿到上面的提示；每条命令最多重启一次，重启后仍是旧协议就提示自启动任务跑的是另一份安装。复测：在 Git 检出里拉到新 main 之前，旧 daemon 先跑着；拉取后 cafe --json threads 应返回 error protocol_mismatch 和 next；在普通终端里敲 cafe threads，应看到一行 restarting 提示，然后列表正常输出，cafe daemon status 显示 protocol 一致。
+#332｜建议从「延后」改为「已修」P2，判据按新做法改写。不再启用 local collection 策略（整套删除，从未在任何 Home 写过数据）。默认的 grace 规则改为：第一个答复加 2 秒后问题结束，从没确认的成员记为 skipped；已确认、正在干活的成员不再被标成 skipped，Thread 里显示为 unanswered（Web：关闭时未回答；cafe ask/wait 打印 had not answered when this question closed，--json 有 unanswered 字段）。它之后的答复照常显示（标 late），状态变成 replied，也计入回答统计；TLS 网络以前会把这种迟到答复存下却永远不显示，这是这次真正修掉的丢数据问题。pi 的提问方会被迟到答复唤醒一次。想等所有人答完仍用 --collect all。真跑：TLS Root 上广播，Thread 01MAA5WT8M8QKRX23AXS9927CB，rev 晚 25 秒答，ask 返回 unanswered: [rev]，随后 cafe thread 里出现 PONG rev，三个目标都是 replied。复测：广播给两个 agent，让其中一个先 sleep 20 再答，看 cafe ask 输出的 unanswered 行和之后 cafe thread 里的迟到答复。
+#471｜建议改为「不需要」或「已修」P3（门禁随功能一起删除）。check-managed-collection.ts 及另外 3 个原生演练脚本已删除；local collection 不再存在，没有要验证的启用门禁。operations 指南里「unless the daemon is started with it」等措辞已删除，改为「daemon 启动时把数据库迁到 schema 14」。
+#376｜维持「部分解决」P0，复测方式不变（见上轮）。注意：现在是协议 9，Root 和 ssh1 要一起升级到当前 main；daemon 启动时 schema 直接迁到 14（围栏已去掉），升级后 cafe daemon status 显示 schema v14。仍请贴回 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'" 的输出（升级前跑一次更有用：能看到 ssh1 原来的版本）。
+#457｜维持「部分解决」P3，等 owner 决定发布 0.2.0。
+#330｜建议从「延后」改为「决定不改」（不值得再做）：handoff 已瘦身，其余 docs 和台账归档收益很低。
+#27｜维持「延后」，补一句：协议不同就拒绝连接之后，多机用户只能逐台升级；有 npm 用户之前，应该先做全网升级。
+新行为（请测试者知悉，不是缺陷）｜协议升到 9，所有机器升级到同一 main 并重启 daemon、所有 pi/omp/Claude 会话和 Web 页面。schema 只向前：daemon 启动就迁到 14，没有惰性围栏；cafe update 自动回退只在旧版本能打开当前 schema 时进行，否则新版本保持当前，报告写明升级前备份位置。/api/health 不再有 localCollection 字段。
+复核（不改）｜#18、#33、#39、#73、#299、#328、#329、#343、#349、#378：本轮改动不碰它们的触发条件，维持。
+台账文件｜issue-20261119.archive.md 仍缺失，请测试者执行 issuemd sync issue-20261119.md --archive-lost（先加 --dry-run），再把归档文件和台账一起提交。
 ```
 
-Earlier rounds (Round 168 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 169 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
@@ -581,6 +575,8 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - **`Order.variants` (#39)**: delivery-only. `dispatch()` sends `body = variants[agentId] ?? body` with `variants` stripped; do not write per-variant text into `history()` or `order.created`, and do not attach variants to a unicast. The rules split is deliberately narrow (explicit two-clause punctuation only).
 
 - **Round 162 (Codex).** Codex's `thread/turns/list` defaults to the `summary` view, which drops commands and file changes: anything judging "did it act" must ask `itemsView: "full"`. `SessionStart` fires at a session's first message (not when the TUI opens) and also for `codex exec`; `thread/read` `originator` tells them apart. A hook's parent is Codex's shared app-server daemon, not the TUI. Test real Codex in an isolated `CODEX_HOME` (copy `auth.json`, drop `[hooks.state]`/`[projects]` from `config.toml`) with an invalid model (`-m no-such-model`): no tokens, and the person's Codex config is untouched; stop the isolated Codex daemon afterwards (`CODEX_HOME=… codex app-server daemon stop`, then its `pid-update-loop`). An isolated cafe daemon needs its own `port`, `security.mode plaintext`, `discovery false`, `mode root` in its `config.yml`. Never edit code while the full suite runs: the reruns record fake flakes in `tests/.flaky.jsonl` (restore it).
+
+- **A git worktree must get its own `node_modules` (Round 170).** Never symlink it to the main checkout's: `rm` is aliased to `rm -i`, so a scripted `rm` of the link silently does nothing, and `npm ci` in the worktree then empties the main checkout's `node_modules` through the link. Run `npm ci` in a fresh worktree directly.
 
 ## 9. Working with this user
 
