@@ -140,7 +140,7 @@ describe("daemon-to-daemon Host identity", () => {
     expect(bindings.find((record) => record.hostId === root.daemon.hostId)).toMatchObject({ hostId: root.daemon.hostId, state: "enrolled" });
   }, 40_000);
 
-  it("fails closed when a legacy peer omits host-auth-v1", async () => {
+  it("fails closed when a Host hello does not claim hostAuthVersion 1", async () => {
     const rootHome = mkdtempSync(join(tmpdir(), "cafe-pin-legacy-root-"));
     const probeHome = mkdtempSync(join(tmpdir(), "cafe-pin-legacy-probe-"));
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(probeHome, { recursive: true, force: true }));

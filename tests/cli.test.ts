@@ -1174,6 +1174,15 @@ describe("protocol preflight (#319 v10 B1)", () => {
     expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
   });
 
+  it("daemon status still answers a daemon on another protocol and says how to fix it (Round 169)", async () => {
+    const { addr, calls } = await oldDaemon();
+    const r = await cafeAsync(home(), addr, "daemon", "status");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("protocol:  1 (this cafe speaks");
+    expect(r.stdout).toContain("next:      cafe daemon restart");
+    expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
+  });
+
   it("refuses team stop before any barista write", async () => {
     const { addr, calls } = await oldDaemon();
     const r = await cafeAsync(home(), addr, "team", "stop");

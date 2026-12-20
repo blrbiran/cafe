@@ -167,3 +167,28 @@ The read-only inventory (Round 169) numbered the items C1–C27. Stage 1 covers 
   - `update.lock` and `legacyPrevious` read on-disk data, so they move to stage 2; `legacyOffer` goes only if no current caller sends a string operator.
   - Docs to update: operations guide, `skills/cafe/references/teams.md` mixed releases, and the CLI tree fixture if help changes.
   - Pi's `defer_unsupported` handling stays: the daemon raises it for runtime reasons.
+
+## 8. Branch review (round-169), adopted
+
+- **I1. Message and status after a local rebuild.**
+  - On this machine, a protocol mismatch says `next: this machine's daemon still runs another build: cafe daemon restart`.
+  - `cafe daemon status` reads `/api/health` first. On a mismatch it prints host, version, protocol and that next step instead of failing.
+  - The per-command `requireProtocol()` calls stay on purpose. A command that changes local files (team start/sync/relocate, barista start for a member) must fail before it touches them. `daemonRequest()` is the gate for every request.
+- **I2. A refusal can clear.**
+  - Refusals record the log link mode. While any remain, each start forgets that mode's positions, so the link reads the peer's log from its start and this release decides the events again. Held rows cost one key read each.
+  - A refusal also goes when its Thread is deleted or pruned here, when a later delivery says `tombstoned`, or when it is older than `retention.days`.
+  - This generalizes the #376 one-time `LEGACY_REPLAY_MARK`, which stage 2 removes.
+- **I3. Writes and summary.**
+  - Refusal writes ride `store.group()`: a savepoint inside a transaction, otherwise a group. Nothing is written once the store is closed.
+  - A repeated refusal moves to the newest row.
+  - `byCode` is kept incrementally, so health walks no rows when there are none.
+- **I4. Also done:**
+  - the sync-preview fallback for an older daemon;
+  - stale "older daemon" comments in the CLI and the client;
+  - the TLS line "unknown";
+  - the poison refusal message now carries the error text.
+- **Moved to stage 2:**
+  - `hub-link` `unknown` kind and optional `rootExpected`, with the web fallback;
+  - Web `versionUnknown` ("before 0.1.0");
+  - the v1 maintenance `legacyOffer`, which needs a check that no current caller sends a string operator;
+  - the `after=0` comment in `server.ts`.

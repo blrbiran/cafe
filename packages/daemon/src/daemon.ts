@@ -666,7 +666,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // the leased schema steps and is the only one that arms the event log (below).
     this.store = new Store(opts.home, { migrate: true, host: this.host });
     // Round 169: refusals of other Hosts' events survive a restart (they are history this Home lacks).
-    this.receivedRefusals = new ReplicationRefusals(this.store.state, (fn) => (this.store.inTransaction ? fn() : this.store.durably(fn)));
+    // Written in the current group (a savepoint inside a transaction): nothing outside the process
+    // waits on these rows, so they ride the next group COMMIT; a closed store writes nothing.
+    this.receivedRefusals = new ReplicationRefusals(this.store.state, (fn) => { if (!this.store.isClosed) this.store.group(fn); });
     // #319 v18 §3.A: the operational numbers (COMMIT latency, memory, disk, backlog). The Store feeds
     // the commit histogram; the rest is sampled on read.
     this.ops = new OpsMetrics(opts.home);
@@ -752,13 +754,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           if (dropped) this.log(`replaying the Root's log from its start once, so history refused by an older release is read again (#376)`);
         });
       }
+      // Round 169: events another Host sent that an older release here refused stay missing behind the
+      // link's position. While any remain, read each refusing link's log again from its start on every
+      // start (held rows cost one key read each), so this release decides them; what it accepts is
+      // stored and its refusal goes. Refusals past retention or of a deleted Thread go first.
+      this.receivedRefusals.sweep((threadId) => this.store.tombstoneAt(threadId) !== undefined, this.config.retention.days);
+      const reread = [...this.receivedRefusals.modes()];
+      if (reread.length) {
+        this.store.transaction(() => { for (const mode of reread) this.store.logReceived.forgetMode(mode); });
+        this.log(`reading ${reread.join(", ")} log(s) again from the start: ${this.receivedRefusals.summary().count} refused event(s) are still missing here`);
+      }
       (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
         store: this.store,
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
         classify: (error) => classifyRecordFailure(error, this.isRoot),
         skipped: (code, refused) => {
           this.countSkipped(code);
-          if (refused) this.receivedRefusals.note(refused.env, code, refused.message, refused.from);
+          if (refused) this.receivedRefusals.note(refused.env, code, refused.message, refused.from, refused.mode);
         },
         wouldOrphan: (env, ctx) => this.wouldOrphan(env, ctx),
         unresolvedOrphan: () => { this.replicationStats.orphanUnresolved++; },
@@ -7162,9 +7174,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.from && typeof env?.eventId === "string") this.store.receiving = { eventId: env.eventId, via: opts.from };
     try {
       const outcome = this.recordEvent(env, { ...opts, received: true });
-      if (outcome.kind === "rejected") {
+      if (outcome.kind === "rejected" && outcome.code !== "tombstoned") {
         this.countSkipped(outcome.code);
-        this.receivedRefusals.note(env, outcome.code, outcome.code, peerName);
+        this.receivedRefusals.note(env, outcome.code, outcome.code, peerName, opts.log?.mode);
+      } else if (outcome.kind === "rejected") {
+        // A deleted Thread's event is not missing history.
+        this.countSkipped(outcome.code);
+        this.receivedRefusals.resolve(env.eventId);
       } else if (outcome.kind === "stored" || outcome.kind === "consumed") {
         this.receivedRefusals.resolve(env.eventId);
       }
@@ -7173,7 +7189,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const failure = classifyRecordFailure(error, this.isRoot);
       if (failure.kind === "rejected") {
         this.countSkipped(failure.code);
-        this.receivedRefusals.note(env, failure.code, (error as Error).message, peerName);
+        this.receivedRefusals.note(env, failure.code, (error as Error).message, peerName, opts.log?.mode);
         this.log(`event ${env?.eventId ?? "?"} from ${peerName ?? "a Host"} rejected (${failure.code}): ${(error as Error).message}`);
         return failure;
       }
@@ -8785,6 +8801,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       rmSync(join(this.store.home, "artifacts", id), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(ids);
+    this.receivedRefusals.resolveThreads(ids);
     return bytes;
   }
 

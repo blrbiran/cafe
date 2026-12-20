@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command, Option } from "commander";
-import { MAX_DRAIN_MS, type DaemonRecord } from "@cafe/protocol";
+import { MAX_DRAIN_MS, PROTOCOL_VERSION, protocolMismatch, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
 import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
@@ -240,8 +240,14 @@ daemon
   .description("show daemon status")
   .action(async () => {
     if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
-    const s = await api("/api/snapshot");
     const h = await api("/api/health");
+    // Round 169: right after a rebuild the running daemon may still speak the previous protocol;
+    // status says so (and how to fix it) instead of failing on the requests below.
+    const mismatch = protocolMismatch(h);
+    if (mismatch) {
+      return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      cafe daemon restart`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch });
+    }
+    const s = await api("/api/snapshot");
     const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");
     const pending = cfg.pending ?? [];
     const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });

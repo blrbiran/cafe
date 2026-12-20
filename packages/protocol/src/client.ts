@@ -158,7 +158,7 @@ export class CafeClient {
   private seenSince = new Set<string>();
   /** Process-local revision guard; registration is the reconnect catch-up. */
   private teamRosterRevision?: number;
-  /** The playbook/roster from `agent/register` (v4-13); absent on an older daemon. */
+  /** The playbook/roster from `agent/register` (v4-13); absent for a member of no team. */
   private _teamContext?: TeamContext;
   /** Identity of the last playbook card sent; a re-register with the same one is silent. */
   private teamContextKey?: string;
@@ -455,7 +455,7 @@ export class CafeClient {
       // #276 (v4-18): the Daemon closes a socket that stops answering pings, but a client whose own
       // side is half-open (a laptop that slept through the close) never hears it: the global
       // WebSocket cannot see pings, and an idle client never writes. After a quiet spell it asks the
-      // Daemon anything — every Daemon answers, even an older one (`unknown_method`) — and treats
+      // Daemon anything — every Daemon answers — and treats
       // silence as a dead link, which runs the ordinary reconnect.
       let lastInbound = Date.now();
       ws.addEventListener("message", (e) => {
@@ -555,9 +555,9 @@ export class CafeClient {
           const code = (err as RpcError)?.code;
           retryOnConnect = isRegistrationTransition(code) && this.connecting;
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
-          // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
+          // be a live previous connection the daemon has not dropped yet; keep retrying (with backoff).
           // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
-          // Counted over time, not attempts: an older daemon keeps a stale socket for up to a minute.
+          // Counted over time, not attempts: a stale socket can take up to a minute to go.
           if (code === "bad_identity" && /did not restore/.test((err as Error).message)) {
             this.restoreMisses++;
             this.firstMissAt ??= Date.now();
@@ -803,7 +803,7 @@ export class CafeClient {
     replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
-    /** E4 (#350): linked child outcomes, unresolved first; absent on older daemons. */
+    /** E4 (#350): linked child outcomes, unresolved first; absent when there are none. */
     children?: ChildFact[];
     childrenPartial?: true;
   }> {

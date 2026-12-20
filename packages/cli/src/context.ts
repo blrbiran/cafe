@@ -88,7 +88,7 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   return (await remoteRequest)(path, init);
 }
 
-/** #461: agents a person stopped on this daemon, with how they last ran; none from an older daemon (404). */
+/** #461: agents a person stopped on this daemon, with how they last ran (best effort: none on a failure). */
 export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
@@ -178,14 +178,15 @@ export type DaemonHealth = { host: string; homeId?: string; version?: string; pr
 let protocolChecked: Promise<DaemonHealth> | undefined;
 
 /**
- * Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before any write. Checked once per
- * process; it replaces the per-feature checks for the early capabilities (teams, channels,
- * escalate, collect, team-sessions), which every protocol-2 daemon has.
+ * Refuse a daemon on another protocol (#319 v10 B1; Round 169: one release per network). Checked
+ * once per process: `daemonRequest()` runs it before every request but the health probe and
+ * shutdown, and a command that changes local files first calls it up front so it fails before them.
  */
 export function requireProtocol(): Promise<DaemonHealth> {
   protocolChecked ??= api<DaemonHealth>("/api/health").then((h) => {
     const mismatch = protocolMismatch(h);
-    if (mismatch) throw new Error(mismatch);
+    // Round 169: on this machine the usual cause is a daemon still running the previous build.
+    if (mismatch) throw new Error(isLocalDaemon() ? `${mismatch}\nnext: this machine's daemon still runs another build: cafe daemon restart` : mismatch);
     return h;
   }, (err: unknown) => {
     // An unreachable daemon is not an answer; the next call asks again.
@@ -681,7 +682,7 @@ export function versionLines(daemons: DaemonRecord[]): string[] {
   if (onlineVersions(daemons).length <= 1) return [];
   return [
     "warning:   machines run different cafe versions; install the same release everywhere",
-    ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown (older than 0.1.0)"}`),
+    ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown"}`),
   ];
 }
 

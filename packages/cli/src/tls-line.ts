@@ -4,7 +4,7 @@ export interface Refusal {
   kind?: string;
   at: number;
   version?: string;
-  /** Still trying (a doctor failure); older daemons omit it, which counts as still trying. */
+  /** Still trying (a doctor failure); absent counts as still trying. */
   recent?: boolean;
 }
 
@@ -13,7 +13,7 @@ export interface Refusal {
  * refused plaintext links the way `cafe doctor` does, so the two never disagree (#93).
  */
 export function tlsLine(t: { mode?: string; port?: number; network?: boolean; waiting?: string; refused?: Refusal[] } | undefined, now = Date.now()): string {
-  if (!t) return "unknown (older daemon)";
+  if (!t) return "unknown";
   if (t.mode !== "tls") return "off (security.mode: plaintext)";
   if (!t.network) return `on :${t.port ?? "?"}, NOT on the network yet — not connecting to the hub: ${t.waiting ?? "enrolling"}`;
   const base = `on :${t.port ?? "?"} (daemon links use wss)`;

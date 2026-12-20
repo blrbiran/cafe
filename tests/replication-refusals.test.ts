@@ -70,6 +70,52 @@ it("keeps a refusal across a restart and drops it once the same event is stored"
   expect(priv(second.d.daemon).replicationHealth().refusals).toEqual({ count: 0, byCode: {}, recent: [] });
 });
 
+it("reads the refusing link's log again after a restart, so a new release can accept what an older one refused", async () => {
+  const events = await history();
+  const created = events.find((e) => e.event.type === "order.created")!;
+  const closed = events.find((e) => e.event.type === "order.closed")!;
+  const home = scratchHome();
+  const first = await child(home);
+  expect(first.fromRoot(created).kind).not.toBe("rejected");
+  expect(first.fromRoot({ ...closed, eventHostId: "01JZZZZZZZZZZZZZZZZZZZZZZZ" }).kind).toBe("rejected");
+  priv(first.d.daemon).store.transaction(() => priv(first.d.daemon).store.logReceived.put({ peer: "refusal-root", logId: "L1", mode: "fromRoot", epochN: null, epochRun: null, pos: 99, priorCursor: null, ownOrigin: false }));
+  await first.d.stop();
+
+  const second = await child(home);
+  cleanup.push(second.d.stop);
+  // The position past the refused event is forgotten: the link pages the Root's log from its start.
+  expect(priv(second.d.daemon).store.logReceived.all().filter((r: { mode: string }) => r.mode === "fromRoot")).toEqual([]);
+  expect(priv(second.d.daemon).replicationHealth().refusals.count).toBe(1);
+});
+
+it("forgets a refusal whose Thread was deleted here", async () => {
+  const events = await history();
+  const created = events.find((e) => e.event.type === "order.created")!;
+  const closed = events.find((e) => e.event.type === "order.closed")!;
+  const home = scratchHome();
+  const first = await child(home);
+  expect(first.fromRoot(created).kind).not.toBe("rejected");
+  expect(first.fromRoot({ ...closed, eventHostId: "01JZZZZZZZZZZZZZZZZZZZZZZZ" }).kind).toBe("rejected");
+  priv(first.d.daemon).removeThreads([first.d.daemon.metaOf(created.threadId)!]);
+  expect(priv(first.d.daemon).replicationHealth().refusals.count).toBe(0);
+  await first.d.stop();
+});
+
+it("shows a repeated refusal as the newest", async () => {
+  const events = await history();
+  const created = events.find((e) => e.event.type === "order.created")!;
+  const closed = events.find((e) => e.event.type === "order.closed")!;
+  const home = scratchHome();
+  const c = await child(home);
+  cleanup.push(c.d.stop);
+  expect(c.fromRoot(created).kind).not.toBe("rejected");
+  const bad = { ...closed, eventHostId: "01JZZZZZZZZZZZZZZZZZZZZZZZ" };
+  c.fromRoot(bad);
+  c.fromRoot({ ...closed, eventId: "01JOTHERREFUSAL00000000000", orderId: "no-order" });
+  c.fromRoot(bad);
+  expect(priv(c.d.daemon).replicationHealth().refusals.recent.at(-1).eventId).toBe(closed.eventId);
+});
+
 it("keeps at most the newest refusals, oldest going first", async () => {
   const events = await history();
   const closed = events.find((e) => e.event.type === "order.closed")!;

@@ -1,3 +1,6 @@
+// #332 gate (Round 169): the candidate must run with the local collection policy on. That is the daemon
+// option `localCollection` (health shows `localCollection: true`); no CLI flag or config sets it yet,
+// so this check needs a candidate build that passes it when the policy is ready to ship.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
