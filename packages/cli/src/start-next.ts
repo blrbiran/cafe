@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import type { StoppedAgent } from "../../daemon/src/supervisor.ts";
+import { findExecutable } from "../../daemon/src/proc/runtime-probe.ts";
+import type { StartFailure, StoppedAgent } from "../../daemon/src/supervisor.ts";
+import { localDaemon } from "./context.ts";
 import { shellWord } from "./shell.ts";
 
 /**
@@ -21,10 +23,15 @@ export async function startAgentNext(
   const here = cafeHere(cwd);
   const stopped = await stoppedAgents().catch(() => [] as StoppedAgent[]);
   const name = opts.target?.split("@")[0]?.split("#")[0];
-  const resume = (s: StoppedAgent) => ({
-    stopped: true,
-    next: `start ${s.name ?? "it"} again as it last ran (${s.agent}${s.access === "workspace-write" ? ", may edit files" : ""}): ${resumeCommand(s, here?.real)}`,
-  });
+  const resume = (s: StoppedAgent) => {
+    const command = resumeCommand(s, here?.real);
+    // Walkthrough P2-7: an agent whose last start failed gets the step for that failure, not the same start.
+    if (s.failure) {
+      const step = startFailureStep(s.agent, s.failure, command);
+      return { stopped: true, next: `${s.name ?? "it"} could not start last time (${step.why}): ${step.next}` };
+    }
+    return { stopped: true, next: `start ${s.name ?? "it"} again as it last ran (${s.agent}${s.access === "workspace-write" ? ", may edit files" : ""}): ${command}` };
+  };
   // `cafe` is the daemon's key (the realpath of the agent's .cafe); it matches here only on this machine.
   const match = name ? stopped.find((s) => s.name === name) : stopped.find((s) => s.cafe === here?.real);
   if (match) return resume(match);
@@ -65,4 +72,28 @@ export function resumeCommand(s: Pick<StoppedAgent, "dir" | "cafe">, hereCafe: s
 /** The realpath of the `.cafe` the directory `cwd` belongs to, if any. */
 export function cafeOf(cwd: string = process.cwd()): string | undefined {
   return cafeHere(resolve(cwd))?.real;
+}
+
+/**
+ * Walkthrough P2-4/P2-7: the one rule for "this agent could not start; what now", for `cafe barista
+ * start`, `cafe barista list`, `cafe agents` and `cafe ask`. `retry` is the command that starts it
+ * again as it last ran. Never just the same start:
+ *   - pi/omp missing on the daemon's PATH while this shell finds it: the daemon was started before it
+ *     was installed (a process keeps the PATH it started with), so restart the daemon first;
+ *   - missing everywhere: install it, or run the agent on another runtime;
+ *   - the failure's own `next:` (e.g. `codex login`);
+ *   - otherwise the log, or another runtime.
+ */
+export function startFailureStep(agent: string, failure: StartFailure, retry: string, path = process.env.PATH ?? ""): { why: string; next: string } {
+  const lines = failure.reason.split("\n").map((line) => line.trim()).filter(Boolean);
+  const why = (lines.find((line) => !/^(next|log):/.test(line)) ?? "it exited at once").replace(/^cafe: /, "").slice(0, 200);
+  const other = `${retry} --agent ${agent === "codex" ? "claude" : "codex"}`;
+  if (failure.code === "not_found" && (agent === "pi" || agent === "omp")) {
+    if (localDaemon() && findExecutable(agent, path)) {
+      return { why: `the daemon was started before ${agent} was installed and does not see it yet`, next: `cafe daemon restart && ${retry}` };
+    }
+    return { why, next: `install ${agent}, then ${retry}; or run it on another agent: ${other}` };
+  }
+  const own = lines.find((line) => line.startsWith("next: "))?.slice("next: ".length);
+  return { why, next: own ?? `see its log for why; or run it on another agent: ${other}` };
 }

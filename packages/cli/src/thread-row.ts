@@ -37,7 +37,7 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses" | "to">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
@@ -46,7 +46,8 @@ export function formatThreadRow(
   const address = addressOn({ ...t, replies: t.replies ?? [], declines: t.declines ?? [] }, (id) => agents.get(id)?.address);
   const known = (id: string) => address(id) ?? "an agent no longer online";
   // Round 166: no target on a closed Thread means nobody got it; on an open one routing has not chosen yet.
-  const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : "nobody");
+  // Walkthrough P3-2: a question sent to a name still names it, so a typo does not read as "nobody".
+  const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : t.to ? `${t.to} (not delivered)` : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
   const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);
@@ -62,6 +63,19 @@ export function mirrorText(m: NonNullable<ThreadMeta["mirror"]>): string {
 }
 
 const defaultTime = (at: number): string => clock(at);
+
+/**
+ * Put a time on one rendered event line (\`cafe thread\`, \`cafe tail\`). A \`## speaker\` heading
+ * carries it after the heading; any other line starts with it. A leading blank line stays first,
+ * so the stamp never sits alone on an empty line (a follow-up opens with one).
+ */
+export function stampLine(line: string, stamp: string, separator = "  "): string {
+  const lead = /^\n*/.exec(line)![0];
+  const body = line.slice(lead.length);
+  if (!body.startsWith("## ")) return `${lead}${stamp}${separator}${body}`;
+  const end = body.indexOf("\n");
+  return end < 0 ? `${lead}${body}  · ${stamp}` : `${lead}${body.slice(0, end)}  · ${stamp}${body.slice(end)}`;
+}
 /** #410: what `cafe stop` (and a stopped Thread) says, in plain words. */
 export function taskStopLines(threadId: string, view: Pick<TaskStopView, "state" | "reasons">): string[] {
   const head = view.state === "stopped" ? `stopped the task in ${threadId}: nothing of it is running and nothing new will start`

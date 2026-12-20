@@ -220,8 +220,9 @@ export function installSkill(p: HostPaths, o: { dryRun?: boolean; force?: boolea
   return lines;
 }
 
-export function uninstallSkill(p: HostPaths, o: { dryRun?: boolean } = {}): string[] {
-  const lines = unlinkSkill(p.skillSrc, p.userHome, o);
+/** `also`: other sources a link may still point at (links made before Round 171 point at an install's skill). */
+export function uninstallSkill(p: HostPaths, o: { dryRun?: boolean } = {}, also: string[] = []): string[] {
+  const lines = [p.skillSrc, ...also].flatMap((src) => unlinkSkill(src, p.userHome, o));
   const codex = codexHome(p.env, p.userHome);
   const rule = codex ? removeCodexRule(codex, o) : undefined;
   if (rule) lines.push(rule);
@@ -237,7 +238,9 @@ export function agentHostProblems(p: Omit<HostPaths, "skillSrc">): Array<{ name:
   const codex = codexHome(p.env, p.userHome);
   if (codex) {
     const state = codexRuleState(codex);
-    if (state === "missing" || state === "stale") {
+    // Walkthrough P2-5: the rule serves the skill (Codex sessions running cafe); without the skill for
+    // Codex a missing rule changes nothing, and the doctor's optional skill line already says how to add both.
+    if (state === "stale" || (state === "missing" && lstatSafe(skillLinkTargets(p.userHome)[1]!))) {
       problems.push({ name: "rule", detail: `Codex rule ${state === "missing" ? "missing" : "out of date"} (${codexRulePath(codex)}): Codex's sandbox cannot reach the cafe daemon without it` });
     }
   }

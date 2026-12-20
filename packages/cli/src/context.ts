@@ -5,19 +5,19 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { protocolAdvice, protocolRefusal } from "./protocol-advice.ts";
+import { protocolAdvice, protocolRefusal } from "@cafe/protocol/protocol-advice";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
-import { CliError, parseCancelLinkedWork } from "./errors.ts";
+import { CliError, parseCancelLinkedWork, PlainCliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
 import { callerDefaults, daemonSpawnEnv } from "./caller.ts";
@@ -59,9 +59,14 @@ export function base(): string {
 }
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
-/** Requests that must work across a protocol bump: the health probe itself and stopping the old daemon. */
-const PROTOCOL_EXEMPT = new Set(["/api/health", "/api/shutdown"]);
-export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
+/**
+ * The request that must work across a protocol bump: stopping the old daemon. `/api/health` is the
+ * protocol probe itself (`probe: true`, only `checkProtocol` and `healthy`); every other health read
+ * waits for this process's protocol check, which may restart this machine's daemon, but is never
+ * refused by it (Round 171, walkthrough P2-1: a read sent in parallel showed the replaced daemon).
+ */
+const PROTOCOL_EXEMPT = new Set(["/api/shutdown"]);
+export async function daemonRequest(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<Response> {
   init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
   // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
@@ -72,7 +77,9 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
   // Round 169: one protocol for the whole network; every request but the probe and the stop that an
   // upgrade needs is refused before it is sent to a daemon on another protocol (checked once per process).
-  if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
+  if (path === "/api/health") {
+    if (!opts.probe) await requireProtocol().catch(() => undefined);
+  } else if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
     const config = loadConfig();
@@ -94,11 +101,11 @@ export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
 
-export async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T = any>(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<T> {
   const headers = new Headers({ "content-type": "application/json" });
   if (process.env.CAFE_TOKEN) headers.set("authorization", `Bearer ${process.env.CAFE_TOKEN}`);
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-  const res = await daemonRequest(path, { ...init, headers });
+  const res = await daemonRequest(path, { ...init, headers }, opts);
   const body = await res.json().catch(() => ({} as { error?: unknown; message?: unknown }));
   if (!res.ok) {
     // #383: keep the daemon's code in its own field so `--json` consumers can branch on it.
@@ -107,7 +114,9 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
     const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
     const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
     const linkedWork = code === "stale_order" && path.endsWith("/cancel") ? parseCancelLinkedWork(body?.linkedWork) : undefined;
-    throw new CliError(code, withoutPrefix || code, issues, linkedWork);
+    // A refused delivery (nobody, or more than one, to give it to) reads as a sentence, without its code.
+    const Failure = SubOrderFailure.safeParse(code).success && withoutPrefix ? PlainCliError : CliError;
+    throw new Failure(code, withoutPrefix || code, issues, linkedWork);
   }
   return body as T;
 }
@@ -204,7 +213,7 @@ let restartTried = false;
 
 async function checkProtocol(): Promise<DaemonHealth> {
   const local = isLocalDaemon();
-  let h = await api<DaemonHealth>("/api/health");
+  let h = await api<DaemonHealth>("/api/health", {}, { probe: true });
   let advice = protocolAdvice(h, local);
   if (advice?.restartFixes && !restartTried && restartsOldDaemon()) {
     restartTried = true;
@@ -214,7 +223,7 @@ async function checkProtocol(): Promise<DaemonHealth> {
     } catch (error) {
       throw new CliError("protocol_mismatch", `${advice.message}; restarting this machine's daemon failed: ${(error as Error).message}\nnext: cafe daemon restart`);
     }
-    h = await api<DaemonHealth>("/api/health");
+    h = await api<DaemonHealth>("/api/health", {}, { probe: true });
     advice = protocolAdvice(h, local);
     // Restarted, still the old protocol: the autostart job runs another install of cafe.
     if (advice?.restartFixes) {
@@ -259,8 +268,7 @@ export function assertHealthIsMine(h: HomeHealth, home: string, target = base())
   if (h.homeId === homeId(home)) return;
   throw new CliError(
     "foreign_daemon",
-    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
-      `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
+    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\nnext: ${foreignDaemonStep(home)}`,
   );
 }
 
@@ -292,7 +300,7 @@ export async function healthy(): Promise<boolean> {
       // stopped one refuses at once, so the wider budget costs nothing when nothing is listening.
       signal: AbortSignal.timeout(isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000),
       ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
-    });
+    }, { probe: true });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
     lastHealthError = r.ok ? undefined : `HTTP ${r.status}`;
     if (r.ok && !process.env.CAFE_DAEMON) {
@@ -345,7 +353,7 @@ export function localDaemon(): boolean {
  * After `barista start`: wait until an Agent from `dir` registers, or a worker for it exits with an
  * error. A worker that fails at once is reported instead of being called "started" (#82).
  */
-export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string } }> {
+export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string; probeCode?: string } }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ws = await api<any[]>("/api/baristas").catch(() => []);
@@ -414,6 +422,23 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
   if (!opts.explicit) process.stderr.write(`cafe: the daemon was not running, so it was started (${base()})\n`);
 }
 
+/**
+ * Round 171 (#27 review C4/N1, code review I2): an update or follow holds this Home's maintenance lock
+ * while it stops the old daemon and starts the new one. A person's or a session's start or restart in
+ * between would bring the old release back mid-update, so every daemon starter and `restartDaemon` wait
+ * for it first (one stderr line), up to 90 s; still held → `daemon_updating`. Never `cafe daemon run`
+ * or the autostart job: that is how the updater starts its candidate. True when it waited.
+ */
+export async function waitForMaintenance(home: string): Promise<boolean> {
+  const { maintenanceHeld } = await import("./maintenance-lock.ts");
+  if (!maintenanceHeld(home)) return false;
+  process.stderr.write("cafe: cafe is being updated on this machine; waiting for the update to finish\n");
+  const until = Date.now() + (Number(process.env.CAFE_MAINTENANCE_WAIT_MS) || 90_000);
+  while (maintenanceHeld(home) && Date.now() < until) await new Promise((r) => setTimeout(r, 500));
+  if (maintenanceHeld(home)) throw new CliError("daemon_updating", "cafe is still being updated on this machine, so the daemon was left to the update\nnext: cafe update status, then try again");
+  return true;
+}
+
 async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
@@ -427,6 +452,7 @@ async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   }
   const home = cafeHome();
   mkdirSync(home, { recursive: true });
+  if (await waitForMaintenance(home) && await healthy()) return;
   const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
   // A daemon for this home holds the lock but does not answer yet: it is still starting (the LLM router
   // can take tens of seconds to load). Wait for it; a second daemon would only die with "already running".

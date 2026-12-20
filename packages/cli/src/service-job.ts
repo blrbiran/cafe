@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
@@ -49,7 +50,11 @@ export function serviceJob(_cafeHome: string, opts: ServiceJobOptions = {}): Ser
   if (platform !== "darwin" && platform !== "linux") return undefined;
   const accountHome = opts.accountHome ?? safeAccountHome();
   const uid = opts.uid ?? process.getuid?.() ?? 0;
-  const label = opts.label ?? (platform === "darwin" ? "dev.cafe.daemon" : "cafe.service");
+  // An isolated account home (CAFE_SERVICE_ACCOUNT_HOME, checks only) is also a different job: the
+  // manager's job namespace is per OS user, so the real label would find the real account's job.
+  const isolated = !opts.accountHome && process.env.CAFE_SERVICE_ACCOUNT_HOME;
+  const suffix = isolated ? `.isolated-${createHash("sha256").update(isolated).digest("hex").slice(0, 8)}` : "";
+  const label = opts.label ?? (platform === "darwin" ? `dev.cafe.daemon${suffix}` : suffix ? `cafe${suffix}.service` : "cafe.service");
   return {
     platform,
     uid,
@@ -62,7 +67,13 @@ export function serviceJob(_cafeHome: string, opts: ServiceJobOptions = {}): Ser
   };
 }
 
+/**
+ * The OS account home whose autostart job cafe manages: one job per account. Round 171:
+ * `CAFE_SERVICE_ACCOUNT_HOME` points it elsewhere so an isolated check (scripts/check-hub-follow.ts)
+ * never sees, and never refuses because of, the real account's job.
+ */
 export function safeAccountHome(): string {
+  if (process.env.CAFE_SERVICE_ACCOUNT_HOME) return process.env.CAFE_SERVICE_ACCOUNT_HOME;
   try {
     return userInfo().homedir;
   } catch {

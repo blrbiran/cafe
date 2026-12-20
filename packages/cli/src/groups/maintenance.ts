@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { Command } from "commander";
 import { cafeHome, loadConfig } from "../../../daemon/src/config.ts";
 
-import { api, base, ensureDaemon, isLocalDaemon, out } from "../context.ts";
+import { api, base, cafeVersion, ensureDaemon, isLocalDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
 import { hostRunner, installSkill, uninstallSkill, type HostPaths } from "../agent-hosts.ts";
 
@@ -14,7 +14,7 @@ export function registerMaintenance(program: Command): void {
 
 const artifacts = program
   .command("artifacts")
-  .description("report and collect attachment blobs no Thread points at (#186)");
+  .description("report and collect attachment blobs no Thread points at");
 artifacts
   .command("report")
   .description("list orphan attachment files (read-only)")
@@ -59,16 +59,24 @@ skill
   .description("link it into ~/.claude/skills/cafe and ~/.agents/skills/cafe, let Codex run cafe's Customer commands outside its sandbox, and remove the retired cafe MCP server")
   .option("--dry-run", "print what would change")
   .option("--force", "replace an existing link, directory or Codex rule file cafe did not create")
-  .action((o) => {
-    const lines = installSkill(hostPaths(here), { dryRun: !!o.dryRun, force: !!o.force });
+  .action(async (o) => {
+    // Round 171 (#27): the links point at this Home's skill link, which every daemon start repoints at
+    // the release it runs; writing it first makes the install work with no daemon running.
+    const paths = hostPaths(here);
+    const { homeLinkPaths, refreshHomeLinks } = await import("../home-links.ts");
+    const { defaultExtensionPath } = await import("../../../daemon/src/paths.ts");
+    if (!o.dryRun) refreshHomeLinks(cafeHome(), { extension: defaultExtensionPath(), skill: paths.skillSrc, version: cafeVersion() });
+    const lines = installSkill({ ...paths, skillSrc: homeLinkPaths(cafeHome()).skill }, { dryRun: !!o.dryRun, force: !!o.force });
     out(lines.join("\n"), { results: lines, dryRun: !!o.dryRun });
   });
 skill
   .command("uninstall")
   .description("remove cafe's skill links and its Codex rule")
   .option("--dry-run", "print what would change")
-  .action((o) => {
-    const lines = uninstallSkill(hostPaths(here), { dryRun: !!o.dryRun });
+  .action(async (o) => {
+    const paths = hostPaths(here);
+    const { homeLinkPaths } = await import("../home-links.ts");
+    const lines = uninstallSkill({ ...paths, skillSrc: homeLinkPaths(cafeHome()).skill }, { dryRun: !!o.dryRun }, [paths.skillSrc]);
     out(lines.join("\n"), { results: lines, dryRun: !!o.dryRun });
   });
 }

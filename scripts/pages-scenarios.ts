@@ -78,32 +78,25 @@ export function splitSql(opts: { rowid?: boolean; from?: string } = {}): string 
   `;
 }
 
-/** Schema 3's `threads`, rebuilt from `src` (the control, and the base of the one-table variants). */
-function threadsSql(opts: { withoutRowid?: boolean; meta?: string } = {}): string {
+/**
+ * `threads` rebuilt in place (the control, and the base of the one-table variants). The indexes are
+ * read from the recorded snapshot itself, so the scenario follows whatever schema made the recording
+ * (Round 171: the hard-coded schema-3 list broke when schema 14 dropped `threads_closed_activity`).
+ */
+function threadsSql(opts: { withoutRowid?: boolean; meta?: string; before?: string } = {}): (db: DatabaseSync) => void {
   const meta = opts.meta ?? "meta";
-  return `
-    ALTER TABLE threads RENAME TO threads_old;
-    DROP INDEX threads_channel_content_activity; DROP INDEX threads_created_id; DROP INDEX threads_channel_created_id;
-    DROP INDEX threads_channel_activity; DROP INDEX threads_children; DROP INDEX threads_children_order;
-    DROP INDEX threads_open_created; DROP INDEX threads_closed_activity; DROP INDEX threads_failed_created; DROP INDEX threads_cancelled_created;
-    CREATE TABLE threads (
-      thread_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, channel TEXT, parent_order_id TEXT,
-      meta TEXT NOT NULL, last_activity INTEGER, parent_thread_id TEXT, content_activity INTEGER, ${TERMINAL}
-    )${opts.withoutRowid ? " WITHOUT ROWID" : ""};
-    INSERT INTO threads(thread_id, created_at, status, channel, parent_order_id, meta, last_activity, parent_thread_id, content_activity)
-      SELECT thread_id, created_at, status, channel, parent_order_id, ${meta}, last_activity, parent_thread_id, content_activity FROM threads_old ORDER BY rowid;
-    DROP TABLE threads_old;
-    CREATE INDEX threads_channel_content_activity ON threads(channel, content_activity DESC);
-    CREATE INDEX threads_created_id ON threads(created_at DESC, thread_id DESC);
-    CREATE INDEX threads_channel_created_id ON threads(channel, created_at DESC, thread_id DESC);
-    CREATE INDEX threads_channel_activity ON threads(channel, last_activity DESC);
-    CREATE INDEX threads_children ON threads(parent_thread_id, created_at DESC) WHERE parent_thread_id IS NOT NULL;
-    CREATE INDEX threads_children_order ON threads(parent_thread_id, parent_order_id, created_at DESC) WHERE parent_thread_id IS NOT NULL;
-    CREATE INDEX threads_open_created ON threads(created_at, thread_id) WHERE terminal = 0;
-    CREATE INDEX threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1;
-    CREATE INDEX threads_failed_created ON threads(created_at, thread_id) WHERE status = 'failed';
-    CREATE INDEX threads_cancelled_created ON threads(created_at, thread_id) WHERE status = 'cancelled';
-  `;
+  return (db) => {
+    if (opts.before) db.exec(opts.before);
+    const indexes = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'threads' AND sql IS NOT NULL").all() as Array<{ name: string; sql: string }>;
+    const columns = (db.prepare("PRAGMA table_info(threads)").all() as Array<{ name: string }>).map((c) => c.name);
+    const table = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'threads'").get() as { sql: string }).sql;
+    db.exec(indexes.map((i) => `DROP INDEX ${i.name};`).join("\n"));
+    db.exec("ALTER TABLE threads RENAME TO threads_old;");
+    db.exec(`${table}${opts.withoutRowid ? " WITHOUT ROWID" : ""};`);
+    const list = columns.join(", ");
+    db.exec(`INSERT INTO threads(${list}) SELECT ${columns.map((c) => (c === "meta" ? meta : c)).join(", ")} FROM threads_old ORDER BY rowid; DROP TABLE threads_old;`);
+    db.exec(indexes.map((i) => `${i.sql};`).join("\n"));
+  };
 }
 
 const REPLIES_SQL = `
@@ -222,7 +215,7 @@ function rewriteOneTable(op: TraceOp, opts: { narrow?: boolean; replies?: boolea
 }
 
 export const SCENARIOS = [
-  { name: "control (schema 3, rebuilt)", setup: threadsSql() },
+  { name: "control (recorded schema, rebuilt)", setup: threadsSql() },
   { name: "split (heads + states, WITHOUT ROWID)", setup: splitSql(), rewrite: (op: TraceOp) => rewriteSplit(op) },
   { name: "split-rowid (heads + states, rowid)", setup: splitSql({ rowid: true }), rewrite: (op: TraceOp) => rewriteSplit(op) },
   { name: "wor (threads WITHOUT ROWID)", setup: threadsSql({ withoutRowid: true }) },
@@ -231,10 +224,10 @@ export const SCENARIOS = [
     setup: threadsSql({ meta: `json_remove(meta, ${SCALAR_KEYS.map((k) => `'$.${k}'`).join(", ")})` }),
     rewrite: (op: TraceOp) => rewriteOneTable(op, { narrow: true }),
   },
-  { name: "replies (thread_replies table)", setup: REPLIES_SQL + threadsSql({ meta: "json_remove(meta, '$.replies')" }), rewrite: (op: TraceOp) => rewriteOneTable(op, { replies: true }) },
+  { name: "replies (thread_replies table)", setup: threadsSql({ before: REPLIES_SQL, meta: "json_remove(meta, '$.replies')" }), rewrite: (op: TraceOp) => rewriteOneTable(op, { replies: true }) },
   {
     name: "narrow+replies",
-    setup: REPLIES_SQL + threadsSql({ meta: `json_remove(meta, '$.replies', ${SCALAR_KEYS.map((k) => `'$.${k}'`).join(", ")})` }),
+    setup: threadsSql({ before: REPLIES_SQL, meta: `json_remove(meta, '$.replies', ${SCALAR_KEYS.map((k) => `'$.${k}'`).join(", ")})` }),
     rewrite: (op: TraceOp) => rewriteOneTable(op, { narrow: true, replies: true }),
   },
   { name: "split+replies", setup: REPLIES_SQL + splitSql().replace(stateJson("meta"), `json_remove(${stateJson("meta")}, '$.replies')`), rewrite: (op: TraceOp) => rewriteSplit(op, { replies: true }) },
@@ -361,7 +354,7 @@ if (import.meta.main) {
   if (process.argv.includes("--plans")) console.log(plans(traces[0]!.snapshot));
   else {
     const only = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length).split(",");
-    const set: Array<{ name: string; setup: string }> = process.argv.includes("--indexes") ? INDEX_SCENARIOS : SCENARIOS;
+    const set: Array<{ name: string; setup: string | ((db: DatabaseSync) => void); rewrite?: (op: TraceOp) => TraceOp | TraceOp[] }> = process.argv.includes("--indexes") ? INDEX_SCENARIOS : SCENARIOS;
     console.log(compare(traces, set.filter((s) => !only || only.some((o) => s.name.startsWith(o)))));
   }
 }

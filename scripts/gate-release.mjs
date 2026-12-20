@@ -21,6 +21,8 @@ const steps = [
   ["routing eval", ["npm", "run", "routing:eval"]],
   ["authority drill", ["node", "scripts/authority-drill.ts"]],
   ["release smoke test", ["npm", "run", "test:release"]],
+  // Round 171 (#27): a child follows its hub across a protocol change on real releases.
+  ["hub follow", ["node", "scripts/check-hub-follow.ts"]],
   // The same smoke test on a Home the newest older npm release made: what an upgrading person runs.
   ["upgrade from the published release", ["npm", "run", "test:release", "--", "--skip-build", "--upgrade-from", "published"]],
 ];

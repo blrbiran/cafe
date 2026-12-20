@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { describePiInstall, installPiExtension, ompExtensionCommand, piExtensionState, removePiExtension, summarizeProcessError } from "../packages/cli/src/extension.ts";
-import { ompExtensionCheck, piExtensionCheck } from "../packages/cli/src/doctor.ts";
+import { ompExtensionCheck, piExtensionCheck, terminalMembers } from "../packages/cli/src/doctor.ts";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -149,25 +149,40 @@ describe("pi extension via extensions[] and packages[] (#314)", () => {
     f.write({ packages: [f.pkg] });
     const viaPackages = piExtensionState(f.home, f.source);
     expect(describePiInstall(viaPackages)).toBe("installed via packages");
-    expect(piExtensionCheck(viaPackages, f.source)).toMatchObject({ level: "ok", detail: `pi: installed via packages in ${viaPackages.settingsPath}` });
+    expect(piExtensionCheck(viaPackages)).toMatchObject({ level: "ok", detail: `pi: installed via packages in ${viaPackages.settingsPath}` });
     f.write({ extensions: [f.source], packages: [f.pkg] });
     expect(describePiInstall(piExtensionState(f.home, f.source))).toBe("installed via extensions and packages");
     f.write({ extensions: [join(f.pkg, "src/index.ts")] });
     const old = piExtensionState(f.home, f.source);
-    expect(piExtensionCheck(old, f.source)).toMatchObject({ level: "warn", next: "cafe extension install --agent pi" });
-    expect(piExtensionCheck(old, f.source).detail).toContain("src/index.ts");
+    expect(piExtensionCheck(old)).toMatchObject({ level: "warn", next: "cafe extension install --agent pi" });
+    expect(piExtensionCheck(old).detail).toContain("src/index.ts");
     f.write({});
-    expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source)).toMatchObject({ level: "warn", detail: `pi: not installed (${f.source})` });
-    // Round 164: an account without pi only learns it is optional.
-    expect(piExtensionCheck(piExtensionState(f.home, f.source), f.source, false)).toMatchObject({ level: "ok", detail: "pi is not set up on this account (optional: only for pi members)" });
+    // Walkthrough P2-5: headless pi Baristas get the extension from the daemon; only terminal members need it.
+    expect(piExtensionCheck(piExtensionState(f.home, f.source))).toMatchObject({ level: "ok", detail: "the cafe extension for pi is not installed (optional: lets pi sessions you open in a terminal join cafe)" });
+    expect(piExtensionCheck(piExtensionState(f.home, f.source), ["lab/dev"])).toMatchObject({ level: "warn", detail: "the cafe extension for pi is not installed; the terminal member lab/dev cannot join without it" });
   });
 
-  it("a missing omp extension is a warning; an installed or absent omp says nothing (Round 166)", () => {
-    expect(ompExtensionCheck({ available: true, installed: false, detail: "not listed by omp plugin list" })).toMatchObject({
-      level: "warn", detail: "omp: the cafe extension is not installed (not listed by omp plugin list)", next: "cafe extension install --agent omp",
+  it("a missing omp extension is optional unless a terminal member needs it; an installed or absent omp says nothing (Round 166)", () => {
+    const missing = { available: true, installed: false, detail: "not listed by omp plugin list" };
+    expect(ompExtensionCheck(missing)).toMatchObject({
+      level: "ok", detail: "the cafe extension for omp is not installed (optional: lets omp sessions you open in a terminal join cafe)", next: "cafe extension install --agent omp",
+    });
+    expect(ompExtensionCheck(missing, ["lab/a", "lab/b"])).toMatchObject({
+      level: "warn", detail: "the cafe extension for omp is not installed (not listed by omp plugin list); the terminal members lab/a, lab/b cannot join without it", next: "cafe extension install --agent omp",
     });
     expect(ompExtensionCheck({ available: true, installed: true, detail: "listed by omp plugin list" })).toBeUndefined();
     expect(ompExtensionCheck({ available: false, installed: false, detail: "omp not found on PATH" })).toBeUndefined();
+  });
+
+  it("finds the terminal members of running teams by the runtime they use", () => {
+    const rosters = [
+      { team: "lab", rosterDir: "/lab", members: [
+        { name: "a", mode: "tui" }, { name: "b", mode: "headless" }, { name: "c", mode: "tui", bin: "omp" }, { name: "d", mode: "tui", agent: "codex" },
+      ] },
+      { rosterDir: "/ops", agent: "omp", members: [{ name: "e", mode: "tui" }] },
+    ] as never;
+    expect(terminalMembers(rosters, "pi")).toEqual(["lab/a"]);
+    expect(terminalMembers(rosters, "omp")).toEqual(["lab/c", "/ops/e"]);
   });
 
   it("install never adds a second copy when the package form is present", () => {

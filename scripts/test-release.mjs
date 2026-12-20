@@ -89,7 +89,7 @@ try {
   const tgz = join(packDir, readdirSync(packDir).find((f) => f.endsWith(".tgz")));
   const files = execFileSync("tar", ["tzf", tgz], { encoding: "utf8" }).split("\n").filter(Boolean);
   check("tarball contents", () => {
-    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
+    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/launch.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
       assert(files.includes(`package/${f}`), `missing ${f}`);
     // The Claude Code mod is TypeScript that Claude Code loads itself; nothing else ships as .ts or node_modules.
     const stray = files.filter((f) => /\.ts$|node_modules|\.map$/.test(f) && f !== "package/claude-plugin/hooks/register.ts");
@@ -216,9 +216,10 @@ try {
   });
   serve.kill();
 
-  check("skill install links the packaged skill", () => {
+  check("skill install links the packaged skill (through this Home's skill link, Round 171)", () => {
     const outText = execFileSync(cafeBin, ["skill", "install"], { env: { ...env, HOME: fakeHome }, encoding: "utf8" });
-    assert(outText.includes(join("@blrbiran", "cafe", "skills", "cafe")) || outText.includes(join(pkg.name, "skills", "cafe")), outText);
+    const resolved = realpathSync(join(fakeHome, ".claude", "skills", "cafe"));
+    assert(resolved.includes(join("@blrbiran", "cafe", "skills", "cafe")) || resolved.includes(join(pkg.name, "skills", "cafe")), `${resolved}\n${outText}`);
   });
 
   check("claude install --dry-run finds the packaged Claude Code plugin", () => {

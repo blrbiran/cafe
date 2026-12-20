@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { machineChecks, tlsCheck, type DoctorSnapshot, type TlsSnapshot } from "../packages/daemon/src/health.ts";
+import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 
 /**
  * Round 89 (#319 v6 P1.4): `health.ts` is a pure view, so it can be tested without a Daemon.
@@ -58,5 +59,30 @@ describe("health view (#319 v6 P1.4)", () => {
     const check = machineChecks(snap({ now, waitingCopies: [{ owner: "pc2", since: now - 5 * 3_600_000 }] })).find((c) => c.name === "mirrors")!;
     expect(check.detail).toContain("5 h");
     expect(check.next).toContain("cafe abandon-copy --owned-by pc2");
+  });
+});
+
+// Round 171 (walkthrough P2-2): the hub names why a machine is offline when it refused that machine's protocol.
+describe("machines check names a protocol refusal", () => {
+  const machines = (over: Partial<DoctorSnapshot>) => machineChecks(snap(over)).find((c) => c.name === "machines")!;
+  const laptop = (protocolVersion: number) => ({ host: "laptop", refused: { version: "0.1.9", protocolVersion } });
+
+  it("sends an older machine on an encrypted network to cafe update follow", () => {
+    const c = machines({ offlineMachines: [laptop(PROTOCOL_VERSION - 1)] });
+    expect(c.level).toBe("warn");
+    expect(c.detail).toContain(`laptop runs cafe 0.1.9 (protocol ${PROTOCOL_VERSION - 1}), this machine protocol ${PROTOCOL_VERSION}`);
+    expect(c.next).toBe("on laptop: cafe update follow");
+  });
+
+  it("asks for an install on a plaintext network, and for upgrading the hub when the machine is newer", () => {
+    expect(machines({ tls: tls({ mode: "plaintext", network: false }), offlineMachines: [laptop(PROTOCOL_VERSION - 1)] }).next)
+      .toBe("install the same cafe release as this machine on laptop");
+    expect(machines({ offlineMachines: [laptop(PROTOCOL_VERSION + 1)] }).next).toBe("laptop runs a newer cafe: upgrade this machine");
+  });
+
+  it("keeps the plain offline line for a machine that was not refused", () => {
+    const c = machines({ offlineMachines: [{ host: "desk", displayName: "Desk" }] });
+    expect(c.detail).toBe("offline: Desk");
+    expect(c.next).toBe("cafe daemon status");
   });
 });

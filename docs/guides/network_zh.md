@@ -32,7 +32,7 @@ cafe host invite --name laptop
 
 ### 机器 A · 连接、提问并追问
 
-先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。
+先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。A 加入 B 的网络后运行 B 的 cafe 版本：B 升级到新版本时，在 A 上执行 `cafe update follow` 即可装上（[跨协议升级](operations_zh.md#跨协议升级)）。
 
 ```bash
 cafe daemon start

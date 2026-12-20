@@ -1,9 +1,10 @@
-import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "./version.ts";
 
 /**
- * #472 (Round 170): the one place that says what a daemon on another protocol means and what to do.
- * `requireProtocol()` (every request), `cafe daemon status` and `cafe doctor` all read it, so the
- * `--json` code, the text and the next step cannot drift apart.
+ * #472 (Round 170), moved to `@cafe/protocol` in Round 171 so the CLI and the daemon share it: the one
+ * place that says what a connection on another protocol means and what to do. `requireProtocol()`
+ * (every request), `cafe daemon status`, `cafe doctor`, a child's refusal by its hub and the hub's
+ * machines check all read it, so the `--json` code, the text and the next step cannot drift apart.
  *
  * - This machine's daemon on an OLDER protocol: it still runs the previous build (the CLI runs the
  *   files on disk, so a `git pull` or reinstall changes it at once); restarting it fixes it.
@@ -34,4 +35,21 @@ export function protocolAdvice(h: { host?: string; version?: string; protocolVer
 /** The text a refused request reports: the message, then the next step on its own `next:` line. */
 export function protocolRefusal(advice: ProtocolAdvice): string {
   return `${advice.message}\nnext: ${advice.next}`;
+}
+
+/**
+ * Round 171 (#27): what a child does when its hub refused it for running another protocol. Over TLS
+ * `cafe update follow` fetches the hub's release, or says the hub is the older one; on plaintext there
+ * is no authenticated channel to fetch code over, so a person installs the hub's release here.
+ */
+export function hubRefusalNext(encrypted: boolean): string {
+  return encrypted
+    ? "cafe update follow (it installs the hub's release here, or says to upgrade the hub if the hub is older)"
+    : "install the hub's cafe release on this machine (or upgrade the hub if it is the older one), then cafe daemon restart";
+}
+
+/** Round 171: the hub's step for a machine it refused, by which side is older. */
+export function refusedMachineNext(name: string, theirs: number, encrypted: boolean): string {
+  if (theirs > PROTOCOL_VERSION) return `${name} runs a newer cafe: upgrade this machine`;
+  return encrypted ? `on ${name}: cafe update follow` : `install the same cafe release as this machine on ${name}`;
 }

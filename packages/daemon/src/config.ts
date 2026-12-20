@@ -1,6 +1,7 @@
+import { cafeHomeOf } from "@cafe/protocol/home";
 import { readFileSync, realpathSync, existsSync } from "node:fs";
 import { replaceFileImage } from "./proc/file-image.ts";
-import { hostname, homedir } from "node:os";
+import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
@@ -146,7 +147,7 @@ export function configKeyPath(key: string): string[] {
 }
 
 export function cafeHome(): string {
-  return process.env.CAFE_HOME ?? join(homedir(), ".cafe");
+  return cafeHomeOf(process.env);
 }
 
 /**
@@ -210,6 +211,15 @@ export function diffConfig(file: unknown, running: unknown): ConfigDiff[] {
   return out;
 }
 
+/**
+ * Walkthrough P2-3: the one way a pending change is written for a person, everywhere (`cafe config
+ * diff`, `cafe daemon status`, the Web): what the daemon runs now -> what config.yml will make it.
+ */
+export function describeConfigChange(r: ConfigDiff): string {
+  const show = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
+  return `${r.key}: ${show(r.running)} -> ${show(r.file)} (${r.mode})`;
+}
+
 export function configPath(home = cafeHome()): string {
   return join(home, "config.yml");
 }
@@ -227,6 +237,24 @@ export function homeId(home = cafeHome()): string {
     // A home that does not exist yet still has a stable id.
   }
   return createHash("sha256").update(path).digest("hex").slice(0, 16);
+}
+
+/**
+ * Walkthrough P3-8: the step when another Home's daemon answers on this Home's port (the CLI's refusal
+ * and `cafe doctor`). A fresh Home has no config.yml to "check" yet; `cafe config set` creates it and a
+ * port change never talks to the other daemon. A CAFE_HOME set by mistake is the other cause, so it is named too.
+ */
+export function foreignDaemonStep(home: string): string {
+  // The encrypted port does not follow `port`, so a second Home needs its own of both.
+  // An unreadable config.yml must not replace this refusal with a parse error (code review M6).
+  let port = DEFAULT_PORT;
+  let tlsPort = 4778;
+  try {
+    const config = loadConfig(home);
+    port = config.port;
+    tlsPort = config.security.tls.port;
+  } catch { /* the defaults */ }
+  return `if ${home} is the Home you meant, give it its own ports (any free ones): cafe config set port ${port + 10} && cafe config set security.tls.port ${tlsPort + 10}; otherwise point CAFE_HOME at the Home that daemon belongs to`;
 }
 
 /**

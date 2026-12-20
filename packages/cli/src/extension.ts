@@ -102,6 +102,11 @@ export interface PiExtensionState {
   packageSource?: string;
   /** #313: an `extensions[]` entry still naming cafe's old entry file (`src/index.ts`). */
   legacyEntry?: string;
+  /**
+   * Round 171 (code review I1): a cafe extension entry that loads ANOTHER installation's file (an older
+   * install a Home moved away from, e.g. after `cafe update follow`). pi loads it and this daemon refuses it.
+   */
+  otherEntry?: string;
 }
 
 /**
@@ -133,6 +138,23 @@ function canonicalPath(path: string): string {
 
 function samePath(a: string, b: string): boolean {
   return a === b || canonicalPath(a) === canonicalPath(b);
+}
+
+/**
+ * A cafe pi extension entry of any install: a release's dist/pi-extension.js, a checkout's source (#313's
+ * old entry too), or a Cafe Home's link. The path shape alone is not enough where the file exists:
+ * another project may ship a dist/pi-extension.js, so its package must be cafe's. A missing file is
+ * judged by its shape (pi cannot load it anyway).
+ */
+function looksLikeCafeExtension(path: string): boolean {
+  const release = /(?:^|[\\/])dist[\\/]pi-extension\.js$/.test(path);
+  const source = /[\\/]pi-extension[\\/]src[\\/](?:cafe|index)\.ts$/.test(path);
+  const link = /[\\/]extension[\\/]cafe\.js$/.test(path);
+  if (!release && !source && !link) return false;
+  if (!existsSync(path)) return true;
+  const manifest = join(dirname(path), release || source ? ".." : ".", "package.json");
+  const name = readJson(manifest).name;
+  return name === "@blrbiran/cafe" || name === "@cafe/pi-extension";
 }
 
 /** The published layout: the package around the bundled file, whose `pi.extensions` is only that file. */
@@ -174,11 +196,13 @@ function piSettings(home: string, source: string) {
     return samePath(r, t.entry) || (t.packageDir !== undefined && samePath(r, t.packageDir));
   };
   const isLegacy = (e: string) => t.legacy !== undefined && samePath(resolvePiPath(e, baseDir, home), t.legacy);
+  /** Any install's cafe extension that is not the current one (Round 171). */
+  const isOther = (e: string) => !isCurrent(e) && !isLegacy(e) && looksLikeCafeExtension(resolvePiPath(e, baseDir, home));
   const isCafePackage = (p: unknown) => {
     const src = packageSourceOf(p);
     return src !== undefined && isLocalPackageSource(src) && isCurrent(src);
   };
-  return { settingsPath, settings, entries, packages, isCurrent, isLegacy, isCafePackage };
+  return { settingsPath, settings, entries, packages, isCurrent, isLegacy, isOther, isCafePackage };
 }
 
 export function piExtensionState(home: string, source: string): PiExtensionState {
@@ -186,6 +210,7 @@ export function piExtensionState(home: string, source: string): PiExtensionState
   const entry = c.entries.find(c.isCurrent);
   const pkg = c.packages.find(c.isCafePackage);
   const legacyEntry = c.entries.find(c.isLegacy);
+  const otherEntry = c.entries.find(c.isOther);
   const via: PiInstallWay[] = [...(entry !== undefined ? ["extensions" as const] : []), ...(pkg !== undefined ? ["packages" as const] : [])];
   return {
     installed: via.length > 0,
@@ -195,6 +220,7 @@ export function piExtensionState(home: string, source: string): PiExtensionState
     ...(entry !== undefined ? { entry } : {}),
     ...(pkg !== undefined ? { packageSource: packageSourceOf(pkg) } : {}),
     ...(legacyEntry !== undefined ? { legacyEntry } : {}),
+    ...(otherEntry !== undefined ? { otherEntry } : {}),
   };
 }
 
@@ -206,35 +232,38 @@ export function describePiInstall(state: PiExtensionState): string {
   return "not installed";
 }
 
+/**
+ * Add cafe to pi's `extensions[]`. Round 171 (#27): `entry` is what is written, normally this Home's
+ * link (`<home>/extension/cafe.js`), which every daemon start points at the release it runs. Every
+ * other cafe entry (another install's file, the #313 old entry, a direct path to this install) is
+ * replaced in place by it, so pi never loads two copies and the person's order is kept. The package
+ * form (#314) already loads cafe and is left alone.
+ */
 export function installPiExtension(
   home: string,
   source: string,
-  opts: { dryRun?: boolean } = {},
+  opts: { dryRun?: boolean; entry?: string } = {},
 ): { changed: boolean; alreadyInstalled: boolean; settingsPath: string; via: PiInstallWay[]; migratedFrom?: string; dryRun?: boolean } {
   const state = piExtensionState(home, source);
-  const migratedFrom = state.legacyEntry;
-  const base = { settingsPath: state.settingsPath, ...(migratedFrom ? { migratedFrom } : {}) };
-  // #314: the package form already loads cafe; never add a second copy next to it.
-  if (state.installed && !migratedFrom) return { changed: false, alreadyInstalled: true, via: state.via, ...base };
-  if (opts.dryRun) return { changed: true, alreadyInstalled: state.installed, via: state.installed ? state.via : ["extensions"], dryRun: true, ...base };
   const c = piSettings(home, source);
-  const target = resolve(source);
-  let entries: string[];
-  if (state.installed) {
-    // #313: already loaded the new way; the old src/index.ts entry would only fail to load.
-    entries = c.entries.filter((e) => !c.isLegacy(e));
-  } else if (migratedFrom) {
-    // #313: replace the old entry in place, so the order of the person's extensions is kept.
-    let placed = false;
-    entries = c.entries.flatMap((e) => {
-      if (!c.isLegacy(e)) return [e];
-      if (placed) return [];
-      placed = true;
-      return [target];
-    });
-  } else {
-    entries = [...c.entries, target];
-  }
+  const target = opts.entry ?? resolve(source);
+  const baseDir = dirname(c.settingsPath);
+  const isCafe = (e: string) => c.isCurrent(e) || c.isLegacy(e) || looksLikeCafeExtension(resolvePiPath(e, baseDir, home)) || resolvePiPath(e, baseDir, home) === resolve(target);
+  const viaPackage = c.packages.some(c.isCafePackage);
+  let placed = viaPackage;
+  let migratedFrom: string | undefined;
+  const entries = c.entries.flatMap((e) => {
+    if (!isCafe(e)) return [e];
+    if (e !== target) migratedFrom ??= e;
+    if (placed) return [];
+    placed = true;
+    return [target];
+  });
+  if (!placed) entries.push(target);
+  const changed = JSON.stringify(entries) !== JSON.stringify(c.entries);
+  const base = { settingsPath: c.settingsPath, ...(migratedFrom ? { migratedFrom } : {}) };
+  if (!changed) return { changed: false, alreadyInstalled: true, via: state.via, ...base };
+  if (opts.dryRun) return { changed: true, alreadyInstalled: state.installed, via: state.installed ? state.via : ["extensions"], dryRun: true, ...base };
   c.settings.extensions = entries;
   saveJson(c.settingsPath, c.settings);
   return { changed: true, alreadyInstalled: state.installed, via: piExtensionState(home, source).via, ...base };
@@ -243,7 +272,7 @@ export function installPiExtension(
 export function removePiExtension(home: string, source: string): { changed: boolean; settingsPath: string; removed: { extensions: number; packages: number } } {
   const c = piSettings(home, source);
   // #314/#313: cafe's own entries only — the current file, its package dir, or the old src/index.ts.
-  const keptEntries = c.entries.filter((e) => !c.isCurrent(e) && !c.isLegacy(e));
+  const keptEntries = c.entries.filter((e) => !c.isCurrent(e) && !c.isLegacy(e) && !c.isOther(e));
   const keptPackages = c.packages.filter((p) => !c.isCafePackage(p));
   const removed = { extensions: c.entries.length - keptEntries.length, packages: c.packages.length - keptPackages.length };
   const changed = removed.extensions + removed.packages > 0;

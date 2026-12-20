@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
-import { protocolAdvice, protocolRefusal } from "../packages/cli/src/protocol-advice.ts";
+import { protocolAdvice, protocolRefusal } from "../packages/protocol/src/protocol-advice.ts";
 
 // #472: one rule for what a daemon on another protocol means, read by every CLI path.
 describe("protocolAdvice", () => {

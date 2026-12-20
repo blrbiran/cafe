@@ -14,6 +14,8 @@
  */
 
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { refusedMachineNext } from "@cafe/protocol/protocol-advice";
 import type { RuntimeChange } from "./proc/runtime-freshness.ts";
 
 export type { RootRefusal };
@@ -76,7 +78,8 @@ export interface DoctorSnapshot {
   failedBaristas: Array<{ dir: string; slot: number; agent: string; lastError?: string; log: string }>;
   runtimeChanges?: RuntimeChange[];
   logBytes?: number;
-  offlineMachines: Array<{ displayName?: string; host: string }>;
+  /** `refused`: this machine refused its last link for running another protocol (Round 171). */
+  offlineMachines: Array<{ displayName?: string; host: string; refused?: { version?: string; protocolVersion: number } }>;
   refusedForgetMs: number;
   now: number;
 }
@@ -261,8 +264,23 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   }
 
   const offline = snap.offlineMachines;
-  if (offline.length) checks.push({ name: "machines", level: "warn", detail: `offline: ${offline.map((d) => d.displayName ?? d.host).join(", ")}`, next: "cafe daemon status" });
+  if (offline.length) checks.push(machinesCheck(offline, snap.tls.mode === "tls" && !!snap.tls.network));
   else checks.push({ name: "machines", level: "ok", detail: "every known machine is online" });
 
   return checks;
+}
+
+/**
+ * Round 171 (walkthrough P2-2): offline machines, and for one this machine refused for running another
+ * protocol, why and what to do (`refusedMachineNext`, the shared protocol wording).
+ */
+function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: boolean): Check {
+  const name = (d: DoctorSnapshot["offlineMachines"][number]) => d.displayName ?? d.host;
+  const refused = offline.filter((d) => d.refused);
+  const plain = offline.filter((d) => !d.refused);
+  const reasons = refused.map((d) => `${name(d)} runs cafe ${d.refused!.version ?? "(unknown)"} (protocol ${d.refused!.protocolVersion}), this machine protocol ${PROTOCOL_VERSION}`);
+  const detail = [...(plain.length ? [`offline: ${plain.map(name).join(", ")}`] : []), ...reasons].join("; ");
+  const first = refused[0];
+  if (!first) return { name: "machines", level: "warn", detail, next: "cafe daemon status" };
+  return { name: "machines", level: "warn", detail, next: refusedMachineNext(name(first), first.refused!.protocolVersion, encrypted) };
 }

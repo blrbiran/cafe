@@ -276,3 +276,18 @@ Thread 写入真正的杠杆是**每个 Thread 生命周期碰的 b-tree 数量*
 `scripts/pages-scenarios.ts` 已经可以复用：下一轮的索引合并方案只需在 `SCENARIOS` 里加一个 `setup`。
 
 独立的小收获：`listOpen` 的 `status NOT IN (…)` 改成 `terminal = 0` 后可以走 `threads_open_created`，参考耗时从 13 ms 降到 8 µs。这不改 schema，可以单独做。
+
+## 8. Round 171 复测（#378 候选 A，schema 14）
+
+- 录制：`node scripts/perf-p99.ts --pages-save=<dir>`（480 个 Order，3 台 Host，2,265 次 COMMIT），回放 `node scripts/pages-scenarios.ts <dir> --only=control,narrow,replies`。
+- 脚本修正：`threadsSql` 改为从录制快照里读 `threads` 的实际索引定义再重建，不再写死 schema 3 的索引表（schema 14 已删掉 `threads_closed_activity`，旧脚本直接报错）。
+
+| 方案 | 帧数 | 页/COMMIT | 相对对照组 |
+|---|---:|---:|---:|
+| 基线（录制原样） | 50,478 | 22.29 | −0.8% |
+| control（按录制 schema 重建） | 50,903 | 22.47 | — |
+| narrow（标量只在列里，meta 只在其他字段变化时重写） | 50,870 | 22.46 | −0.06% |
+| replies（回复移到 `thread_replies`） | 50,495 | 22.29 | −0.8% |
+| narrow+replies | 50,837 | 22.44 | −0.1% |
+
+结论：候选 A 记 **no-go**（判据要求 ≥ −5%）。原因与 §6 相同：页数由每次 COMMIT 触及的 b-tree 数量决定，只改标量的 UPDATE 很少单独出现。不改代码，脚本保留。

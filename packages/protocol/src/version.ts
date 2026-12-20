@@ -4,12 +4,71 @@
  * bumps it, and every connection (Host link, CLI/Web request, agent client) is refused on another one.
  * There is no feature negotiation inside a protocol.
  */
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 10;
+
+/*
+ * The cross-version contract (Round 171, #27; docs/superpowers/specs/2026-12-21-cafe-hub-release-follow-design.md
+ * §3.3). One protocol per network still holds; these are the only things an OLDER cafe relies on in a
+ * NEWER one, because a child's installed `cafe update follow` stages, starts and may stop its hub's newer
+ * release. Change them only together with a bootstrap note. tests/release-contract.test.ts pins them.
+ *   1. JSON-RPC over `/ws`: method `initialize`; `token` and `protocolVersion` read from the raw hello
+ *      before its schema; a refusal is error code `protocol_mismatch` (after the token check).
+ *   2. Hub, TLS listener, enrolled client certificate: GET /api/release → { version, protocolVersion,
+ *      bytes, sha256 }; GET /api/release.tgz → those bytes, an npm-style tarball (package/…).
+ *   3. The staged release: `cafe --version`, `cafe protocol-version`, `cafe schema-version` (one line
+ *      each); GET /api/health { version, pid, homeId }; GET /api/snapshot 200; POST /api/drain and its
+ *      authorization and reply; POST /api/shutdown honouring x-cafe-expected-*; the job argv
+ *      `<node> <current>/bin/cafe.js daemon run`; `homeId(home)`; config.yml `port` and `security.tls`.
+ *   4. The Home: `current` → releases/<version>; releases/<v>/package.json `cafe.protocol`;
+ *      update.json { current, lastGood, previousGood, pending, log[] (action apply | rollback | follow) };
+ *      the sidecar locks daemon-lease.db, maintenance-lock.db and daemon.lock; `CAFE_HOME` or ~/.cafe.
+ *   5. The Home links: extension/cafe.js, extension/package.json, skill.
+ *   6. TLS: the CA pin, the Host ID encoding `hostIdFromCertificate` reads, client-certificate enrolment.
+ */
 export const DEFAULT_PORT = 4777;
 
 export const PROTOCOL_UPGRADE_GUIDE = "docs/guides/operations.md#upgrading-across-protocol-versions";
 
+/**
+ * `0.2.0+3f9a1c2e` → `0.2.0`. Build metadata names one build of a version (a release a hub built from
+ * its checkout, Round 171); it never orders releases and never makes two machines "mixed".
+ */
+export function releaseVersion(version: string): string {
+  return version.split("+", 1)[0]!;
+}
+
+/** Order two versions: major.minor.patch as numbers, a prerelease before its release, build metadata ignored. */
+export function compareVersions(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [core, pre] = releaseVersion(v).split(/-(.*)/s, 2) as [string, string | undefined];
+    return { nums: core.split(".").map((n) => Number.parseInt(n, 10) || 0), pre };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+    if (d) return d;
+  }
+  if (x.pre === y.pre) return 0;
+  if (x.pre === undefined) return 1;
+  if (y.pre === undefined) return -1;
+  // semver §11: dot-separated identifiers, numbers numerically and before words (code review M7).
+  const pa = x.pre.split(".");
+  const pb = y.pre.split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if (pa[i] === undefined) return -1;
+    if (pb[i] === undefined) return 1;
+    const na = /^\d+$/.test(pa[i]!) ? Number(pa[i]) : undefined;
+    const nb = /^\d+$/.test(pb[i]!) ? Number(pb[i]) : undefined;
+    if (na !== undefined && nb !== undefined) { if (na !== nb) return na - nb; continue; }
+    if (na !== undefined) return -1;
+    if (nb !== undefined) return 1;
+    if (pa[i] !== pb[i]) return pa[i]! < pb[i]! ? -1 : 1;
+  }
+  return 0;
+}
+
 /** Distinct cafe versions among online Daemons; more than one means the network runs mixed releases. */
 export function onlineVersions(daemons: { online: boolean; version?: string }[]): string[] {
-  return [...new Set(daemons.filter((d) => d.online).map((d) => d.version ?? "?"))].sort();
+  return [...new Set(daemons.filter((d) => d.online).map((d) => (d.version ? releaseVersion(d.version) : "?")))].sort();
 }

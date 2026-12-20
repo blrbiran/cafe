@@ -145,6 +145,17 @@ export interface RememberedAgent {
   access?: "workspace-write";
   model?: string;
   tui?: true;
+  /**
+   * Walkthrough P2-7: why its last start failed, when it was stopped after giving up (the CLI removes a
+   * Barista that could not start). Hints then address the failure instead of repeating the same start.
+   */
+  failure?: StartFailure;
+}
+
+/** A start that gave up: its own words (`lastError`, at most 800 chars) and the probe's code if any. */
+export interface StartFailure {
+  reason: string;
+  code?: string;
 }
 
 /** A remembered agent with nothing running for its `.cafe` (`GET /api/baristas/stopped`). */
@@ -159,6 +170,7 @@ export interface StoppedAgent {
   access?: "workspace-write";
   model?: string;
   tui?: true;
+  failure?: StartFailure;
 }
 
 /** pi, omp, codex or claude: the runtime a remembered configuration names. */
@@ -1626,7 +1638,10 @@ export class Supervisor {
     // Round 162: a person stopping a joined session's member keeps that session out (a new session joins).
     for (const w of ws) if (w.spec.session && w.spec.thread) this.stoppedSessions.add(w.spec.thread);
     // #461: a stop pauses the agent; how it ran is kept for the next `cafe barista start` (one writer).
-    const remembered = ws.flatMap((w) => (w.cafe && !w.spec.session ? [[w.cafe, rememberOf(w.spec)] as const] : []));
+    const remembered = ws.flatMap((w) => (w.cafe && !w.spec.session ? [[w.cafe, {
+      ...rememberOf(w.spec),
+      ...(w.failed && w.lastError ? { failure: { reason: w.lastError.slice(0, 800), ...(w.probeCode ? { code: w.probeCode } : {}) } } : {}),
+    }] as const] : []));
     if (remembered.length) this.persistQuietly("agent memory", () => { for (const [key, value] of remembered) this.store.state.put("barista_last", key, value); });
     for (const w of ws) this.kill(w);
     this.workers = this.workers.filter((w) => !ws.includes(w));
@@ -1665,7 +1680,7 @@ export class Supervisor {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") { gone.push(key); continue; }
         // Unreadable or mid-edit right now: listed without a name, never forgotten.
       }
-      out.push({ dir: r.dir, cafe: key, ...(name ? { name } : {}), agent: rememberedRuntime(r), ...(r.access ? { access: r.access } : {}), ...(r.model ? { model: r.model } : {}), ...(r.tui ? { tui: r.tui } : {}) });
+      out.push({ dir: r.dir, cafe: key, ...(name ? { name } : {}), agent: rememberedRuntime(r), ...(r.access ? { access: r.access } : {}), ...(r.model ? { model: r.model } : {}), ...(r.tui ? { tui: r.tui } : {}), ...(r.failure ? { failure: r.failure } : {}) });
     }
     if (gone.length) this.persistQuietly("agent memory", () => { for (const key of gone) this.store.state.delete("barista_last", key); });
     return out;
@@ -1908,8 +1923,10 @@ export class Supervisor {
           w.failed = true;
           w.probeCode = probe.code;
           // r48: a timeout is "the check was slow" (seen at load 60+), not a verdict on the runtime.
+          // Walkthrough P2-4: a missing executable is "not found", never "unsupported" (which reads as incompatible).
           w.lastError = probe.code === "probe_timeout"
             ? `read-only ${agent} check did not finish in time after ${w.probeAttempts} tries (the machine may be busy); the worker was not started. Retry with \`cafe team start\` (team member) or \`cafe barista start\` once the load drops.`
+            : probe.code === "not_found" ? `${agent} was not found: ${probe.reason}`
             : `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
           this.log(`worker ${bin}: ${w.lastError}`);
           this.save();

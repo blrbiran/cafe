@@ -51,3 +51,13 @@ it("reads a row written before replies were marked by the close's time, ties inc
   meta.replies.push({ agentId: "b", text: "late", at: 6 });
   expect(turnResponders(meta)).toEqual(["a"]);
 });
+
+// Walkthrough P3-2: the Thread keeps the address its latest Order was sent to (no history scan to name it).
+it("records the address a turn was sent to, and forgets it on a turn sent without one", () => {
+  const asked = makeOrder({ threadId: "t", createdAt: 1, from: { id: "cli:owner", host: "h", address: "cli@h" }, body: "hi", to: "nobody-here" });
+  const meta = fold([env(1, { type: "order.created", order: asked }, asked.orderId), env(2, { type: "order.closed", status: "failed" }, asked.orderId)]);
+  expect(meta.to).toBe("nobody-here");
+  const next = makeOrder({ orderId: "o2", threadId: "t", createdAt: 3, turn: 2, from: { id: "cli:owner", host: "h", address: "cli@h" }, body: "again" });
+  applyThreadState(meta, env(3, { type: "order.created", order: next }, next.orderId), () => undefined, (b) => b);
+  expect(meta.to).toBeUndefined();
+});

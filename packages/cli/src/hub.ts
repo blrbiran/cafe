@@ -8,11 +8,13 @@
  */
 import { cafeHome, loadConfig, setConfigValue, usesHub } from "../../daemon/src/config.ts";
 import { CliError } from "./errors.ts";
-import { api, assertNotForeign, awaitManagedStart, base, ensureDaemon, healthy, ownDaemonRunning, stdoutLogMark } from "./context.ts";
+import { api, assertNotForeign, awaitManagedStart, base, ensureDaemon, healthy, ownDaemonRunning, stdoutLogMark, waitForMaintenance } from "./context.ts";
 
 /** Stop this Home's daemon and start it again: through the autostart job when there is one. */
 export async function restartDaemon(): Promise<void> {
   const home = cafeHome();
+  // An update in progress owns the daemon: wait for it before stopping anything (code review I2).
+  if (await waitForMaintenance(home) && await healthy()) return;
   const shutdown = async () => { await api("/api/shutdown", { method: "POST" }); };
   const waitStopped = async () => {
     for (let i = 0; i < 50; i++) {

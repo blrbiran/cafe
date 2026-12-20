@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { configApplyMode, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { configApplyMode, describeConfigChange, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
 import { runDaemon } from "../packages/daemon/src/index.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
@@ -50,6 +50,13 @@ describe("config diff", () => {
   it("returns nothing when the running daemon already matches the file", () => {
     const same = { host: "a", router: { model: "p/m", learn: true }, retention: { days: 7 } };
     expect(diffConfig(same, structuredClone(same))).toEqual([]);
+  });
+
+  // Walkthrough P2-3: `cafe config diff` and `cafe daemon status` printed the arrow opposite ways.
+  it("writes a change one way everywhere: running -> config.yml", () => {
+    const [row] = diffConfig({ root: "10.0.0.1:4878" }, { root: "10.0.0.1:4877" });
+    expect(describeConfigChange(row!)).toBe("root: 10.0.0.1:4877 -> 10.0.0.1:4878 (hot)");
+    expect(describeConfigChange({ key: "advertise", file: undefined, running: "a", mode: "restart-required" })).toBe("advertise: a -> (not set) (restart-required)");
   });
 
   it("ignores an ephemeral port (0) that the daemon resolved to a real one", () => {

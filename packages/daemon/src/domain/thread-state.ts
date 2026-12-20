@@ -122,6 +122,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       if (ev.order.task) meta.task = ev.order.task; else delete meta.task;
       meta.reason = undefined;
       meta.router = undefined;
+      if (ev.order.to) meta.to = ev.order.to.slice(0, 200); else delete meta.to;
       meta.routingDowngraded = undefined;
       meta.status = "routing";
       // r57: keep the names of this turn's parties before the per-turn lists reset.

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
@@ -135,4 +135,16 @@ it("does not create a database or publish a destination when the source is missi
   expect(JSON.parse(result.stdout).error).toBe("backup_source_missing");
   expect(existsSync(target)).toBe(false);
   expect(existsSync(join(home, "cafe.db"))).toBe(false);
+});
+
+// Round 171 (walkthrough P2-6): the upgrade recipe's "back up each Home" is one command.
+it("without --to writes a new file under the Home's backups, named by release and time", async () => {
+  const home = tempDir(cleanup);
+  writer(home);
+  const result = await runCafe(["--json", "daemon", "backup"], { home, env: { CAFE_DAEMON: "http://127.0.0.1:1", CAFE_TOKEN: "unused" } });
+  expect(result.status, result.stderr || result.stdout).toBe(0);
+  const { file } = JSON.parse(result.stdout) as { file: string };
+  expect(file.startsWith(join(realpathSync(home), "backups"))).toBe(true);
+  expect(file).toMatch(/[\\/]\d+\.\d+\.\d+[^/\\]*-\d{8}-\d{6}\.db$/);
+  expect(lstatSync(file).mode & 0o777).toBe(0o600);
 });

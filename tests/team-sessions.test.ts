@@ -372,7 +372,8 @@ describe("team sessions (v4-13)", () => {
     const b1 = await connect(d.addr, "b1", "developer", "shared", "b");
     const ambiguous = await runCafe(["ask", "implement it", "--to", "developer"], { addr: d.addr, home: d.home });
     expect(ambiguous.status).toBe(1);
-    expect(ambiguous.stderr).toContain("ambiguous_duty");
+    // Walkthrough P3-1: the text names the choices; the code is for --json.
+    expect(ambiguous.stderr).toContain("cafe: Not delivered: duty developer");
     expect(ambiguous.stderr).toContain(a1.rec.address);
     expect(ambiguous.stderr).toContain(b1.rec.address);
     expect(ambiguous.stderr).not.toContain("unknown_team");

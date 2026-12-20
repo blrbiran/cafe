@@ -7,6 +7,7 @@
  */
 import { X509Certificate, createHash, createPublicKey, createSign, createVerify } from "node:crypto";
 import { networkInterfaces } from "node:os";
+import { checkServerIdentity, type PeerCertificate } from "node:tls";
 
 export interface CertPair {
   /** PEM certificate. */
@@ -227,6 +228,26 @@ export async function issueLeaf(ca: CertPair, sans: string[], days = 90, key?: s
 export async function issueHostLeaf(ca: CertPair, sans: string[], hostId: string, key?: string): Promise<CertPair> {
   if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(hostId)) throw new Error("hostId must be a ULID");
   return issueSignedLeaf(ca, sans, 90, key, hostId);
+}
+
+/**
+ * Round 171: the one server-certificate check for reaching a pinned Host (the Root, a peer): the
+ * name against the certificate (on top of the CA the connection already trusts), then its Host ID.
+ * `then` adds a caller's own check (the current binding) once the identity holds. Used by the Host
+ * links, enrolment renewal and `cafe update follow`.
+ */
+export function pinnedServerIdentity(
+  expected: string,
+  opts: { error?: (message: string) => Error; then?: (certificate: X509Certificate) => Error | undefined } = {},
+): (name: string, peer: PeerCertificate) => Error | undefined {
+  const fail = opts.error ?? ((message: string) => new Error(message));
+  return (name, peer) => {
+    const error = checkServerIdentity(name, peer);
+    if (error) return error;
+    const certificate = new X509Certificate(peer.raw);
+    if (hostIdFromCertificate(certificate.toString()) !== expected) return fail("TLS server is not the pinned Host (its certificate has a different Host ID)");
+    return opts.then?.(certificate);
+  };
 }
 
 /** Return the signed Cafe Host ID URI SAN, or undefined for legacy/non-Host certificates. */

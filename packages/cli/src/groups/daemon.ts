@@ -1,16 +1,16 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
+import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { protocolAdvice } from "../protocol-advice.ts";
+import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 
@@ -42,6 +42,18 @@ daemon
       if (hook === "updated") running.daemon.log("updated the cafe Codex session hook");
     } catch (err) {
       running.daemon.log(`could not update the cafe Codex session hook: ${(err as Error).message}`);
+    }
+    // Round 171 (#27): terminal pi/omp sessions and the skill load this Home's links; they follow the
+    // release this daemon runs (a child that followed its hub, an update), never one install's files.
+    try {
+      const { refreshHomeLinks } = await import("../home-links.ts");
+      const { defaultExtensionPath } = await import("../../../daemon/src/paths.ts");
+      const { hostPaths } = await import("./maintenance.ts");
+      if (refreshHomeLinks(cafeHome(), { extension: defaultExtensionPath(), skill: hostPaths(here).skillSrc, version: cafeVersion() })) {
+        running.daemon.log("pointed this Home's extension and skill links at this release");
+      }
+    } catch (err) {
+      running.daemon.log(`could not update this Home's extension and skill links: ${(err as Error).message}`);
     }
     const stop = async () => {
       await running.stop();
@@ -97,11 +109,16 @@ daemon
   });
 daemon
   .command("backup")
-  .requiredOption("--to <file>", "new output file; an existing file is never replaced")
+  .option("--to <file>", "new output file (default: <CAFE_HOME>/backups/<version>-<time>.db); an existing file is never replaced")
   .description("back up the local Cafe database without stopping the daemon")
-  .action(async ({ to }: { to: string }) => {
+  .action(async ({ to }: { to?: string }) => {
     const { backupDatabase } = await import("../database-backup.ts");
-    const result = await backupDatabase(cafeHome(), to);
+    // Round 171 (walkthrough P2-6): the upgrade recipe says "back up each Home"; a default file makes
+    // that one command, named by the release that wrote it and the time, so it never collides.
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+    const file = to ?? join(cafeHome(), "backups", `${cafeVersion()}-${stamp}.db`);
+    if (!to) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const result = await backupDatabase(cafeHome(), file);
     out(`backed up local database (schema ${result.schemaVersion}) to ${result.file}`, result);
   });
 daemon
@@ -249,10 +266,9 @@ daemon
       return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      ${mismatch.next}`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch: mismatch.message, next: mismatch.next });
     }
     const s = await api("/api/snapshot");
-    const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");
+    const cfg = await api<{ pending?: ConfigDiff[] }>("/api/config");
     const pending = cfg.pending ?? [];
     const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });
-    const fmt = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
     out(
       [
         `host:      ${s.host}${s.isRoot ? " (root)" : ""}`,
@@ -270,7 +286,7 @@ daemon
         // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
         `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length
-          ? [`pending:   ${pending.map((p) => `${p.key}: ${fmt(p.running)} -> ${fmt(p.file)} (${p.mode})`).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
+          ? [`pending:   ${pending.map(describeConfigChange).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
       ].join("\n"),

@@ -45,9 +45,9 @@ import {
   verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
-import { checkServerIdentity, type PeerCertificate } from "node:tls";
+import type { TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
-import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
+import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, pinnedServerIdentity, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
@@ -123,6 +123,8 @@ import {
   TaskStopReport,
   type TaskStopView,
 } from "@cafe/protocol";
+import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
+import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
@@ -364,10 +366,18 @@ function unknownChildCursor(threadId: string, beforeId: string): RpcError {
   return new RpcError("bad_request", `unknown children cursor ${beforeId}: it is not a linked task of Thread ${threadId} (deleted, or from another Thread); start again without a cursor`);
 }
 
+/** The fields of an `initialize` hello every protocol carries, read without its schema (Round 171). */
+type LooseHello = { token?: string; protocolVersion?: number; kind?: string; host?: string; cafeVersion?: string };
+function looseHello(raw: unknown): LooseHello {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  return { token: str(o.token), protocolVersion: typeof o.protocolVersion === "number" ? o.protocolVersion : undefined, kind: str(o.kind), host: str(o.host), cafeVersion: str(o.cafeVersion) };
+}
+
 /** #428: what a person does about a Root's refusal of this Host, by its code. */
-function refusalNext(code: string, host: string): string | undefined {
+function refusalNext(code: string, host: string, encrypted: boolean): string | undefined {
   if (code === "host_revoked" || code === "credential_superseded") return `on the hub: cafe host invite --replace ${host}, then run the command it prints on this machine`;
-  if (code === "protocol_mismatch") return "upgrade cafe so this machine and the hub run the same version, then cafe daemon restart";
+  if (code === "protocol_mismatch") return hubRefusalNext(encrypted);
   if (code === "unauthorized") return "cafe config get token on the hub, then cafe connect <hub> --token <token> here";
   return undefined;
 }
@@ -1456,20 +1466,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.tlsContext?.network) return {};
     const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.hosts.getHostIdentityByHost(host)?.hostId : undefined);
     if (!expected) throw new RpcError("host_auth_required", "no authenticated Host binding; reconnect to an enrolled Root first");
-    const check = (name: string, peerCert: PeerCertificate): Error | undefined => {
-      const error = checkServerIdentity(name, peerCert);
-      if (error) return error;
-      const certificate = new X509Certificate(peerCert.raw);
-      const enrolledId = hostIdFromCertificate(certificate.toString());
-      if (enrolledId !== expected) return new RpcError("bad_identity", "server certificate has a different Host ID");
-      if (host !== undefined) {
-        const binding = this.trustBinding(expected);
-        if (binding?.state !== "enrolled" || binding.host !== host || binding.keyFingerprint !== keyFingerprintOf(certificate.toString())) {
-          return new RpcError("bad_identity", "server certificate does not match the current Root binding");
+    const check = pinnedServerIdentity(expected, {
+      error: (message) => new RpcError("bad_identity", message),
+      then: (certificate) => {
+        if (host !== undefined) {
+          const binding = this.trustBinding(expected);
+          if (binding?.state !== "enrolled" || binding.host !== host || binding.keyFingerprint !== keyFingerprintOf(certificate.toString())) {
+            return new RpcError("bad_identity", "server certificate does not match the current Root binding");
+          }
         }
-      }
-      verified(certificate);
-    };
+        verified(certificate);
+        return undefined;
+      },
+    });
     return {
       ...this.tlsContext.current(), ca: this.tlsContext.ca, agent: new HttpsAgent({ maxCachedSessions: 0 }),
       checkServerIdentity: check as unknown as import("ws").ClientOptions["checkServerIdentity"],
@@ -1521,6 +1530,72 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private trustBinding(hostId: string): HostIdentity | undefined {
     return this.isRoot ? this.store.hosts.getHostIdentity(hostId) : this.rootBindings.get(hostId);
+  }
+
+  /**
+   * Round 171: the one test that a verified client certificate (`tls.authorized` already checked by
+   * the listener) is another Host enrolled in this network: an enrolled binding whose key matches,
+   * not this Host. `initialize` adds its own hello checks on top; the hub's release download and its
+   * memory of refused machines use it as is.
+   */
+  enrolledBinding(certificate: X509Certificate | undefined): { id: string; binding: HostIdentity } | undefined {
+    if (!certificate || !this.tlsContext?.network) return undefined;
+    const pem = certificate.toString();
+    const id = hostIdFromCertificate(pem);
+    const binding = id ? this.trustBinding(id) : undefined;
+    if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(pem) || id === this.hostId) return undefined;
+    return { id, binding };
+  }
+
+  /** Round 171 (#27): the release this hub serves to its children (made on first request). */
+  private releaseArtifact?: ReleaseArtifact;
+
+  /** At start, on a TLS hub: remember what this process runs, so it never serves anything else. */
+  recordRunningRelease(home: string): void {
+    if (!this.isRoot || !this.tlsContext?.network || this.releaseArtifact) return;
+    this.releaseArtifact = new ReleaseArtifact(home, this.version, (m) => this.log(m));
+    this.releaseArtifact.recordStart();
+  }
+
+  /**
+   * Round 171 (#27): the hub's release for `GET /api/release(.tgz)`. One gate: the TLS listener, a
+   * certificate the listener verified, and an enrolled, unrevoked binding of another Host
+   * (`enrolledBinding`, the predicate `initialize` uses). No token path: a plaintext network does not
+   * fetch code.
+   */
+  async releaseFor(tls: TLSSocket | undefined): Promise<ReleaseInfo & { file: string }> {
+    if (!tls?.encrypted) throw new RpcError("tls_required", "a release is served only on this hub's TLS port");
+    const certificate = tls.authorized ? tls.getPeerX509Certificate() : undefined;
+    const presented = certificate ? hostIdFromCertificate(certificate.toString()) : undefined;
+    const known = presented ? this.trustBinding(presented) : undefined;
+    if (known?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(known.host));
+    if (!this.enrolledBinding(certificate)) throw new RpcError("host_auth_required", "a release is served only to a machine enrolled in this network");
+    if (!this.isRoot || !this.releaseArtifact) throw new RpcError("release_unavailable", "only the hub of an encrypted network serves its release");
+    return this.releaseArtifact.get();
+  }
+
+  /**
+   * Machines this one refused for running another protocol (Round 171, walkthrough P2-2), keyed by the
+   * enrolled binding's host on TLS (a token alone cannot name another machine), for the machines check.
+   * Cleared by that machine's next successful handshake; forgotten after `refusedForgetMs`.
+   */
+  private refusedProtocol = new Map<string, { version?: string; protocolVersion: number; at: number }>();
+
+  private noteProtocolRefusal(p: LooseHello, certificate: X509Certificate | undefined): void {
+    if (p.kind !== "daemon" && p.kind !== "peer") return;
+    const host = this.tlsContext ? this.enrolledBinding(certificate)?.binding.host : p.host;
+    if (!host || (this.refusedProtocol.size >= 256 && !this.refusedProtocol.has(host))) return;
+    this.refusedProtocol.set(host, { protocolVersion: p.protocolVersion ?? 1, at: Date.now(), ...(p.cafeVersion ? { version: p.cafeVersion } : {}) });
+  }
+
+  private protocolRefusalOf(host: string, now: number): { version?: string; protocolVersion: number } | undefined {
+    const r = this.refusedProtocol.get(host);
+    if (!r) return undefined;
+    if (now - r.at >= this.timing.refusedForgetMs) {
+      this.refusedProtocol.delete(host);
+      return undefined;
+    }
+    return { protocolVersion: r.protocolVersion, ...(r.version ? { version: r.version } : {}) };
   }
 
   private installRootBindings(raw: unknown): void {
@@ -1576,27 +1651,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     ws.on("error", () => ws.close());
     peer.on(Methods.initialize, (raw) => {
       if (peer.meta.kind) throw new RpcError("bad_identity", "connection already initialized");
+      // Round 171 (cross-version contract, version.ts): the token and the protocol are read from the
+      // raw hello before its schema, so a hello from another protocol is `protocol_mismatch` even when
+      // the shape of InitializeParams changed between the two releases.
+      const hello = looseHello(raw);
+      if (!local && hello.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
+      if (hello.protocolVersion !== PROTOCOL_VERSION) {
+        this.noteProtocolRefusal(hello, certificate);
+        throw new RpcError("protocol_mismatch", this.mismatchMessage(hello));
+      }
       const p = InitializeParams.parse(raw);
       const hostLink = p.kind === "daemon" || p.kind === "peer";
-      if (!local && p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
-      if (p.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage(p));
       if (hostLink && this.tlsContext) {
         if (!secure) this.refusePlaintextLink(p);
         if (!certificate || !this.tlsContext.network || p.hostAuthVersion !== 1) {
           throw new RpcError("host_auth_required", "Host links require an enrolled certificate. Upgrade cafe and enroll with a Root invitation.");
         }
-        const id = hostIdFromCertificate(certificate.toString());
-        const binding = id ? this.trustBinding(id) : undefined;
-        if (binding?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(binding.host));
-        if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(certificate.toString()) ||
-            p.hostId !== id || p.host !== binding.host || p.rootHostId !== this.rootHostId || id === this.hostId) {
+        const presented = hostIdFromCertificate(certificate.toString());
+        const known = presented ? this.trustBinding(presented) : undefined;
+        if (known?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(known.host));
+        const enrolled = this.enrolledBinding(certificate);
+        if (!enrolled || p.hostId !== enrolled.id || p.host !== enrolled.binding.host || p.rootHostId !== this.rootHostId) {
           throw new RpcError("bad_identity", "Host identity does not match the enrolled certificate binding");
         }
+        const { id, binding } = enrolled;
         if (p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
         this.bindHostCertificate(peer, certificate, id);
         this.refusedPlaintext.delete(binding.host);
       }
       peer.meta.kind = p.kind;
+      if (hostLink && p.host) this.refusedProtocol.delete(p.host);
       // Bind the agent RPC surface only after a successful handshake (token + protocol). Binding it
       // on accept let any network socket that could open /ws create Orders or register a Barista
       // before initialize (v4-11 review).
@@ -1620,9 +1704,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Why a connection from another cafe release was refused, with the fix. */
-  private mismatchMessage(p: InitializeParams): string {
+  private mismatchMessage(p: LooseHello): string {
     const who = p.host ? `${p.host} (cafe ${p.cafeVersion ?? "unknown"})` : `this client (cafe ${p.cafeVersion ?? "unknown"})`;
-    return `${who} speaks protocol ${p.protocolVersion}, but ${this.host} (cafe ${this.version}) speaks protocol ${PROTOCOL_VERSION}; install the same cafe release on both (npm i -g @blrbiran/cafe@${this.version})`;
+    return `${who} speaks protocol ${p.protocolVersion ?? 1}, but ${this.host} (cafe ${this.version}) speaks protocol ${PROTOCOL_VERSION}; every machine of a network runs the same release`;
   }
 
   private onPeerClosed(peer: Peer): void {
@@ -3825,7 +3909,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError(decision.failure ?? "no_channel_members",
           `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
       };
-      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone with to:" });
+      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone by name" });
       const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
       preRouted = this.explicitDecision(probe);
       if (!preRouted.targets.length) refuse(preRouted);
@@ -4549,7 +4633,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const scope = teamScope(this.teamView(), order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
         const names = next.map((id) => this.registry.get(id)?.address ?? id).join(", ");
-        return { targets: [], mode: "unicast", reason: `choose a recipient for this follow-up with to: ${names}`, router: "followup", candidates: [], failure: "ambiguous_address" };
+        return { targets: [], mode: "unicast", reason: `several agents answered this conversation (${names}); address the follow-up to one of them by name`, router: "followup", candidates: [], failure: "ambiguous_address" };
       }
       if (responders.length) {
         return {
@@ -4572,7 +4656,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return {
         targets: [],
         mode: "unicast",
-        reason: `nobody who answered ${order.threadId} is online; address someone explicitly with to:, or start them`,
+        reason: `nobody who answered ${order.threadId} is online; address someone else by name, or start one of them again`,
         router: "followup",
         candidates: [],
         failure: "responders_offline",
@@ -4585,7 +4669,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (channel !== DEFAULT_CHANNEL) {
       const owners = this.liveRosters().filter((t) => t.channel === channel);
       if (owners.length > 1) {
-        return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one with to:`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
+        return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one of them by name`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
       }
       const owner = owners[0];
       if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
@@ -4728,14 +4812,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const decision = (failure: "unknown_team" | "no_online_barista", reason: string, hubOffline = false): RoutingDecision =>
         ({ targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure, ...(hubOffline ? { hubOffline: true as const } : {}) });
       const likely = didYouMean(parsed!.name, names);
-      if (likely) return decision("unknown_team", `unknown target ${order.to}${likely}`);
+      if (likely) return decision("unknown_team", `nobody named ${order.to} is on the network${likely}`);
       if ((!parsed?.host || parsed.host !== this.host) && hubDown) {
         return decision("unknown_team", `no agent named ${order.to} on this machine, and the agents on other machines are known through the Root, which this machine cannot reach now`, true);
       }
       if (!this.registry.all().some((r) => r.role === "barista" && r.status !== "offline")) {
         return decision("no_online_barista", `no agent is online, so nobody can take ${order.to}`);
       }
-      return decision("unknown_team", `unknown target ${order.to}`);
+      return decision("unknown_team", `nobody named ${order.to} is on the network`);
     };
     if (!roster) {
       const ids = this.explicitTargets(order);
@@ -4808,7 +4892,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const names = roster.members.flatMap((entry) => [entry.name, ...(entry.duty ? [entry.duty] : [])]);
         return (person ? personFailure(person) : askerHint()) ?? failure("unknown_duty", `no member or duty named ${parsed.name} in team ${roster.team}${didYouMean(parsed.name, names)}; use a full address to contact another team`, true);
       }
-      if (!view) return failure("unknown_team", `unknown target ${order.to}`);
+      if (!view) return failure("unknown_team", `nobody named ${order.to} is on the network`);
       const person = this.personRecipient(order, parsed);
       const scope = teamScope(view, order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
@@ -5217,7 +5301,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           const hello = await peer.request(Methods.initialize, { ...this.hostLinkHello(), protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, kind: "peer", token: this.config.token, host: this.host, url: this.url() });
           // Round 97: the answering side refuses another protocol already; checking its answer too
           // keeps a link from opening to a Host that does not (defence in depth, both modes).
-          if (hello?.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "peer" } as InitializeParams));
+          if (hello?.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "peer" }));
           if (this.tlsContext?.network) {
             if (!certificate) throw new RpcError("host_auth_required", "direct link has no verified certificate");
             const id = this.verifyHostHello(hello, certificate);
@@ -8357,7 +8441,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           registryVersion: this.registry.version,
         });
         // Round 97: in both modes (TLS checked it in `verifyHostHello` only).
-        if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "daemon" } as unknown as InitializeParams));
+        if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "daemon" }));
         // A rotated candidate may answer from a different Root (same token, a sibling network, a
         // spoofed discovery answer). Only an address the person set is trusted to change the Root.
         const knownRoot = this.rootHost ?? this.store.getKv<string>("rootHost");
@@ -8410,7 +8494,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
         if (code) {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
-          const next = refusalNext(code, this.host);
+          const next = refusalNext(code, this.host, !!this.tlsContext?.network);
           this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
         } else {
           this.log(`root handshake failed: ${message}`);
@@ -8872,7 +8956,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } catch {
       // no log yet
     }
-    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => ({ displayName: d.displayName, host: d.host }));
+    const now = Date.now();
+    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => {
+      const refused = this.protocolRefusalOf(d.host, now);
+      return { displayName: d.displayName, host: d.host, ...(refused ? { refused } : {}) };
+    });
     const snapshot: DoctorSnapshot = {
       host: this.host,
       isRoot: this.isRoot,

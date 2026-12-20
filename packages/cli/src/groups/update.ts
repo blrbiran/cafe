@@ -1,19 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command, Option } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { MAX_DRAIN_MS } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
-import { out } from "../context.ts";
+import { cafeVersion, out } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
 export function registerUpdate(program: Command): void {
 
-const update = program.command("update").description("controlled upgrade and rollback of this machine's cafe (v4-2)");
+const update = program.command("update").description("upgrade this machine's cafe: follow the hub's release, check npm, apply or roll back a release");
 update
   .command("status")
   .description("current / lastGood / pending release and the running daemon")
@@ -32,8 +32,10 @@ update
   .command("check")
   .description("running version vs the latest published version")
   .action(async () => {
-    const c = await (await import("../update.ts")).checkUpdate(cafeHome());
-    out(`running: ${c.running ?? "not running"}\nlatest:  ${c.latest ?? "(npm unreachable)"}\n${c.upToDate ? "up to date" : c.latest ? "an update is available: cafe update apply --version " + c.latest : ""}`, c);
+    const { checkUpdate, describeUpdateCheck } = await import("../update.ts");
+    const c = await checkUpdate(cafeHome());
+    const { installRoot } = await import("../../../daemon/src/paths.ts");
+    out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()), checkout: installRoot()?.kind === "checkout" }), c);
   });
 update
   .command("apply")
@@ -73,6 +75,29 @@ update
     }
   });
 update
+  .command("follow")
+  .description("install the release this machine's hub runs (a machine that joined its hub with an invitation)")
+  .action(async () => {
+    const home = cafeHome();
+    const updater = await import("../update.ts");
+    const expectedEndpoint = updater.resolveUpdateEndpoint(home, true);
+    const running = (await updater.updateStatus(home)).running?.version ?? cafeVersion();
+    const r = await (await import("../update-follow.ts")).followHub(home, running, { expectedEndpoint });
+    if (!r.followed) return out(`this machine already runs its hub's release (cafe ${r.running})`, r);
+    const a = r.result;
+    out(
+      [
+        `follow ${a.ok ? "ok" : "FAILED"}: ${a.from ?? "?"} → ${a.to} (the hub's release, protocol ${r.release.protocolVersion})`,
+        `health: ${a.health.ok ? a.health.version : a.health.error}`,
+        ...(a.backup ? [`database backup before the update: ${a.backup}`] : []),
+        ...(a.warning ? [a.warning] : []),
+        ...(a.ok ? [await sessionsLine(home)] : []),
+      ].join("\n"),
+      r,
+    );
+    if (!a.ok) process.exitCode = 1;
+  });
+update
   .command("rollback")
   .description("switch back to the last-known-good release and restart")
   .action(async () => {
@@ -82,17 +107,34 @@ update
   });
 
 program
-  .command("protocol-version")
+  // Plumbing for the updater's release probe (part of the cross-version contract): hidden from help.
+  .command("protocol-version", { hidden: true })
   .description("print the wire protocol version (used by the updater's compatibility check)")
   .action(() => {
     out(String(PROTOCOL_VERSION), { protocolVersion: PROTOCOL_VERSION });
   });
 
 program
-  .command("schema-version")
+  .command("schema-version", { hidden: true })
   .description("print the highest cafe.db schema this release opens (used by the updater's rollback check)")
   .action(async () => {
     const { SCHEMA_VERSION } = await import("@cafe/daemon");
     out(String(SCHEMA_VERSION), { schemaVersion: SCHEMA_VERSION });
   });
+}
+
+/**
+ * After a follow: terminal pi sessions load the new release only through this Home's link. Settings
+ * that still name the old install's file need one `cafe extension install` (code review I1).
+ */
+async function sessionsLine(home: string): Promise<string> {
+  const { homeLinkPaths } = await import("../home-links.ts");
+  const { piExtensionState } = await import("../extension.ts");
+  const link = homeLinkPaths(home).extension;
+  let current: string | undefined;
+  try { current = realpathSync(link); } catch { /* no link yet */ }
+  if (current && piExtensionState(homedir(), current).otherEntry) {
+    return "terminal pi sessions here still load the old release's extension: run cafe extension install (and cafe skill install) once, then restart them";
+  }
+  return "restart the pi, oh-my-pi and Claude Code sessions on this machine to load it; new ones load it by themselves";
 }

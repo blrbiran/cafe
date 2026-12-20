@@ -44,7 +44,7 @@ describe("a misspelled recipient names the likely one (r48)", () => {
 
     const typoAgent = await c.ask({ body: "x", to: "biling" });
     expect(typoAgent.decision.failure).toBe("unknown_team");
-    expect(typoAgent.decision.reason).toMatch(/unknown target biling.*did you mean billing\?/);
+    expect(typoAgent.decision.reason).toMatch(/nobody named biling is on the network.*did you mean billing\?/);
 
     const unrelated = await c.ask({ body: "x", to: "designer", channel: "shop" });
     expect(unrelated.decision.failure).toBe("unknown_duty");
@@ -63,7 +63,7 @@ describe("a misspelled name on a child whose Root is down", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     const typo = await c.ask({ body: "x", to: "biling" });
-    expect(typo.decision).toMatchObject({ failure: "unknown_team", reason: expect.stringMatching(/unknown target biling.*did you mean billing\?/) });
+    expect(typo.decision).toMatchObject({ failure: "unknown_team", reason: expect.stringMatching(/nobody named biling is on the network.*did you mean billing\?/) });
     expect(typo.decision.hubOffline).toBeUndefined();
     const elsewhere = await c.ask({ body: "x", to: "project-agent" });
     expect(elsewhere.decision).toMatchObject({ failure: "unknown_team", hubOffline: true });

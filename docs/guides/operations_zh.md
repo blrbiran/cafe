@@ -32,7 +32,7 @@ retention:
 
 对话记录以 SQLite（`cafe.db`）为准。`sessions/` 下的 JSONL 是单向导出，可用于阅读和搜索日志。[存储决策](../adr/0003-threads-in-jsonl-metadata-in-sqlite.md)
 
-在要备份的机器上运行 `cafe daemon backup --to /path/to/cafe-backup.db`。命令对本机 `cafe.db` 取一致快照，包含快照时已经提交到 SQLite 预写日志（WAL）的数据，daemon 可以继续运行。不要只复制运行中的 `cafe.db`：副本可能正常打开，却缺少最近写入的数据。请在 Home 之外或其 `backups` 下的已有目录选择一个新文件名。macOS 和 Linux 的目标文件系统须支持私有文件权限和硬链接。副本可独立打开。附件、配置、Connector 状态及密钥仍是 Home 下的独立文件。[备份细节](../superpowers/specs/2026-12-12-cafe-online-backup-design.md)
+在要备份的机器上运行 `cafe daemon backup`（写到 `<CAFE_HOME>/backups/<版本>-<时间>.db`；用 `--to /path/to/cafe-backup.db` 指定文件）。命令对本机 `cafe.db` 取一致快照，包含快照时已经提交到 SQLite 预写日志（WAL）的数据，daemon 可以继续运行。不要只复制运行中的 `cafe.db`：副本可能正常打开，却缺少最近写入的数据。请在 Home 之外或其 `backups` 下的已有目录选择一个新文件名。macOS 和 Linux 的目标文件系统须支持私有文件权限和硬链接。副本可独立打开。附件、配置、Connector 状态及密钥仍是 Home 下的独立文件。[备份细节](../superpowers/specs/2026-12-12-cafe-online-backup-design.md)
 
 ### 升级与回退
 
@@ -84,11 +84,16 @@ open http://127.0.0.1:4777/
 
 > 下文以本指南所在源码版本为准。使用 npm 安装时，请对照已安装版本的发布文档。
 
-本文对应的源码使用协议 9。同一个网络里的机器运行同一个 cafe 版本：协议不同的连接一律被拒绝（另一台机器、CLI、Web 页面，或加载了旧扩展的 agent 会话），同一协议内不做任何能力协商。Daemon 启动时会把数据库迁到 schema 14。用 `cafe daemon status` 检查正在运行的版本。同一台机器上，CLI 直接运行安装好的文件，所以 `git pull` 或重新安装之后，daemon 可能还在跑上一版：在终端里手动敲的命令会自动用新版本重启本 Home 的 daemon（在 stderr 说明）然后继续执行；脚本、`--json` 和 agent 的 shell 则收到 `protocol_mismatch`，`next` 是 `cafe daemon restart`（能识别 Codex、Claude Code 和 Cafe 自己的 worker；在真实终端里执行命令的 agent 工具看起来和人一样，也可能触发重启）。每条命令最多自动重启一次；重启后仍是旧协议，说明本 Home 的自启动任务跑的是另一份安装：在想用的那份 cafe 里执行 `cafe daemon install`。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
+本文对应的源码使用协议 10。同一个网络里的机器运行同一个 cafe 版本：协议不同的连接一律被拒绝（另一台机器、CLI、Web 页面，或加载了旧扩展的 agent 会话），同一协议内不做任何能力协商。Daemon 启动时会把数据库迁到 schema 14。用邀请加入中心节点的机器运行中心节点的版本：升级整个网络，就是先升级中心节点，再在其余每台机器上执行一条命令。
 
-1. 停掉所有 Host 上的 daemon，为每个 Home 保留一份经过验证的升级前备份。旧版本有 `cafe daemon backup` 时，在停机后使用它。否则将已停机的数据库和对应的 SQLite 旁文件作为一组保留。要恢复整个 Home，还需要配置、operator key、附件、TLS 材料和 Connector 状态。
-2. 在各 Host 及运行 CLI 或 Connector 的机器上安装同一个新版本。先启动中心节点，再启动其余 daemon。第一次启动时 daemon 会迁移数据库，并在需要时后台重建搜索索引。
-3. 重启已加载 Cafe 集成的 Pi、oh-my-pi 和 Claude Code 会话，重启 Connector，刷新 Web 标签页。用 `cafe daemon status` 核对 schema 和各 Host 的连接状态。
+1. **备份每个 Home**：`cafe daemon backup`（写到 `<CAFE_HOME>/backups/<版本>-<时间>.db`，不会覆盖已有文件；用 `--to <文件>` 指定别的位置）。Daemon 可以继续运行。
+2. **升级中心节点**：安装新版本（`npm install -g @blrbiran/cafe`，或在源码检出里 `git pull && npm ci`），然后在它的终端里随便敲一条 `cafe` 命令。CLI 直接运行安装好的文件，遇到还在跑旧版本的 daemon 时会用新版本重启它（在 stderr 说明）并继续执行；脚本、`--json` 和 agent 的 shell 则收到 `protocol_mismatch`，`next` 是 `cafe daemon restart`。重启后仍是旧协议，说明本 Home 的自启动任务跑的是另一份安装：在想用的那份 cafe 里执行 `cafe daemon install`。
+3. **在其余每台机器上**（通过加密网络加入）：`cafe update follow`。它通过已认证的连接（网络的 CA、固定的中心节点身份，加上本机自己的证书）取得中心节点正在运行的版本，再由升级器排空进行中的工作、备份数据库、切换到这个版本、启动并做健康检查；新版本起不来时，如果上一个版本还能打开数据库，就换回去。中心节点的 `cafe doctor` 会列出还在跑别的版本的机器，并给出这一步。之后这台机器上的每个 `cafe`、它的自启动任务和终端里的 pi/omp 会话都运行中心节点的版本。通过 ssh 执行时，请在 tmux 或 `nohup` 下运行，避免连接断开导致中途停止。明文网络里则需要在那台机器上手动安装同一版本。
+4. **重启**使用 Cafe 的 Pi、oh-my-pi 和 Claude Code 会话（它们加载的是旧扩展），重启 Connector，刷新 Web 标签页。`cafe daemon status` 会显示 schema 和已连接的机器。
+
+还停在协议 9 或更早版本的机器还没有 `cafe update follow`：在它上面手动安装一次新版本即可。不支持 Windows。
+
+`cafe update apply --file <tgz>` / `--version <x>` 只在本机安装*同一协议*的版本（见「升级与回退」），不会跨协议。
 
 ### 跨协议升级后的恢复
 

@@ -20,6 +20,11 @@ describe("first-run hints", () => {
     expect(noOwner.code).toBe("no_owner");
     expect(noOwner.next).toContain("--to <address>");
     expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_team" } })!.next).toBeUndefined();
+    // Walkthrough P3-3: a follow-up nobody can take, or one several could, says how to name someone.
+    expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "responders_offline", router: "followup" } })!.next)
+      .toBe("`cafe agents` lists who is online; ask one of them in this conversation with `cafe ask --thread T --to <name> \"<question>\"`");
+    expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_address", router: "followup" } })!.next).toContain("cafe ask --thread T --to <name>");
+    expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_address", router: "explicit" } })!.next).toBe("ask again with --to set to one of the full addresses above");
   });
 
   it("cafe agents and cafe ask on an empty network point at starting an agent", async () => {
@@ -51,11 +56,13 @@ describe("first-run hints", () => {
     d.daemon.supervisor = real;
     const ask = await cafe("ask", "where do the tests live?");
     expect(ask.status).toBe(1);
-    expect(ask.stderr).toMatch(/^cafe: no_online_barista: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);
+    // Walkthrough P3-1: a person reads the sentence; the machine code is only in --json.
+    expect(ask.stderr).toMatch(/^cafe: Not delivered: .+\(Thread \w+, Order \w+\)\nnext: see who is online with `cafe agents`; to start one/m);
+    expect(ask.stderr).not.toContain("no_online_barista");
     expect(ask.stderr).not.toContain("Not delivered (");
     // Round 166 walkthrough: a name asked while nobody is online is not "unknown target" (a typo).
     const stopped = await cafe("ask", "--to", "project-agent", "hi");
-    expect(stopped.stderr).toContain("no_online_barista: Not delivered: no agent is online, so nobody can take project-agent");
+    expect(stopped.stderr).toContain("cafe: Not delivered: no agent is online, so nobody can take project-agent");
     // A directory that already has its agent's .cafe is told to start that agent, not to create one.
     const repo = mkdtempSync(join(tmpdir(), "cafe-first-run-repo-"));
     cleanup.push(() => rmSync(repo, { recursive: true, force: true }));

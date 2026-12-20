@@ -11,9 +11,7 @@ Options:
 Commands:
   init [options] [dir]                                 create a .cafe identity file and print the next step
   status                                               one screen: daemon, version, router, root, traffic, pending config and the next command
-  update                                               controlled upgrade and rollback of this machine's cafe (v4-2)
-  protocol-version                                     print the wire protocol version (used by the updater's compatibility check)
-  schema-version                                       print the highest cafe.db schema this release opens (used by the updater's rollback check)
+  update                                               upgrade this machine's cafe: follow the hub's release, check npm, apply or roll back a release
   daemon                                               manage the local daemon
   ask [options] [body...]                              send an Order and wait for replies
   answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
@@ -25,7 +23,7 @@ Commands:
   cancel [options] <threadId>                          cancel an active thread you started
   stop [options] <threadId>                            stop a whole task you started: its delegated work and anything it would start next
   agents                                               list registered agents
-  channel                                              channel-scoped views (v4-11)
+  channel                                              channel-scoped views
   stats                                                how each barista did in the last 7 days (used as a weak routing hint)
   search [options] <text...>                           find past questions and answers containing some text
   prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
@@ -42,17 +40,17 @@ Commands:
   config                                               ~/.cafe/config.yml
   router                                               LLM routing: pick a model and see what is actually running
   barista                                              headless Baristas supervised by the daemon (pi, omp, codex, claude)
-  team                                                 agent teams declared in .cafe (v4-11)
+  team                                                 agent teams declared in .cafe
   claude                                               the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe
   codex                                                Codex sessions in a directory with a Barista .cafe answer cafe questions (a hook Codex runs)
   serve [options]                                      be a Barista by running a command per question (prompt on stdin, answer on stdout)
   pi-extension-path                                    print the path of the cafe pi extension (for `pi -e` / `omp -e` or the extensions list)
   extension                                            install the cafe extension so new pi / omp sessions load it automatically
   commands                                             slash-command entry points for pi / omp / Claude Code / Codex
-  artifacts                                            report and collect attachment blobs no Thread points at (#186)
+  artifacts                                            report and collect attachment blobs no Thread points at
   doctor                                               check daemon, identity, extension, skill and root; print the next command
   skill                                                the cafe skill: how agents (Claude Code, Codex, Pi) use cafe through the CLI
-  connector                                            out-of-process Customer connectors (v4-3; Discord first)
+  connector                                            connectors that let people ask from chat apps (Discord)
   help [command]                                       display help for command
 
 Quick start:
@@ -100,7 +98,8 @@ Options:
 === cafe update
 Usage: cafe update [options] [command]
 
-controlled upgrade and rollback of this machine's cafe (v4-2)
+upgrade this machine's cafe: follow the hub's release, check npm, apply or roll
+back a release
 
 Options:
   -h, --help       display help for command
@@ -110,6 +109,8 @@ Commands:
   check            running version vs the latest published version
   apply [options]  stage a release, drain, switch current, start and
                    health-check; rolls back on failure
+  follow           install the release this machine's hub runs (a machine that
+                   joined its hub with an invitation)
   rollback         switch back to the last-known-good release and restart
   help [command]   display help for command
 
@@ -143,27 +144,19 @@ Options:
   --timeout <s>        drain timeout in seconds (default: 30)
   -h, --help           display help for command
 
+=== cafe update follow
+Usage: cafe update follow [options]
+
+install the release this machine's hub runs (a machine that joined its hub with
+an invitation)
+
+Options:
+  -h, --help  display help for command
+
 === cafe update rollback
 Usage: cafe update rollback [options]
 
 switch back to the last-known-good release and restart
-
-Options:
-  -h, --help  display help for command
-
-=== cafe protocol-version
-Usage: cafe protocol-version [options]
-
-print the wire protocol version (used by the updater's compatibility check)
-
-Options:
-  -h, --help  display help for command
-
-=== cafe schema-version
-Usage: cafe schema-version [options]
-
-print the highest cafe.db schema this release opens (used by the updater's
-rollback check)
 
 Options:
   -h, --help  display help for command
@@ -237,7 +230,9 @@ Usage: cafe daemon backup [options]
 back up the local Cafe database without stopping the daemon
 
 Options:
-  --to <file>  new output file; an existing file is never replaced
+  --to <file>  new output file (default:
+               <CAFE_HOME>/backups/<version>-<time>.db); an existing file is
+               never replaced
   -h, --help   display help for command
 
 === cafe daemon renew-cert
@@ -482,7 +477,7 @@ Options:
 === cafe channel
 Usage: cafe channel [options] [command]
 
-channel-scoped views (v4-11)
+channel-scoped views
 
 Options:
   -h, --help                display help for command
@@ -1038,7 +1033,7 @@ Options:
 === cafe team
 Usage: cafe team [options] [command]
 
-agent teams declared in .cafe (v4-11)
+agent teams declared in .cafe
 
 Options:
   -h, --help                                        display help for command
@@ -1055,7 +1050,7 @@ Commands:
   relocate [options] <oldRosterDir> <newRosterDir>  move this Host's saved roster owner to another local roster directory
   context [options] [member]                        print the playbook a team member receives at registration
   remove [options] <team>                           remove a roster from the network (stop its workers first)
-  prune [options]                                   clear removed-team tombstones that nothing still uses (#264)
+  prune [options]                                   forget removed teams that nothing uses any more
   help [command]                                    display help for command
 
 === cafe team trust-path
@@ -1178,7 +1173,7 @@ Options:
 === cafe team prune
 Usage: cafe team prune [options]
 
-clear removed-team tombstones that nothing still uses (#264)
+forget removed teams that nothing uses any more
 
 Options:
   --dry-run   list what would be cleared without changing anything
@@ -1370,7 +1365,7 @@ Options:
 === cafe artifacts
 Usage: cafe artifacts [options] [command]
 
-report and collect attachment blobs no Thread points at (#186)
+report and collect attachment blobs no Thread points at
 
 Options:
   -h, --help      display help for command
@@ -1447,7 +1442,7 @@ Options:
 === cafe connector
 Usage: cafe connector [options] [command]
 
-out-of-process Customer connectors (v4-3; Discord first)
+connectors that let people ask from chat apps (Discord)
 
 Options:
   -h, --help                             display help for command
