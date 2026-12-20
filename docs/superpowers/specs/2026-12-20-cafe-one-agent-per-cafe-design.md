@@ -1,6 +1,6 @@
 # One agent per `.cafe`; a final reply is the result (#469, #348)
 
-Round 168. Status: rev.1, for independent review.
+Round 168. Status: rev.2 (independent review adopted, §5).
 
 ## 1. Problems (verified on `847f664c`)
 
@@ -100,3 +100,27 @@ a permanent rule for it is not worth it). Text-based dedup (rejected in Round 16
 4. pi: person-asked `finalResult` → exactly one `order.replied`, no `order.reported`; a final sent while a
    child is open, child closes → `awaiting_report` (not `done`); the existing delegation test that
    reports after the parent closed still passes.
+
+## 5. Independent review (rev.1 → rev.2)
+
+No CRITICAL. Adopted:
+
+- I1: the remembered directory must still belong to the same agent (`agentKey(last.dir) === agentKey(dir)`);
+  otherwise the start is refused ("now belongs to another agent") like a vanished directory, and the
+  suggested option repeats `--write` when the agent had write access.
+- I2: `stop(dir)` also matches the worker's exact directory, so a worker whose directory got its own
+  `.cafe` while it ran can still be stopped; memory is written under the key recorded at start.
+- I3: the Web start always names the runtime (an option: "here, as chosen"); this also fixes the omp
+  start, which sent a `bin` field the server rejects.
+- I4: the unconfirmed-final message no longer tells the agent to repeat the text as a report.
+- I5 (behavior change, documented): a person's `cafe ask` whose front door sent its final while
+  delegated work was still open now keeps waiting for that work and its report (up to `--report-wait`),
+  where it used to return at once with a report that did not cover the work.
+- M7: the Codex session rules (`stoppedSessions`, no memory for a joined member) stay; only the matching
+  changed. A refusal names a joined session and how to free it.
+- M9: `--dir` help says it locates the agent; the CLI notes when it ran elsewhere and how to change it.
+
+Not adopted: M8 (legacy duplicate specs; the skipped one is already in the restore log, and the state
+could only arise from the bug being fixed), M10 (an unsupervised TUI session registering the same identity
+is a person's own session, outside the supervisor; unchanged), M11 cross-Host test (the projection is the
+same code on every Host; the existing cross-Home tests run in the full regression).

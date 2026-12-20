@@ -17,7 +17,7 @@ const cleanup = useCleanup();
 describe("resumeOptions (§7.6)", () => {
   const codex: RememberedAgent = { dir: "/p", agent: "codex", access: "workspace-write", model: "m1" };
   it("starts exactly as last time when no option is given", () => {
-    expect(resumeOptions({}, codex)).toEqual({ agent: "codex", access: "workspace-write", model: "m1", tui: undefined });
+    expect(resumeOptions({}, codex)).toEqual({ dir: "/p", agent: "codex", access: "workspace-write", model: "m1", tui: undefined });
   });
   it("keeps the remembered runtime when only other options are given, and takes those options as given", () => {
     expect(resumeOptions({ access: "workspace-write" }, { dir: "/p", agent: "codex", model: "m1" })).toEqual({ agent: "codex", access: "workspace-write" });
@@ -71,7 +71,8 @@ describe("a stopped agent comes back as it ran (#461)", () => {
       return resumed.status === 200;
     }, 8000);
     expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
-    expect(resumed.body[0]).toMatchObject({ access: "workspace-write" });
+    // #469: found from the .cafe root, it runs where it last ran (its write scope never widens).
+    expect(resumed.body[0]).toMatchObject({ dir: join(agentDir, "src"), access: "workspace-write" });
     expect((await call("GET", "/api/baristas/stopped")).body).toEqual([]);
     expect(sup.list()).toHaveLength(1);
   });

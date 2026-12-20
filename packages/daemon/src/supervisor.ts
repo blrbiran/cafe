@@ -89,6 +89,11 @@ export interface Worker {
   logPath: string;
   /** Set after the live log rotated at its cap (#125): the newest lines are in the current file. */
   logRotated?: boolean;
+  /**
+   * #469: a plain worker's agent, the realpath of the `.cafe` its directory resolves to (absent when
+   * there is none). One agent per `.cafe`: start, stop and the memory find a worker by this key.
+   */
+  cafe?: string;
 }
 
 export interface WorkerInfo {
@@ -163,13 +168,25 @@ export function rememberedRuntime(r: Pick<RememberedAgent, "agent" | "bin">): "p
 
 /**
  * #461 (spec 2026-12-20 remembered agents §7.6): the options a plain start runs with. The runtime
- * defaults to the one this agent last ran with; with no option at all it starts exactly as last time.
- * The result is validated like any explicit request.
+ * defaults to the one this agent last ran with; with no option at all it starts exactly as last time,
+ * #469 where it last ran included: `dir` only locates the agent. So remembered write access only ever
+ * comes back with its own directory, and a write scope cannot move or widen. The result is validated
+ * like any explicit request.
  */
-export function resumeOptions<T extends { agent?: unknown; access?: unknown; model?: unknown; tui?: unknown; thread?: unknown }>(given: T, last: RememberedAgent | undefined): T {
-  if (!last || given.agent !== undefined) return given;
-  const none = given.access === undefined && given.model === undefined && given.tui === undefined && given.thread === undefined;
-  return { ...given, agent: rememberedRuntime(last), ...(none ? { access: last.access, model: last.model, tui: last.tui } : {}) };
+export function resumeOptions<T extends { dir?: unknown; agent?: unknown; access?: unknown; model?: unknown; tui?: unknown; thread?: unknown }>(given: T, last: RememberedAgent | undefined): T {
+  if (!last) return given;
+  const none = given.agent === undefined && given.access === undefined && given.model === undefined && given.tui === undefined && given.thread === undefined;
+  if (none) return { ...given, dir: last.dir, agent: rememberedRuntime(last), access: last.access, model: last.model, tui: last.tui };
+  return given.agent !== undefined ? given : { ...given, agent: rememberedRuntime(last) };
+}
+
+/** #469: the key a plain worker is found by (see `Worker.cafe`). */
+function workerKey(w: Worker): string {
+  return w.cafe ?? w.spec.dir;
+}
+
+function readCafeName(file: string): string | undefined {
+  try { return readCafeFile(file).name; } catch { return undefined; }
 }
 
 function rememberOf(spec: BaristaSpec): RememberedAgent {
@@ -782,9 +799,17 @@ export class Supervisor {
   start(spec: BaristaSpec, persist = true): WorkerInfo[] {
     const dir = resolve(spec.dir);
     if (spec.team) return this.startTeam(dir, spec.team.spec, persist, spec.team.roster);
-    const existing = this.workers.filter((w) => w.spec.dir === dir && !w.rosterDir);
-    // A Barista that gave up (#82) is replaced by a new start; a live one is not.
-    if (existing.length && !existing.every((w) => w.failed)) throw new Error(`barista already running in ${dir}`);
+    // #469: one agent per `.cafe`, from any directory of its tree. A Barista that gave up (#82) is
+    // replaced by a new start; a live one is not.
+    const cafeFile = this.cafeFileOf(dir);
+    const key = cafeFile ?? dir;
+    const existing = this.workers.filter((w) => !w.rosterDir && workerKey(w) === key);
+    const live = existing.find((w) => !w.failed);
+    if (live) {
+      const who = live.cafe ? readCafeName(live.cafe) ?? "this agent" : "a barista";
+      const joined = live.spec.session && live.spec.thread ? ` (joined from Codex session ${live.spec.thread}; \`cafe barista stop\` frees it)` : "";
+      throw new Error(`${who} is already running in ${live.spec.dir}${joined}`);
+    }
     const writeScope = !spec.tui && spec.access === "workspace-write" ? captureWriteScope(realpathSync(dir)) : undefined;
     const configured = writeScope && this.rosterWriteScopes.find((entry) => writeScopesOverlap(writeScope, entry.scope));
     if (configured) throw new Error(`${dir} overlaps a write scope reserved by ${configured.member} in ${configured.scope.path}`);
@@ -793,7 +818,7 @@ export class Supervisor {
     const active = writeScope ? this.workers.find((worker) => !existing.includes(worker) && worker.writeScope && writeScopesOverlap(writeScope, worker.writeScope)) : undefined;
     if (active) throw new Error(`${dir} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
     const { cafe } = loadIdentity(writeScope?.path ?? dir);
-    if (existing.length) this.workers = this.workers.filter((w) => w.spec.dir !== dir || w.rosterDir);
+    if (existing.length) this.workers = this.workers.filter((w) => !existing.includes(w));
     const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? "barista";
     // The leaf name alone collided for /a/work and /b/work (#102): keep it for readability and add a
     // short hash of the full path so two workers never interleave in one log.
@@ -804,7 +829,7 @@ export class Supervisor {
     if (warning) this.log(warning);
     // One process owns one Cafe identity and one serial session. Distinct workers need distinct identities and directories.
     for (let slot = 1; slot <= 1; slot++) {
-      const w: Worker = { spec: { ...spec, dir }, writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
+      const w: Worker = { spec: { ...spec, dir }, ...(cafeFile ? { cafe: cafeFile } : {}), writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
       this.workers.push(w);
       this.launch(w);
     }
@@ -1593,17 +1618,15 @@ export class Supervisor {
   }
 
   stop(dir: string): number {
+    // #469: the agent of `dir`'s `.cafe`, wherever in its tree it runs (a joined session's member too).
+    // Its exact directory still matches when the `.cafe` changed under a running worker (review I2).
+    const key = this.agentKey(dir);
     const target = resolve(dir);
-    // Round 162: a joined session's member lives at its `.cafe`'s directory; stopping from a subdirectory finds it.
-    const cafe = this.workers.some((w) => w.spec.session) ? this.cafeFileOf(target) : undefined;
-    const ws = this.workers.filter((w) => !w.rosterDir && (w.spec.dir === target || (!!cafe && !!w.spec.session && this.cafeFileOf(w.spec.dir) === cafe)));
+    const ws = this.workers.filter((w) => !w.rosterDir && (workerKey(w) === key || w.spec.dir === target));
     // Round 162: a person stopping a joined session's member keeps that session out (a new session joins).
     for (const w of ws) if (w.spec.session && w.spec.thread) this.stoppedSessions.add(w.spec.thread);
     // #461: a stop pauses the agent; how it ran is kept for the next `cafe barista start` (one writer).
-    const remembered = ws.flatMap((w) => {
-      const key = w.spec.session ? undefined : this.cafeFileOf(w.spec.dir);
-      return key ? [[key, rememberOf(w.spec)] as const] : [];
-    });
+    const remembered = ws.flatMap((w) => (w.cafe && !w.spec.session ? [[w.cafe, rememberOf(w.spec)] as const] : []));
     if (remembered.length) this.persistQuietly("agent memory", () => { for (const [key, value] of remembered) this.store.state.put("barista_last", key, value); });
     for (const w of ws) this.kill(w);
     this.workers = this.workers.filter((w) => !ws.includes(w));
@@ -1624,7 +1647,7 @@ export class Supervisor {
    * (ENOENT) is forgotten here; one that cannot be read right now is kept and listed without a name.
    */
   stoppedAgents(): StoppedAgent[] {
-    const running = new Set(this.workers.filter((w) => !w.rosterDir).map((w) => this.cafeFileOf(w.spec.dir)));
+    const running = new Set(this.workers.filter((w) => !w.rosterDir).map((w) => w.cafe));
     const out: StoppedAgent[] = [];
     const gone: string[] = [];
     for (const [key, r] of Object.entries(this.store.state.map<RememberedAgent>("barista_last"))) {
@@ -1675,7 +1698,7 @@ export class Supervisor {
     const cafe = realpathSync(file);
     const dir = dirname(cafe);
     const member = identity.identity.name;
-    const current = this.workers.find((w) => !w.rosterDir && this.cafeFileOf(w.spec.dir) === cafe);
+    const current = this.workers.find((w) => !w.rosterDir && w.cafe === cafe);
     const bound = current?.spec.session && current.spec.thread === r.thread;
     if (r.event === "end") {
       if (bound) this.dropSession(current!, "its Codex session ended");
@@ -1700,6 +1723,11 @@ export class Supervisor {
     this.start({ dir, agent: "codex", tui: true, thread: r.thread, session: { parent: r.parent } });
     this.watchSessions();
     return { joined: true, member };
+  }
+
+  /** #469: the agent `dir` names: its `.cafe`'s realpath, or the directory itself when it has none. */
+  agentKey(dir: string): string {
+    return this.cafeFileOf(resolve(dir)) ?? resolve(dir);
   }
 
   private cafeFileOf(dir: string): string | undefined {

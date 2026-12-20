@@ -2255,7 +2255,7 @@ export default function cafe(pi: ExtensionAPI) {
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
         }
-        const { threadId, orderId, from, origin } = w.handle.order;
+        const { threadId, orderId } = w.handle.order;
         // v4-22: a delegated task of ANOTHER (closed) Order woke this session after the active Order
         // arrived. Which one does this result finish? Refuse rather than finalize the wrong Order.
         const woke = lastDelegationWake ? delegationFor(lastDelegationWake) : undefined;
@@ -2272,8 +2272,6 @@ export default function cafe(pi: ExtensionAPI) {
         if (w.finalSubmission && !(params.resultPending && w.unconfirmedDefer === params.text)) {
           throw new Error("The final reply was already submitted or is in progress.");
         }
-        // v4-22: an Agent asked. Its final reply IS the answer; no report (one wake for the asker).
-        const agentAsked = !from.id.startsWith("cli:") || origin === "agent";
         if (params.reportThreadId !== undefined || params.reportOrderId !== undefined || params.attachments?.length || !params.text.trim() || params.text.length > 12_000) {
           throw new Error("A final result uses the active Order's identifiers and requires text only, up to 12000 characters.");
         }
@@ -2294,24 +2292,12 @@ export default function cafe(pi: ExtensionAPI) {
             w.unconfirmedDefer = params.text;
             return text(`Cafe could not confirm that the result was marked pending. Retry once with the same text, or check Thread ${threadId} for Order ${orderId}.`);
           }
-          return text(`Cafe could not confirm the final reply. Check Thread ${threadId} for Order ${orderId} before retrying. If the reply landed, complete the report with cafe_reply using reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
+          return text(`Cafe could not confirm the final reply. Check Thread ${threadId} for Order ${orderId} before retrying; if the reply landed, nothing more is needed.`);
         }
         if (params.resultPending) return text(`Result marked pending. When ready, report with reportThreadId=${threadId} and reportOrderId=${orderId}.`);
-        if (agentAsked) return text("Final reply sent to the Agent that asked.");
-        try {
-          for (let attempt = 0; ; attempt++) {
-            try {
-              await c.report({ threadId, orderId, text: params.text });
-              return text("Final reply sent. Report added to the original human conversation.");
-            } catch (error) {
-              if ((error as { code?: string }).code !== "order_open" || attempt >= 7) throw error;
-              await new Promise((resolve) => setTimeout(resolve, 250));
-            }
-          }
-        } catch (error) {
-          const pending = (error as { code?: string }).code === "report_pending";
-          return text(`Final reply submitted. ${pending ? "The report is saved locally and waiting to sync." : `Could not confirm the report: ${(error as Error).message}`} To retry the report, use cafe_reply with reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
-        }
+        // v4-22 / #348: the final reply IS the answer, whoever asked; no report repeats it. Delegated work
+        // that finishes after it is reported on its own wake, and the task waits for that report.
+        return text("Final reply sent.");
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

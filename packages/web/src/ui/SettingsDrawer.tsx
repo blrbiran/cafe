@@ -186,9 +186,10 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     void run("startBarista", async () => {
       const target = dir.trim();
       if (!target) return;
-      if (agentKind === "pi") await api.startBarista({ dir: target });
-      else if (agentKind === "omp") await api.startBarista({ dir: target, bin: "omp" });
-      else await api.startBarista({ dir: target, agent: agentKind as "codex" | "claude", ...(write ? { access: "workspace-write" as const } : {}) });
+      // #469: the page always names the runtime, so it starts here as chosen (a bare dir would resume
+      // the agent as it last ran, possibly elsewhere). pi and omp run read-only from the page.
+      const agent = agentKind as "pi" | "omp" | "codex" | "claude";
+      await api.startBarista({ dir: target, agent, ...(write && (agent === "codex" || agent === "claude") ? { access: "workspace-write" as const } : {}) });
       setBaristas(await api.baristas());
       return t.settingsStarted;
     });

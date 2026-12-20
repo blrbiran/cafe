@@ -1443,10 +1443,18 @@ const ROUTES: Route[] = [
       // started with any argv by any page that reached this API; `cafe barista start --agent` is the
       // supported path and it never needed more than these fields.
       if (typeof dir !== "string" || !dir) throw new RpcError("bad_request", "dir is required");
-      // #461 (spec 2026-12-20 remembered agents §7.6): the runtime defaults to the one this agent last
-      // ran with; with no option at all it starts exactly as last time. Then the one validation below.
-      // No await from here to sup.start: a stop cannot interleave with the lookup.
-      const { agent, access, model, tui } = resumeOptions({ agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, sup?.remembered(dir));
+      // #461/#469 (specs 2026-12-20 remembered agents §7.6, one agent per .cafe §2.2): the runtime
+      // defaults to the one this agent last ran with; with no option at all it starts exactly as last
+      // time, where it last ran. Then the one validation below. No await from here to sup.start: a stop
+      // cannot interleave with the lookup.
+      const remembered = sup?.remembered(dir);
+      const { dir: runDir, agent, access, model, tui } = resumeOptions({ dir, agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, remembered);
+      // Never fall back to the requested directory (that could widen a remembered write scope), and
+      // never start another agent: the remembered directory must still belong to this one (review I1).
+      if (runDir !== dir && (!existsSync(runDir) || sup!.agentKey(runDir) !== sup!.agentKey(dir))) {
+        const why = existsSync(runDir) ? "which now belongs to another agent" : "which no longer exists";
+        throw new RpcError("bad_request", `this agent last ran in ${runDir}, ${why}; pass an option to start it here (e.g. --agent ${agent}${access === "workspace-write" ? " --write" : ""})`);
+      }
       if (agent !== undefined && !AGENT_NAMES.some((name) => name === agent)) throw new RpcError("bad_request", `agent must be one of ${AGENT_NAMES.join(", ")}`);
       if (access !== undefined && access !== "read-only" && access !== "workspace-write") throw new RpcError("bad_request", "access must be read-only or workspace-write");
       if (access === "workspace-write" && !isLoopback(req)) {
@@ -1461,7 +1469,7 @@ const ROUTES: Route[] = [
       // pi and omp are the local extension binaries the supervisor already knows how to run.
       const native = agent === "codex" || agent === "claude" ? { agent } as const : agent === "omp" ? { bin: "omp" } : {};
       if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
-      return send(res, 200, sup.start({ dir, ...native, ...(access ? { access } : {}), ...(model ? { model } : {}), ...(tui ? { tui } : {}), ...(thread ? { thread } : {}) }));
+      return send(res, 200, sup.start({ dir: runDir, ...native, ...(access ? { access } : {}), ...(model ? { model } : {}), ...(tui ? { tui } : {}), ...(thread ? { thread } : {}) }));
     }
     if (m === "DELETE") {
       const dir = url.searchParams.get("dir") ?? "";
