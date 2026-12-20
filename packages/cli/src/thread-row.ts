@@ -62,6 +62,19 @@ export function mirrorText(m: NonNullable<ThreadMeta["mirror"]>): string {
 }
 
 const defaultTime = (at: number): string => clock(at);
+
+/**
+ * Put a time on one rendered event line (\`cafe thread\`, \`cafe tail\`). A \`## speaker\` heading
+ * carries it after the heading; any other line starts with it. A leading blank line stays first,
+ * so the stamp never sits alone on an empty line (a follow-up opens with one).
+ */
+export function stampLine(line: string, stamp: string, separator = "  "): string {
+  const lead = /^\n*/.exec(line)![0];
+  const body = line.slice(lead.length);
+  if (!body.startsWith("## ")) return `${lead}${stamp}${separator}${body}`;
+  const end = body.indexOf("\n");
+  return end < 0 ? `${lead}${body}  · ${stamp}` : `${lead}${body.slice(0, end)}  · ${stamp}${body.slice(end)}`;
+}
 /** #410: what `cafe stop` (and a stopped Thread) says, in plain words. */
 export function taskStopLines(threadId: string, view: Pick<TaskStopView, "state" | "reasons">): string[] {
   const head = view.state === "stopped" ? `stopped the task in ${threadId}: nothing of it is running and nothing new will start`

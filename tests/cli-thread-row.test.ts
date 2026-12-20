@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatThreadRow, openQuestionsLine, taskStopLines } from "../packages/cli/src/thread-row.ts";
+import { formatThreadRow, openQuestionsLine, stampLine, taskStopLines } from "../packages/cli/src/thread-row.ts";
 
 // #143: a notice is fire-and-forget. The Web shows it as "notice sent", but `cafe threads` printed a
 // bare status, so a delivered notice read like an ordinary failed conversation.
@@ -73,5 +73,17 @@ describe("cafe threads target column", () => {
   it("prefers the online address over a recorded one", () => {
     const base = { threadId: "T1", status: "done", kind: "order", createdAt: 1, closedAt: 2, from: { id: "cli:x", address: "cli@mac", host: "mac" }, summary: "q", targets: ["01AGENT"], replies: [], targetStates: [{ agentId: "01AGENT", state: "acked", address: "dev#1@old" }] };
     expect(formatThreadRow(base as never, new Map([["01AGENT", { address: "dev#1@new" } as never]]))).toContain("→ dev#1@new ");
+  });
+});
+
+// Walkthrough P3-5: a follow-up opens with a blank line; its time used to sit alone on that line.
+describe("stamping one event line", () => {
+  it("keeps a leading blank line first and stamps the text after it", () => {
+    expect(stampLine("\n> follow-up from cli@mac: again?\n… routed", "01:46:17")).toBe("\n01:46:17  > follow-up from cli@mac: again?\n… routed");
+    expect(stampLine("— done", "01:46:17")).toBe("01:46:17  — done");
+  });
+  it("puts the time after a speaker heading", () => {
+    expect(stampLine("\n## dev#1@lab\nthe answer\n", "01:46:17")).toBe("\n## dev#1@lab  · 01:46:17\nthe answer\n");
+    expect(stampLine("\n## dev#1@lab", "t", " ")).toBe("\n## dev#1@lab  · t");
   });
 });
