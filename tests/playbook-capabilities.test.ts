@@ -21,15 +21,11 @@ describe("playbook renders only declared tool capabilities (#200)", () => {
     expect(text).toContain("delegate: true");
   });
 
-  it("does not name delegate when the member declared its capabilities without it", () => {
-    const text = renderTeamPlaybook({ ...base, self: { name: "orch", duty: "orchestrator", online: true, toolFeatures: ["ask"] } });
-    expect(text).not.toContain("delegate: true");
-    expect(text).toMatch(/no delegate option/);
-  });
-
-  it("keeps today's wording plus a self-check when the member declared nothing (older client)", () => {
-    const text = renderTeamPlaybook({ ...base, self: { name: "orch", duty: "orchestrator", online: true } });
-    expect(text).toContain("delegate: true");
-    expect(text).toMatch(/lists a delegate parameter/);
+  it("names delegate for every member: there is no older build to describe (Round 169)", () => {
+    for (const toolFeatures of [["ask"], undefined]) {
+      const text = renderTeamPlaybook({ ...base, self: { name: "orch", duty: "orchestrator", online: true, ...(toolFeatures ? { toolFeatures } : {}) } });
+      expect(text).toContain("delegate: true");
+      expect(text).not.toMatch(/older build|no delegate option/);
+    }
   });
 });
