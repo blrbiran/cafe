@@ -28,7 +28,9 @@ function fail(error: string, message: string, extra: { suggestions?: string[]; h
     process.stdout.write(`${data}\n`, () => process.exit(code));
     return;
   }
-  console.error(`cafe: ${message}${extra.hint ? `\n${extra.hint}` : ""}`);
+  // The next step stays the last line, after any hint (did-you-mean, linked work to cancel).
+  const split = extra.hint ? splitNext(message) : { message };
+  console.error(`cafe: ${split.message}${extra.hint ? `\n${extra.hint}` : ""}${split.next ? `\nnext: ${split.next}` : ""}`);
   process.exit(code);
 }
 
@@ -39,9 +41,10 @@ const firstCommand = process.argv.slice(2).find((arg) => !arg.startsWith("-"));
 const invalidCommand = firstCommand !== undefined && firstCommand !== "help" && !commandNames.has(firstCommand);
 if (invalidCommand) {
   const suggestions = similar(firstCommand, program.commands.map((c) => c.name()));
-  fail("unknown_command", `unknown command '${firstCommand}'`, {
+  // #460: the next step lives in the message like every other error, so --json carries it too.
+  fail("unknown_command", `unknown command '${firstCommand}'\nnext: cafe --help`, {
     suggestions,
-    hint: `${suggestions.length ? `  did you mean: ${suggestions.map((n) => `cafe ${n}`).join(", ")}\n` : ""}next: cafe --help`,
+    ...(suggestions.length ? { hint: `  did you mean: ${suggestions.map((n) => `cafe ${n}`).join(", ")}` } : {}),
   });
 }
 
@@ -56,6 +59,20 @@ if (WANTS_JSON) {
   quiet(program);
 }
 
+/** `cafe barista` for `barista lsit …`: the deepest known command the arguments name. */
+function commandPath(args: string[]): string {
+  const path = ["cafe"];
+  let at: Command = program;
+  for (const arg of args) {
+    if (arg.startsWith("-")) continue;
+    const sub = at.commands.find((c) => c.name() === arg || c.aliases().includes(arg));
+    if (!sub) break;
+    path.push(sub.name());
+    at = sub;
+  }
+  return path.join(" ");
+}
+
 // Accept the documented `thread show <id>` spelling alongside `thread <id>`.
 const argv = process.argv.slice(2);
 const commandIndex = argv.findIndex((arg) => !arg.startsWith("-"));
@@ -64,7 +81,8 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   if (err instanceof CommanderError) {
     if (err.exitCode === 0) process.exit(0); // --help / --version under exitOverride
     const raw = err.message.replace(/^error: /, "");
-    const message = raw.split("\n")[0];
+    // #460: a parse error's next step is the help of the command that was being parsed.
+    const message = `${raw.split("\n")[0]}\nnext: ${commandPath(argv)} --help`;
     const suggestions = [...raw.matchAll(/Did you mean (?:one of )?([^?]+)\?/g)].flatMap((m) => m[1].split(",").map((x) => x.trim()));
     return fail(err.code === "commander.unknownCommand" ? "unknown_command" : err.code.replace(/^commander\./, ""), message, {
       ...(suggestions.length ? { suggestions } : {}),

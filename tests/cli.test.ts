@@ -1630,8 +1630,29 @@ describe("unknown commands suggest and honour --json (#87)", () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toBe("");
     const j = JSON.parse(r.stdout);
-    expect(j).toMatchObject({ error: "unknown_command", message: "unknown command 'agentz'" });
+    expect(j).toMatchObject({ error: "unknown_command", message: "unknown command 'agentz'", next: "cafe --help" });
     expect(j.suggestions[0]).toBe("agents");
+  });
+
+  // #460: the next step reached text mode only; an agent parsing --json got neither next nor a suggestion.
+  it("gives the next step under --json for a command with no near match", () => {
+    const r = cafe(home(), "--json", "nosuchcmd");
+    expect(r.status).toBe(1);
+    expect(JSON.parse(r.stdout)).toEqual({ error: "unknown_command", message: "unknown command 'nosuchcmd'", next: "cafe --help", suggestions: [] });
+    const text = cafe(home(), "nosuchcmd");
+    expect(text.stderr).toBe("cafe: unknown command 'nosuchcmd'\nnext: cafe --help\n");
+  });
+
+  it("keeps did-you-mean before the next step in text", () => {
+    const r = cafe(home(), "agentz");
+    expect(r.stderr).toBe("cafe: unknown command 'agentz'\n  did you mean: cafe agents, cafe agent\nnext: cafe --help\n");
+  });
+
+  it("points a parse error at the command's own help", () => {
+    const r = cafe(home(), "--json", "barista", "lsit");
+    expect(JSON.parse(r.stdout)).toMatchObject({ next: "cafe barista --help" });
+    const missing = cafe(home(), "--json", "answer");
+    expect(JSON.parse(missing.stdout)).toMatchObject({ error: "missingArgument", next: "cafe answer --help" });
   });
 
   it("prints a JSON error for a subcommand typo under --json", () => {
