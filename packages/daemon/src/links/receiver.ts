@@ -123,8 +123,8 @@ export interface LogReceiverDeps {
   apply(env: ThreadEnvelope, peer: Peer, ctx: ApplyContext): RecordOutcome;
   /** Which class a throw from `apply` is (§3.4's table). */
   classify(error: unknown): FailureClass;
-  /** A skipped poison event, for the health counters. */
-  skipped?(code: string): void;
+  /** A skipped event, for the health counters; `refused` names a poison event this Host does not have. */
+  skipped?(code: string, refused?: { env: ThreadEnvelope; message: string; from: string }): void;
   /**
    * §4.5: whether an entry not applied yet would be an orphan (the same judgment `apply` makes, without
    * writing), to gather a page's orphan Threads after the first one.
@@ -694,8 +694,9 @@ export class LogReceiver {
           this.failures.delete(env.eventId);
           if (this.poisoned.size >= POISON_MAX) this.poisoned.clear();
           this.poisoned.add(env.eventId);
-          this.deps.skipped?.("poison");
-          this.deps.log?.(`event ${env.eventId} from ${record.peer} failed ${count} times; skipped as poison`);
+          const message = `failed ${count} times (${failure.reason}); skipped as poison`;
+          this.deps.skipped?.("poison", { env, message, from: record.peer });
+          this.deps.log?.(`event ${env.eventId} from ${record.peer} ${message}`);
           this.touch(record);
           return "done";
         }

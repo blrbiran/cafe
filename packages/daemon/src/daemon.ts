@@ -128,6 +128,7 @@ import {
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
+import { ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, homeId, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
@@ -663,6 +664,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #319 v16 §3.6: the daemon is the one writer (it runs under the writer lease), so its Store runs
     // the leased schema steps and is the only one that arms the event log (below).
     this.store = new Store(opts.home, { migrate: true, host: this.host });
+    // Round 169: refusals of other Hosts' events survive a restart (they are history this Home lacks).
+    this.receivedRefusals = new ReplicationRefusals(this.store.state, (fn) => (this.store.inTransaction ? fn() : this.store.durably(fn)));
     // #319 v18 §3.A: the operational numbers (COMMIT latency, memory, disk, backlog). The Store feeds
     // the commit histogram; the rest is sampled on read.
     this.ops = new OpsMetrics(opts.home);
@@ -752,7 +755,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         store: this.store,
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
         classify: (error) => classifyRecordFailure(error, this.isRoot),
-        skipped: (code) => this.countSkipped(code),
+        skipped: (code, refused) => {
+          this.countSkipped(code);
+          if (refused) this.receivedRefusals.note(refused.env, code, refused.message, refused.from);
+        },
         wouldOrphan: (env, ctx) => this.wouldOrphan(env, ctx),
         unresolvedOrphan: () => { this.replicationStats.orphanUnresolved++; },
         log: (m) => this.log(m),
@@ -7179,14 +7185,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const outcome = this.recordEvent(env, { ...opts, received: true });
       if (outcome.kind === "rejected") {
         this.countSkipped(outcome.code);
-        this.noteRejection(env, outcome.code, outcome.code, peerName);
+        this.receivedRefusals.note(env, outcome.code, outcome.code, peerName);
+      } else if (outcome.kind === "stored" || outcome.kind === "consumed") {
+        this.receivedRefusals.resolve(env.eventId);
       }
       return outcome;
     } catch (error) {
       const failure = classifyRecordFailure(error, this.isRoot);
       if (failure.kind === "rejected") {
         this.countSkipped(failure.code);
-        this.noteRejection(env, failure.code, (error as Error).message, peerName);
+        this.receivedRefusals.note(env, failure.code, (error as Error).message, peerName);
         this.log(`event ${env?.eventId ?? "?"} from ${peerName ?? "a Host"} rejected (${failure.code}): ${(error as Error).message}`);
         return failure;
       }
@@ -7238,19 +7246,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return env.at < Date.now() - days * 24 * 3600_000 && !this.metaOf(env.threadId);
   }
 
-  /** #376 §3.4: the last refusals of received events, by Thread and event (expected codes left out). */
-  private recentRejections: Array<{ threadId?: string; eventId?: string; type?: string; code: string; message: string; from?: string; at: number }> = [];
-
-  private noteRejection(env: ThreadEnvelope | undefined, code: string, message: string, from?: string): void {
-    if (code === "tombstoned" || code === "orphan" || code === "orphan_expired") return;
-    this.recentRejections.push({
-      ...(typeof env?.threadId === "string" ? { threadId: env.threadId } : {}),
-      ...(typeof env?.eventId === "string" ? { eventId: env.eventId } : {}),
-      ...(typeof env?.event?.type === "string" ? { type: env.event.type } : {}),
-      code, message: message.slice(0, 300), ...(from ? { from } : {}), at: Date.now(),
-    });
-    if (this.recentRejections.length > 20) this.recentRejections.shift();
-  }
+  /** Round 169: the events this Host refused from other Hosts, kept until they are stored after all. */
+  private readonly receivedRefusals: ReplicationRefusals;
 
   private countSkipped(code: string): void {
     this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
@@ -7278,7 +7275,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       },
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
-      recentRejections: [...this.recentRejections],
+      refusals: this.receivedRefusals.summary(),
     };
   }
 

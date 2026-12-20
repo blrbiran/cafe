@@ -11,6 +11,7 @@ import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
+import type { RefusalSummary } from "../../daemon/src/replication-refusals.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
@@ -30,6 +31,25 @@ export function proxyHint(env: Record<string, string | undefined> = process.env,
   if (!set.length) return undefined;
   return `cafe does not use a system proxy (${set.join(", ")} is set), so it dials the Root directly; if the Root is only reachable through the proxy, cafe cannot connect`;
 }
+/**
+ * Round 169: events other machines sent that this daemon refused are history this Home does not
+ * have. The daemon keeps them across restarts (`replication.refusals` in /api/health) until the same
+ * event is stored after all; nothing to say when there are none.
+ */
+export function replicationCheck(replication: { refusals?: RefusalSummary } | undefined): DoctorCheck | undefined {
+  const refusals = replication?.refusals;
+  if (!refusals?.count) return undefined;
+  const latest = refusals.recent.at(-1);
+  const codes = Object.entries(refusals.byCode).map(([code, n]) => `${code} ${n}`).join(", ");
+  const what = latest ? `; latest: ${latest.type ?? "an event"}${latest.from ? ` from ${latest.from}` : ""}: ${latest.message}` : "";
+  return {
+    name: "replication",
+    level: "warn",
+    detail: `${refusals.count} ${refusals.count === 1 ? "event from another machine was" : "events from other machines were"} refused, so this Home is missing that history (${codes})${what}`,
+    next: "run the same cafe version on every machine and restart their daemons; if this stays, send cafe doctor --json to the cafe developers",
+  };
+}
+
 export interface DoctorCheck {
   name: string;
   level: "ok" | "warn" | "fail";
@@ -89,6 +109,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
           : { name: "features", level: "ok", detail: `${daemonInfo.features.length} feature(s) advertised` },
       );
     }
+    const replication = replicationCheck(daemonInfo.replication);
+    if (replication) checks.push(replication);
   } catch (err) {
     // Round 166: a daemon this Home's person stopped is a state they chose, not a fault; one that is
     // simply not running is said plainly ("fetch failed" read like a crash).
