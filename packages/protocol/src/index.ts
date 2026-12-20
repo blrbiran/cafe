@@ -3,7 +3,7 @@ import { isOpenStatus as openStatus } from "./status.ts";
 export { linkedChildOutcome } from "./status.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
-export { DEFAULT_PORT, onlineVersions, PROTOCOL_VERSION, protocolMismatch } from "./version.ts";
+export { DEFAULT_PORT, onlineVersions, PROTOCOL_VERSION } from "./version.ts";
 
 /** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
 export const MAX_HTTP_JSON_BYTES = 1024 * 1024;

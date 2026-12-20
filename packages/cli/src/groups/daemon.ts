@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command, Option } from "commander";
-import { MAX_DRAIN_MS, PROTOCOL_VERSION, protocolMismatch, type DaemonRecord } from "@cafe/protocol";
+import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
 import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
@@ -10,7 +10,8 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
+import { protocolAdvice } from "../protocol-advice.ts";
+import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
@@ -243,9 +244,9 @@ daemon
     const h = await api("/api/health");
     // Round 169: right after a rebuild the running daemon may still speak the previous protocol;
     // status says so (and how to fix it) instead of failing on the requests below.
-    const mismatch = protocolMismatch(h);
+    const mismatch = protocolAdvice(h, isLocalDaemon());
     if (mismatch) {
-      return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      cafe daemon restart`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch });
+      return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      ${mismatch.next}`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch: mismatch.message, next: mismatch.next });
     }
     const s = await api("/api/snapshot");
     const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");

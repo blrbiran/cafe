@@ -13,13 +13,14 @@ import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
-import { protocolMismatch } from "@cafe/protocol/version";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { protocolAdvice, protocolRefusal } from "./protocol-advice.ts";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
-import { daemonSpawnEnv } from "./caller.ts";
+import { callerDefaults, daemonSpawnEnv } from "./caller.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command
@@ -181,19 +182,42 @@ let protocolChecked: Promise<DaemonHealth> | undefined;
  * Refuse a daemon on another protocol (#319 v10 B1; Round 169: one release per network). Checked
  * once per process: `daemonRequest()` runs it before every request but the health probe and
  * shutdown, and a command that changes local files first calls it up front so it fails before them.
+ *
+ * #472 (Round 170): the CLI runs the files on disk, so right after a `git pull` or a reinstall this
+ * machine's daemon still runs the previous build. When a person runs a command at a terminal, this
+ * Home's own daemon speaks an older protocol, and no CAFE_DAEMON points elsewhere, the only useful
+ * next step is restarting it, so the CLI does that (on stderr) and carries on. An agent's shell, a
+ * script or `--json` gets the refusal and its next step instead: restarting the daemon that runs the
+ * agent from inside its own command would cut its work off.
  */
 export function requireProtocol(): Promise<DaemonHealth> {
-  protocolChecked ??= api<DaemonHealth>("/api/health").then((h) => {
-    const mismatch = protocolMismatch(h);
-    // Round 169: on this machine the usual cause is a daemon still running the previous build.
-    if (mismatch) throw new Error(isLocalDaemon() ? `${mismatch}\nnext: this machine's daemon still runs another build: cafe daemon restart` : mismatch);
-    return h;
-  }, (err: unknown) => {
+  protocolChecked ??= checkProtocol().catch((err: unknown) => {
     // An unreachable daemon is not an answer; the next call asks again.
-    protocolChecked = undefined;
+    if (!(err instanceof CliError)) protocolChecked = undefined;
     throw err;
   });
   return protocolChecked;
+}
+
+async function checkProtocol(): Promise<DaemonHealth> {
+  const local = isLocalDaemon();
+  let h = await api<DaemonHealth>("/api/health");
+  let advice = protocolAdvice(h, local);
+  if (advice?.restartFixes && restartsOldDaemon()) {
+    process.stderr.write(`cafe: this machine's daemon runs an older build (protocol ${h.protocolVersion ?? 1}); restarting it on this one (protocol ${PROTOCOL_VERSION})\n`);
+    await (await import("./hub.ts")).restartDaemon();
+    h = await api<DaemonHealth>("/api/health");
+    advice = protocolAdvice(h, local);
+  }
+  if (advice) throw new CliError("protocol_mismatch", protocolRefusal(advice));
+  return h;
+}
+
+/** A person at a terminal, talking to this Home's own daemon (see `requireProtocol`). */
+export function restartsOldDaemon(at: { env: Record<string, string | undefined>; json: boolean; stdinTty: boolean; stderrTty: boolean } = {
+  env: process.env, json: jsonOut(), stdinTty: !!process.stdin.isTTY, stderrTty: !!process.stderr.isTTY,
+}): boolean {
+  return !at.env.CAFE_DAEMON && !at.json && at.stdinTty && at.stderrTty && callerDefaults(at.env).origin === "human";
 }
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;

@@ -1139,8 +1139,23 @@ describe("protocol preflight (#319 v10 B1)", () => {
     const r = await cafeAsync(home(), addr, "ask", "--channel", "dev", "--async", "hello");
     expect(r.status, r.stderr).not.toBe(0);
     expect(r.stderr).toContain("protocol_mismatch");
-    expect(r.stderr).toContain("docs/guides/operations.md#upgrading-across-protocol-versions");
+    expect(r.stderr).toContain("next: this machine's daemon still runs an older build: cafe daemon restart");
     expect(calls).not.toContain("POST /api/orders");
+  });
+
+  it("reports protocol_mismatch as the --json error code, with the next step in its own field (#472)", async () => {
+    const { addr, calls } = await oldDaemon();
+    for (const command of [["status"], ["threads"]]) {
+      const r = await cafeAsync(home(), addr, "--json", ...command);
+      expect(r.status, command.join(" ")).not.toBe(0);
+      const body = JSON.parse(r.stdout || r.stderr);
+      expect(body.error, command.join(" ")).toBe("protocol_mismatch");
+      expect(body.message).toContain("oldbox (cafe 0.1.5) speaks protocol 1");
+      expect(body.message).not.toContain("next:");
+      expect(body.next).toBe("this machine's daemon still runs an older build: cafe daemon restart");
+    }
+    // A script or an agent's shell is never the one that restarts the daemon.
+    expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
   });
 
   it("can stop a team by its recorded directory after its roster disappears", async () => {
@@ -1179,7 +1194,7 @@ describe("protocol preflight (#319 v10 B1)", () => {
     const r = await cafeAsync(home(), addr, "daemon", "status");
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("protocol:  1 (this cafe speaks");
-    expect(r.stdout).toContain("next:      cafe daemon restart");
+    expect(r.stdout).toContain("next:      this machine's daemon still runs an older build: cafe daemon restart");
     expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
   });
 
