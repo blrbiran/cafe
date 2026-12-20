@@ -59,10 +59,17 @@ describe("a stopped agent comes back as it ran (#461)", () => {
 
     expect((await call("DELETE", `/api/baristas?dir=${encodeURIComponent(join(agentDir, "src"))}`)).body).toEqual({ stopped: 1 });
     const stopped = (await call("GET", "/api/baristas/stopped")).body;
-    expect(stopped).toEqual([{ dir: join(agentDir, "src"), name: "project-agent", agent: "pi", access: "workspace-write" }]);
+    expect(stopped).toEqual([{ dir: join(agentDir, "src"), cafe: realpathSync(join(agentDir, ".cafe")), name: "project-agent", agent: "pi", access: "workspace-write" }]);
 
-    // The hint names the agent's own directory; the memory is found from there too.
-    const resumed = await call("POST", "/api/baristas", { dir: agentDir });
+    // The hint names the agent's own directory; the memory is found from there too. A write-enabled
+    // worker reserves its directory until it has fully stopped, so wait for that first.
+    let resumed = await call("POST", "/api/baristas", { dir: agentDir });
+    await waitFor(async () => {
+      if (resumed.status === 200) return true;
+      expect(resumed.body.message).toContain("still stopping");
+      resumed = await call("POST", "/api/baristas", { dir: agentDir });
+      return resumed.status === 200;
+    }, 8000);
     expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
     expect(resumed.body[0]).toMatchObject({ access: "workspace-write" });
     expect((await call("GET", "/api/baristas/stopped")).body).toEqual([]);
@@ -92,7 +99,7 @@ describe("a stopped agent comes back as it ran (#461)", () => {
       d.daemon.store.state.put("barista_last", realpathSync(join(broken, ".cafe")), { dir: broken, agent: "claude" });
     });
     rmSync(gone, { recursive: true, force: true });
-    expect((await call("GET", "/api/baristas/stopped")).body).toEqual([{ dir: broken, agent: "claude" }]);
+    expect((await call("GET", "/api/baristas/stopped")).body).toEqual([{ dir: broken, cafe: realpathSync(join(broken, ".cafe")), agent: "claude" }]);
     expect(d.daemon.store.state.get("barista_last", goneKey)).toBeUndefined();
   });
 

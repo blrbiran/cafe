@@ -72,7 +72,7 @@ cafe barista start --dir ~/code/billing --agent omp
 
 `barista start` 会等待注册，成功后打印地址。如果显示 `not registered yet`，先用 `cafe barista list` 和 `cafe agents` 确认 agent 在线，再发单。如果它一启动就失败（找不到可执行文件、`--tui` 时目录里没有 Codex 会话、`.cafe` 写错等），命令会直接报错，带上 worker 自己的报错和日志路径，不留下任何在跑的东西。连续三次刚启动就失败的 worker 会停止重试，`cafe barista list` 显示为 `failed` 并给出原因；再跑一次 `barista start` 会替换它。
 
-`cafe barista stop --dir <dir>` 是暂停，不是忘掉：`cafe barista list` 会显示它为 `stopped` 以及它原来怎么跑的；在该目录里（或用 `--dir` 指过去）不带参数运行 `cafe barista start`，就按原样恢复——同样的运行时、写权限和模型。不写 `--agent` 时默认用它上次的运行时；其他参数按你给的来，写 `--agent` 就换运行时。
+`cafe barista stop --dir <dir>` 是暂停，不是忘掉：`cafe barista list` 会显示它为 `stopped` 以及它原来怎么跑的；在该目录里（或用 `--dir` 指过去）不带参数运行 `cafe barista start`，就按原样恢复——同样的运行时、写权限和模型。不写 `--agent` 时默认用它上次的运行时；只要给了任何参数，就完全按你给的参数来（所以只写 `--model m` 会以只读启动，要保留写权限请加 `--write`），写 `--agent` 就换运行时。没有任何 agent 在线时，在任何目录运行 `cafe agents` 都会指出已停的 agent。
 
 关于运行时差异，见 [oh-my-pi 集成](../specs/v2-6-oh-my-pi.md)。
 

@@ -81,3 +81,18 @@ it("root test on a stopped child that knows its hub only by Host ID says to star
   expect(r.json.message).not.toContain("no root configured");
   expect(r.json).toMatchObject({ error: "failed", next: "cafe daemon start, then cafe root test" });
 });
+
+// Review I3: right after upgrading the CLI, the running daemon may be older and not report whether it
+// expects a hub (rootExpected); the configuration says so instead of "hub status unknown".
+it("root test reads the configuration when an older daemon does not say whether it expects a hub", async () => {
+  const http = await import("node:http");
+  const server = http.createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ ok: true, host: "old", pid: 1, isRoot: false, version: "0.1.5" })); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
+  const home = tempDir(cleanup, "cafe-root-test-");
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(home, "config.yml"), "host: old\ntoken: t0k\n");
+  const r = await rootTest({ CAFE_HOME: home, CAFE_DAEMON: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+  expect(r.failed, r.stderr).toBe(false);
+  expect(r.stdout).toBe("this machine only; local agents can talk without a hub\n");
+});

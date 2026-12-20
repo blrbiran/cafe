@@ -3120,9 +3120,10 @@ export class Store {
   }
 
   /**
-   * #410/#401: an existing Home has none of the stop-era tables until it first writes one (the schema
-   * ladder ends at 12; 14 is a fence, not a step). Created in the caller's transaction together with
-   * the writer floor, so an older release never opens a Home whose stop or withdrawal it would ignore.
+   * #410/#401: the stop-era tables exist empty once the daemon opened the Home (Round 167 creates any
+   * missing map on open; the schema ladder ends at 12, 14 is a fence, not a step). The first write
+   * raises the writer floor in the caller's transaction, so an older release never opens a Home whose
+   * stop or withdrawal it would ignore; an empty table needs no floor.
    */
   private fencedTable(table: "task_stops" | "withdrawn_orders" | "withdrawal_outbox", fence = true): void {
     this.db.exec(`CREATE TABLE IF NOT EXISTS state_${table} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);

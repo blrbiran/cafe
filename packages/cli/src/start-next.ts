@@ -21,14 +21,18 @@ export async function startAgentNext(
   const here = cafeHere(cwd);
   const stopped = await stoppedAgents().catch(() => [] as StoppedAgent[]);
   const name = opts.target?.split("@")[0]?.split("#")[0];
-  const match = name
-    ? stopped.find((s) => s.name === name)
-    : here && stopped.find((s) => realCafe(s.dir) === here.real);
-  if (match) {
-    const at = here && realCafe(match.dir) === here.real ? "" : ` --dir ${shellWord(match.dir)}`;
-    return { stopped: true, next: `start ${match.name ?? "it"} again as it last ran (${match.agent}${match.access === "workspace-write" ? ", may edit files" : ""}): cafe barista start${at}` };
+  const resume = (s: StoppedAgent) => ({
+    stopped: true,
+    next: `start ${s.name ?? "it"} again as it last ran (${s.agent}${s.access === "workspace-write" ? ", may edit files" : ""}): cafe barista start${here?.real === s.cafe ? "" : ` --dir ${shellWord(s.dir)}`}`,
+  });
+  // `cafe` is the daemon's key (the realpath of the agent's .cafe); it matches here only on this machine.
+  const match = name ? stopped.find((s) => s.name === name) : stopped.find((s) => s.cafe === here?.real);
+  if (match) return resume(match);
+  if (!here) {
+    // Nobody named and nothing here: the agents a person stopped are the likely answer (review I2).
+    if (name || !stopped.length) return undefined;
+    return stopped.length === 1 ? resume(stopped[0]!) : { stopped: true, next: `${stopped.length} agents are stopped: cafe barista list shows them, each with the command that starts it again` };
   }
-  if (!here) return undefined;
   const at = here.dir === cwd ? "" : ` --dir ${shellWord(here.dir)}`;
   const step = (next: string) => ({ stopped: false, next });
   if (here.team) return step(`start the team: cafe team start${at}`);
@@ -44,15 +48,6 @@ function cafeHere(cwd: string): { dir: string; real?: string; name: string; role
     if (!file) return undefined;
     const doc = readCafeFile(file);
     return { dir: dirname(file), real: realpathSync(file), name: doc.name, role: doc.role, team: !!doc.team };
-  } catch {
-    return undefined;
-  }
-}
-
-function realCafe(dir: string): string | undefined {
-  try {
-    const file = findCafeFile(dir);
-    return file ? realpathSync(file) : undefined;
   } catch {
     return undefined;
   }

@@ -145,6 +145,8 @@ export interface RememberedAgent {
 /** A remembered agent with nothing running for its `.cafe` (`GET /api/baristas/stopped`). */
 export interface StoppedAgent {
   dir: string;
+  /** The realpath of its `.cafe`: the key the memory is kept under (compare with this, not `dir`). */
+  cafe: string;
   /** The `.cafe` name; absent when the file cannot be read right now. */
   name?: string;
   /** pi, omp, codex or claude. */
@@ -1612,7 +1614,9 @@ export class Supervisor {
   /** #461: how the agent of `dir`'s `.cafe` last ran, if a person stopped it here before. */
   remembered(dir: string): RememberedAgent | undefined {
     const key = this.cafeFileOf(resolve(dir));
-    return key ? this.store.state.get<RememberedAgent>("barista_last", key) : undefined;
+    if (!key) return undefined;
+    // A Supervisor on a Store the daemon did not open (tests, fixtures) may meet an old Home without the map.
+    try { return this.store.state.get<RememberedAgent>("barista_last", key); } catch { return undefined; }
   }
 
   /**
@@ -1633,7 +1637,7 @@ export class Supervisor {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") { gone.push(key); continue; }
         // Unreadable or mid-edit right now: listed without a name, never forgotten.
       }
-      out.push({ dir: r.dir, ...(name ? { name } : {}), agent: rememberedRuntime(r), ...(r.access ? { access: r.access } : {}), ...(r.model ? { model: r.model } : {}), ...(r.tui ? { tui: r.tui } : {}) });
+      out.push({ dir: r.dir, cafe: key, ...(name ? { name } : {}), agent: rememberedRuntime(r), ...(r.access ? { access: r.access } : {}), ...(r.model ? { model: r.model } : {}), ...(r.tui ? { tui: r.tui } : {}) });
     }
     if (gone.length) this.persistQuietly("agent memory", () => { for (const key of gone) this.store.state.delete("barista_last", key); });
     return out;

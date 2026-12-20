@@ -9129,7 +9129,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
       children: () => this.views.localTaskChildren(threadId, orderId),
       ...(childVisible ? { childVisible } : {}),
-      replyAddress: (agentId) => this.registry.get(agentId)?.address,
+      replyAddress: (agentId) => this.addressOn(meta, agentId),
       declineAddress: (agentId, authorized) => { const address = this.addressOn(authorized, agentId); return address ? { address } : {}; },
     });
   }

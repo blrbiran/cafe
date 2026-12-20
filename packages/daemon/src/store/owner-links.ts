@@ -13,8 +13,8 @@ export interface OwnerLink {
  * minted its pair code). Links are one level: a person is never itself a linked device, so
  * `person()` needs no chain walk.
  *
- * Kept in the `owner_links` state map, created by the first link (the schema ladder ends at 12, so
- * an existing Home never runs `stateSchema()` again for a new map); reads tolerate its absence. No
+ * Kept in the `owner_links` state map. The daemon's Store creates missing maps on every open (Round
+ * 167); a CLI or Connector opening an old Home first may not find it, so reads tolerate its absence. No
  * writer floor: an older release ignores the table, so links go dormant on a rollback and devices
  * act as themselves again. The rows (a handful per Home) are held in memory.
  */

@@ -328,3 +328,24 @@ describe("schema status of a new database", () => {
     }
   });
 });
+
+// Round 167 review: the daemon now creates missing state maps on every open. On an existing Home that
+// creates the stop-era tables empty, without the writer floor; the first stop still raises it.
+describe("a missing stop-era table created on open keeps its fence", () => {
+  it("opens with an empty task_stops below the floor; the first stop raises it", () => {
+    const home = tempDir(cleanup, "cafe-fence-open-");
+    openStore(home).close();
+    const raw = new Store(home, { migrate: false });
+    (raw as unknown as { db: { exec(sql: string): void } }).db.exec("DROP TABLE IF EXISTS state_task_stops");
+    raw.close();
+    const store = openStore(home);
+    try {
+      expect(store.taskStops()).toEqual({});
+      expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
+      store.recordTaskStop("t\0o", { threadId: "t", orderId: "o", requestedAt: 1, requestedBy: "me", operationId: "op" });
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(TASK_STOP_SCHEMA);
+  });
+});

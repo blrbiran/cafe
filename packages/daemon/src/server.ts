@@ -1449,7 +1449,11 @@ const ROUTES: Route[] = [
       const { agent, access, model, tui } = resumeOptions({ agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, sup?.remembered(dir));
       if (agent !== undefined && !AGENT_NAMES.some((name) => name === agent)) throw new RpcError("bad_request", `agent must be one of ${AGENT_NAMES.join(", ")}`);
       if (access !== undefined && access !== "read-only" && access !== "workspace-write") throw new RpcError("bad_request", "access must be read-only or workspace-write");
-      if (access === "workspace-write" && !isLoopback(req)) throw new RpcError("operator_required", "start a write-enabled worker from the local Host");
+      if (access === "workspace-write" && !isLoopback(req)) {
+        throw new RpcError("operator_required", body.access === undefined
+          ? "this agent last ran with write access: start it from its own Host, or pass --agent to start it read-only"
+          : "start a write-enabled worker from the local Host");
+      }
       if (model !== undefined && (typeof model !== "string" || !/^[\w./:@-]+$/.test(model))) throw new RpcError("bad_request", "bad model name");
       if (model !== undefined && agent !== "codex" && agent !== "claude") throw new RpcError("bad_request", "model is for agent codex or claude");
       if (tui !== undefined && (tui !== true || agent !== "codex")) throw new RpcError("bad_request", "tui is for agent codex");
