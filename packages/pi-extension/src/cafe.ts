@@ -828,7 +828,7 @@ export default function cafe(pi: ExtensionAPI) {
     entry.seen.add(env.eventId);
     const late = env.event.type !== "order.reported" ? orderReplyView(env.event) : undefined;
     const full = late
-      ? `☕ A later answer from ${addrOf(late.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}); it had not answered when the question closed:\n\n${late.text}`
+      ? `☕ A later answer from ${addrOf(late.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}); it arrived after the question closed:\n\n${late.text}`
       : describeThreadEvent(env, addrOf);
     if (!full) return true;
     const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
@@ -1487,7 +1487,7 @@ export default function cafe(pi: ExtensionAPI) {
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {
           void c.resumeOrderResults(entry.threadId, orderId).then((events) => {
-            for (const event of events) if (event.event.type === "order.reported") onThreadEvent(event);
+            for (const event of events) if (event.event.type === "order.reported" || orderReplyView(event.event)?.final) onThreadEvent(event);
           }).catch(() => {});
         }
         // Round 97 (v13 D6): every Order still awaited — a plain or `wait: true` ask too, not only

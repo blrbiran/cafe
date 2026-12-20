@@ -552,7 +552,11 @@ async function applyStaged(opts: ApplyOptions, { to, warning, artifact }: Staged
     } catch (error) {
       const refusal = (error as Error).message;
       writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
-      const message = [warning, refusal, `the candidate ${to} is still the current release and was left as its start left it; check the daemon status and recover forward`].filter(Boolean).join("; ");
+      // A refusal normally comes before anything is stopped; if the candidate was already stopped,
+      // start it again (best effort) so the Home is not left without a daemon.
+      const running = !!(await health(base, homeId(home)));
+      const again = running ? undefined : startRelease(home, to, jobLock, ensureRunning, endpoint);
+      const message = [warning, refusal, `the candidate ${to} is still the current release${again ? (again.ok ? " and was started again" : `; starting it again failed: ${again.error}`) : ""}; check the daemon status and recover forward`].filter(Boolean).join("; ");
       return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning: message };
     }
     const restarted = startRelease(home, back, jobLock, ensureRunning, endpoint);

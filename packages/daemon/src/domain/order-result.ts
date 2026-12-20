@@ -73,8 +73,10 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // #332 (Round 170): a final after this Order's close (in append order) is still its author's
   // answer; `late` tells it apart for a caller that only waited for the first.
   let closed = false;
-  const replies = events.flatMap(({ event, at, eventId, orderId: eventOrder }) => {
-    if (event.type === "order.closed" && eventOrder === orderId) closed = true;
+  const replies = events.flatMap((env) => {
+    const { event, at, eventId } = env;
+    // The Order's own close, or the replacement that closes it (as `orderCloseView` reads it).
+    if ((event.type === "order.closed" && env.orderId === orderId) || (event.type === "order.replaced" && event.previousOrderId === orderId)) closed = true;
     if (unresolvedAcceptedReply(event)) { evidencePartial = true; return []; }
     const reply = orderReplyView(event);
     if (!reply?.final) return [];

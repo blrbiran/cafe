@@ -199,15 +199,27 @@ export function requireProtocol(): Promise<DaemonHealth> {
   return protocolChecked;
 }
 
+/** At most one automatic restart per process: a failed or useless one is not tried again by a retry loop. */
+let restartTried = false;
+
 async function checkProtocol(): Promise<DaemonHealth> {
   const local = isLocalDaemon();
   let h = await api<DaemonHealth>("/api/health");
   let advice = protocolAdvice(h, local);
-  if (advice?.restartFixes && restartsOldDaemon()) {
+  if (advice?.restartFixes && !restartTried && restartsOldDaemon()) {
+    restartTried = true;
     process.stderr.write(`cafe: this machine's daemon runs an older build (protocol ${h.protocolVersion ?? 1}); restarting it on this one (protocol ${PROTOCOL_VERSION})\n`);
-    await (await import("./hub.ts")).restartDaemon();
+    try {
+      await (await import("./hub.ts")).restartDaemon();
+    } catch (error) {
+      throw new CliError("protocol_mismatch", `${advice.message}; restarting this machine's daemon failed: ${(error as Error).message}\nnext: cafe daemon restart`);
+    }
     h = await api<DaemonHealth>("/api/health");
     advice = protocolAdvice(h, local);
+    // Restarted, still the old protocol: the autostart job runs another install of cafe.
+    if (advice?.restartFixes) {
+      throw new CliError("protocol_mismatch", `${advice.message}, even after a restart: this Home's autostart job runs another installation of cafe\nnext: run cafe daemon install from the cafe you want it to run`);
+    }
   }
   if (advice) throw new CliError("protocol_mismatch", protocolRefusal(advice));
   return h;
