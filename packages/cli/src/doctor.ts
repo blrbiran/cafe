@@ -6,7 +6,7 @@ import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolAdvice } from "./protocol-advice.ts";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
-import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
+import { cafeHome, foreignDaemonStep, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
 import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
@@ -90,7 +90,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
         name: "daemon",
         level: "fail",
         detail: `the daemon at ${opts.base} belongs to another CAFE_HOME, not ${opts.verifyHome}`,
-        next: `check CAFE_HOME and the port in ${opts.verifyHome}/config.yml`,
+        next: foreignDaemonStep(opts.verifyHome),
       });
       return { ok: false, checks };
     }

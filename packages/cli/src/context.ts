@@ -8,7 +8,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -261,8 +261,7 @@ export function assertHealthIsMine(h: HomeHealth, home: string, target = base())
   if (h.homeId === homeId(home)) return;
   throw new CliError(
     "foreign_daemon",
-    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
-      `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
+    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\nnext: ${foreignDaemonStep(home)}`,
   );
 }
 

@@ -239,6 +239,15 @@ export function homeId(home = cafeHome()): string {
 }
 
 /**
+ * Walkthrough P3-8: the step when another Home's daemon answers on this Home's port (the CLI's refusal
+ * and `cafe doctor`). A fresh Home has no config.yml to "check" yet; `cafe config set port` creates it
+ * and never talks to the other daemon. A CAFE_HOME set by mistake is the other cause, so it is named too.
+ */
+export function foreignDaemonStep(home: string): string {
+  return `if ${home} is the Home you meant, give it its own port: cafe config set port ${loadConfig(home).port + 10} (any free port); otherwise point CAFE_HOME at the Home that daemon belongs to`;
+}
+
+/**
  * The stored half of "this machine uses a hub": a Root address set by hand or by `cafe connect`, or
  * the Root identity an enrolment pinned. The one test for "standalone" wherever a config is read
  * without the daemon (`cafe init`, `cafe doctor`, the hub a `cafe host invite` would create).
