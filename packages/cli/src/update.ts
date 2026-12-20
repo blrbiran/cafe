@@ -739,13 +739,14 @@ export async function checkUpdate(home: string) {
  * never `cafe update apply`: almost every release changes the protocol, which `apply` cannot cross.
  * A machine that uses a hub runs the hub's release, so its step is upgrading the hub.
  */
-export function describeUpdateCheck(c: { running?: string; latest?: string }, opts: { usesHub: boolean }): string {
+export function describeUpdateCheck(c: { running?: string; latest?: string }, opts: { usesHub: boolean; checkout?: boolean }): string {
   const lines = [`running: ${c.running ?? "not running"}`, `latest:  ${c.latest ?? "(npm unreachable)"}`];
   if (!c.running || !c.latest) return lines.join("\n");
   const order = compareVersions(c.running, c.latest);
   if (order > 0) lines.push(`this machine runs a release newer than the latest on npm (${c.latest})`);
   else if (order === 0) lines.push("up to date");
   else if (opts.usesHub) lines.push(`${c.latest} is on npm; this machine runs its hub's release: upgrade the hub, and this machine follows it`);
+  else if (opts.checkout) lines.push(`${c.latest} is on npm; this cafe runs from a Git checkout: git pull && npm ci there, then run any cafe command (it restarts the daemon on the new build)`);
   else lines.push(`a newer release is on npm: npm install -g @blrbiran/cafe@${c.latest}, then run any cafe command (it restarts the daemon on the new release)`);
   return lines.join("\n");
 }

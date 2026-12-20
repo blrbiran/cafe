@@ -36,10 +36,13 @@ export class ReleaseArtifact {
   private pending?: Promise<ReleaseInfo & { file: string }>;
 
   private readonly home: string;
+  /** The version this daemon process runs: a release-tree hub serves only that (code review M1). */
+  private readonly running: string;
   private readonly log: (message: string) => void;
 
-  constructor(home: string, log: (message: string) => void) {
+  constructor(home: string, running: string, log: (message: string) => void) {
     this.home = home;
+    this.running = running;
     this.log = log;
   }
 
@@ -88,6 +91,8 @@ export class ReleaseArtifact {
       const pkg = JSON.parse(readFileSync(join(tree, "package.json"), "utf8")) as { version?: unknown; cafe?: { protocol?: unknown } };
       const version = typeof pkg.version === "string" ? pkg.version : undefined;
       if (!version) throw unavailable("this hub's release has no version");
+      // A release reinstalled in place since this daemon started is not what runs here.
+      if (install.kind === "release" && version !== this.running) throw changed();
       // The staged release must speak this process's protocol: anything else is not what runs here.
       const probe = join(scratch, "probe");
       mkdirSync(probe);
@@ -98,7 +103,7 @@ export class ReleaseArtifact {
       if (spoken !== PROTOCOL_VERSION || (pkg.cafe?.protocol !== undefined && pkg.cafe.protocol !== PROTOCOL_VERSION)) {
         throw unavailable(`this hub's files speak protocol ${spoken}, but its daemon speaks ${PROTOCOL_VERSION}; restart it there (cafe daemon restart)`);
       }
-      const bytes = tarRelease(tree, include);
+      const bytes = await tarRelease(tree, include);
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       const dir = join(this.home, "release-cache");
       mkdirSync(dir, { recursive: true, mode: 0o700 });

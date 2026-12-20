@@ -23,7 +23,13 @@ let heldHere = 0;
 
 /** Serialize cooperating Home mutations independently of the daemon's lifetime lease. */
 export function acquireMaintenanceLock(home: string): () => void {
-  const held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  // A starter's `maintenanceHeld` probe holds the lock for an instant (code review M4); a short retry
+  // keeps that probe from failing a real update with update_busy.
+  let held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  for (let i = 0; !held && i < 10; i++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  }
   if (!held) throw new Error(`update_busy: another Home maintenance operation is in progress for ${home}`);
   heldHere++;
   let released = false;

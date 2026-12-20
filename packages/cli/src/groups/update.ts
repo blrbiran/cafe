@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command, Option } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
@@ -34,7 +34,8 @@ update
   .action(async () => {
     const { checkUpdate, describeUpdateCheck } = await import("../update.ts");
     const c = await checkUpdate(cafeHome());
-    out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()) }), c);
+    const { installRoot } = await import("../../../daemon/src/paths.ts");
+    out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()), checkout: installRoot()?.kind === "checkout" }), c);
   });
 update
   .command("apply")
@@ -90,7 +91,7 @@ update
         `health: ${a.health.ok ? a.health.version : a.health.error}`,
         ...(a.backup ? [`database backup before the update: ${a.backup}`] : []),
         ...(a.warning ? [a.warning] : []),
-        ...(a.ok ? ["restart the pi, oh-my-pi and Claude Code sessions on this machine to load it; new ones load it by themselves"] : []),
+        ...(a.ok ? [await sessionsLine(home)] : []),
       ].join("\n"),
       r,
     );
@@ -120,4 +121,20 @@ program
     const { SCHEMA_VERSION } = await import("@cafe/daemon");
     out(String(SCHEMA_VERSION), { schemaVersion: SCHEMA_VERSION });
   });
+}
+
+/**
+ * After a follow: terminal pi sessions load the new release only through this Home's link. Settings
+ * that still name the old install's file need one `cafe extension install` (code review I1).
+ */
+async function sessionsLine(home: string): Promise<string> {
+  const { homeLinkPaths } = await import("../home-links.ts");
+  const { piExtensionState } = await import("../extension.ts");
+  const link = homeLinkPaths(home).extension;
+  let current: string | undefined;
+  try { current = realpathSync(link); } catch { /* no link yet */ }
+  if (current && piExtensionState(homedir(), current).otherEntry) {
+    return "terminal pi sessions here still load the old release's extension: run cafe extension install (and cafe skill install) once, then restart them";
+  }
+  return "restart the pi, oh-my-pi and Claude Code sessions on this machine to load it; new ones load it by themselves";
 }

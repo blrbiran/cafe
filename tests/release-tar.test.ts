@@ -23,11 +23,11 @@ function tree() {
 }
 
 describe("tarRelease", () => {
-  it("unpacks with the system tar to the same files, modes kept to 0644/0755", () => {
+  it("unpacks with the system tar to the same files, modes kept to 0644/0755", async () => {
     const { root, deep } = tree();
     const out = tmp();
     const archive = join(out, "r.tgz");
-    writeFileSync(archive, tarRelease(root));
+    writeFileSync(archive, await tarRelease(root));
     const unpacked = join(out, "u");
     mkdirSync(unpacked);
     execFileSync("tar", ["-xzf", archive, "-C", unpacked, "--strip-components=1"]);
@@ -40,18 +40,18 @@ describe("tarRelease", () => {
     expect(listing).not.toMatch(/\._|PaxHeader|LIBARCHIVE/);
   });
 
-  it("gives the same bytes for the same tree", () => {
+  it("gives the same bytes for the same tree", async () => {
     const { root } = tree();
-    expect(tarRelease(root).equals(tarRelease(root))).toBe(true);
+    expect((await tarRelease(root)).equals(await tarRelease(root))).toBe(true);
   });
 
-  it("refuses a link instead of following or dropping it", () => {
+  it("refuses a link instead of following or dropping it", async () => {
     const { root } = tree();
     symlinkSync("/etc/hosts", join(root, "bin", "evil"));
-    expect(() => tarRelease(root)).toThrow(/release_unpackable/);
+    await expect(tarRelease(root)).rejects.toThrow(/release_unpackable/);
   });
 
-  it("packs only what the filter keeps", () => {
+  it("packs only what the filter keeps", async () => {
     const { root } = tree();
     mkdirSync(join(root, "node_modules", "x"), { recursive: true });
     writeFileSync(join(root, "node_modules", "x", "i.js"), "");
@@ -60,6 +60,6 @@ describe("tarRelease", () => {
       writeFileSync(f, archive);
       return execFileSync("tar", ["-tzf", f], { encoding: "utf8" });
     };
-    expect(listing(tarRelease(root, (rel) => !rel.startsWith("node_modules")))).not.toContain("node_modules");
+    expect(listing(await tarRelease(root, (rel) => !rel.startsWith("node_modules")))).not.toContain("node_modules");
   });
 });

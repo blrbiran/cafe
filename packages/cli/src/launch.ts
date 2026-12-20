@@ -21,7 +21,8 @@ export function launchTarget(ownBin: string, env: Record<string, string | undefi
   try {
     const home = cafeHomeOf(env);
     const release = resolve(home, readlinkSync(join(home, "current")));
-    if (dirname(release) !== resolve(home, "releases")) return undefined;
+    // Real paths: the link may have been written through another spelling of the Home (code review M5).
+    if (realpathSync(dirname(release)) !== realpathSync(join(home, "releases"))) return undefined;
     const state = JSON.parse(readFileSync(join(home, "update.json"), "utf8")) as { lastGood?: unknown } | null;
     if (state?.lastGood !== basename(release)) return undefined;
     const pkg = JSON.parse(readFileSync(join(release, "package.json"), "utf8")) as { cafe?: { protocol?: unknown } } | null;

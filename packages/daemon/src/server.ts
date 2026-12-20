@@ -316,7 +316,8 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
           const release = await daemon.releaseFor(req.socket instanceof TLSSocket ? req.socket : undefined);
           if (path === "/api/release") return send(res, 200, { version: release.version, protocolVersion: release.protocolVersion, bytes: release.bytes, sha256: release.sha256 });
           res.writeHead(200, { "content-type": "application/gzip", "content-length": String(release.bytes), "cache-control": "no-store" });
-          return void createReadStream(release.file).pipe(res);
+          // pipeline: a missing file or a client that hangs up closes both ends (code review M2).
+          return void pipeline(createReadStream(release.file), res).catch(() => {});
         }
         // GET /api/tls is public: the CA certificate and the TLS port are what a joining Host needs
         // *before* it may send its token anywhere, and neither is secret (v4-6 §10.3).
@@ -927,7 +928,7 @@ const ROUTES: Route[] = [
     const local = daemon.artifacts.read(id);
     if (local) {
       res.writeHead(200, artifactHeaders(local.artifact));
-      createReadStream(local.path).pipe(res);
+      void pipeline(createReadStream(local.path), res).catch(() => {});
       return;
     }
     const stored = daemon.store.artifacts.get(id);

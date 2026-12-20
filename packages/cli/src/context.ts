@@ -422,6 +422,23 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
   if (!opts.explicit) process.stderr.write(`cafe: the daemon was not running, so it was started (${base()})\n`);
 }
 
+/**
+ * Round 171 (#27 review C4/N1, code review I2): an update or follow holds this Home's maintenance lock
+ * while it stops the old daemon and starts the new one. A person's or a session's start or restart in
+ * between would bring the old release back mid-update, so every daemon starter and `restartDaemon` wait
+ * for it first (one stderr line), up to 90 s; still held → `daemon_updating`. Never `cafe daemon run`
+ * or the autostart job: that is how the updater starts its candidate. True when it waited.
+ */
+export async function waitForMaintenance(home: string): Promise<boolean> {
+  const { maintenanceHeld } = await import("./maintenance-lock.ts");
+  if (!maintenanceHeld(home)) return false;
+  process.stderr.write("cafe: cafe is being updated on this machine; waiting for the update to finish\n");
+  const until = Date.now() + (Number(process.env.CAFE_MAINTENANCE_WAIT_MS) || 90_000);
+  while (maintenanceHeld(home) && Date.now() < until) await new Promise((r) => setTimeout(r, 500));
+  if (maintenanceHeld(home)) throw new CliError("daemon_updating", "cafe is still being updated on this machine, so the daemon was left to the update\nnext: cafe update status, then try again");
+  return true;
+}
+
 async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
@@ -435,18 +452,7 @@ async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   }
   const home = cafeHome();
   mkdirSync(home, { recursive: true });
-  // Round 171 (#27 review C4/N1): an update or follow holds this Home's maintenance lock while it stops
-  // the old daemon and starts the new one. Starting a daemon in between (a TUI session's `daemon start
-  // --auto`, an implicit start) would bring the old release back mid-update; wait for it instead. Only
-  // here: `cafe daemon run` and the autostart job are how the updater starts its candidate.
-  const { maintenanceHeld } = await import("./maintenance-lock.ts");
-  if (maintenanceHeld(home)) {
-    process.stderr.write("cafe: cafe is being updated on this machine; waiting for the update to finish\n");
-    const until = Date.now() + (Number(process.env.CAFE_MAINTENANCE_WAIT_MS) || 90_000);
-    while (maintenanceHeld(home) && Date.now() < until) await new Promise((r) => setTimeout(r, 500));
-    if (maintenanceHeld(home)) throw new CliError("daemon_updating", "cafe is still being updated on this machine, so no daemon was started\nnext: cafe update status, then try again");
-    if (await healthy()) return;
-  }
+  if (await waitForMaintenance(home) && await healthy()) return;
   const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
   // A daemon for this home holds the lock but does not answer yet: it is still starting (the LLM router
   // can take tens of seconds to load). Wait for it; a second daemon would only die with "already running".

@@ -405,6 +405,8 @@ const neededBy = (members: string[]) => `; the terminal member${members.length =
  * `needed`: terminal members that run pi (see `terminalMembers`).
  */
 export function piExtensionCheck(pi: PiExtensionState, needed: string[] = []): DoctorCheck {
+  // Round 171 (code review I1): pi loads another installation's cafe; this daemon refuses those sessions.
+  if (pi.otherEntry) return { name: "extension", level: "warn", detail: `pi sessions load another installation's cafe extension (${pi.otherEntry}), which this daemon refuses`, next: "cafe extension install --agent pi" };
   if (pi.installed && !pi.legacyEntry) return { name: "extension", level: "ok", detail: `pi: installed via ${pi.via.join(" and ")} in ${pi.settingsPath}` };
   if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
   if (needed.length) return { name: "extension", level: "warn", detail: `the cafe extension for pi is not installed${neededBy(needed)}`, next: "cafe extension install --agent pi" };

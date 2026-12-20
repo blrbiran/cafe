@@ -1,6 +1,9 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
+
+const gzipAsync = promisify(gzip);
 
 /**
  * Round 171 (#27): the tarball a hub serves to its children, written in-process.
@@ -12,7 +15,7 @@ import { gzipSync } from "node:zlib";
  * cannot encode exactly (a link, a name too long for ustar, a file over 8 GiB) is refused, never
  * truncated. The child unpacks it with `tar -xzf` (`stageUpdate`), which refuses links out of the tree.
  */
-export function tarRelease(root: string, include: (rel: string) => boolean = () => true): Buffer {
+export async function tarRelease(root: string, include: (rel: string) => boolean = () => true): Promise<Buffer> {
   const blocks: Buffer[] = [];
   const walk = (rel: string) => {
     const names = readdirSync(join(root, rel)).sort();
@@ -33,7 +36,8 @@ export function tarRelease(root: string, include: (rel: string) => boolean = () 
   };
   walk("");
   blocks.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(blocks), { level: 9 });
+  // Compressed off the event loop: a hub keeps answering while it packs (code review M3).
+  return gzipAsync(Buffer.concat(blocks), { level: 9 });
 }
 
 const MAX_SIZE = 0o77777777777; // 11 octal digits: 8 GiB - 1

@@ -12,6 +12,8 @@ describe("compareVersions", () => {
   });
   it("puts a prerelease before its release and ignores build metadata", () => {
     expect(compareVersions("0.3.0-rc.1", "0.3.0")).toBeLessThan(0);
+    expect(compareVersions("0.3.0-rc.10", "0.3.0-rc.9")).toBeGreaterThan(0);
+    expect(compareVersions("0.3.0-rc.1", "0.3.0-rc.1.1")).toBeLessThan(0);
     expect(compareVersions("0.2.0+3f9a1c2e", "0.2.0")).toBe(0);
     expect(releaseVersion("0.2.0+3f9a1c2e")).toBe("0.2.0");
   });
@@ -27,6 +29,11 @@ describe("describeUpdateCheck", () => {
   it("names the install command for a newer release", () => {
     expect(describeUpdateCheck({ running: "0.2.0", latest: "0.3.0" }, { usesHub: false }))
       .toContain("npm install -g @blrbiran/cafe@0.3.0");
+  });
+  it("names git pull for a Git checkout", () => {
+    const text = describeUpdateCheck({ running: "0.2.0", latest: "0.3.0" }, { usesHub: false, checkout: true });
+    expect(text).toContain("git pull && npm ci");
+    expect(text).not.toContain("npm install -g");
   });
   it("sends a machine that uses a hub to the hub", () => {
     const text = describeUpdateCheck({ running: "0.2.0", latest: "0.3.0" }, { usesHub: true });

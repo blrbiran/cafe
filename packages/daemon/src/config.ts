@@ -246,8 +246,15 @@ export function homeId(home = cafeHome()): string {
  */
 export function foreignDaemonStep(home: string): string {
   // The encrypted port does not follow `port`, so a second Home needs its own of both.
-  const { port, security } = loadConfig(home);
-  return `if ${home} is the Home you meant, give it its own ports (any free ones): cafe config set port ${port + 10} && cafe config set security.tls.port ${security.tls.port + 10}; otherwise point CAFE_HOME at the Home that daemon belongs to`;
+  // An unreadable config.yml must not replace this refusal with a parse error (code review M6).
+  let port = DEFAULT_PORT;
+  let tlsPort = 4778;
+  try {
+    const config = loadConfig(home);
+    port = config.port;
+    tlsPort = config.security.tls.port;
+  } catch { /* the defaults */ }
+  return `if ${home} is the Home you meant, give it its own ports (any free ones): cafe config set port ${port + 10} && cafe config set security.tls.port ${tlsPort + 10}; otherwise point CAFE_HOME at the Home that daemon belongs to`;
 }
 
 /**

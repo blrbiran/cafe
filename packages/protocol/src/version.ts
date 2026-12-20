@@ -52,7 +52,20 @@ export function compareVersions(a: string, b: string): number {
   if (x.pre === y.pre) return 0;
   if (x.pre === undefined) return 1;
   if (y.pre === undefined) return -1;
-  return x.pre < y.pre ? -1 : 1;
+  // semver §11: dot-separated identifiers, numbers numerically and before words (code review M7).
+  const pa = x.pre.split(".");
+  const pb = y.pre.split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if (pa[i] === undefined) return -1;
+    if (pb[i] === undefined) return 1;
+    const na = /^\d+$/.test(pa[i]!) ? Number(pa[i]) : undefined;
+    const nb = /^\d+$/.test(pb[i]!) ? Number(pb[i]) : undefined;
+    if (na !== undefined && nb !== undefined) { if (na !== nb) return na - nb; continue; }
+    if (na !== undefined) return -1;
+    if (nb !== undefined) return 1;
+    if (pa[i] !== pb[i]) return pa[i]! < pb[i]! ? -1 : 1;
+  }
+  return 0;
 }
 
 /** Distinct cafe versions among online Daemons; more than one means the network runs mixed releases. */

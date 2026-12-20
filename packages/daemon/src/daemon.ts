@@ -1553,7 +1553,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** At start, on a TLS hub: remember what this process runs, so it never serves anything else. */
   recordRunningRelease(home: string): void {
     if (!this.isRoot || !this.tlsContext?.network || this.releaseArtifact) return;
-    this.releaseArtifact = new ReleaseArtifact(home, (m) => this.log(m));
+    this.releaseArtifact = new ReleaseArtifact(home, this.version, (m) => this.log(m));
     this.releaseArtifact.recordStart();
   }
 

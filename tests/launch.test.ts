@@ -52,6 +52,14 @@ describe("launchTarget", () => {
     }
   });
 
+  it("hands over when the Home is reached through a symlink", () => {
+    const s = setup({ protocol: PROTOCOL_VERSION + 1 });
+    const alias = mkdtempSync(join(tmpdir(), "cafe-launch-alias-"));
+    dirs.push(alias);
+    symlinkSync(s.env.CAFE_HOME, join(alias, "home"), "dir");
+    expect(launchTarget(s.own, { CAFE_HOME: join(alias, "home") })).toBeDefined();
+  });
+
   it("does not hand over to itself", () => {
     const s = setup({ protocol: PROTOCOL_VERSION + 1 });
     expect(launchTarget(s.bin, s.env)).toBeUndefined();
