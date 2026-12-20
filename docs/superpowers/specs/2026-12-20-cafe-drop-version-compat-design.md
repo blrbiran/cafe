@@ -1,6 +1,6 @@
 # Drop version compatibility (stage 1: one protocol, no feature negotiation)
 
-Round 169 · status: rev.1, for independent review
+Round 169 · status: rev.2. The independent review (§7) found 1 CRITICAL and 8 IMPORTANT; all are adopted. Where §7 differs from §2, §7 wins.
 
 ## 1. Why
 
@@ -136,3 +136,34 @@ C9 (cleaning old files in `~/.claude`, `~/.pi` and the Codex config) also needs 
 ## 6. Inventory reference
 
 The read-only inventory (Round 169) numbered the items C1–C27. Stage 1 covers C1–C6 and C8. Stage 2 covers C9–C19, C22 and C23. C24–C27 are release and diagnostic tooling, settled with the release and with #376.
+
+## 7. Independent review (rev.1 → rev.2), all adopted
+
+- **CRITICAL C1. `toolFeatures` stays.** It tells the daemon that a session is a pi session that asks before starting work. `task-stop.ts:161` branches on it, and the task-stop e2e scripts and team views read it. Only the playbook branch for "pi without `delegate` (an older build)" goes (`protocol/src/index.ts` ~349–356). `AgentIdentity.toolFeatures` and `PI_TOOL_FEATURES` stay.
+- **I1. The protocol is checked for every CLI call, in one place.** `requireProtocol()` runs at 11 call sites, but `ensureDaemon()` runs at 32. So `cafe inbox`, hints and children could still reach a daemon on the previous protocol right after a rebuild, before it restarts. The CLI's `api()` calls the process-cached `requireProtocol()` itself; only `/api/health` and the daemon-lifecycle calls that must work across a bump are exempt. The per-call-site calls become redundant and go. After that, deleting the "404 means an older daemon" fallbacks is safe.
+- **I2. `rootHandshaken` and `rosterShared` go.** `rootHandshaken` means "the Root said hello at least once since this daemon started", not "is connected". Its only reader is `rosterShared`, and nothing reads that. Delete `rootFeatures`, `rootFeatureList()`, `rootHandshaken` and `rosterShared`, and the two tests that poke `rootFeatures`. No new boolean.
+- **I3. Host authentication keeps a fail-closed check.** `verifyHostHello` requires `features.includes("host-auth-v1")`, and the inbound path requires that plus `hostAuthVersion === 1`. That check moves to `hostAuthVersion === 1` alone, which becomes a required `z.literal(1)` in the daemon/peer hello. A test keeps "a hello without it is refused with `host_auth_required`".
+- **I4. Local collection is a daemon option, not a shared constant.** `DaemonOptions.localCollection` defaults to false. The daemon decides alone, at the place that today reads `features()`. The CLI sends `collection` whenever `collect === "any"`; a daemon with the option off ignores it, as it does today. Tests and scripts that spied on `features()` set the option instead. Check `caller-identity.test.ts`: the replacement fingerprint includes `collection`. `scripts/check-managed-collection.ts` reads health `features`; it checks the option through health's own field (`localCollection: true` only when on) or drops that assertion.
+- **I5. `refusesForwards` keeps its current-build answers.** Only `unknown_method` ("an older release") goes. `unauthorized`, `not_task_owner` and `bad_request` stay final.
+- **I6. The TLS port default and `resolveDaemonUrl` stay.**
+  - `/api/tls` omits `tlsPort` whenever TLS is off, so the default is reached between current builds.
+  - `resolveDaemonUrl` also upgrades hand-set pins.
+  - The pre-§10.3 TLS config path is on-disk data, so it moves to stage 2.
+  - Only comments change.
+- **I7. Web `norm()` moves to stage 2.** It fills fields in *stored* Thread meta (ssh1 has such rows). Stage 2 applies the defaults once, on the daemon's read path or by migration, and then deletes `norm()`.
+- **I8. Tests.** Add to §4:
+  - `capabilities.test.ts`;
+  - `protocol-auth.test.ts` (FEATURES and protocol 7);
+  - `versions.test.ts` (7);
+  - the pi harness `legacyDaemon` and its delegation test;
+  - `routing-grace.test.ts`;
+  - the pi wake fallback "reconnected to an older release", which goes with `usesTaskGrants`.
+- **Minor, adopted:**
+  - The UI snapshot `features` goes too.
+  - `onWarning`/`drainWarnings` stay; they have live callers.
+  - `echoed` goes.
+  - `issue` and `issue?` go; they have no caller.
+  - "Optional fields become required" applies per connection kind only, and is otherwise left alone, because `InitializeParams` serves agent, ui and peer.
+  - `update.lock` and `legacyPrevious` read on-disk data, so they move to stage 2; `legacyOffer` goes only if no current caller sends a string operator.
+  - Docs to update: operations guide, `skills/cafe/references/teams.md` mixed releases, and the CLI tree fixture if help changes.
+  - Pi's `defer_unsupported` handling stays: the daemon raises it for runtime reasons.
