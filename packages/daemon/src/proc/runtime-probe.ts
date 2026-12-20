@@ -146,11 +146,6 @@ export interface RuntimeProbeOptions {
 }
 
 /**
- * Hold a read-only launch until its exact executable, extension and argv have passed an isolated
- * no-model probe. The extension reports the model-facing and registered tool sets; a fake write
- * call is not required (and is not exposed by either runtime's RPC dispatcher).
- */
-/**
  * The real path of the executable `binary` names: itself when absolute, else the first executable file
  * of that name on `path` (a relative entry is skipped). The daemon's probe and the CLI's "the daemon
  * does not see it yet" check (walkthrough P2-4) use this one lookup.
@@ -169,6 +164,11 @@ export function findExecutable(binary: string, path: string): string | undefined
   return undefined;
 }
 
+/**
+ * Hold a read-only launch until its exact executable, extension and argv have passed an isolated
+ * no-model probe. The extension reports the model-facing and registered tool sets; a fake write
+ * call is not required (and is not exposed by either runtime's RPC dispatcher).
+ */
 export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent, cafeExtension: string, opts: RuntimeProbeOptions): Promise<ProbeResult> {
   const realBinary = findExecutable(binary, opts.path ?? process.env.PATH ?? "");
   if (!realBinary) {

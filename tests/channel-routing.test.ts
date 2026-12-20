@@ -119,7 +119,8 @@ describe("channel routing (v4-11)", () => {
     const cliOpts = { addr: d.addr, home: d.home, cwd: dir };
     const failed = await runCafe(["ask", "anyone here?"], cliOpts);
     expect(failed.status).toBe(1);
-    expect(failed.stderr).toContain("no_channel_members");
+    // Round 171 (walkthrough P3-1): text reads as a sentence; the code stays in --json (below).
+    expect(failed.stderr).not.toContain("no_channel_members:");
     expect(failed.stderr).toContain("#default");
     expect(failed.stderr).toContain("#lab, #peer-loop");
     expect(failed.stderr.match(/#(?:lab|peer-loop)\b/g)).toHaveLength(2);

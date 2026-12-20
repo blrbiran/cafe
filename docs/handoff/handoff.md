@@ -130,13 +130,21 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **ADR-0008: loopback = the same system user.** The local Web may read the token and mint join commands; operator credential gates operations, not reading the token. No worker isolation on one machine; real isolation would be a new ADR (separate OS user/sandbox, or stop trusting loopback). **ADR-0009: `pending_events` is the causal buffer and stays** (gate `tests/causal-reorder.test.ts`); do not reopen its retirement without a new ADR.
 - **Round 93: one transaction per recorded event.** The SQLite commit is the commit point; the JSONL export is an after-commit action; the export watermark rides the next transaction (it may lag in memory, import heals a lost one). Do not add a standalone autocommit on the event path, do not publish inside a transaction, and do not set "landed" in-memory state (witness, `seen`) before the commit.
 - **Round 169: one release per network, no version compatibility (owner ruling).** There are essentially no users. Only the owner's Home and the tester's Homes matter, and the tester runs `main` from Git. All machines of a network upgrade together, and a connection on another protocol is refused.
-  - `PROTOCOL_VERSION` is 9 (Round 170). Any change the other side of a connection can observe bumps it.
+  - `PROTOCOL_VERSION` is 10 (Round 171). Any change the other side of a connection can observe bumps it.
   - There is no feature negotiation: no `features` lists and no "older daemon/CLI" fallbacks. Every CLI request except `/api/health` and `/api/shutdown` checks the protocol once per process in `daemonRequest()`.
   - For old *data*: migrate it once, then delete the code that reads the old form. This is stage 2; it waits until the tester's ssh1 Home is upgraded from schema v6 (see §5).
   - `toolFeatures` is not version negotiation. It marks a pi session that asks before starting work, and task stop reads it.
   - Host authentication requires `hostAuthVersion === 1`.
   - Round 170: the local collection policy (`localCollection`, `collection` request field, route policy, schema-13 fence) is deleted; there is one fan-out grace rule (below).
   - Round 170: on this machine a protocol mismatch is usually a daemon still on the previous build (the CLI runs the files on disk). `packages/cli/src/protocol-advice.ts` is the one rule for the message and next step; a person at a terminal on this Home's own older daemon gets it restarted once per command; scripts, `--json` and agent shells get `protocol_mismatch` with `next`.
+- **Round 171: a child runs its hub's release (#27, spec 2026-12-21 hub-release-follow rev.3).**
+  - A TLS hub serves the release it runs (`GET /api/release`, `/api/release.tgz`) only to an enrolled, unrevoked Host certificate (`daemon.enrolledBinding`, the one predicate `initialize` also uses). A checkout hub builds it on first request with `build-release --build-id`, only if the checkout still matches the fingerprint taken at daemon start; a release-tree hub packs its package `files`. The tarball is written in-process (`release-tar.ts`), never by the system `tar`.
+  - `cafe update follow` (a person on the child, A1) fetches it over the pinned link (`pinnedServerIdentity`, the one server-certificate check for links, renewal and follow) and applies it with the existing updater (`applyUpdate({ protocol })`). There is no plaintext path.
+  - The launcher (`packages/cli/src/launch.ts`, called first by both `bin/cafe.js`) runs `<home>/current` only when it is `lastGood` AND speaks a newer protocol; otherwise the install runs itself. Do not relax `lastGood`: a failed candidate must not take the repair commands down.
+  - Terminal pi/omp sessions and the skill load `<home>/extension/cafe.js` (omp installs `<home>/extension`) and `<home>/skill`; `cafe daemon run` points them at its own release (`refreshHomeLinks`). Do not write one install's path into pi/omp settings again.
+  - The cross-version contract (comment in `packages/protocol/src/version.ts`, `tests/release-contract.test.ts`) is the one exception to "no compatibility": what an older updater/launcher reads in a newer release. Change it only with a bootstrap note. The hello's `protocolVersion` is read before its schema.
+  - A daemon starter (`startLocalDaemon`) waits while another process holds the Home's maintenance lock; `cafe daemon run` and job starts never do (the updater starts its candidate through them).
+  - Not done (A2): the daemon triggering the follow by itself. Under systemd a process the daemon spawns dies with the unit, so A2 needs its own unit (`systemd-run --user`) proven on CI first.
 - **Round 170: the schema only moves forward.** The daemon ladders every Home to `SCHEMA_VERSION` (14) on open; there are no lazy fences (13/14 are no-op steps). A release opens at most its own schema. `cafe update` falls back to the previous release only when that release can open the database; otherwise nothing is restored automatically (the candidate stays, the report names `backups/<to>-pre-update`). Do not add a lazy fence or an automatic backup restore back.
 - **Round 94: protocol 2 (owner's flag day).** `PROTOCOL_VERSION` is 2 and `initialize` refuses every other protocol — Host links *and* Agent clients (a pi/omp TUI session that loaded the old extension must be restarted). Do not add compatibility branches back; the next breaking change bumps the protocol again. `Store.appendEvent` returns the seq it assigned: use it instead of `lastSeq()` around an append (an `order.replaced` projection still reads the last seq at projection time, because `finishTracking` appends nested events). Daemon sockets are `batchedFrames(ws)` (cork for one synchronous run). The leaf TOFU pin is gone: the CA fingerprint is the trust anchor and the Host ID + key binding recorded at enrolment is the per-peer check.
 - Terminology is fixed in `GLOSSARY.md`. Do not use "producer" or "consumer".
@@ -314,112 +322,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 170 — 协议不符的提示收成一处并自动重启本机旧 daemon（#472）；删掉从未启用的收集策略，迟到答复在所有网络模式都会显示（#332/#471）；schema 只向前；协议 9
+%%ROUND171%%
 
-**起因与裁定。**
-- 台账开放项：#376（等 ssh1）、#457（等发布）、新开 #471（P3）、#472（P2）。用户要求按「从一开始就有这个需求会怎么设计」重看，并允许重新审视旧裁定。
-- 我提的三项建议，owner 本轮全部同意：
-  1. #332：删掉从未启用的 local collection 策略。默认的 grace 只跳过从没确认的成员；已确认的成员不标 skipped，它晚到的答复照常显示。
-  2. schema 只向前迁，去掉 13/14 惰性围栏；回退靠旧版本能否打开当前 schema 来判断。
-  3. #472：本机 daemon 跑旧协议时，人在终端里敲的命令自动重启它，脚本、`--json` 和 agent 只给提示。
-- 本轮授权：改写判据、付费真跑、合并并推送 main。
-
-**做了什么（分支 round-170 + round-170-impl，已合并到 main）。**
-1. **#472 协议不符的提示（`packages/cli/src/protocol-advice.ts`）。**
-   - 一条规则给出说明和下一步：
-     - 本机 daemon 协议更旧：`cafe daemon restart`；
-     - 本机 daemon 协议更新：这个 cafe 命令是旧的；
-     - 别的机器：所有机器跑同一版本。
-   - `requireProtocol`、`cafe daemon status` 和 `cafe doctor` 都只读这一条规则。
-   - `--json` 的错误码是 `protocol_mismatch`，`next` 是独立字段。
-   - 自动重启的条件：stdin 和 stderr 都是 TTY、没加 `--json`、没设 `CAFE_DAEMON`、不是 Codex/Claude Code（`callerDefaults`）。Cafe 自己的 worker 带 `CAFE_DAEMON`，pi 的 bash 工具不是 TTY，所以都不会触发。
-   - 每条命令最多重启一次。重启后协议仍是旧的，就提示「自启动任务跑的是另一份安装」，要在想用的那份 cafe 里执行 `cafe daemon install`。
-2. **#332 删掉 local collection 策略（spec `docs/superpowers/specs/2026-12-21-cafe-collection-and-forward-schema-design.md` rev.2）。**
-   - 删掉的部分：
-     - protocol 的 `CollectionPolicy`、事件上的 `collectionPolicy`、请求的 `collection` 字段；
-     - daemon 的 `localCollection` 选项和健康字段；
-     - 每个 `if (policy)` 分支，包括 dispatch、deliver、canDeliverLocal、agentEvent、recordEvent、acceptAgentFinal、replyAs 和 recover；
-     - order-core 和 shell 的策略分支；
-     - schema 13 的围栏写入；
-     - 4 个原生演练脚本和对应测试。
-   - 净删约 1500 行。没有数据要迁：这个选项从来设置不了，所以没有任何 Home 写过策略事件。
-3. **grace 的新规则。**
-   - 从没确认的成员照旧记为 skipped；已确认的成员不发任何事件，只是不再等它。
-   - `thread-state.ts` 在 `done` 关闭时，把 `acked` 改成新的 TargetState `unanswered`。这是唯一的投影：CLI follow 读它（`--json` 字段是 `unanswered`，文本是「had not answered when this question closed; if it answers, the answer is added to the Thread」），Web 标签显示「关闭时未回答」，`cafe thread` 也照此打印。
-   - 迟到的 final 会把 pending、acked、unanswered 或 skipped 升级为 replied。
-   - 恢复时按日志重新设定 grace，重启前后窗口一致。
-   - 跟进消息仍只发给关闭前答过的人。
-4. **迟到答复在所有网络模式都能看到（#332 真正丢数据的地方）。**
-   - 原来的问题：TLS 网络里，agent 的 final 要等 owner 发 `order.final-accepted` 才可见，而 owner 只接受仍在跟踪、还开着的 Order，所以关闭后到的答复存下来了，却永远看不到。
-   - 现在 `acceptAgentFinal` 只有一条判断，Order 开着还是关了都一样：Order 归本机所有、assignment 证据齐、这个 agent 在这个 Order 上还没有被接受过的 final（新的 `OrderFacts.accepted`，走 `events_order_type_seq` 索引）。
-   - `allowsEventAfterClose` 允许写下 close 的那台 Host 在关闭之后再发 `order.final-accepted`。
-   - 接受事件和答复在同一个 group 里提交。
-   - Order 结果给迟到的 final 标 `late`，被 replace 关掉的 Order 也一样。
-   - pi 的提问方会被迟到的答复唤醒一次（「A later answer from …」），重连追补时也包括迟到答复。pi 把 grace skip 说成「had not picked up the question」，不再说 declined。
-5. **schema 只向前。**
-   - daemon 打开时直接迁到 `SCHEMA_VERSION` 14：13 和 14 是空步骤，`OPEN_SCHEMA_VERSION`、`TASK_STOP_SCHEMA` 和 `fencedTable` 都删了。
-   - `cafe update` 的回退：旧版本能打开当前 schema 才换回（停机前查一次，持租约后用已知上限再核一次）；打不开就不自动恢复，新版本保持 current，报告写明升级前备份的位置。如果候选版本已经被停掉，就再启动它一次。
-   - 删掉 `update-managed-recovery.ts`（witness 和 `restoreOnline`）、`startIdleLaunchd`/`launchdIdle`，以及受管围栏的测试矩阵。
-6. **协议 9。** operations 指南（中英）、升级器规格、§4 和 §8 规则都已同步。
-
-**评审。**
-- spec 独立评审：2 条 CRITICAL、6 条 IMPORTANT，全部采纳（spec §7）。
-  - C1：「事件日志没变」证明不了恢复备份不丢数据。删 Thread、retention、Connector 都不写事件；`migrate:false` 进程可能在换文件时还开着 WAL。所以删掉了「自动恢复备份」这条分支。
-  - C2：接受事件和答复的原子性由 group commit 保证。
-  - 其余：投影只做一处；用户看到的措辞写成「关闭时尚未回答」这种过去时；pi 的迟到唤醒；一条接受规则；重新设定 grace；结果标 `late`。
-- 分支评审：没有 CRITICAL，1 条 IMPORTANT、7 条 MINOR，全部采纳。
-  - IMPORTANT：自动重启失败后，同一进程里的重试循环会反复重启；现在每个进程只重启一次。
-  - MINOR：自启动任务指向另一份安装时的提示、replace 后的 `late`、pi 的中性措辞和重连追补、回退被拒后再启动候选版本、Web 用短标签、文档写明「在真实终端里跑命令的 agent 工具也可能触发重启」。
-
-**门禁与现场。**
-- `gate:release` 7 步全过：
-  - 完整回归 2960 个通过、3 个跳过；
-  - multi-Host 压测 236 s；
-  - 页闸门；
-  - routing eval；
-  - authority drill；
-  - 发布冒烟；
-  - 从 npm 0.1.5 升级。
-- 单独跑的 multi-Host 压测：分支 73 s、base 81 s，没有新增失败。
-- typecheck：根目录、web 和 scripts 都通过。
-- 首轮完整回归有 5 个失败，都是有意的行为变化，已改测试：
-  - 关闭后 owner 的接受事件现在允许；
-  - 恢复时重新设定 grace（`order-recovery-answers` 记为有意变化，写明理由）。
-- 本机现场，过程顺序如下：
-  1. 先 `cafe daemon backup` 到 `~/.cafe/backups/pre-round170.db`（schema 12）。
-  2. `cafe --json threads` 返回 `{"error":"protocol_mismatch",…,"next":"…cafe daemon restart"}`，没有重启。
-  3. 在 Claude Code 的 shell 里（`CLAUDECODE=1`）用 `script` 模拟终端，只给提示，没有重启，符合设计。
-  4. 去掉这个标记后再跑 `cafe threads`：stderr 打印一行「restarting it on this one (protocol 9)」，daemon 重启，命令继续输出列表。
-  5. `cafe daemon status` 显示 `schema: v14 (migrated from v12 on this start)`；doctor 全部通过；health 里 protocol 9、没有 `localCollection`、refusals 为 0；4 个 headless agent 都重新注册。
-  6. Web 已重建。
-- 付费真跑（pi 3 次）：在 TLS Root 上对 teamlab 广播「PONG <name>，rev 先 sleep 25」。
-  - 编号：Thread `01MAA5WT8M8QKRX23AXS9927CB`。
-  - `cafe ask --json` 返回 `status: done`，replies 是 orch 和 dev，`unanswered` 是 `["rev#1@birandeMacBook-Pro"]`。
-  - 25 s 后 rev 的 `PONG rev` 出现在 `cafe thread` 里，位于「— done」之后，`targets` 里三个都是 replied，没有任何 skipped 行。
-- 本轮的一个坑：在 worktree 里，`node_modules` 原本是指向主检出的符号链接。`rm` 有 `-i` 别名，链接没删掉，`npm ci` 就顺着链接清空了主检出的 `node_modules`。已在主检出重新 `npm ci`，没有用户数据受影响。已写进 §8。
-
-**下一步 / 等人。**
-- 版本兼容 stage 2：仍等 ssh1 从 schema v6 升级并完成 #376 复测，清单见 history.md 里的 Round 169。本轮已经去掉了围栏和 `OPEN_SCHEMA_VERSION`，stage 2 里「最低 schema 提到 12、用一份 DDL 取代阶梯」这一项不受影响。
-- 发布 0.2.0：仍由 owner 决定。
-- 分支 round-170 和 round-170-impl 删不删，等 owner 决定（round-169 也一样）。worktree `../cafe-r170` 已移除。
-- 已知未做（spec §7 M3）：grace 关闭之后仍在工作的成员，task stop 停不到它，和以前一样。
-
-**给台账维护者的建议。**
-
-```text
-#472｜建议改为「已修」P2。协议不符的说明和下一步现在只有一条规则（packages/cli/src/protocol-advice.ts），requireProtocol、cafe daemon status、cafe doctor 都读它：--json 输出 error: "protocol_mismatch"，message 只写双方协议，next 是独立字段；本机 daemon 协议更旧时 next 是 cafe daemon restart（doctor 也一样），远端是「所有机器跑同一版本」，本机 daemon 更新时提示这个 cafe 命令是旧的。另外，人在终端里敲命令、对象是本 Home 自己的旧协议 daemon 时，CLI 会自动重启它（stderr 说明）然后继续执行；脚本、--json、Codex/Claude Code 和 Cafe 的 worker 只拿到上面的提示；每条命令最多重启一次，重启后仍是旧协议就提示自启动任务跑的是另一份安装。复测：在 Git 检出里拉到新 main 之前，旧 daemon 先跑着；拉取后 cafe --json threads 应返回 error protocol_mismatch 和 next；在普通终端里敲 cafe threads，应看到一行 restarting 提示，然后列表正常输出，cafe daemon status 显示 protocol 一致。
-#332｜建议从「延后」改为「已修」P2，判据按新做法改写。不再启用 local collection 策略（整套删除，从未在任何 Home 写过数据）。默认的 grace 规则改为：第一个答复加 2 秒后问题结束，从没确认的成员记为 skipped；已确认、正在干活的成员不再被标成 skipped，Thread 里显示为 unanswered（Web：关闭时未回答；cafe ask/wait 打印 had not answered when this question closed，--json 有 unanswered 字段）。它之后的答复照常显示（标 late），状态变成 replied，也计入回答统计；TLS 网络以前会把这种迟到答复存下却永远不显示，这是这次真正修掉的丢数据问题。pi 的提问方会被迟到答复唤醒一次。想等所有人答完仍用 --collect all。真跑：TLS Root 上广播，Thread 01MAA5WT8M8QKRX23AXS9927CB，rev 晚 25 秒答，ask 返回 unanswered: [rev]，随后 cafe thread 里出现 PONG rev，三个目标都是 replied。复测：广播给两个 agent，让其中一个先 sleep 20 再答，看 cafe ask 输出的 unanswered 行和之后 cafe thread 里的迟到答复。
-#471｜建议改为「不需要」或「已修」P3（门禁随功能一起删除）。check-managed-collection.ts 及另外 3 个原生演练脚本已删除；local collection 不再存在，没有要验证的启用门禁。operations 指南里「unless the daemon is started with it」等措辞已删除，改为「daemon 启动时把数据库迁到 schema 14」。
-#376｜维持「部分解决」P0，复测方式不变（见上轮）。注意：现在是协议 9，Root 和 ssh1 要一起升级到当前 main；daemon 启动时 schema 直接迁到 14（围栏已去掉），升级后 cafe daemon status 显示 schema v14。仍请贴回 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'" 的输出（升级前跑一次更有用：能看到 ssh1 原来的版本）。
-#457｜维持「部分解决」P3，等 owner 决定发布 0.2.0。
-#330｜建议从「延后」改为「决定不改」（不值得再做）：handoff 已瘦身，其余 docs 和台账归档收益很低。
-#27｜维持「延后」，补一句：协议不同就拒绝连接之后，多机用户只能逐台升级；有 npm 用户之前，应该先做全网升级。
-新行为（请测试者知悉，不是缺陷）｜协议升到 9，所有机器升级到同一 main 并重启 daemon、所有 pi/omp/Claude 会话和 Web 页面。schema 只向前：daemon 启动就迁到 14，没有惰性围栏；cafe update 自动回退只在旧版本能打开当前 schema 时进行，否则新版本保持当前，报告写明升级前备份位置。/api/health 不再有 localCollection 字段。
-复核（不改）｜#18、#33、#39、#73、#299、#328、#329、#343、#349、#378：本轮改动不碰它们的触发条件，维持。
-台账文件｜issue-20261119.archive.md 仍缺失，请测试者执行 issuemd sync issue-20261119.md --archive-lost（先加 --dry-run），再把归档文件和台账一起提交。
-```
-
-Earlier rounds (Round 169 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 170 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
@@ -577,6 +482,9 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 - **Round 162 (Codex).** Codex's `thread/turns/list` defaults to the `summary` view, which drops commands and file changes: anything judging "did it act" must ask `itemsView: "full"`. `SessionStart` fires at a session's first message (not when the TUI opens) and also for `codex exec`; `thread/read` `originator` tells them apart. A hook's parent is Codex's shared app-server daemon, not the TUI. Test real Codex in an isolated `CODEX_HOME` (copy `auth.json`, drop `[hooks.state]`/`[projects]` from `config.toml`) with an invalid model (`-m no-such-model`): no tokens, and the person's Codex config is untouched; stop the isolated Codex daemon afterwards (`CODEX_HOME=… codex app-server daemon stop`, then its `pid-update-loop`). An isolated cafe daemon needs its own `port`, `security.mode plaintext`, `discovery false`, `mode root` in its `config.yml`. Never edit code while the full suite runs: the reruns record fake flakes in `tests/.flaky.jsonl` (restore it).
 
 - **A git worktree must get its own `node_modules` (Round 170).** Never symlink it to the main checkout's: `rm` is aliased to `rm -i`, so a scripted `rm` of the link silently does nothing, and `npm ci` in the worktree then empties the main checkout's `node_modules` through the link. Run `npm ci` in a fresh worktree directly.
+
+- **An isolated Home still shares the OS account's autostart job (Round 171).** The launchd/systemd job is per OS user, so `cafe update apply/follow` or `cafe daemon start` in a scratch `CAFE_HOME` finds the real account's job and refuses (`service_job_foreign` / `service_job_unknown`). An isolated check sets `CAFE_SERVICE_ACCOUNT_HOME=<scratch>` (also changes the job label) — see `scripts/check-hub-follow.ts`. Never test this against the real job.
+- **Scripted edits: assert each replacement is unique (Round 171).** Python `str.replace` replaces every occurrence; an `old` block that also appeared in `extension uninstall` was silently edited too. Check `s.count(old) == 1` before replacing.
 
 ## 9. Working with this user
 
