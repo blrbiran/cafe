@@ -330,10 +330,14 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 2. **复制拒绝持久化（#376 这一类）。**
    - 收到别的 Host 的事件但被拒绝，以前只在内存里留最近 20 条，重启就没了，`cafe doctor` 也不提。
    - 现在存进 `state_replication_refusals`：按 eventId 为键，保留最新 1000 条，内存里有镜像，poison 跳过也记录。
-   - 同一事件之后成功落盘时，这条记录自动消失。
+   - 记录会在这些情况下自动消失：
+     - 同一事件之后成功落盘；
+     - 它的 Thread 在本机被删除或清理；
+     - 之后再收到它时被判为 `tombstoned`；
+     - 超过 `retention.days`。
+   - 每条拒绝记下来自哪种日志链接（mode）。只要还有未解决的拒绝，daemon 每次启动都会忘掉那种链接的读取位置，从头重读对端的日志：已有的行只花一次 key 读，被拒的事件通过已认证的链接交给当前版本重新判断。所以升级修好 bug 后重启就能自愈，不用人工对账。这把 #376 的一次性 `LEGACY_REPLAY_MARK` 推广成了通用机制，stage 2 删掉那个标记。
    - `/api/health` 的 `replication.refusals`（含 count、byCode、recent）取代了 `recentRejections`。
    - `cafe doctor` 多一项 `replication` 检查：有拒绝时报 warn，写明数量、错误码和最新的原因。
-   - 没有做「升级后自动重试」：要么在本地伪造对端身份，要么沿用 thread repair 机制，都牵涉安全判断。拒绝事件很少见，下次真遇到再做；完整设计思路在 spec §2.2 之外，见本节「下一步」。
 3. **协议 8：一个网络一个版本（版本兼容 stage 1）。**
    - spec：`docs/superpowers/specs/2026-12-20-cafe-drop-version-compat-design.md`，rev.2。独立评审提出 1 条 CRITICAL、8 条 IMPORTANT，全部采纳，记在 §7。
    - plan：`docs/superpowers/plans/2026-12-20-cafe-drop-version-compat-stage1.md`。
@@ -347,6 +351,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
      - pi playbook 里「旧版本没有 delegate」的分支；
      - pi 里「daemon 不发启动授权」的唤醒路径。
    - CLI 的每个请求（`/api/health` 和 `/api/shutdown` 除外）都在 `daemonRequest()` 里检查协议，每个进程只查一次（评审 I1）。
+   - 本机协议不符时，提示 `cafe daemon restart`；`cafe daemon status` 先读 health，协议不符时也能给出结果和下一步，不会直接报错（分支评审 I1）。
    - Host 认证改为 `hostAuthVersion === 1`，仍然 fail-closed（评审 I3）。
    - local collection 改成 daemon 选项 `localCollection`，默认关（评审 I4）。
    - 远程 `--replace` 直接拒绝，提示到持有 Thread 的机器上执行。
@@ -366,6 +371,10 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
    - 结论回到原 Order，包含候选 SHA、评审编号、跑过和省略的检查（lint/build 没有配置）、blockers none，最后一行是 `lesson: none · proposed: none`。
    - 我在干净检出上独立复跑，38/38 通过。mon 没有记录异常。
 
+**评审。**
+- spec 独立评审：1 条 CRITICAL、8 条 IMPORTANT，全部采纳（spec §7）。
+- 分支评审：没有 CRITICAL，4 条 IMPORTANT 全部采纳（spec §8）。
+
 **行为变化（要告诉测试者）。**
 - 协议 8：所有机器都要升级到同一 `main`，并重启 daemon、pi/omp/Claude 会话和 Web 页面。旧扩展的会话连接时会收到 `protocol_mismatch`。
 - CLI 对协议不同的 daemon 一律拒绝，包括 `cafe threads` 这类只读命令。
@@ -381,6 +390,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - 发布冒烟；
   - 从 npm 0.1.5 升级：0.1.5 的会话保留，agent 回来后在新版本上照常回答。
 - typecheck：根目录、web 和 scripts 都通过。
+- 分支评审修复之后又跑了一遍：完整回归 2984 个通过、3 个跳过、0 失败，multi-Host 压测和页闸门也都通过。
 - 之前单独跑完整回归时有 3 个失败，都是测试本身的问题，已修：
   - 两条 playbook 断言针对的是已删的旧版本分支；
   - 一个 ownership 测试替身的 health 没报协议版本。
@@ -399,14 +409,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - C9：每台机器先跑一次 `cafe extension install` 和 `cafe claude install`，再删清理旧文件的代码；
   - 同时处理 `gate:release` 里「从已发布版本升级」那一步（C24）：0.1.5 是协议 1、没有 schema 阶梯的版本，最低 schema 提高后这一步会失败。要么先发 0.2.0，要么这次发布去掉这一步。
   - 未定项：C20（8 个 Thread 没有 `orderHost`，最新的是 12-01）和 C21（50 条带 text 的 `final-accepted`，最新的是 12-03）要先确认当前代码还会不会写出这种数据；schema 13/14 的 fence 和 `cafe update` 回退到旧版本，等 owner 决定。
-- 复制拒绝的自动重试：真遇到下一次复制拒绝 bug 时再做。做法是按被拒事件的 (peer, mode, thread) 标记 thread repair，通过已认证的链接重新取历史；不要在本地重放存下的事件。
 - 发布 0.2.0：不急，等 owner。
 - 台账归档 `issue-20261119.archive.md` 仍然缺失。由测试者执行 `--archive-lost`。
 
 **给台账维护者的建议。**
 
 ```text
-#376｜维持「部分解决」P0，复测方式简化。本轮把「收到但被拒绝的事件」持久化（state_replication_refusals，重启后仍在，同一事件之后落盘就自动消失），cafe doctor 新增 replication 检查：有拒绝时 warn，列出数量、错误码和最新原因。/api/health 里 replication.recentRejections 改名为 replication.refusals（count、byCode、recent）。复测：先备份 ~/.cafe/cafe.db 与 -wal，ssh1 升级到当前 main（协议 8，Root 和 ssh1 要一起升级，并重启各自的 daemon 和 agent 会话），等补齐完成后在 ssh1 跑 cafe doctor：不应出现 replication 警告；再看 4 个旧 Thread 的 order.routed 是否到齐。请顺便执行 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"，把输出贴回台账：这是删除旧数据兼容代码（stage 2）的前提。
+#376｜维持「部分解决」P0，复测方式简化。本轮把「收到但被拒绝的事件」持久化（state_replication_refusals，重启后仍在，同一事件之后落盘就自动消失），cafe doctor 新增 replication 检查：有拒绝时 warn，列出数量、错误码和最新原因。/api/health 里 replication.recentRejections 改名为 replication.refusals（count、byCode、recent）。之后只要还有未解决的拒绝，daemon 每次启动都会从头重读对应链接的日志，让当前版本重新判断，所以升级修好 bug 后重启就能自愈。复测：先备份 ~/.cafe/cafe.db 与 -wal，ssh1 升级到当前 main（协议 8，Root 和 ssh1 要一起升级，并重启各自的 daemon 和 agent 会话），等补齐完成后在 ssh1 跑 cafe doctor：不应出现 replication 警告；再看 4 个旧 Thread 的 order.routed 是否到齐。请顺便执行 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"，把输出贴回台账：这是删除旧数据兼容代码（stage 2）的前提。
 #409｜建议改为「已修」P2。真实一轮已在 teamlab 演示仓库完成（owner 授权付费）：brief 写明 verification targeted、要求 plan 列出跑与不跑的检查、stop 条件、authority、report 格式和 lesson 行。orch 委派 dev，候选 598d1c0，再派 rev 评审（Thread 01MA9QA8H0H25ZEB3WX47XGJNZ / Order 01MA9QA8H05X2REQ79TYA8TV3S，APPROVE，rev 在 detached 检出上自己跑了测试）。结论回到原 Order（Thread 01MA9Q8ZYANAP17PSGK0KRBJNT / Order 01MA9Q8ZYB3GWG4DSN9BRZW8G7）：候选 SHA、评审编号、跑过的检查（定向 10/10、全量 38/38）、省略项（仓库没有配置 lint/build）、blockers none，最后一行 lesson: none · proposed: none。独立在干净检出复跑 38/38。observer mon 没有异常可记。复测：cafe thread 01MA9Q8ZYANAP17PSGK0KRBJNT --children。
 #457｜维持「部分解决」P3。owner 裁定：目前基本没有用户、测试者跑 Git 最新 main，发布不急，仍由 owner 决定何时发布 0.2.0；发布后按原复测关闭。
 #346｜建议从「延后」改为「不是缺陷」（前提不存在）。strict relay 的异步预检已不存在：dispatch() 现在同步调用 commitAssignment()，await 之后的路径要么重新走 orderInput 由 reducer 判定，要么经过唯一的守卫 canDeliverLocal。不需要 stateVersion。
