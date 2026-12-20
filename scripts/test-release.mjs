@@ -216,9 +216,10 @@ try {
   });
   serve.kill();
 
-  check("skill install links the packaged skill", () => {
+  check("skill install links the packaged skill (through this Home's skill link, Round 171)", () => {
     const outText = execFileSync(cafeBin, ["skill", "install"], { env: { ...env, HOME: fakeHome }, encoding: "utf8" });
-    assert(outText.includes(join("@blrbiran", "cafe", "skills", "cafe")) || outText.includes(join(pkg.name, "skills", "cafe")), outText);
+    const resolved = realpathSync(join(fakeHome, ".claude", "skills", "cafe"));
+    assert(resolved.includes(join("@blrbiran", "cafe", "skills", "cafe")) || resolved.includes(join(pkg.name, "skills", "cafe")), `${resolved}\n${outText}`);
   });
 
   check("claude install --dry-run finds the packaged Claude Code plugin", () => {

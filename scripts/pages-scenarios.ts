@@ -354,7 +354,7 @@ if (import.meta.main) {
   if (process.argv.includes("--plans")) console.log(plans(traces[0]!.snapshot));
   else {
     const only = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length).split(",");
-    const set: typeof SCENARIOS = process.argv.includes("--indexes") ? INDEX_SCENARIOS : SCENARIOS;
+    const set: Array<{ name: string; setup: string | ((db: DatabaseSync) => void); rewrite?: (op: TraceOp) => TraceOp | TraceOp[] }> = process.argv.includes("--indexes") ? INDEX_SCENARIOS : SCENARIOS;
     console.log(compare(traces, set.filter((s) => !only || only.some((o) => s.name.startsWith(o)))));
   }
 }
