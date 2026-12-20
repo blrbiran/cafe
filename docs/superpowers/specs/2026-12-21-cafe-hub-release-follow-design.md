@@ -260,3 +260,20 @@ Left out of A1 because each of these needs the native-service CI job or a longer
   - Accepted: the 404 wording, `host_revoked`, the Windows note, and the per-user note for the pi settings.
   - Not yet accepted: exposing the hub artifact id in health, which waits for A2.
   - Closed: honouring the person's stop during a follow. A person runs the follow in A1.
+
+**rev.2 → rev.3 (re-review, same reviewer).** Accepted; these points override the sections above where they differ:
+- **N1 CRITICAL:** `daemon_updating` lives only in the CLI's `startLocalDaemon`/`ensureDaemon`. That covers implicit starts, `daemon start --auto`, the #472 restart and a person's `daemon start`/`restart`. These *wait* up to 90 s for maintenance to end and continue if the daemon is healthy; otherwise they refuse. `cafe daemon run` and job starts are never refused, because the updater starts its candidate through them inside its lock. A test covers an apply while a concurrent `daemon start --auto` waits.
+- **N2:** the checkout artifact builds its web into the scratch output (vite `--outDir`) and never writes `packages/web/dist` in the hub's checkout.
+- **N3:** the source fingerprint also covers `package-lock.json` and `node_modules/.package-lock.json`. It is taken at daemon start; modules imported lazily later are what that start would load.
+- **N4:** after a second follow whose fallback is refused, the launcher drops back to the person's install, not to the earlier healthy follow. This is accepted and documented: commands keep working, and the forward fix is the next follow.
+- **N5:** the ustar writer refuses names it cannot encode, sizes over 8 GiB and links. Release files are written with mode 0644 or 0755 (executable bit kept).
+- **I6:** the route passes the TLS socket to one method that checks `authorized`, then `enrolledBinding`.
+- **§3.3 additions:**
+  - the sidecar locks (`daemon-lease.db`, `maintenance-lock.db`, `daemon.lock`) and their meaning;
+  - `update.json` as a schema (`current`, `lastGood`, `previousGood`, `pending`, `log[]` with `action` in `apply | rollback | follow`);
+  - the `homeId(home)` derivation;
+  - the `config.yml` `port` and `security.tls` fields the updater reads;
+  - `/api/drain` authorization;
+  - the JSON-RPC frame and error envelope and the method name `initialize`.
+- **SIGHUP:** the guide says to run `cafe update follow` in tmux or under `nohup` over ssh. The same already holds for `update apply`.
+- **MINOR:** `follow` compares the served artifact's version with the child's running version, never the hub's health version.
