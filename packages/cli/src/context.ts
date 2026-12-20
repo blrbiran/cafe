@@ -1,3 +1,4 @@
+import type { StoppedAgent } from "../../daemon/src/supervisor.ts";
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
@@ -80,6 +81,11 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
     });
   }
   return (await remoteRequest)(path, init);
+}
+
+/** #461: agents a person stopped on this daemon, with how they last ran; none from an older daemon (404). */
+export function stoppedAgents(): Promise<StoppedAgent[]> {
+  return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
 
 export async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
