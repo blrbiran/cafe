@@ -186,14 +186,16 @@ export class OrderShell<T extends ShellTracking> {
   }
 
   /**
-   * Lease every target the final state says is still live. Grace is deliberately not re-armed.
+   * Lease every target the final state says is still live, and re-arm the deadline and grace.
    */
   armFromState(t: T): void {
     const leases = reduceArmFromState(t.state);
     for (const agentId of leases.dispatch) this.deps.park(t, agentId);
     for (const agentId of leases.ack) this.armAck(t, agentId);
     for (const agentId of leases.heartbeat) this.armHeartbeat(t, agentId);
-    this.armDeadline(t);
+    // Round 170 review M1: a fan-out whose first answer the replay found keeps its grace window; a
+    // window that ended during the restart fires at once instead of waiting for the deadline.
+    this.syncTimers(t);
   }
 }
 

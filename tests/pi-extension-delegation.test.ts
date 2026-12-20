@@ -485,6 +485,27 @@ describe("a report reaches the Agent that asked (v4-22)", () => {
     expect(reportWakes(pi)[1]!.options.triggerTurn).toBe(false);
   });
 
+  // #332 (Round 170): a member that had not answered when the question closed answers later; that
+  // answer reaches the asker the way a report does (once with a wake), not dropped with the close.
+  it("wakes the asker with an answer that arrives after its Order closed", async () => {
+    const { pi, root } = await setup();
+    const { CafeClient } = await import("@cafe/protocol/client");
+    const me = identity("late", { channels: ["lab"] });
+    let handle: { reply: (t: string, f?: boolean) => Promise<void> } | undefined;
+    const client = new CafeClient({ daemon: root.addr });
+    cleanup.push(() => client.close());
+    client.onOrder((h) => void h.ack().then(() => { handle = h; return h.reply("first look", true); }).catch(() => {}));
+    await client.connect(me);
+    const asked = await idsOf(root, await pi.tools.get("cafe_ask").execute("a1", { body: "check this", to: "late", channel: "lab" }));
+    await waitFor(() => root.daemon.thread(asked.threadId)?.meta.status === "done");
+    await waitFor(() => handle !== undefined);
+    await handle!.reply("the full answer", true);
+    const lateWakes = () => pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("A later answer from"));
+    await waitFor(() => lateWakes().length === 1);
+    expect(lateWakes()[0]!.options.triggerTurn).toBe(true);
+    expect(String(lateWakes()[0]!.message.content)).toContain("the full answer");
+  });
+
   it("keeps a report for an earlier Order when a follow-up is open in the same Thread", async () => {
     const { pi, root } = await setup();
     const orch = await reporter(root, { holdFollowups: true });

@@ -134,8 +134,6 @@ const zh = {
   backToParent: "← 回到父会话",
   closedLabel: "已关闭",
   latestTargets: "最近一轮的目标状态",
-  /** #332: acknowledged, no answer yet, and the question already closed at the first answer. */
-  targetStillWorking: "仍在处理，答复会补到这里",
   targetState: {
     replied: "已回复",
     declined: "婉拒",
@@ -144,6 +142,7 @@ const zh = {
     pending: "等待中",
     acked: "已接收",
     delivered: "已送达",
+    unanswered: "关闭时尚未回答，答复到了会补在这里",
   } as Record<string, string>,
   orchestrator: "orchestrator",
   teamRevision: "名册版本",
@@ -829,7 +828,6 @@ const en: Dict = {
   backToParent: "← Back to the parent conversation",
   closedLabel: "closed",
   latestTargets: "Latest turn targets",
-  targetStillWorking: "still working; its answer will appear here",
   targetState: {
     replied: "replied",
     declined: "declined",
@@ -838,6 +836,7 @@ const en: Dict = {
     pending: "pending",
     acked: "accepted",
     delivered: "delivered",
+    unanswered: "had not answered when this closed; a later answer appears here",
   } as Record<string, string>,
   orchestrator: "orchestrator",
   teamRevision: "roster revision",

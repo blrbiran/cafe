@@ -1294,7 +1294,8 @@ export function eventAssignments(event: ThreadEventBody): JournalAssignmentT[] {
 export const TaskStatus = z.enum(["working", "awaiting_report", "done", "failed", "cancelled", "unknown"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
 
-export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden"]);
+/** `unanswered` (Round 170, #332): acknowledged, and had not answered when the turn closed `done`; a late answer turns it into `replied`. */
+export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden", "unanswered"]);
 export type TargetState = z.infer<typeof TargetState>;
 
 /**

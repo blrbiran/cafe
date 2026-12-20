@@ -118,7 +118,7 @@ describe("fan-out wait policy (#39)", () => {
     const events = await untilClosed(c, res.threadId, res.orderId);
     // Nothing calls the working member skipped (Round 170: it acknowledged; grace only ends the wait).
     expect(events.some((e) => e.event.type === "order.declined")).toBe(false);
-    expect(d.daemon.thread(res.threadId)!.meta.targetStates).toContainEqual(expect.objectContaining({ agentId: slow.rec.agentId, state: "acked" }));
+    expect(d.daemon.thread(res.threadId)!.meta.targetStates).toContainEqual(expect.objectContaining({ agentId: slow.rec.agentId, state: "unanswered" }));
 
     // The late reply lands, marked late, and the member's state becomes replied.
     await waitFor(() => (d.daemon.thread(res.threadId)?.meta.replies ?? []).some((r) => r.agentId === slow.rec.agentId), 5000);

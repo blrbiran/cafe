@@ -7412,7 +7412,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.store.inTransaction && !this.store.inGroup) throw new InvariantError("publication_in_transaction", `publication inside an open transaction: ${env.eventId}`);
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
-    if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
+    if (event.type === "order.replied") this.acceptAgentFinal(env);
     this.replayAfterRecordedEvent(env, opts);
   }
 
@@ -7485,14 +7485,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private acceptAgentFinal(t: Tracking, env: ThreadEnvelope): void {
+  /**
+   * #319 v17 §3.B (protocol 6): the owner accepts an agent's authenticated final; the answer stays in
+   * its own reply row and this event names it. #332 (Round 170): one rule, open or closed — a final
+   * from a target that holds the Order's assignment is the target's answer, the first one accepted.
+   * After a close (grace, deadline, cancel, replacement) it is accepted and shown as late, the same
+   * as plaintext operation always did. An operator override already marked the reply `auditOnly`.
+   *
+   * It runs from `consumeRecordedEvent` synchronously after the reply's write, so both rows commit in
+   * the same group; recovery runs it again for open Orders.
+   */
+  private acceptAgentFinal(env: ThreadEnvelope): void {
     const reply = env.event;
-    if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly || !reply.assignmentId ||
-        t.state.status !== "open" || t.order.from.host !== this.host) return;
-    const state = t.state.targets.get(reply.agentId);
-    if (!state || state === "done" || this.missingAssignmentEvidence(env)) return;
-    // #319 v17 §3.B (protocol 6): the accepted answer stays in its own reply row; this event names it.
-    this.emitEvent(t.order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
+    if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly || !reply.assignmentId) return;
+    const order = this.tracking.get(env.orderId)?.order ?? this.findParentOrder(env.orderId, env.threadId);
+    if (!order || order.threadId !== env.threadId || order.from.host !== this.host) return;
+    const meta = this.metaOf(env.threadId);
+    if (!meta || this.facts.accepted(meta.file, env.orderId, reply.agentId) || this.missingAssignmentEvidence(env)) return;
+    this.emitEvent(order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
   }
 
   /** `noTopic`: count the outcome but do not tie it to the Order's keywords (operational declines). */
@@ -7942,7 +7952,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // finalizeReplay had to mint are executed.
       this.runOrderEffects(t, replay.effects.filter((effect) => effect.kind === "emit" || effect.kind === "close" || effect.kind === "clear"));
       for (const env of events) {
-        if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(t, env);
+        if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(env);
         if (env.event.type === "order.final-accepted") this.recordOutcome(env, env.event.agentId, "answered");
       }
       this.armFromState(t);
