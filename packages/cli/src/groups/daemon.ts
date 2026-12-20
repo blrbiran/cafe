@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
-import { cafeHome, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
+import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -249,10 +249,9 @@ daemon
       return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      ${mismatch.next}`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch: mismatch.message, next: mismatch.next });
     }
     const s = await api("/api/snapshot");
-    const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");
+    const cfg = await api<{ pending?: ConfigDiff[] }>("/api/config");
     const pending = cfg.pending ?? [];
     const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });
-    const fmt = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
     out(
       [
         `host:      ${s.host}${s.isRoot ? " (root)" : ""}`,
@@ -270,7 +269,7 @@ daemon
         // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
         `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length
-          ? [`pending:   ${pending.map((p) => `${p.key}: ${fmt(p.running)} -> ${fmt(p.file)} (${p.mode})`).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
+          ? [`pending:   ${pending.map(describeConfigChange).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
       ].join("\n"),

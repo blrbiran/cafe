@@ -210,6 +210,15 @@ export function diffConfig(file: unknown, running: unknown): ConfigDiff[] {
   return out;
 }
 
+/**
+ * Walkthrough P2-3: the one way a pending change is written for a person, everywhere (`cafe config
+ * diff`, `cafe daemon status`, the Web): what the daemon runs now -> what config.yml will make it.
+ */
+export function describeConfigChange(r: ConfigDiff): string {
+  const show = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
+  return `${r.key}: ${show(r.running)} -> ${show(r.file)} (${r.mode})`;
+}
+
 export function configPath(home = cafeHome()): string {
   return join(home, "config.yml");
 }

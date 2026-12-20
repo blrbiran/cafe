@@ -683,6 +683,16 @@ program
           keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
         throw new Error("the Root returned a certificate without the matching Host identity or public key");
       }
+      // Walkthrough P3-7/P2-3: running the same command again is answered with the same certificate.
+      // Then this machine already belongs to that network and nothing is written: rewriting config.yml
+      // would put back the address typed here over the one the hub has since announced.
+      if (enrolledRoot === saved.rootHostId && config.mode === "daemon" && config.host === enrolled.host && config.token === token &&
+          config.security.tls.caFingerprint === fingerprint && readLeaf(home, config.host)?.cert === enrolled.cert) {
+        const running = await ownDaemonRunning().catch(() => false);
+        out(`this machine already belongs to that network as ${config.host}; nothing to change${running ? "" : "\nnext: cafe daemon start"}`,
+          { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
+        return;
+      }
       writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
       const caFile = config.security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
       writeFileSync(caFile, rootCa, { mode: 0o644 });

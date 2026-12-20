@@ -167,8 +167,16 @@ describe("cafe connect --invite", () => {
       child = await startChild();
       await waitFor(() => child?.daemon.rootOnline === true, 10_000);
       // #247: re-running the same (now used) command on the enrolled machine replays, changes nothing.
+      // Walkthrough P2-3/P3-7: the hub announced another address of itself since; the replay keeps it.
+      const rootPort = /^\S+ \S+ (\S+):(\d+)/.exec(again.command)![2];
+      child.daemon.setRoot(`localhost:${rootPort}`);
+      const configBefore = readFileSync(join(childHome, "config.yml"), "utf8");
       const replay = await run(childHome, "127.0.0.1:1", ...again.command.split(" ").slice(1));
-      expect(replay).toMatchObject({ hostId: first.hostId });
+      expect(replay).toMatchObject({ hostId: first.hostId, alreadyEnrolled: true, unchanged: true, root: `localhost:${rootPort}` });
+      expect(readFileSync(join(childHome, "config.yml"), "utf8")).toBe(configBefore);
+      expect((await promisify(execFile)(process.execPath, [bin, ...again.command.split(" ").slice(1)], {
+        env: { ...process.env, CAFE_HOME: childHome, CAFE_DAEMON: "127.0.0.1:1", CAFE_DISCOVERY: "0", CAFE_TOKEN: "t0k" }, timeout: 15_000,
+      })).stdout).toMatch(/^this machine already belongs to that network as rejoin-child; nothing to change/);
       // An expired or unknown code on an enrolled machine only re-points it, and says so.
       const unknown = await run(childHome, "127.0.0.1:1", ...again.command.replace(/--invite [0-9a-f]{64}/, `--invite ${"0".repeat(64)}`).split(" ").slice(1));
       expect(unknown).toMatchObject({ alreadyEnrolled: true, restartRequired: true });
