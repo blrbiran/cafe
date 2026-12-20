@@ -333,6 +333,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // (v4-6 §5 B): otherwise a fleet that never restarts expires together and fails closed.
   // The same tick reissues when an address appeared that the leaf does not name (#91): a VPN that
   // comes up after boot must not wait for a restart.
+  // Round 171 (#27): a TLS hub records what it runs, so the release its children fetch is exactly that.
+  daemon.recordRunningRelease(home);
   if (tls) daemon.startLeafRenewalCheck(() => leafNeedsRenewal(tls!.current().cert) || missingSans(tls!.current().cert, daemon.desiredSans()).length > 0);
   // A child that booted while its Root was offline runs on a temporary local CA; retry enrolment so
   // it moves onto the real CA and its `wss://` links come on, without a restart (v4-6 §3.3).

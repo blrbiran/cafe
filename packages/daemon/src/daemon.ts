@@ -45,7 +45,7 @@ import {
   verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
-import { checkServerIdentity, type PeerCertificate } from "node:tls";
+import { checkServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
 import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
@@ -124,6 +124,7 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
+import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
@@ -1545,6 +1546,33 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const binding = id ? this.trustBinding(id) : undefined;
     if (!id || !binding || binding.state !== "enrolled" || binding.keyFingerprint !== keyFingerprintOf(pem) || id === this.hostId) return undefined;
     return { id, binding };
+  }
+
+  /** Round 171 (#27): the release this hub serves to its children (made on first request). */
+  private releaseArtifact?: ReleaseArtifact;
+
+  /** At start, on a TLS hub: remember what this process runs, so it never serves anything else. */
+  recordRunningRelease(home: string): void {
+    if (!this.isRoot || !this.tlsContext?.network || this.releaseArtifact) return;
+    this.releaseArtifact = new ReleaseArtifact(home, (m) => this.log(m));
+    this.releaseArtifact.recordStart();
+  }
+
+  /**
+   * Round 171 (#27): the hub's release for `GET /api/release(.tgz)`. One gate: the TLS listener, a
+   * certificate the listener verified, and an enrolled, unrevoked binding of another Host
+   * (`enrolledBinding`, the predicate `initialize` uses). No token path: a plaintext network does not
+   * fetch code.
+   */
+  async releaseFor(tls: TLSSocket | undefined): Promise<ReleaseInfo & { file: string }> {
+    if (!tls?.encrypted) throw new RpcError("tls_required", "a release is served only on this hub's TLS port");
+    const certificate = tls.authorized ? tls.getPeerX509Certificate() : undefined;
+    const presented = certificate ? hostIdFromCertificate(certificate.toString()) : undefined;
+    const known = presented ? this.trustBinding(presented) : undefined;
+    if (known?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(known.host));
+    if (!this.enrolledBinding(certificate)) throw new RpcError("host_auth_required", "a release is served only to a machine enrolled in this network");
+    if (!this.isRoot || !this.releaseArtifact) throw new RpcError("release_unavailable", "only the hub of an encrypted network serves its release");
+    return this.releaseArtifact.get();
   }
 
   /**

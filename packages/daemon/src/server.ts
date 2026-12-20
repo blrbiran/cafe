@@ -310,6 +310,14 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         if (isWrite(req.method) && !originAllowed(req, hostFacts(daemon))) {
           return send(res, 403, { error: "forbidden_origin", message: "cross-site requests cannot change this daemon; use the Web UI or the CLI" });
         }
+        // Round 171 (#27): a child fetches its hub's release with its enrolled certificate, not the token.
+        if (req.method === "GET" && (path === "/api/release" || path === "/api/release.tgz")) {
+          timed = httpMetricKey("GET", path);
+          const release = await daemon.releaseFor(req.socket instanceof TLSSocket ? req.socket : undefined);
+          if (path === "/api/release") return send(res, 200, { version: release.version, protocolVersion: release.protocolVersion, bytes: release.bytes, sha256: release.sha256 });
+          res.writeHead(200, { "content-type": "application/gzip", "content-length": String(release.bytes), "cache-control": "no-store" });
+          return void createReadStream(release.file).pipe(res);
+        }
         // GET /api/tls is public: the CA certificate and the TLS port are what a joining Host needs
         // *before* it may send its token anywhere, and neither is secret (v4-6 §10.3).
         const publicTls = req.method === "GET" && path === "/api/tls";
@@ -372,9 +380,9 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         res.setHeader("connection", "close");
         return send(res, 413, { error: e.code, message: e.message });
       }
-      if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
+      if (e.code === "not_ready" || e.code === "release_unavailable") return send(res, 503, { error: e.code, message: e.message });
       // #391: an RpcError carrying structured validation detail keeps it on the HTTP body too.
-      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" || e.code === "host_revoked" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
+      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" || e.code === "host_revoked" || e.code === "host_auth_required" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
     } finally {
       if (timed) daemon.ops.observeHttp(timed, performance.now() - started, res.statusCode >= 400);
     }

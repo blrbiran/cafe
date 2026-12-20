@@ -37,3 +37,16 @@ export function defaultProbeScript(): string | undefined {
     try { return statSync(path).isFile(); } catch { return false; }
   });
 }
+
+/**
+ * Round 171 (#27): where this process's files come from. A release (`dist/` with `cli.js` next to the
+ * package.json, the npm layout this file is bundled into) or a Git checkout (the repository with
+ * `scripts/build-release.mjs`). A hub serves the one it runs to its children.
+ */
+export function installRoot(): { kind: "release" | "checkout"; root: string } | undefined {
+  const release = resolve(here, "..");
+  if (existsSync(join(here, "cli.js")) && existsSync(join(release, "package.json"))) return { kind: "release", root: release };
+  const repo = resolve(here, "../../..");
+  if (existsSync(join(repo, "scripts", "build-release.mjs"))) return { kind: "checkout", root: repo };
+  return undefined;
+}
