@@ -13,7 +13,7 @@ import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
-import { protocolMismatch, type Feature } from "@cafe/protocol/version";
+import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";
@@ -58,6 +58,8 @@ export function base(): string {
 }
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
+/** Requests that must work across a protocol bump: the health probe itself and stopping the old daemon. */
+const PROTOCOL_EXEMPT = new Set(["/api/health", "/api/shutdown"]);
 export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
   init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
@@ -67,6 +69,9 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   // explicit CAFE_DAEMON says the caller chose the target.
   const endpoint = new URL(base());
   if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
+  // Round 169: one protocol for the whole network; every request but the probe and the stop that an
+  // upgrade needs is refused before it is sent to a daemon on another protocol (checked once per process).
+  if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
     const config = loadConfig();
@@ -168,17 +173,7 @@ export function localOperatorKey(): string {
 let lastHealthCode: string | undefined;
 let lastHealthError: string | undefined;
 
-export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number; features?: string[] };
-
-/**
- * A mixed-release note (v4-12). `undefined` means the feature is advertised. When the list is
- * absent, say "does not advertise" — an older build may still support it (support unconfirmed).
- */
-export function featureWarning(h: DaemonHealth, feature: string, effect: string): string | undefined {
-  if (Array.isArray(h.features) && h.features.includes(feature)) return undefined;
-  const claim = Array.isArray(h.features) ? "does not support" : "does not advertise";
-  return `${h.host} (cafe ${h.version ?? "unknown"}) ${claim} ${feature}; ${effect}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first.`;
-}
+export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number };
 
 let protocolChecked: Promise<DaemonHealth> | undefined;
 
@@ -198,14 +193,6 @@ export function requireProtocol(): Promise<DaemonHealth> {
     throw err;
   });
   return protocolChecked;
-}
-
-/** v4-13: refuse a field the daemon cannot honour before creating an Order (never a silent downgrade). */
-export async function requireFeature(feature: Feature, used: boolean, effect: string): Promise<void> {
-  if (!used) return;
-  const h = await api<DaemonHealth>("/api/health");
-  if (Array.isArray(h.features) && h.features.includes(feature)) return;
-  throw new Error(featureWarning(h, feature, effect));
 }
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;

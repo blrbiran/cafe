@@ -116,7 +116,6 @@ it("binds the exact result to the source found after a catch-up", async () => {
   const daemon = child.daemon;
   const peer = new Peer({ send() {}, close() {} });
   daemon["uplink"] = peer;
-  daemon["rootFeatures"] = ["team-child-view"];
   const meta: ThreadMeta = {
     threadId: "catch-thread", orderId: "catch-order", file: join(child.home, "catch.journal"), createdAt: 1,
     from: { id: "cli:person", address: `cli@${daemon.host}`, host: daemon.host },

@@ -84,7 +84,7 @@ open http://127.0.0.1:4777/
 
 > 下文以本指南所在源码版本为准。使用 npm 安装时，请对照已安装版本的发布文档。
 
-本文对应的源码使用协议 7。Daemon 通常在 schema 12 打开数据库；提交过 `local-collection` 策略的 Home 则须使用 schema 13。该能力默认不对外公布。用 `cafe daemon status` 检查正在运行的版本。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
+本文对应的源码使用协议 8。同一个网络里的机器运行同一个 cafe 版本：协议不同的连接一律被拒绝（另一台机器、CLI、Web 页面，或加载了旧扩展的 agent 会话），同一协议内不做任何能力协商。Daemon 通常在 schema 12 打开数据库；提交过 `local-collection` 策略的 Home 则须使用 schema 13。该策略默认关闭，只有 daemon 以它启动时才生效。用 `cafe daemon status` 检查正在运行的版本。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
 
 1. 停掉所有 Host 上的 daemon，为每个 Home 保留一份经过验证的升级前备份。旧版本有 `cafe daemon backup` 时，在停机后使用它。否则将已停机的数据库和对应的 SQLite 旁文件作为一组保留。要恢复整个 Home，还需要配置、operator key、附件、TLS 材料和 Connector 状态。
 2. 在各 Host 及运行 CLI 或 Connector 的机器上安装同一个新版本。先启动中心节点，再启动其余 daemon。第一次启动时 daemon 会迁移数据库，并在需要时后台重建搜索索引。

@@ -786,7 +786,7 @@ describe("thread child results", () => {
       if (req.url === "/api/threads?parent=t1") return res.end(JSON.stringify([
         { threadId: "unrelated", parentThreadId: "t2", summary: "unrelated task", replies: [] },
       ]));
-      if (req.url === "/api/health") return res.end(JSON.stringify({ isRoot: false }));
+      if (req.url === "/api/health") return res.end(JSON.stringify({ isRoot: false, protocolVersion: PROTOCOL_VERSION }));
       res.end("[]");
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -837,6 +837,7 @@ describe("thread show skipped targets (#111)", () => {
   ])("formats skipped reason %s without calling it a decline", async (reason, expected) => {
     const http = await import("node:http");
     const server = http.createServer((req, res) => {
+      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", protocolVersion: PROTOCOL_VERSION }));
       res.setHeader("content-type", "application/json");
       if (req.url === "/api/threads/t1") {
         return res.end(JSON.stringify({
@@ -871,6 +872,7 @@ describe("thread show renders accepted agent finals (#250)", () => {
   it("shows the accepted final text in the text view, exactly once", async () => {
     const http = await import("node:http");
     const server = http.createServer((req, res) => {
+      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", protocolVersion: PROTOCOL_VERSION }));
       res.setHeader("content-type", "application/json");
       if (req.url === "/api/threads/t1") {
         // The real pair: the reply that needs the owner's acceptance is hidden by orderReplyView,
@@ -940,6 +942,7 @@ describe("cafe thread last-reported terminal wait (#293)", () => {
     ];
     const meta = { ...active, status: "working", from: { address: "caller" }, summary: "ask", replies: [], declines: [] };
     const server = http.createServer((req, res) => {
+      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", protocolVersion: PROTOCOL_VERSION }));
       const url = req.url;
       if (url === "/api/agents") return res.end(JSON.stringify(agents));
       if (url === "/api/threads/t1") return res.end(JSON.stringify({ meta, events: [] }));
@@ -1146,7 +1149,7 @@ describe("protocol preflight (#319 v10 B1)", () => {
     const requests: string[] = [];
     const server = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
-      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", isRoot: true, protocolVersion: PROTOCOL_VERSION, features: ["teams", "team-sessions"] }));
+      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", isRoot: true, protocolVersion: PROTOCOL_VERSION }));
       if (req.method === "DELETE" && req.url?.startsWith("/api/baristas?")) {
         requests.push(req.url);
         return res.end(JSON.stringify({ stopped: 1 }));
@@ -1161,6 +1164,14 @@ describe("protocol preflight (#319 v10 B1)", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(requests).toEqual([`/api/baristas?dir=${encodeURIComponent(rosterDir)}&team=1&member=dev1`]);
     expect(result.stdout).toContain("stopped 1");
+  });
+
+  it("refuses every command that talks to a daemon on another protocol, not only the ones that create work (Round 169)", async () => {
+    const { addr, calls } = await oldDaemon();
+    const r = await cafeAsync(home(), addr, "threads");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("protocol_mismatch");
+    expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
   });
 
   it("refuses team stop before any barista write", async () => {
@@ -1181,7 +1192,7 @@ describe("cafe commands", () => {
     const workerCwd = join(dir, "resolved-cwd");
     const server = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
-      if (req.url?.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0" }));
+      if (req.url?.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0", protocolVersion: PROTOCOL_VERSION }));
       if (req.url === "/api/baristas" && req.method === "POST") return res.end(JSON.stringify([{ dir, cwd: workerCwd, warning }]));
       if (req.url === "/api/baristas") return res.end(JSON.stringify([{ dir, cwd: workerCwd, running: true, state: "running" }]));
       if (req.url === "/api/agents") return res.end(JSON.stringify([
@@ -1207,7 +1218,7 @@ describe("cafe commands", () => {
     let received: Record<string, unknown> | undefined;
     const server = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
-      if (req.url?.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0" }));
+      if (req.url?.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0", protocolVersion: PROTOCOL_VERSION }));
       if (req.url === "/api/baristas" && req.method === "POST") {
         let body = "";
         req.on("data", (chunk) => body += chunk);

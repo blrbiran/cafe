@@ -65,7 +65,6 @@ import {
   BROADCAST_DEADLINE_MS,
   CreateOrderParams,
   DEFAULT_CHANNEL,
-  CURRENT_FEATURES,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISSES,
   InitializeParams,
@@ -197,6 +196,11 @@ export interface DaemonOptions {
   home: string;
   /** cafe release, exchanged in `initialize` (default "dev"). */
   version?: string;
+  /**
+   * #332: accept the local collection policy (`collect: "any"` with a grace window). Off until the
+   * installed-package gate passes; tests and the collection checks turn it on. The daemon alone decides.
+   */
+  localCollection?: boolean;
   /** Override the router (tests inject a fake LLM). */
   router?: Router;
   /** Build the LLM router for a configured model (tests inject a fake). */
@@ -316,10 +320,7 @@ const KNOWN_ORDERS_MAX = () => cacheLimit("CAFE_KNOWN_ORDERS_MAX", 10_000);
 const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
-const LOCAL_COLLECTION_FEATURE = "local-collection-v1" as const;
-// Do not advertise or accept this policy until a predecessor cannot reopen a Home that used it.
-// A drained Order is not enough: an old writer could still add a late final to its history.
-const DAEMON_FEATURES: readonly string[] = CURRENT_FEATURES;
+const LOCAL_COLLECTION_POLICY = "local-collection-v1" as const;
 
 type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
@@ -509,6 +510,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   hostId: string;
   rootHostId?: string;
   readonly version: string;
+  /** #332: whether this daemon accepts the local collection policy (`DaemonOptions.localCollection`). */
+  readonly localCollection: boolean;
   private router: Router;
   private routerFactory?: (model: string) => Promise<Router>;
   /** An explicitly injected router (tests) is not replaced by rules when no model is configured. */
@@ -628,8 +631,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** cafe release of the Root, from the last handshake. */
   private rootVersion?: string;
   private rootDisplayName?: string;
-  /** Features the connected Root advertises (v4-12); absent/empty = an older Root. */
-  private rootFeatures: string[] = [];
 
   /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
   readonly hints: RoutingHints;
@@ -654,6 +655,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.recoveringOrders = opts.recoveringOrders ?? false;
     this.config = opts.config;
     this.version = opts.version ?? "dev";
+    this.localCollection = opts.localCollection === true;
     this.isRoot = (opts.mode ?? opts.config.mode) === "root";
     // Round 102: a Root's remote records come only from live child links, never from a cache.
     this.remoteRoutesFresh = this.isRoot;
@@ -941,7 +943,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Replica restored from disk; the Root will resync on connect.
       const cached = this.store.agents.loadRegistry();
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
-      this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
+      this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version });
       this.retention.start();
       this.artifacts.start();
       this.stagingTimer = setInterval(() => {
@@ -1095,7 +1097,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       online: previous?.online ?? false,
       lastSeenAt: previous?.lastSeenAt ?? Date.now(),
       ...(previous?.version ? { version: previous.version } : {}),
-      ...(previous?.features ? { features: previous.features } : {}),
     });
     for (const link of this.hostLinks) {
       const id = link.hostIdentity!;
@@ -1204,21 +1205,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Wait until the startup router load (if any) has finished. */
   private async routerReady(): Promise<void> {
     if (this.routerLoading) await this.routerLoading;
-  }
-
-  /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
-  features(): readonly string[] {
-    return DAEMON_FEATURES;
-  }
-
-  /** Features the connected Root advertises; the Root itself always supports everything (v4-12). */
-  rootFeatureList(): string[] {
-    return this.isRoot ? [...this.features()] : [...this.rootFeatures];
-  }
-
-  /** Round 97: a Root handshake happened (the Root's feature list arrived); a Root is always "handshaken". */
-  private get rootHandshaken(): boolean {
-    return this.isRoot || this.rootFeatures.length > 0;
   }
 
   routerStatus(): { router: string; model?: string; error?: string; routerLoading?: true } {
@@ -1490,15 +1476,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
-  private hostLinkHello(): Pick<InitializeParams, "hostId" | "hostAuthVersion" | "rootHostId" | "features"> {
-    return { hostId: this.hostId, hostAuthVersion: 1, rootHostId: this.rootHostId, features: [...this.features()] };
+  private hostLinkHello(): Pick<InitializeParams, "hostId" | "hostAuthVersion" | "rootHostId"> {
+    return { hostId: this.hostId, hostAuthVersion: 1, rootHostId: this.rootHostId };
   }
 
-  private verifyHostHello(hello: { protocolVersion?: number; features?: string[]; hostId?: string; rootHostId?: string }, certificate: X509Certificate): string {
+  private verifyHostHello(hello: { protocolVersion?: number; hostAuthVersion?: number; hostId?: string; rootHostId?: string }, certificate: X509Certificate): string {
     if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", "remote Host uses a different protocol version");
-    // Kept in protocol 3: the TLS Host-authentication handshake is opted into explicitly, and a peer
-    // that does not claim it fails closed (tls-peer-pin), whatever its protocol number says.
-    if (!hello.features?.includes("host-auth-v1")) throw new RpcError("host_auth_required", "upgrade and enroll the remote Host");
+    // The TLS Host-authentication handshake is claimed explicitly, and a peer that does not claim it
+    // fails closed (tls-peer-pin), whatever its protocol number says.
+    if (hello.hostAuthVersion !== 1) throw new RpcError("host_auth_required", "upgrade and enroll the remote Host");
     const id = hostIdFromCertificate(certificate.toString());
     if (!id || hello.hostId !== id || hello.rootHostId !== this.rootHostId) throw new RpcError("bad_identity", "remote Host hello does not match the certificate or pinned Root");
     return id;
@@ -1596,7 +1582,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (p.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage(p));
       if (hostLink && this.tlsContext) {
         if (!secure) this.refusePlaintextLink(p);
-        if (!certificate || !this.tlsContext.network || !p.features?.includes("host-auth-v1") || p.hostAuthVersion !== 1) {
+        if (!certificate || !this.tlsContext.network || p.hostAuthVersion !== 1) {
           throw new RpcError("host_auth_required", "Host links require an enrolled certificate. Upgrade cafe and enroll with a Root invitation.");
         }
         const id = hostIdFromCertificate(certificate.toString());
@@ -1611,7 +1597,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.refusedPlaintext.delete(binding.host);
       }
       peer.meta.kind = p.kind;
-      peer.meta.features = p.features ?? [];
       // Bind the agent RPC surface only after a successful handshake (token + protocol). Binding it
       // on accept let any network socket that could open /ws create Orders or register a Barista
       // before initialize (v4-11 review).
@@ -1630,7 +1615,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
       }
       if (p.kind === "ui") this.uis.add(peer);
-      return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, features: [...this.features()], host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
+      return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
     });
   }
 
@@ -2379,8 +2364,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           openThreads: threads.filter((m) => isOpenStatus(m.status)).length,
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           ...(threads.length ? { lastActivityAt: threads.reduce((max, m) => Math.max(max, m.lastActivityAt ?? m.createdAt), 0) } : {}),
-          // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
-          rosterShared: this.isRoot || this.rootHandshaken,
         };
       });
   }
@@ -3958,7 +3941,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
     let replacementPolicy: CollectionPolicy | undefined;
-    const negotiateCollection = p.collection === LOCAL_COLLECTION_FEATURE && this.features().includes(LOCAL_COLLECTION_FEATURE);
+    const negotiateCollection = p.collection === LOCAL_COLLECTION_POLICY && this.localCollection;
     const assertReplacementCaller = () => {
       this.assertOrderAdmission();
       // #410: a stop that committed during the routing await wins.
@@ -5035,7 +5018,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!assignments.every(({ targetAgentId, targetHostId }) => targets.delete(targetAgentId) &&
         this.agents.has(targetAgentId) && this.assignmentTargetHostId(this.host) === targetHostId &&
         this.forTarget(order, targetAgentId, undefined) === order)) return undefined;
-    return { version: LOCAL_COLLECTION_FEATURE, graceMs: this.timing.graceMs };
+    return { version: LOCAL_COLLECTION_POLICY, graceMs: this.timing.graceMs };
   }
 
   /**
@@ -5306,7 +5289,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             }
             this.bindHostCertificate(peer, certificate, id);
           }
-          peer.meta.features = hello.features ?? [];
           this.bindLink(peer);
           clearTimeout(timer);
           this.linkTable.set(host, { peer, ws, lastUsed: Date.now() });
@@ -8103,7 +8085,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const displayName = override?.displayName ?? p.displayName ?? host;
     const aliases = [...new Set([...(p.aliases ?? []), ...(override?.aliases ?? [])])];
     const legacyAliases = [...new Set([...(p.legacyAliases ?? []), ...(override?.legacyAliases ?? [])])];
-    this.daemonRecords.set(host, { host, hostId: peer.hostIdentity?.hostId ?? host, displayName, aliases, legacyAliases, url: p.url ?? "", isRoot: false, online: true, connectedAt: now, lastSeenAt: now, version: p.cafeVersion, features: p.features ?? [] });
+    this.daemonRecords.set(host, { host, hostId: peer.hostIdentity?.hostId ?? host, displayName, aliases, legacyAliases, url: p.url ?? "", isRoot: false, online: true, connectedAt: now, lastSeenAt: now, version: p.cafeVersion });
     this.noteHostSeen(host, true);
     if (p.cafeVersion && p.cafeVersion !== this.version) this.log(`daemon ${host} runs cafe ${p.cafeVersion}; this root runs ${this.version}`);
     if (p.url) this.reportedUrls.set(host, p.url);
@@ -8438,7 +8420,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let registrySynced = false;
     ws.on("open", async () => {
       try {
-        const hello = await peer.request<{ host: string; displayName?: string; aliases?: string[]; cafeVersion?: string; features?: string[]; protocolVersion?: number; hostId?: string; rootHostId?: string; hostBindings?: unknown; isRoot?: boolean }>(Methods.initialize, {
+        const hello = await peer.request<{ host: string; displayName?: string; aliases?: string[]; cafeVersion?: string; protocolVersion?: number; hostAuthVersion?: number; hostId?: string; rootHostId?: string; hostBindings?: unknown; isRoot?: boolean }>(Methods.initialize, {
           ...this.hostLinkHello(),
           protocolVersion: PROTOCOL_VERSION,
           cafeVersion: this.version,
@@ -8470,7 +8452,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.bindHostCertificate(peer, certificate, id);
           peer.meta.kind = "daemon";
           peer.meta.host = hello.host;
-          peer.meta.features = hello.features ?? [];
           bindUplink();
           await peer.request(Methods.hostReady, {}, this.timing.linkConnectTimeoutMs);
           if (peer.isClosed || this.uplinkSocket !== ws) throw new RpcError(RpcCodes.closed, "Root link was superseded during initialization");
@@ -8479,7 +8460,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.attachUplinkLog(peer, hello.host);
         this.bindAgentMethods(peer); // the Root may relay agent/rename down this connection
         this.rootHost = hello.host;        this.rootVersion = hello.cafeVersion;
-        this.rootFeatures = hello.features ?? [];
         this.rootDisplayName = hello.displayName;
         this.store.setKv("rootHost", hello.host);
         this.rootConnectedAddr = target;
@@ -8617,7 +8597,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.rootHost) rec.host = this.rootHost;
     if (this.rootDisplayName) rec.displayName = this.rootDisplayName;
     if (online) rec.version = this.rootVersion;
-    if (online) rec.features = [...this.rootFeatures];
     // Show where the uplink actually is, not only what the file says: after a move they differ (#104).
     rec.url = rootAddr ? `ws://${rootAddr}` : "";
     rec.lastSeenAt = Date.now();
@@ -9300,7 +9279,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(this.routerModel ? { routerModel: this.routerModel } : {}),
       ...(this.lastRouterError ? { routerError: this.lastRouterError } : {}),
       registryVersion: this.registry.version,
-      features: [...this.features()],
       agents: this.registry.all(),
       daemons: this.daemonsForPeople(),
       // The stored rows. `snapshotView()` projects them once; projecting here too was a second

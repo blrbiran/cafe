@@ -1,126 +1,64 @@
 import { describe, expect, it } from "vitest";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocket } from "ws";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
 import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
-// v4-12: a new client may not silently inherit an old Daemon's semantics. The fake below speaks
-// protocol 1 like a pre-v4-11 daemon: it advertises nothing and its register echo drops new fields.
+/**
+ * Round 169: one protocol per network. A connection on another protocol is refused at `initialize`;
+ * inside one protocol nothing is negotiated, so there is no feature list on the wire.
+ */
 const cleanup = useCleanup();
 
-interface FakeOptions {
-  features?: string[];
-  keepIdentity?: boolean;
-  decision?: Record<string, unknown>;
+async function initialize(addr: string, params: Record<string, unknown>): Promise<{ result?: Record<string, unknown>; error?: { code: string; message: string } }> {
+  const ws = new WebSocket(`ws://${addr}/ws`);
+  cleanup.push(() => ws.close());
+  await new Promise<void>((resolve, reject) => { ws.once("open", () => resolve()); ws.once("error", reject); });
+  const peer = new Peer(ws);
+  ws.on("message", (data) => void peer.receive(data.toString()));
+  try {
+    return { result: await peer.request("initialize", params) };
+  } catch (err) {
+    return { error: err as { code: string; message: string } };
+  }
 }
 
-async function fakeDaemon(opts: FakeOptions = {}): Promise<{ addr: string; registers: () => number; orders: () => number }> {
-  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-  const state = { registers: 0, orders: 0 };
-  wss.on("connection", (ws: WebSocket) => {
-    const peer = new Peer(ws);
-    ws.on("message", (data) => void peer.receive(data.toString()));
-    ws.on("close", () => peer.closed());
-    peer.on("initialize", () => ({ protocolVersion: PROTOCOL_VERSION, cafeVersion: "0.1.5", host: "oldbox", ...(opts.features ? { features: opts.features } : {}) }));
-    peer.on("agent/register", (raw: Record<string, unknown>) => {
-      state.registers++;
-      const { resumeAgentId: _drop, ...identity } = raw as Record<string, unknown>;
-      const kept = opts.keepIdentity ? identity : { name: identity.name, description: "", tags: [], scope: [], role: "barista", concurrency: 1, mode: "headless", cwd: "/tmp" };
-      return { ...kept, agentId: "a1", address: `${String(identity.name)}#1@oldbox`, host: "oldbox", status: "idle", registeredAt: Date.now() };
-    });
-    peer.on("order/create", () => {
-      state.orders++;
-      return { orderId: "o1", threadId: "t1", decision: opts.decision ?? { mode: "unicast", targets: ["a1"], reason: "asked the most available Barista", router: "rules", candidates: [] } };
-    });
-  });
-  cleanup.push(() => new Promise<void>((r) => wss.close(() => r())));
-  await new Promise<void>((r) => wss.once("listening", () => r()));
-  return { addr: `127.0.0.1:${(wss.address() as { port: number }).port}`, registers: () => state.registers, orders: () => state.orders };
-}
-
-describe("mixed-release client behaviour (v4-12)", () => {
-  it("refuses channel, collect and escalate before creating an Order when the daemon advertises nothing", async () => {
-    const { addr, orders } = await fakeDaemon();
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await c.connect();
-    const before = orders();
-
-    await expect(c.ask({ body: "in dev", channel: "dev" })).rejects.toMatchObject({ code: "unsupported_capability" });
-    await expect(c.ask({ body: "ask all", collect: "all" })).rejects.toMatchObject({ code: "unsupported_capability" });
-    await expect(c.ask({ body: "clarify", escalate: true, parentOrderId: "o0", parentThreadId: "t0" })).rejects.toMatchObject({ code: "unsupported_capability" });
-    // Nothing was sent: no Order exists for a field the old daemon would silently drop.
-    expect(orders()).toBe(before);
+describe("one protocol, no feature negotiation (Round 169)", () => {
+  it("refuses an agent or a UI on the previous protocol at initialize", async () => {
+    const d = await startDaemon("cap0", { mode: "root" });
+    cleanup.push(d.stop);
+    for (const kind of ["agent", "ui"]) {
+      const res = await initialize(d.addr, { protocolVersion: PROTOCOL_VERSION - 1, kind, token: "t0k" });
+      expect(res.error?.code, kind).toBe("protocol_mismatch");
+    }
+    const ok = await initialize(d.addr, { protocolVersion: PROTOCOL_VERSION, kind: "ui", token: "t0k" });
+    expect(ok.result).not.toHaveProperty("features");
   });
 
-  it("accepts escalate when the daemon advertises it and does not warn", async () => {
-    const { addr } = await fakeDaemon({
-      features: ["teams", "channels", "escalate", "collect", "digests", "team-sessions"],
-      decision: { mode: "unicast", targets: ["a9"], reason: "escalate to parent boss#1@oldbox", router: "explicit", candidates: [] },
-    });
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await c.connect();
-    await c.ask({ body: "clarify", escalate: true, parentOrderId: "o0", parentThreadId: "t0" });
-    expect(c.drainWarnings()).toEqual([]);
-  });
-
-  it("refuses an observer after the registration echo proves it was stripped", async () => {
-    const { addr } = await fakeDaemon();
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await expect(c.connect(identity("watch", { observer: true, channels: ["team"] }))).rejects.toMatchObject({ code: "unsupported_capability" });
-    expect(c.connected).toBe(false);
-  });
-
-  it("refuses an observer before registering when the daemon advertises without digests", async () => {
-    const { addr } = await fakeDaemon({ features: ["teams", "channels", "escalate", "collect"], keepIdentity: true });
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await expect(c.connect(identity("watch", { observer: true, channels: ["team"] }))).rejects.toMatchObject({ code: "unsupported_capability" });
-  });
-
-  it("accepts an observer when the daemon advertises digests", async () => {
-    const { addr } = await fakeDaemon({ features: ["teams", "channels", "escalate", "collect", "digests"], keepIdentity: true });
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    const rec = await c.connect(identity("watch", { observer: true, channels: ["team"] }));
-    expect(rec?.observer).toBe(true);
-    expect(c.drainWarnings()).toEqual([]);
-  });
-
-  it("refuses a team identity when the daemon advertises no team-sessions", async () => {
-    const { addr } = await fakeDaemon();
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await expect(c.connect(identity("dev1", { team: "repo", teamChannel: "repo-dev", member: "dev1", channels: ["repo-dev"] }))).rejects.toMatchObject({ code: "unsupported_capability" });
-    expect(c.connected).toBe(false);
-  });
-
-  it("warns when a team-sessions daemon still drops the team identity", async () => {
-    const { addr } = await fakeDaemon({ features: ["teams", "channels", "escalate", "collect", "digests", "team-sessions"] });
-    const c = new CafeClient({ daemon: addr });
-    cleanup.push(() => c.close());
-    await c.connect(identity("dev1", { team: "repo", teamChannel: "repo-dev", member: "dev1", channels: ["repo-dev"] }));
-    expect(c.drainWarnings().join("\n")).toMatch(/did not keep team, channels/);
-    expect(c.connected).toBe(true);
-  });
-});
-
-describe("feature advertisement (v4-12)", () => {
-  it("advertises on initialize, health and snapshot; no warnings against a current daemon", async () => {
+  it("serves observers, team members, channels, collect and escalate without any feature list", async () => {
     const d = await startDaemon("cap1", { mode: "root" });
     cleanup.push(d.stop);
-    const health = (await (await fetch(`http://${d.addr}/api/health`)).json()) as { features?: string[] };
-    expect(health.features).toEqual(expect.arrayContaining(["teams", "channels", "escalate", "collect", "digests"]));
-    const snap = (await (await fetch(`http://${d.addr}/api/snapshot`)).json()) as { features?: string[] };
-    expect(snap.features).toContain("channels");
+    const health = (await (await fetch(`http://${d.addr}/api/health`)).json()) as Record<string, unknown>;
+    expect(health).not.toHaveProperty("features");
+    expect(health).not.toHaveProperty("rootFeatures");
+    expect(health.protocolVersion).toBe(PROTOCOL_VERSION);
+    const snap = (await (await fetch(`http://${d.addr}/api/snapshot`)).json()) as Record<string, unknown>;
+    expect(snap).not.toHaveProperty("features");
 
-    const c = new CafeClient({ daemon: d.addr });
-    cleanup.push(() => c.close());
-    await c.connect(identity("dev", { channels: ["team"], team: "repo", teamChannel: "repo-dev", member: "dev" }));
-    expect(c.features).toEqual(expect.arrayContaining(["teams", "digests"]));
-    expect(c.drainWarnings()).toEqual([]);
+    const member = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => member.close());
+    const rec = await member.connect(identity("dev", { channels: ["team"], team: "repo", teamChannel: "repo-dev", member: "dev" }));
+    expect(rec?.team).toBe("repo");
+    const observer = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => observer.close());
+    expect((await observer.connect(identity("mon", { observer: true })))?.observer).toBe(true);
+
+    const asker = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => asker.close());
+    await asker.connect();
+    const asked = await asker.ask({ body: "hello", channel: "team", collect: "all" });
+    expect(asked.orderId).toBeTruthy();
+    expect([member, observer, asker].flatMap((c) => c.drainWarnings())).toEqual([]);
   });
 });

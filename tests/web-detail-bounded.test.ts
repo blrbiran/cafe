@@ -12,7 +12,7 @@ const meta = (id: string, createdAt: number): ThreadMeta =>
 
 const snapshot = (threads: ThreadMeta[]) => ({
   host: "h", isRoot: true, rootOnline: true, router: "rules", registryVersion: 1,
-  agents: [], daemons: [], threads, features: [],
+  agents: [], daemons: [], threads,
 });
 
 class FakeSocket {

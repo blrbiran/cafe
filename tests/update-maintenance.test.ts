@@ -37,7 +37,7 @@ function api(addr: string, home: string) {
     base, key, get, post, preflight, prepareInput,
     async prepare(timeoutMs = 0) { return json<Grant>(await post(`${path}/prepare`, await prepareInput(timeoutMs))); },
     async drain(grant: Grant) { return json<Receipt>(await post(`${path}/drain`, grant)); },
-    async health() { return json<{ pid: number; homeId: string; draining: boolean; features: string[] }>(await get("/api/health", "")); },
+    async health() { return json<{ pid: number; homeId: string; draining: boolean }>(await get("/api/health", "")); },
   };
 }
 
@@ -234,15 +234,15 @@ it("consumes the matching receipt once and keeps admission closed past the grant
   expect(kill.mock.calls.filter(([pid, signal]) => pid === process.pid && signal === "SIGTERM")).toHaveLength(1);
 });
 
-it("keeps a pre-existing manual hold and does not advertise the exchange in Health features", async () => {
+it("keeps a pre-existing manual hold and does not advertise the exchange in Health", async () => {
   const { client } = await fixture();
-  const features = (await client.health()).features;
+  const before = Object.keys(await client.health()).sort();
   expect((await client.post("/api/drain", { timeoutMs: 0 }, "")).status).toBe(200);
   const grant = await client.prepare();
   await client.drain(grant);
   clock()(grant.expiresInMs + 1);
   expect((await client.health()).draining).toBe(true);
-  expect((await client.health()).features).toEqual(features);
+  expect(Object.keys(await client.health()).sort()).toEqual(before);
   expect((await client.post("/api/drain", { timeoutMs: 0 }, "")).status).toBe(200);
 });
 
@@ -404,7 +404,7 @@ it("authenticates the first v2 witness without sending the operator key or verif
   const health = await client.health();
   expect(result.witness).toMatchObject({ pid: process.pid, homeId: health.homeId, version: d.daemon.version });
   expect(health.draining).toBe(false);
-  expect(health.features.some((feature) => /maintenance/i.test(feature))).toBe(false);
+  expect(health).not.toHaveProperty("features");
   expect((await client.post("/api/drain", { timeoutMs: 0 }, "")).status).toBe(200);
 
   // Replaying an authentic proof from an earlier nonce still fails at the first witness.

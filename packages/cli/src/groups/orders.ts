@@ -5,7 +5,7 @@ import { MAX_TIMER_MS, orderDeliveryFailure, type CollectionPolicy, type Routing
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
 import { startAgentNext } from "../start-next.ts";
 import { AskSubmittedError, CliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
@@ -77,11 +77,14 @@ program
     await ensureDaemon();
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
     const health = await requireProtocol();
-    const localCollection = collect === "any" && health.features?.includes("local-collection-v1");
+    // Round 169: whether local collection applies is the daemon's decision (`localCollection`); the
+    // CLI always says what it wants, and a daemon with it off ignores the field.
+    const localCollection = collect === "any";
     let replaceOrderId: string | undefined;
     if (o.replace) {
       if (!o.thread) throw new Error("--replace requires --thread");
-      await requireFeature("caller-auth-v1", !isLocalDaemon(), "remote replacement requires exact Order authorization");
+      // Replacing needs exact Order authorization, which only the daemon holding the Thread has.
+      if (!isLocalDaemon()) throw new Error("replacing an Order works only on the machine that holds its Thread: run cafe ask --replace there");
       replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
     }
     // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,

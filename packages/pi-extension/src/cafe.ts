@@ -576,7 +576,6 @@ export default function cafe(pi: ExtensionAPI) {
   const wakes: Wake[] = [];
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
   let starting: { orderId: string; cancelled: boolean } | undefined;
-  const managedStarts = () => !!client?.usesTaskGrants;
   /** #410: the Cafe event that woke the current run, for provenance of asks made in it. */
   let wokenBy: { threadId: string; orderId: string } | undefined;
   const workingOn = () => current?.seen ? { threadId: current.handle.order.threadId, orderId: current.handle.order.orderId } : activeRun !== undefined ? wokenBy : undefined;
@@ -603,10 +602,6 @@ export default function cafe(pi: ExtensionAPI) {
    */
   function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string): void {
     const pairs = pair === undefined ? [] : Array.isArray(pair) ? pair : [pair];
-    if (!managedStarts()) {
-      pi.sendMessage(typeof message === "function" ? message(pairs) : message, { triggerTurn: true, deliverAs: "followUp" });
-      return;
-    }
     if (!pairs.length) {
       if (ctxRef?.hasUI && notice) ctxRef.ui.notify(notice, "info");
       return;
@@ -762,7 +757,7 @@ export default function cafe(pi: ExtensionAPI) {
       ? "☕ cafe: the failed Orders or waiting members to review belong to stopped tasks; nothing new was started"
       : `☕ cafe: waiting for a person at their terminal:\n${waits.map(([, w]) => waitLine(w)).join("\n")}`);
     // The interval spaces model wakes; a notice for the person alone does not use it up.
-    if (pairs.length || !managedStarts()) lastObservation = Date.now();
+    if (pairs.length) lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
     waitingChannel.clear();
@@ -1032,34 +1027,31 @@ export default function cafe(pi: ExtensionAPI) {
     draining = true;
     let again = false;
     try {
-      let grantId: string | undefined;
-      if (managedStarts()) {
-        // #410: ask before injecting; hold `draining` across the request and look again after it.
-        starting = { orderId: next.handle.order.orderId, cancelled: false };
-        const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
-        const cancelled = starting.cancelled;
-        starting = undefined;
-        if (!cancelled && !grant) {
-          // No answer (a brief disconnect): keep the Order queued, still heartbeating, and ask again.
-          queue.unshift(next);
-          setTimeout(() => void drain(), 2_000);
-          return;
-        }
-        if (cancelled || !grant?.granted) {
-          if (grant?.granted) settleGrants([grant.grantId]);
-          // A refusal means the task was stopped (the daemon already cancelled the Order).
-          next.stopHeartbeat();
-          again = true;
-          return;
-        }
-        if (current || !isIdle()) {
-          settleGrants([grant.grantId]);
-          queue.unshift(next);
-          return;
-        }
-        grantId = grant.grantId;
+      // #410: ask before injecting; hold `draining` across the request and look again after it.
+      starting = { orderId: next.handle.order.orderId, cancelled: false };
+      const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
+      const cancelled = starting.cancelled;
+      starting = undefined;
+      if (!cancelled && !grant) {
+        // No answer (a brief disconnect): keep the Order queued, still heartbeating, and ask again.
+        queue.unshift(next);
+        setTimeout(() => void drain(), 2_000);
+        return;
       }
-      current = { ...(grantId ? { grantId } : {}), handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
+      if (cancelled || !grant?.granted) {
+        if (grant?.granted) settleGrants([grant.grantId]);
+        // A refusal means the task was stopped (the daemon already cancelled the Order).
+        next.stopHeartbeat();
+        again = true;
+        return;
+      }
+      if (current || !isIdle()) {
+        settleGrants([grant.grantId]);
+        queue.unshift(next);
+        return;
+      }
+      const grantId = grant.grantId;
+      current = { grantId, handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
@@ -1081,12 +1073,6 @@ export default function cafe(pi: ExtensionAPI) {
   async function injectWake(): Promise<void> {
     const wake = wakes.shift();
     if (!wake || !client) return;
-    if (!managedStarts()) {
-      // The daemon no longer grants starts (reconnected to an older release): wake as it expects.
-      pi.sendMessage(typeof wake.message === "function" ? wake.message(wake.pairs) : wake.message, { triggerTurn: true, deliverAs: "followUp" });
-      if (wakes.length) void drain();
-      return;
-    }
     draining = true;
     let again = false;
     try {
@@ -2015,7 +2001,7 @@ export default function cafe(pi: ExtensionAPI) {
             collect: params.collect,
             // #410: an independent ask joins the task this session is working on (the active Order,
             // or the Cafe event that woke this run), so stopping that task reaches it too.
-            ...(!parentThreadId && !params.escalate && managedStarts() && workingOn() ? { taskProvenance: workingOn() } : {}),
+            ...(!parentThreadId && !params.escalate && workingOn() ? { taskProvenance: workingOn() } : {}),
           });
           const failure = orderDeliveryFailure(res);
           if (failure) throw Object.assign(new Error(`${failure.message}${failure.next ? ` Next: ${failure.next}.` : ""}`), failure);

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
-import { CURRENT_FEATURES, hubLink, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
+import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
 import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { codexHookState } from "./codex-hook.ts";
@@ -95,19 +95,13 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       return { ok: false, checks };
     }
     checks.push({ name: "daemon", level: "ok", detail: `${daemonInfo.host}${daemonInfo.isRoot ? " (root)" : ""} at ${opts.base}${daemonInfo.version ? `, cafe ${daemonInfo.version}` : ""}` });
-    // Round 94 (#319 v10 B1): a Daemon of another protocol cannot work with this CLI at all; say so
-    // and how to upgrade, instead of the softer "does not advertise features" a protocol-1 build got.
+    // Round 94 (#319 v10 B1), Round 169: a Daemon of another protocol cannot work with this CLI at all;
+    // say so and how to upgrade. One protocol per network: there is no feature list to compare.
     const mismatch = protocolMismatch(daemonInfo);
     if (mismatch) {
       checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "check the CLI and daemon versions, then plan a coordinated upgrade" });
-    } else if (Array.isArray(daemonInfo.features)) {
-      // v4-12: a Daemon that does not advertise the current feature set is older than this CLI.
-      const missing = missingFeatures(daemonInfo.features, [...CURRENT_FEATURES]);
-      checks.push(
-        missing.length
-          ? { name: "features", level: "warn", detail: `${daemonInfo.host} (cafe ${daemonInfo.version ?? "unknown"}) does not advertise ${missing.join(", ")}`, next: `restart the daemon on ${daemonInfo.host} (cafe daemon restart) after upgrading it` }
-          : { name: "features", level: "ok", detail: `${daemonInfo.features.length} feature(s) advertised` },
-      );
+    } else {
+      checks.push({ name: "protocol", level: "ok", detail: `protocol ${PROTOCOL_VERSION}, the same as this CLI` });
     }
     const replication = replicationCheck(daemonInfo.replication);
     if (replication) checks.push(replication);

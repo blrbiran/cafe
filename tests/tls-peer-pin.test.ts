@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
-import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
+import { Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
@@ -165,9 +165,8 @@ describe("daemon-to-daemon Host identity", () => {
       token: "t0k",
       host: "pinlegacyprobe",
       hostId: enrolled.hostId,
-      hostAuthVersion: 1,
+      // No Host-authentication claim: refused, fail closed.
       rootHostId: enrolled.rootHostId,
-      features: CURRENT_FEATURES.filter((feature) => feature !== "host-auth-v1"),
     })).rejects.toMatchObject({ code: "host_auth_required" });
     await expect(peer.request("registry/sync", { records: [] })).rejects.toMatchObject({ code: "unknown_method" });
     expect(root.daemon.daemons().find((record) => record.host === "pinlegacyprobe")).toMatchObject({ online: false });

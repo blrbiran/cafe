@@ -39,18 +39,6 @@ describe("team roster exposes declared tool capabilities (#200)", () => {
     expect(byName.orch!.processStartedAt).toBe(startedAt);
   }, 20_000);
 
-  it("renders the playbook for a declared-capability member without delegate", async () => {
-    const d = await startDaemon("tf2", { mode: "root" });
-    cleanup.push(d.stop);
-    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator", channels: ["lab"] }] }));
-    const orch = await barista(d.addr, member("orch", "orchestrator", { toolFeatures: ["ask"] }));
-    cleanup.push(() => orch.client.close());
-    // The team context the member receives is the playbook it actually runs with.
-    await waitFor(() => orch.client.teamContext !== undefined, 5000);
-    const playbook = orch.client.teamContext!.playbook;
-    expect(playbook).not.toContain("delegate: true");
-    expect(playbook).toMatch(/no delegate option/);
-  }, 20_000);
 });
 
 describe("a member whose cafe tools failed their self-check is visible (#284)", () => {
