@@ -14,7 +14,7 @@ import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { protocolAdvice, protocolRefusal } from "./protocol-advice.ts";
+import { protocolAdvice, protocolRefusal } from "@cafe/protocol/protocol-advice";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
 import { CliError, parseCancelLinkedWork } from "./errors.ts";

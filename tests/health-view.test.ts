@@ -67,11 +67,11 @@ describe("machines check names a protocol refusal", () => {
   const machines = (over: Partial<DoctorSnapshot>) => machineChecks(snap(over)).find((c) => c.name === "machines")!;
   const laptop = (protocolVersion: number) => ({ host: "laptop", refused: { version: "0.1.9", protocolVersion } });
 
-  it("says an older machine updates itself from an encrypted hub", () => {
+  it("sends an older machine on an encrypted network to cafe update follow", () => {
     const c = machines({ offlineMachines: [laptop(PROTOCOL_VERSION - 1)] });
     expect(c.level).toBe("warn");
     expect(c.detail).toContain(`laptop runs cafe 0.1.9 (protocol ${PROTOCOL_VERSION - 1}), this machine protocol ${PROTOCOL_VERSION}`);
-    expect(c.next).toBe("it updates itself from this hub; to retry now, run cafe update follow on laptop");
+    expect(c.next).toBe("on laptop: cafe update follow");
   });
 
   it("asks for an install on a plaintext network, and for upgrading the hub when the machine is newer", () => {

@@ -123,6 +123,7 @@ import {
   TaskStopReport,
   type TaskStopView,
 } from "@cafe/protocol";
+import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
@@ -364,10 +365,18 @@ function unknownChildCursor(threadId: string, beforeId: string): RpcError {
   return new RpcError("bad_request", `unknown children cursor ${beforeId}: it is not a linked task of Thread ${threadId} (deleted, or from another Thread); start again without a cursor`);
 }
 
+/** The fields of an `initialize` hello every protocol carries, read without its schema (Round 171). */
+type LooseHello = { token?: string; protocolVersion?: number; kind?: string; host?: string; cafeVersion?: string };
+function looseHello(raw: unknown): LooseHello {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  return { token: str(o.token), protocolVersion: typeof o.protocolVersion === "number" ? o.protocolVersion : undefined, kind: str(o.kind), host: str(o.host), cafeVersion: str(o.cafeVersion) };
+}
+
 /** #428: what a person does about a Root's refusal of this Host, by its code. */
-function refusalNext(code: string, host: string): string | undefined {
+function refusalNext(code: string, host: string, encrypted: boolean): string | undefined {
   if (code === "host_revoked" || code === "credential_superseded") return `on the hub: cafe host invite --replace ${host}, then run the command it prints on this machine`;
-  if (code === "protocol_mismatch") return "upgrade cafe so this machine and the hub run the same version, then cafe daemon restart";
+  if (code === "protocol_mismatch") return hubRefusalNext(encrypted);
   if (code === "unauthorized") return "cafe config get token on the hub, then cafe connect <hub> --token <token> here";
   return undefined;
 }
@@ -1545,11 +1554,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private refusedProtocol = new Map<string, { version?: string; protocolVersion: number; at: number }>();
 
-  private noteProtocolRefusal(p: InitializeParams, certificate: X509Certificate | undefined): void {
+  private noteProtocolRefusal(p: LooseHello, certificate: X509Certificate | undefined): void {
     if (p.kind !== "daemon" && p.kind !== "peer") return;
     const host = this.tlsContext ? this.enrolledBinding(certificate)?.binding.host : p.host;
     if (!host || (this.refusedProtocol.size >= 256 && !this.refusedProtocol.has(host))) return;
-    this.refusedProtocol.set(host, { protocolVersion: p.protocolVersion, at: Date.now(), ...(p.cafeVersion ? { version: p.cafeVersion } : {}) });
+    this.refusedProtocol.set(host, { protocolVersion: p.protocolVersion ?? 1, at: Date.now(), ...(p.cafeVersion ? { version: p.cafeVersion } : {}) });
   }
 
   private protocolRefusalOf(host: string, now: number): { version?: string; protocolVersion: number } | undefined {
@@ -1615,13 +1624,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     ws.on("error", () => ws.close());
     peer.on(Methods.initialize, (raw) => {
       if (peer.meta.kind) throw new RpcError("bad_identity", "connection already initialized");
+      // Round 171 (cross-version contract, version.ts): the token and the protocol are read from the
+      // raw hello before its schema, so a hello from another protocol is `protocol_mismatch` even when
+      // the shape of InitializeParams changed between the two releases.
+      const hello = looseHello(raw);
+      if (!local && hello.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
+      if (hello.protocolVersion !== PROTOCOL_VERSION) {
+        this.noteProtocolRefusal(hello, certificate);
+        throw new RpcError("protocol_mismatch", this.mismatchMessage(hello));
+      }
       const p = InitializeParams.parse(raw);
       const hostLink = p.kind === "daemon" || p.kind === "peer";
-      if (!local && p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
-      if (p.protocolVersion !== PROTOCOL_VERSION) {
-        this.noteProtocolRefusal(p, certificate);
-        throw new RpcError("protocol_mismatch", this.mismatchMessage(p));
-      }
       if (hostLink && this.tlsContext) {
         if (!secure) this.refusePlaintextLink(p);
         if (!certificate || !this.tlsContext.network || p.hostAuthVersion !== 1) {
@@ -1664,9 +1677,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Why a connection from another cafe release was refused, with the fix. */
-  private mismatchMessage(p: InitializeParams): string {
+  private mismatchMessage(p: LooseHello): string {
     const who = p.host ? `${p.host} (cafe ${p.cafeVersion ?? "unknown"})` : `this client (cafe ${p.cafeVersion ?? "unknown"})`;
-    return `${who} speaks protocol ${p.protocolVersion}, but ${this.host} (cafe ${this.version}) speaks protocol ${PROTOCOL_VERSION}; install the same cafe release on both (npm i -g @blrbiran/cafe@${this.version})`;
+    return `${who} speaks protocol ${p.protocolVersion ?? 1}, but ${this.host} (cafe ${this.version}) speaks protocol ${PROTOCOL_VERSION}; every machine of a network runs the same release`;
   }
 
   private onPeerClosed(peer: Peer): void {
@@ -5261,7 +5274,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           const hello = await peer.request(Methods.initialize, { ...this.hostLinkHello(), protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, kind: "peer", token: this.config.token, host: this.host, url: this.url() });
           // Round 97: the answering side refuses another protocol already; checking its answer too
           // keeps a link from opening to a Host that does not (defence in depth, both modes).
-          if (hello?.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "peer" } as InitializeParams));
+          if (hello?.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "peer" }));
           if (this.tlsContext?.network) {
             if (!certificate) throw new RpcError("host_auth_required", "direct link has no verified certificate");
             const id = this.verifyHostHello(hello, certificate);
@@ -8401,7 +8414,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           registryVersion: this.registry.version,
         });
         // Round 97: in both modes (TLS checked it in `verifyHostHello` only).
-        if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "daemon" } as unknown as InitializeParams));
+        if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "daemon" }));
         // A rotated candidate may answer from a different Root (same token, a sibling network, a
         // spoofed discovery answer). Only an address the person set is trusted to change the Root.
         const knownRoot = this.rootHost ?? this.store.getKv<string>("rootHost");
@@ -8454,7 +8467,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const code = err instanceof RpcError && err.code !== RpcCodes.timeout && err.code !== RpcCodes.closed ? err.code : undefined;
         if (code) {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
-          const next = refusalNext(code, this.host);
+          const next = refusalNext(code, this.host, !!this.tlsContext?.network);
           this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
         } else {
           this.log(`root handshake failed: ${message}`);

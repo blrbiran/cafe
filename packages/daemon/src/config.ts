@@ -1,6 +1,7 @@
+import { cafeHomeOf } from "@cafe/protocol/home";
 import { readFileSync, realpathSync, existsSync } from "node:fs";
 import { replaceFileImage } from "./proc/file-image.ts";
-import { hostname, homedir } from "node:os";
+import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
@@ -146,7 +147,7 @@ export function configKeyPath(key: string): string[] {
 }
 
 export function cafeHome(): string {
-  return process.env.CAFE_HOME ?? join(homedir(), ".cafe");
+  return cafeHomeOf(process.env);
 }
 
 /**

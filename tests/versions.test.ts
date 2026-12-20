@@ -55,12 +55,23 @@ describe("cafe versions across Daemons", () => {
     expect(res.error.code).toBe("protocol_mismatch");
     expect(res.error.message).toContain("old (cafe 9.0.0)");
     expect(res.error.message).toContain("vp (cafe 0.3.0)");
-    expect(res.error.message).toContain("@blrbiran/cafe@0.3.0");
+    // Round 171: no npm version is named (it may not be published); the child's own next step decides.
+    expect(res.error.message).toContain("every machine of a network runs the same release");
+    expect(res.error.message).not.toContain("npm i");
+  });
+
+  // Round 171 (cross-version contract): the protocol is read before the hello's schema, so a release
+  // whose InitializeParams changed shape is still told `protocol_mismatch`, not a validation error.
+  it("refuses another protocol before validating the hello's shape", async () => {
+    const root = await startDaemon("vs", { config: { mode: "root" }, version: "0.3.0" });
+    running.push(root);
+    const res = await rawInitialize(root.addr, { protocolVersion: PROTOCOL_VERSION + 1, kind: "a-kind-from-the-future", token: "t0k", host: 42, extra: { nested: true } });
+    expect(res.error.code).toBe("protocol_mismatch");
   });
 
   // #319 v10 B1 / Round 97: each protocol is a flag day; an older Host is refused, not served.
   it("refuses a protocol-1 peer", async () => {
-    expect(PROTOCOL_VERSION).toBe(9);
+    expect(PROTOCOL_VERSION).toBe(10);
     const root = await startDaemon("v1r", { config: { mode: "root" }, version: "0.3.0" });
     running.push(root);
     const res = await rawInitialize(root.addr, { protocolVersion: 1, kind: "daemon", token: "t0k", host: "v1host", url: "ws://x", cafeVersion: "0.2.0" });

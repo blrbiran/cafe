@@ -4,7 +4,27 @@
  * bumps it, and every connection (Host link, CLI/Web request, agent client) is refused on another one.
  * There is no feature negotiation inside a protocol.
  */
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 10;
+
+/*
+ * The cross-version contract (Round 171, #27; docs/superpowers/specs/2026-12-21-cafe-hub-release-follow-design.md
+ * §3.3). One protocol per network still holds; these are the only things an OLDER cafe relies on in a
+ * NEWER one, because a child's installed `cafe update follow` stages, starts and may stop its hub's newer
+ * release. Change them only together with a bootstrap note. tests/release-contract.test.ts pins them.
+ *   1. JSON-RPC over `/ws`: method `initialize`; `token` and `protocolVersion` read from the raw hello
+ *      before its schema; a refusal is error code `protocol_mismatch` (after the token check).
+ *   2. Hub, TLS listener, enrolled client certificate: GET /api/release → { version, protocolVersion,
+ *      bytes, sha256 }; GET /api/release.tgz → those bytes, an npm-style tarball (package/…).
+ *   3. The staged release: `cafe --version`, `cafe protocol-version`, `cafe schema-version` (one line
+ *      each); GET /api/health { version, pid, homeId }; GET /api/snapshot 200; POST /api/drain and its
+ *      authorization and reply; POST /api/shutdown honouring x-cafe-expected-*; the job argv
+ *      `<node> <current>/bin/cafe.js daemon run`; `homeId(home)`; config.yml `port` and `security.tls`.
+ *   4. The Home: `current` → releases/<version>; releases/<v>/package.json `cafe.protocol`;
+ *      update.json { current, lastGood, previousGood, pending, log[] (action apply | rollback | follow) };
+ *      the sidecar locks daemon-lease.db, maintenance-lock.db and daemon.lock; `CAFE_HOME` or ~/.cafe.
+ *   5. The Home links: extension/cafe.js, extension/package.json, skill.
+ *   6. TLS: the CA pin, the Host ID encoding `hostIdFromCertificate` reads, client-certificate enrolment.
+ */
 export const DEFAULT_PORT = 4777;
 
 export const PROTOCOL_UPGRADE_GUIDE = "docs/guides/operations.md#upgrading-across-protocol-versions";

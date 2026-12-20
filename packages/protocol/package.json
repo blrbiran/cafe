@@ -18,7 +18,9 @@
     "./views": "./src/views.ts",
     "./local-daemon": "./src/local-daemon.ts",
     "./names": "./src/names.ts",
-    "./artifacts": "./src/artifacts.ts"
+    "./artifacts": "./src/artifacts.ts",
+    "./protocol-advice": "./src/protocol-advice.ts",
+    "./home": "./src/home.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",

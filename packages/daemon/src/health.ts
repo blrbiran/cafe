@@ -15,6 +15,7 @@
 
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { refusedMachineNext } from "@cafe/protocol/protocol-advice";
 import type { RuntimeChange } from "./proc/runtime-freshness.ts";
 
 export type { RootRefusal };
@@ -271,8 +272,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
 
 /**
  * Round 171 (walkthrough P2-2): offline machines, and for one this machine refused for running another
- * protocol, why and what to do. An older machine on an encrypted network updates itself from its hub
- * (`cafe update follow`); on plaintext a person installs the same release there.
+ * protocol, why and what to do (`refusedMachineNext`, the shared protocol wording).
  */
 function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: boolean): Check {
   const name = (d: DoctorSnapshot["offlineMachines"][number]) => d.displayName ?? d.host;
@@ -282,10 +282,5 @@ function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: bo
   const detail = [...(plain.length ? [`offline: ${plain.map(name).join(", ")}`] : []), ...reasons].join("; ");
   const first = refused[0];
   if (!first) return { name: "machines", level: "warn", detail, next: "cafe daemon status" };
-  const next = first.refused!.protocolVersion > PROTOCOL_VERSION
-    ? `${name(first)} runs a newer cafe: upgrade this machine`
-    : encrypted
-      ? `it updates itself from this hub; to retry now, run cafe update follow on ${name(first)}`
-      : `install the same cafe release as this machine on ${name(first)}`;
-  return { name: "machines", level: "warn", detail, next };
+  return { name: "machines", level: "warn", detail, next: refusedMachineNext(name(first), first.refused!.protocolVersion, encrypted) };
 }

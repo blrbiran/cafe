@@ -10,7 +10,7 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { protocolAdvice } from "../protocol-advice.ts";
+import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
-import { protocolAdvice } from "./protocol-advice.ts";
+import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
