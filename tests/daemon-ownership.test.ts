@@ -250,7 +250,7 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
     expect(r.status).toBe(1);
     expect(r.stdout).toMatch(/belongs to another CAFE_HOME/);
     // Walkthrough P3-8: a step that works in a fresh Home too (there may be no config.yml to check yet).
-    expect(r.stdout).toContain(`give it its own port: cafe config set port ${d.port + 10}`);
+    expect(r.stdout).toMatch(new RegExp(`give it its own ports \\(any free ones\\): cafe config set port ${d.port + 10} && cafe config set security\\.tls\\.port \\d+`));
     expect(r.stdout).not.toContain("check CAFE_HOME and the port");
   });
 
