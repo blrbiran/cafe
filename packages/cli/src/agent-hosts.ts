@@ -220,8 +220,9 @@ export function installSkill(p: HostPaths, o: { dryRun?: boolean; force?: boolea
   return lines;
 }
 
-export function uninstallSkill(p: HostPaths, o: { dryRun?: boolean } = {}): string[] {
-  const lines = unlinkSkill(p.skillSrc, p.userHome, o);
+/** `also`: other sources a link may still point at (links made before Round 171 point at an install's skill). */
+export function uninstallSkill(p: HostPaths, o: { dryRun?: boolean } = {}, also: string[] = []): string[] {
+  const lines = [p.skillSrc, ...also].flatMap((src) => unlinkSkill(src, p.userHome, o));
   const codex = codexHome(p.env, p.userHome);
   const rule = codex ? removeCodexRule(codex, o) : undefined;
   if (rule) lines.push(rule);

@@ -43,6 +43,18 @@ daemon
     } catch (err) {
       running.daemon.log(`could not update the cafe Codex session hook: ${(err as Error).message}`);
     }
+    // Round 171 (#27): terminal pi/omp sessions and the skill load this Home's links; they follow the
+    // release this daemon runs (a child that followed its hub, an update), never one install's files.
+    try {
+      const { refreshHomeLinks } = await import("../home-links.ts");
+      const { defaultExtensionPath } = await import("../../../daemon/src/paths.ts");
+      const { hostPaths } = await import("./maintenance.ts");
+      if (refreshHomeLinks(cafeHome(), { extension: defaultExtensionPath(), skill: hostPaths(here).skillSrc, version: cafeVersion() })) {
+        running.daemon.log("pointed this Home's extension and skill links at this release");
+      }
+    } catch (err) {
+      running.daemon.log(`could not update this Home's extension and skill links: ${(err as Error).message}`);
+    }
     const stop = async () => {
       await running.stop();
       process.exit(0);

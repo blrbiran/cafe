@@ -55,7 +55,7 @@ describe("daemon starters wait for maintenance", () => {
     const h = home();
     writeFileSync(join(h, "config.yml"), `port: ${await freePort()}\nsecurity:\n  mode: plaintext\n`);
     await holder(h);
-    const env = { ...process.env, CAFE_HOME: h, CAFE_MAINTENANCE_WAIT_MS: "800" };
+    const env: Record<string, string | undefined> = { ...process.env, CAFE_HOME: h, CAFE_MAINTENANCE_WAIT_MS: "800" };
     delete env.CAFE_DAEMON;
     delete env.CAFE_TOKEN;
     const r = spawnSync(process.execPath, [join(root, "packages/cli/bin/cafe.js"), "--json", "threads"], { env, encoding: "utf8", timeout: 30_000 });
