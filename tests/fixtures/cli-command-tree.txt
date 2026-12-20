@@ -11,9 +11,7 @@ Options:
 Commands:
   init [options] [dir]                                 create a .cafe identity file and print the next step
   status                                               one screen: daemon, version, router, root, traffic, pending config and the next command
-  update                                               controlled upgrade and rollback of this machine's cafe (v4-2)
-  protocol-version                                     print the wire protocol version (used by the updater's compatibility check)
-  schema-version                                       print the highest cafe.db schema this release opens (used by the updater's rollback check)
+  update                                               upgrade this machine's cafe: follow the hub's release, check npm, apply or roll back a release
   daemon                                               manage the local daemon
   ask [options] [body...]                              send an Order and wait for replies
   answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
@@ -100,7 +98,8 @@ Options:
 === cafe update
 Usage: cafe update [options] [command]
 
-controlled upgrade and rollback of this machine's cafe (v4-2)
+upgrade this machine's cafe: follow the hub's release, check npm, apply or roll
+back a release
 
 Options:
   -h, --help       display help for command
@@ -147,23 +146,6 @@ Options:
 Usage: cafe update rollback [options]
 
 switch back to the last-known-good release and restart
-
-Options:
-  -h, --help  display help for command
-
-=== cafe protocol-version
-Usage: cafe protocol-version [options]
-
-print the wire protocol version (used by the updater's compatibility check)
-
-Options:
-  -h, --help  display help for command
-
-=== cafe schema-version
-Usage: cafe schema-version [options]
-
-print the highest cafe.db schema this release opens (used by the updater's
-rollback check)
 
 Options:
   -h, --help  display help for command

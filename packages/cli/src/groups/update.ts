@@ -13,7 +13,7 @@ import { out } from "../context.ts";
 /** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
 export function registerUpdate(program: Command): void {
 
-const update = program.command("update").description("controlled upgrade and rollback of this machine's cafe (v4-2)");
+const update = program.command("update").description("upgrade this machine's cafe: follow the hub's release, check npm, apply or roll back a release");
 update
   .command("status")
   .description("current / lastGood / pending release and the running daemon")
@@ -83,14 +83,15 @@ update
   });
 
 program
-  .command("protocol-version")
+  // Plumbing for the updater's release probe (part of the cross-version contract): hidden from help.
+  .command("protocol-version", { hidden: true })
   .description("print the wire protocol version (used by the updater's compatibility check)")
   .action(() => {
     out(String(PROTOCOL_VERSION), { protocolVersion: PROTOCOL_VERSION });
   });
 
 program
-  .command("schema-version")
+  .command("schema-version", { hidden: true })
   .description("print the highest cafe.db schema this release opens (used by the updater's rollback check)")
   .action(async () => {
     const { SCHEMA_VERSION } = await import("@cafe/daemon");
