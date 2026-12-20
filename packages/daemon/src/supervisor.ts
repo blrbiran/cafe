@@ -1634,10 +1634,15 @@ export class Supervisor {
     return ws.length;
   }
 
-  /** #461: how the agent of `dir`'s `.cafe` last ran, if a person stopped it here before. */
+  /**
+   * #461: how the agent of `dir`'s `.cafe` last ran, if a person stopped it here before. A worker still
+   * listed for it (one that gave up, #82) ran after that stop, so it is what "last ran" means (review I1).
+   */
   remembered(dir: string): RememberedAgent | undefined {
     const key = this.cafeFileOf(resolve(dir));
     if (!key) return undefined;
+    const listed = this.workers.find((w) => !w.rosterDir && !w.spec.session && w.cafe === key);
+    if (listed) return rememberOf(listed.spec);
     // A Supervisor on a Store the daemon did not open (tests, fixtures) may meet an old Home without the map.
     try { return this.store.state.get<RememberedAgent>("barista_last", key); } catch { return undefined; }
   }
@@ -2207,7 +2212,7 @@ export class Supervisor {
     const teams = new Map<string, { meta: TeamSpec; members: TeamMember[] }>();
     for (const w of this.workers) {
       if (!w.rosterDir) {
-        plain.set(w.spec.dir, w.spec);
+        plain.set(workerKey(w), w.spec);
         continue;
       }
       const meta = w.spec.team?.spec ?? { members: [] };

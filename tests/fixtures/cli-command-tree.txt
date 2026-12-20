@@ -966,7 +966,8 @@ Options:
 Commands:
   start [options]  start a Barista for a directory and let the daemon supervise
                    it
-  stop [options]   stop the Baristas supervised for one directory
+  stop [options]   stop (pause) the agent of a directory's .cafe, wherever in
+                   its project it runs
   list|ls          list supervised headless workers (not all agents; see `cafe
                    agents`)
   run [options]    run a Codex / Claude Code Barista in the foreground (what
@@ -979,7 +980,8 @@ Usage: cafe barista start [options]
 start a Barista for a directory and let the daemon supervise it
 
 Options:
-  --dir <dir>       directory to run in (its .cafe defines identity) (default:
+  --dir <dir>       the agent's directory (its .cafe defines identity); with no
+                    other option it runs where it last ran (default:
                     "<CWD>")
   --member <name>   start this roster member (reads the team .cafe)
   --team-dir <dir>  directory holding the roster .cafe (with --member)
@@ -997,10 +999,10 @@ Options:
 === cafe barista stop
 Usage: cafe barista stop [options]
 
-stop the Baristas supervised for one directory
+stop (pause) the agent of a directory's .cafe, wherever in its project it runs
 
 Options:
-  --dir <dir>  directory whose Baristas should stop (default:
+  --dir <dir>  a directory of the agent's project (default:
                "<CWD>")
   -h, --help   display help for command
 

@@ -65,7 +65,7 @@ barista
     // "started" must mean it came up: wait for it to register, or report how it failed (#82).
     // #469: the daemon may resume the agent where it last ran, another directory of its .cafe tree.
     const ranIn = ws[0]?.dir ?? dir;
-    const moved = ranIn !== dir ? `\nnote: it last ran in ${ranIn}, so it runs there; to run it in ${dir}, pass an option (e.g. --agent ${runtime}${ws[0]?.access === "workspace-write" ? " --write" : ""})` : "";
+    const moved = ranIn !== dir ? `\nnote: it last ran in ${ranIn}, so it runs there; to run it in ${dir}, pass the options you want there; they are then exactly what you pass (e.g. --agent ${runtime}${ws[0]?.access === "workspace-write" ? " --write" : ""})` : "";
     const outcome = await awaitBarista(ranIn);
     if (outcome.failed) {
       await api(`/api/baristas?dir=${encodeURIComponent(ranIn)}`, { method: "DELETE" }).catch(() => {});
@@ -77,8 +77,8 @@ barista
   });
 barista
   .command("stop")
-  .description("stop the Baristas supervised for one directory")
-  .option("--dir <dir>", "directory whose Baristas should stop", process.cwd())
+  .description("stop (pause) the agent of a directory's .cafe, wherever in its project it runs")
+  .option("--dir <dir>", "a directory of the agent's project", process.cwd())
   .action(async (o) => {
     const dir = resolve(o.dir);
     const res = await api<{ stopped: number }>(`/api/baristas?dir=${encodeURIComponent(dir)}`, { method: "DELETE" });

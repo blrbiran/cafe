@@ -115,7 +115,9 @@ describe("a stopped agent comes back as it ran (#461)", () => {
     const second = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", trustUnverifiedRuntime: true, graceMs: 100 });
     cleanup.push(() => second.shutdown());
     await second.restore();
-    expect(second.remembered(dir)).toBeUndefined();
+    // Nothing was written: the stored memory is still empty (remembered() reads the listed worker now).
+    const stored = () => (second as unknown as { store: Store }).store.state.get("barista_last", realpathSync(join(dir, ".cafe")));
+    expect(stored()).toBeUndefined();
     await waitFor(() => second.list().length === 1);
     second.stop(dir);
     expect(second.remembered(dir)).toEqual({ dir, access: "workspace-write" });

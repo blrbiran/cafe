@@ -55,6 +55,17 @@ describe("one worker per .cafe (§2.1)", () => {
     expect(sup.stop(src)).toBe(1);
   });
 
+  it("a worker that ran after the stop is what 'last ran' means, not the older memory (branch review I1)", () => {
+    const sup = supervisor();
+    const { dir, src } = project();
+    sup.start({ dir: src, access: "workspace-write" });
+    sup.stop(src);
+    expect(sup.remembered(dir)).toEqual({ dir: src, access: "workspace-write" });
+    sup.start({ dir });
+    (sup as unknown as { workers: Array<{ failed: boolean }> }).workers[0]!.failed = true;
+    expect(sup.remembered(dir)).toEqual({ dir });
+  });
+
   it("keeps a subdirectory with its own .cafe a separate agent", () => {
     const sup = supervisor();
     const { dir, src } = project();

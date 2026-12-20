@@ -71,7 +71,7 @@ rather than falling back to the request (which could widen a write scope).
 `resumeCommand(s, cwd)` in `start-next.ts` is the only producer of the resume command: plain
 `cafe barista start` when `cwd`'s `.cafe` is the agent's, else `--dir <s.dir>`. `startAgentNext()` and
 `cafe barista list` use it. `cafe barista stop` prints `stopped <n>` worker(s) or
-`nothing of <dir> is running` (+ `next: cafe barista list`), JSON unchanged. `awaitBarista()` waits for the
+`no agent of <dir> is running` (+ `next: cafe barista list`), JSON unchanged. `awaitBarista()` waits for the
 worker the start returned (its `dir`), not the requested one.
 
 ### 2.4 A final reply is the result (#348)
@@ -124,3 +124,11 @@ Not adopted: M8 (legacy duplicate specs; the skipped one is already in the resto
 could only arise from the bug being fixed), M10 (an unsupervised TUI session registering the same identity
 is a person's own session, outside the supervisor; unchanged), M11 cross-Host test (the projection is the
 same code on every Host; the existing cross-Home tests run in the full regression).
+
+## 6. Branch review
+
+No CRITICAL. Adopted: a worker still listed for the agent (one that gave up after a later start) is what
+"last ran" means, ahead of the stop-time memory, so stale memory cannot bring back an older directory or
+write access; `save()` keys plain specs by the agent key; `barista stop` wording; the "ran elsewhere" note
+says options are exactly what you pass; Web `stopBarista` type; guide notes a subdirectory with its own
+`.cafe` is a separate agent and the refusal when the remembered directory is gone or re-owned.
