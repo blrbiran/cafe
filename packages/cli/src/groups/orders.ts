@@ -7,7 +7,7 @@ import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
 import { startAgentNext } from "../start-next.ts";
-import { AskSubmittedError, CliError, type AskReceipt } from "../errors.ts";
+import { AskSubmittedError, CliError, PlainCliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
 import { callerDefaults } from "../caller.ts";
@@ -47,7 +47,8 @@ program
       command.error("error: choose either --body-file or a positional body, not both", { exitCode: 2, code: "commander.conflictingArgument" });
     }
     if (bodyFile === undefined && !words.length) {
-      command.error("error: missing required argument 'body' (or use --body-file)", { code: "commander.missingArgument" });
+      // Walkthrough P3-4: the question is optional in the usage line because it may come from a file or stdin.
+      throw new PlainCliError("missing_body", "no question to send: write it after the command (cafe ask \"what does this repo do?\"), or pass --body-file <file> (- reads it from stdin)\nnext: cafe ask --help");
     }
     if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
     // Round 160: an agent host's shell asks as that agent and hands back before the host's timeout.
@@ -151,7 +152,7 @@ program
         const usable = local && (failure.code === "no_online_barista" || local.stopped) ? local.next : undefined;
         const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\``
           : usable ?? failure.next ? `\nnext: ${usable ?? failure.next}` : "";
-        throw new CliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
+        throw new PlainCliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
           alternatives === undefined ? undefined : { alternatives });
       }
       if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, { ...res, ...receipt, ...(warnings.length ? { warnings } : {}) });

@@ -5,7 +5,7 @@ import { Command, CommanderError } from "commander";
 import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, similar } from "./context.ts";
-import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, splitNext, type AskReceipt } from "./errors.ts";
+import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, PlainCliError, splitNext, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -95,7 +95,7 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
     return fail("bad_request", WANTS_JSON ? err.validation.message : err.message, { issues: err.validation.issues, receipt });
   }
   if (err instanceof CliError) {
-    const message = WANTS_JSON ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
+    const message = WANTS_JSON || err instanceof PlainCliError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
     const advice = WANTS_JSON ? [] : cancelLinkedWorkLines(err.linkedWork);
     return fail(err.code, message, { issues: err.issues, receipt, linkedWork: err.linkedWork, hint: advice.join("\n") });
   }

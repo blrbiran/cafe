@@ -187,9 +187,9 @@ it("rejects invalid inputs before initializing the Cafe Home", async () => {
   writeFileSync(invalid, Buffer.from([0xc3, 0x28]));
   writeFileSync(escaped, "\x00".repeat(180_000));
   const cases: Array<[string[], number, string]> = [
-    [["ask"], 1, "missingArgument"],
+    [["ask"], 1, "missing_body"],
     [["ask", "--body-file", empty, ""], 2, "conflictingArgument"],
-    [["ask", "--origin", "invalid"], 1, "missingArgument"],
+    [["ask", "--origin", "invalid"], 1, "missing_body"],
     [["ask", "--origin", "invalid", "--body-file", empty, "text"], 2, "conflictingArgument"],
     [["ask", "--body-file", empty], 1, "empty_body"],
     [["ask", "--body-file", join(home, "missing")], 1, "body_read_failed"],

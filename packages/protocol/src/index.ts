@@ -907,7 +907,7 @@ export type RoutingDecision = z.infer<typeof RoutingDecision>;
 export function orderDeliveryFailure(result: {
   threadId: string;
   orderId: string;
-  decision?: { targets: string[]; reason: string; needsHuman?: boolean; failure?: string; noOwner?: boolean; hubOffline?: true };
+  decision?: { targets: string[]; reason: string; needsHuman?: boolean; failure?: string; noOwner?: boolean; hubOffline?: true; router?: string };
 }) {
   const { threadId, orderId, decision } = result;
   if (decision?.targets?.length !== 0 || decision.needsHuman) return undefined;
@@ -920,6 +920,11 @@ export function orderDeliveryFailure(result: {
     : code === "no_owner" ? "pick an agent from `cafe agents` and ask again with --to <address>"
     // Round 165: a mistyped name is the commonest first-run miss; the code stays for scripts.
     : code === "unknown_team" ? "`cafe agents` lists who is online now; an agent you stopped comes back with `cafe barista start` in its directory (it runs as it last did), then ask again with --to <name>"
+    // Walkthrough P3-3: both say who to choose from; the step is how to name one.
+    : code === "responders_offline" ? `\`cafe agents\` lists who is online; ask one of them in this conversation with \`cafe ask --thread ${threadId} --to <name>\``
+    : code === "ambiguous_address" ? decision.router === "followup"
+      ? `ask again in this conversation naming one of them: \`cafe ask --thread ${threadId} --to <name>\``
+      : "ask again with --to set to one of the full addresses above"
     : undefined;
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }

@@ -3825,7 +3825,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError(decision.failure ?? "no_channel_members",
           `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
       };
-      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone with to:" });
+      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone by name" });
       const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
       preRouted = this.explicitDecision(probe);
       if (!preRouted.targets.length) refuse(preRouted);
@@ -4549,7 +4549,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const scope = teamScope(this.teamView(), order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
         const names = next.map((id) => this.registry.get(id)?.address ?? id).join(", ");
-        return { targets: [], mode: "unicast", reason: `choose a recipient for this follow-up with to: ${names}`, router: "followup", candidates: [], failure: "ambiguous_address" };
+        return { targets: [], mode: "unicast", reason: `several agents answered this conversation (${names}); address the follow-up to one of them by name`, router: "followup", candidates: [], failure: "ambiguous_address" };
       }
       if (responders.length) {
         return {
@@ -4572,7 +4572,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return {
         targets: [],
         mode: "unicast",
-        reason: `nobody who answered ${order.threadId} is online; address someone explicitly with to:, or start them`,
+        reason: `nobody who answered ${order.threadId} is online; address someone else by name, or start one of them again`,
         router: "followup",
         candidates: [],
         failure: "responders_offline",
@@ -4585,7 +4585,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (channel !== DEFAULT_CHANNEL) {
       const owners = this.liveRosters().filter((t) => t.channel === channel);
       if (owners.length > 1) {
-        return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one with to:`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
+        return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one of them by name`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
       }
       const owner = owners[0];
       if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
@@ -4728,14 +4728,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const decision = (failure: "unknown_team" | "no_online_barista", reason: string, hubOffline = false): RoutingDecision =>
         ({ targets: [], mode: "unicast", reason, router: "explicit", candidates: [], failure, ...(hubOffline ? { hubOffline: true as const } : {}) });
       const likely = didYouMean(parsed!.name, names);
-      if (likely) return decision("unknown_team", `unknown target ${order.to}${likely}`);
+      if (likely) return decision("unknown_team", `nobody named ${order.to} is on the network${likely}`);
       if ((!parsed?.host || parsed.host !== this.host) && hubDown) {
         return decision("unknown_team", `no agent named ${order.to} on this machine, and the agents on other machines are known through the Root, which this machine cannot reach now`, true);
       }
       if (!this.registry.all().some((r) => r.role === "barista" && r.status !== "offline")) {
         return decision("no_online_barista", `no agent is online, so nobody can take ${order.to}`);
       }
-      return decision("unknown_team", `unknown target ${order.to}`);
+      return decision("unknown_team", `nobody named ${order.to} is on the network`);
     };
     if (!roster) {
       const ids = this.explicitTargets(order);
@@ -4808,7 +4808,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const names = roster.members.flatMap((entry) => [entry.name, ...(entry.duty ? [entry.duty] : [])]);
         return (person ? personFailure(person) : askerHint()) ?? failure("unknown_duty", `no member or duty named ${parsed.name} in team ${roster.team}${didYouMean(parsed.name, names)}; use a full address to contact another team`, true);
       }
-      if (!view) return failure("unknown_team", `unknown target ${order.to}`);
+      if (!view) return failure("unknown_team", `nobody named ${order.to} is on the network`);
       const person = this.personRecipient(order, parsed);
       const scope = teamScope(view, order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {

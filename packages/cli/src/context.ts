@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { hubLink, onlineVersions, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
@@ -17,7 +17,7 @@ import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { protocolAdvice, protocolRefusal } from "./protocol-advice.ts";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
-import { CliError, parseCancelLinkedWork } from "./errors.ts";
+import { CliError, parseCancelLinkedWork, PlainCliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { orderCloseNote } from "./order-close-note.ts";
 import { callerDefaults, daemonSpawnEnv } from "./caller.ts";
@@ -107,7 +107,9 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
     const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
     const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
     const linkedWork = code === "stale_order" && path.endsWith("/cancel") ? parseCancelLinkedWork(body?.linkedWork) : undefined;
-    throw new CliError(code, withoutPrefix || code, issues, linkedWork);
+    // A refused delivery (nobody, or more than one, to give it to) reads as a sentence, without its code.
+    const Failure = SubOrderFailure.safeParse(code).success && withoutPrefix ? PlainCliError : CliError;
+    throw new Failure(code, withoutPrefix || code, issues, linkedWork);
   }
   return body as T;
 }
