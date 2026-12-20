@@ -574,3 +574,49 @@ describe("finalResult on an Agent's Order (v4-22)", () => {
     expect(String(out.content[0].text)).toMatch(/Final reply sent/);
   }, 30_000);
 });
+
+// #348 (spec 2026-12-20 one agent per .cafe §2.4): a final reply is the result, for a person too.
+describe("finalResult on a person's Order (#348)", () => {
+  it("sends one final reply and no report with the same text", async () => {
+    const { pi, c, root } = await setup();
+    const res = await c.ask({ body: "summarize the failures", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    const out = await pi.tools.get("cafe_reply").execute("f1", { finalResult: true, text: "two failures, both typos" });
+    expect(String(out.content[0].text)).toMatch(/Final reply sent/);
+    await pi.fire("message_end", { type: "message_end", message: assistant("Sent.") }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await untilClosed(c, res.threadId, res.orderId);
+    // Give a late report every chance to land before asserting there is none.
+    await new Promise((r) => setTimeout(r, 300));
+    const events = root.daemon.thread(res.threadId)!.events.map((e) => e.event);
+    expect(events.filter((e) => e.type === "order.replied")).toMatchObject([{ final: true, text: "two failures, both typos" }]);
+    expect(events.some((e) => e.type === "order.reported")).toBe(false);
+    expect(root.daemon.thread(res.threadId)!.meta.finalReport).toBeUndefined();
+  });
+
+  it("a final sent while delegated work is open waits for its report once that work closes", async () => {
+    const { pi, c, root } = await setup();
+    let finishChild!: () => Promise<void>;
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      finishChild = () => h.reply("CHILD-RESULT");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    await pi.tools.get("cafe_reply").execute("f1", { finalResult: true, text: "started; worker is on it" });
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await untilClosed(c, parent.threadId, parent.orderId);
+    await waitFor(() => typeof finishChild === "function");
+    await finishChild();
+    await waitFor(async () => {
+      const detail = await (await fetch(`http://${root.addr}/api/threads/${parent.threadId}`)).json() as { meta: { taskStatus?: string } };
+      return detail.meta.taskStatus === "awaiting_report";
+    }, 5000);
+  }, 30_000);
+});

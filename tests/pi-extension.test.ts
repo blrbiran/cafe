@@ -188,7 +188,7 @@ describe("pi extension", () => {
     await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
     const submit = (value: string) => pi.tools.get("cafe_reply").execute("result", { text: value, finalResult: true });
     const result = await submit("Billing checked.");
-    expect(result.content[0].text).toContain("Report added");
+    expect(result.content[0].text).toBe("Final reply sent.");
     await expect(submit("A second result")).rejects.toThrow(/already submitted/i);
     await pi.fire("message_end", { type: "message_end", message: assistant("Tool submitted the report.") }, dir);
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
@@ -196,7 +196,8 @@ describe("pi extension", () => {
     expect(thread.events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
       { final: true, text: "Billing checked." },
     ]);
-    expect(await root.daemon.orderResult(res.threadId, res.orderId)).toMatchObject({ reports: [{ text: "Billing checked." }] });
+    // #348: the final reply is the result; no report repeats it.
+    expect(await root.daemon.orderResult(res.threadId, res.orderId)).toMatchObject({ reports: [], replies: [{ text: "Billing checked." }] });
   });
 
   it("keeps an explicitly deferred human result pending until the member reports (#304)", async () => {

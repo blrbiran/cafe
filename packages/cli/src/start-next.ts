@@ -23,7 +23,7 @@ export async function startAgentNext(
   const name = opts.target?.split("@")[0]?.split("#")[0];
   const resume = (s: StoppedAgent) => ({
     stopped: true,
-    next: `start ${s.name ?? "it"} again as it last ran (${s.agent}${s.access === "workspace-write" ? ", may edit files" : ""}): cafe barista start${here?.real === s.cafe ? "" : ` --dir ${shellWord(s.dir)}`}`,
+    next: `start ${s.name ?? "it"} again as it last ran (${s.agent}${s.access === "workspace-write" ? ", may edit files" : ""}): ${resumeCommand(s, here?.real)}`,
   });
   // `cafe` is the daemon's key (the realpath of the agent's .cafe); it matches here only on this machine.
   const match = name ? stopped.find((s) => s.name === name) : stopped.find((s) => s.cafe === here?.real);
@@ -51,4 +51,18 @@ function cafeHere(cwd: string): { dir: string; real?: string; name: string; role
   } catch {
     return undefined;
   }
+}
+
+/**
+ * #469 (spec 2026-12-20 one agent per .cafe §2.3): the one command that starts a stopped agent again as
+ * it last ran. `--dir` only locates the agent (the daemon starts it where it last ran), so it is left out
+ * where this directory's `.cafe` is the agent's. `hereCafe` is the realpath of the `.cafe` found from the cwd.
+ */
+export function resumeCommand(s: Pick<StoppedAgent, "dir" | "cafe">, hereCafe: string | undefined): string {
+  return `cafe barista start${hereCafe === s.cafe ? "" : ` --dir ${shellWord(s.dir)}`}`;
+}
+
+/** The realpath of the `.cafe` the directory `cwd` belongs to, if any. */
+export function cafeOf(cwd: string = process.cwd()): string | undefined {
+  return cafeHere(resolve(cwd))?.real;
 }

@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startAgentNext } from "../packages/cli/src/start-next.ts";
+import { resumeCommand, startAgentNext } from "../packages/cli/src/start-next.ts";
 import { tempDir, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -51,5 +51,15 @@ describe("startAgentNext", () => {
     expect((await startAgentNext(async () => [one, { ...one, name: "b", cafe: "/b/.cafe" }], { cwd: elsewhere }))?.next).toBe("2 agents are stopped: cafe barista list shows them, each with the command that starts it again");
     // A name that is not a stopped agent is not answered with someone else.
     expect(await startAgentNext(async () => [one], { cwd: elsewhere, target: "other" })).toBeUndefined();
+  });
+
+  // #469: `cafe barista list`, `cafe agents` and `cafe ask` give one command; `--dir` only locates.
+  it("gives one resume command: plain inside the agent's .cafe tree, --dir <where it ran> elsewhere", () => {
+    const dir = project();
+    const cafe = realpathSync(join(dir, ".cafe"));
+    const s = { dir: join(dir, "src"), cafe };
+    expect(resumeCommand(s, cafe)).toBe("cafe barista start");
+    expect(resumeCommand(s, undefined)).toBe(`cafe barista start --dir ${join(dir, "src")}`);
+    expect(resumeCommand(s, "/other/.cafe")).toBe(`cafe barista start --dir ${join(dir, "src")}`);
   });
 });

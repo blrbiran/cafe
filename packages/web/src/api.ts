@@ -247,9 +247,9 @@ export const api = {
   removeAgentAlias: (address: string, removeAlias: string) => call<unknown>("POST", "/api/agents/rename", { address, removeAlias }),
   baristas: () => call<BaristaInfo[]>("GET", "/api/baristas"),
   /** Start a supervised Barista. `bin` picks pi (default) or omp; `agent` picks codex or claude. */
-  startBarista: (p: { dir: string; bin?: "pi" | "omp"; agent?: "codex" | "claude"; access?: "read-only" | "workspace-write" }) =>
+  startBarista: (p: { dir: string; agent: "pi" | "omp" | "codex" | "claude"; access?: "read-only" | "workspace-write" }) =>
     call<BaristaInfo[]>("POST", "/api/baristas", p),
-  stopBarista: (dir: string) => call<{ stopped: boolean }>("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`),
+  stopBarista: (dir: string) => call<{ stopped: number }>("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`),
   /** Root and a masked token for the Settings panel; never the full secret. */
   // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
   settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
