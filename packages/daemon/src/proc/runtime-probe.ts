@@ -150,21 +150,29 @@ export interface RuntimeProbeOptions {
  * no-model probe. The extension reports the model-facing and registered tool sets; a fake write
  * call is not required (and is not exposed by either runtime's RPC dispatcher).
  */
-export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent, cafeExtension: string, opts: RuntimeProbeOptions): Promise<ProbeResult> {
-  const candidates = isAbsolute(binary) ? [binary] : /[\\/]/.test(binary) ? [] : (opts.path ?? process.env.PATH ?? "").split(delimiter)
+/**
+ * The real path of the executable `binary` names: itself when absolute, else the first executable file
+ * of that name on `path` (a relative entry is skipped). The daemon's probe and the CLI's "the daemon
+ * does not see it yet" check (walkthrough P2-4) use this one lookup.
+ */
+export function findExecutable(binary: string, path: string): string | undefined {
+  const candidates = isAbsolute(binary) ? [binary] : /[\\/]/.test(binary) ? [] : path.split(delimiter)
     .filter(isAbsolute).map((dir) => join(dir, binary));
-  let realBinary: string | undefined;
   for (const candidate of candidates) {
     try {
       const actual = realpathSync(candidate);
       if (!statSync(actual).isFile()) continue;
       accessSync(actual, constants.X_OK);
-      realBinary = actual;
-      break;
+      return actual;
     } catch { /* keep looking on PATH */ }
   }
+  return undefined;
+}
+
+export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent, cafeExtension: string, opts: RuntimeProbeOptions): Promise<ProbeResult> {
+  const realBinary = findExecutable(binary, opts.path ?? process.env.PATH ?? "");
   if (!realBinary) {
-    return { supported: false, code: "not_found", binaryHash: "", reason: `executable '${binary}' not found. Install ${agent} and add it to the daemon's PATH, or configure an absolute executable path.` };
+    return { supported: false, code: "not_found", binaryHash: "", reason: `no '${binary}' executable on the daemon's PATH` };
   }
   let realExtension: string;
   try {

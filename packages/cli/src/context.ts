@@ -346,7 +346,7 @@ export function localDaemon(): boolean {
  * After `barista start`: wait until an Agent from `dir` registers, or a worker for it exits with an
  * error. A worker that fails at once is reported instead of being called "started" (#82).
  */
-export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string } }> {
+export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string; probeCode?: string } }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ws = await api<any[]>("/api/baristas").catch(() => []);
