@@ -262,11 +262,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
             },
             ...(isRoot
               ? {
-                  issue: async (sans: string[], publicKey?: string) => {
-                    // Legacy reissue path remains for compatibility during the migration window.
-                    const fresh = await issueLeaf(ca, sans, 90, publicKey);
-                    return { cert: fresh.cert, key: fresh.key };
-                  },
                   issueHost: async (sans: string[], hostId: string, publicKey: string) => {
                     const fresh = await issueHostLeaf(ca, sans, hostId, publicKey);
                     return { cert: fresh.cert, key: fresh.key };

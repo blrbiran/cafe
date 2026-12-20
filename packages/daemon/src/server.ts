@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, TeamSpec, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
@@ -1354,16 +1354,15 @@ const ROUTES: Route[] = [
       const body = await readJsonObject(req);
       // Unknown fields are refused, not ignored: `bin`/`args` used to start any local executable,
       // and silently ignoring them would start the default pi instead (#65).
-      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync", "dryRun"]);
+      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "members", "sync", "dryRun"]);
       const extra = Object.keys(body).filter((k) => !allowed.has(k));
       if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
-      const { dir, thread, member, teamDir, team } = body;
-      if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || (body.members === undefined && body.team === undefined))) {
+      const { dir, thread, member, teamDir } = body;
+      if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || body.members === undefined)) {
         throw new RpcError("bad_request", "dryRun requires a team sync");
       }
-      // #189: `members` (names) says who to start; the roster itself is always read from disk. `team`
-      // is the older, roster-shaped form of the same selection, kept for an older CLI.
-      if (body.members !== undefined || body.team !== undefined) {
+      // #189: `members` (names) says who to start; the roster itself is always read from disk.
+      if (body.members !== undefined) {
         // A full roster from `cafe team start`. The body only selects member NAMES: the roster on
         // disk is authoritative for the channel, agent and bin, so a network caller cannot choose
         // which executable this Host runs (#65; v4-11 review).
@@ -1385,10 +1384,10 @@ const ROUTES: Route[] = [
             }
             throw new RpcError("bad_request", (err as Error).message);
           }
-          if (body.members !== undefined && (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n))) {
+          if (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n)) {
             throw new RpcError("bad_request", "members must be a non-empty list of roster names");
           }
-          const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
+          const names: string[] = body.members as string[];
           const known = doc.team.members.map((m) => m.name);
           const unknown = names.filter((n) => !known.includes(n));
           if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);

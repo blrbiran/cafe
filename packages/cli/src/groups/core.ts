@@ -481,13 +481,13 @@ program
     // #414: the children are what was asked for, so a refusal (an unknown cursor) is an error,
     // never an empty page. Only decorations (names, health) may fall back quietly.
     const childPage = o.children || o.childrenCursor
-      ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
+      ? await api<{ children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
         `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
       )
       : undefined;
-    // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
-    const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];
-    const childCursor = Array.isArray(childPage) ? undefined : childPage?.hasMore ? childPage.nextCursor : undefined;
+    // #134: a cursor is only offered when the daemon reports more.
+    const childList = childPage?.children ?? [];
+    const childCursor = childPage?.hasMore ? childPage.nextCursor : undefined;
     const children = childPage
       ? childList.filter((child) => child.parentThreadId === id)
       : undefined;

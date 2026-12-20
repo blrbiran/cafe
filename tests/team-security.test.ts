@@ -81,12 +81,12 @@ describe("team start never learns an executable from the request body", () => {
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;
 
-    const post = (team: unknown) =>
+    const post = (fields: Record<string, unknown>) =>
       new Promise<{ status: number; body: string }>((resolve, reject) => {
         const req = fetch(`http://${d.addr}/api/baristas`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ dir: roster, team }),
+          body: JSON.stringify({ dir: roster, ...fields }),
         });
         req.then(
           async (res) => resolve({ status: res.status, body: await res.text() }),
@@ -94,7 +94,13 @@ describe("team start never learns an executable from the request body", () => {
         );
       });
 
-    const ok = await post({ agent: "codex", channel: "hijacked", members: [{ name: "dev1", bin: "/bin/sh", agent: "codex" }] });
+    // A roster-shaped body (the form older CLIs sent) is refused outright: only names select.
+    const shaped = await post({ team: { agent: "codex", channel: "hijacked", members: [{ name: "dev1", bin: "/bin/sh", agent: "codex" }] } });
+    expect(shaped.status, shaped.body).toBe(400);
+    expect(shaped.body).toContain("unknown field(s): team");
+    expect(calls).toHaveLength(0);
+
+    const ok = await post({ members: ["dev1"] });
     expect(ok.status, ok.body).toBe(200);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.team.channel).toBe("repo-dev");
@@ -103,7 +109,7 @@ describe("team start never learns an executable from the request body", () => {
     expect(calls[0]!.team.members[0]!.bin).toBeUndefined();
     expect(calls[0]!.team.members[0]!.agent).toBeUndefined();
 
-    const bad = await post({ members: [{ name: "not-in-roster" }] });
+    const bad = await post({ members: ["not-in-roster"] });
     expect(bad.status, bad.body).toBe(400);
     expect(calls).toHaveLength(1);
   });
@@ -135,7 +141,7 @@ describe("team start never learns an executable from the request body", () => {
     const res = await fetch(`http://${d.addr}/api/baristas`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dir: roster, team: { members: [{ name: "orch" }] }, sync: true }),
+      body: JSON.stringify({ dir: roster, members: ["orch"], sync: true }),
     });
     expect(res.status, await res.text()).toBe(200);
     expect(started).toBe(0);
@@ -169,7 +175,7 @@ describe("team start never learns an executable from the request body", () => {
     const res = await fetch(`http://${d.addr}/api/baristas`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dir: roster, team: { members: [{ name: "human" }] } }),
+      body: JSON.stringify({ dir: roster, members: ["human"] }),
     });
     expect(res.status, await res.text()).toBe(200);
     expect(calls).toHaveLength(1);

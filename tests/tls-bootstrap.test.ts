@@ -156,7 +156,9 @@ describe("CA bootstrap", () => {
     cleanup.push(root.stop);
     const childHome = tempDir(cleanup, "cafe-ca-legacy-child-");
     const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
-    const leaf = await root.daemon.tlsContext!.issue!(["legacy-child", "127.0.0.1", "localhost"]);
+    // A leaf without a Host ID, as releases before Host certificates issued (on-disk data of an old Home).
+    const { issueLeaf } = await import("../packages/daemon/src/tls/certs.ts");
+    const leaf = await issueLeaf({ cert: ca, key: readFileSync(join(root.home, "tls", "ca.key"), "utf8"), fingerprint256: fingerprintOf(ca) }, ["legacy-child", "127.0.0.1", "localhost"]);
     const { mkdirSync } = await import("node:fs");
     const tlsDir = join(childHome, "tls");
     mkdirSync(tlsDir);

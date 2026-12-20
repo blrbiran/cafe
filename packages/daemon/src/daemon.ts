@@ -380,10 +380,10 @@ function refusalNext(code: string, host: string): string | undefined {
   return undefined;
 }
 
-/** A refusal retrying cannot change: an older release or a link without enrolment. */
+/** A refusal retrying cannot change: a link without enrolment, another owner, a malformed request. */
 function refusesForwards(error: unknown): boolean {
   const code = (error as { code?: unknown })?.code;
-  return code === "unknown_method" || code === "unauthorized" || code === "not_task_owner" || code === "bad_request";
+  return code === "unauthorized" || code === "not_task_owner" || code === "bad_request";
 }
 
 export class Daemon extends EventEmitter<DaemonEvents> {
@@ -488,11 +488,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     /** Called after `replace`; the TLS listener swaps in the new leaf for new connections. */
     onRenew(fn: () => void): () => void;
     /**
-     * Root only: issue a leaf for a child Host (has the CA key). Absent on a child, which asks the
-     * Root for one over TLS with its token (`POST /api/tls/leaf`). `publicKey` (SPKI PEM) makes a
-     * reissue keep the caller's key, so a peer's pin on that Host still matches.
+     * Root only: issue a Host leaf for a child (has the CA key). Absent on a child, which asks the
+     * Root for one over TLS. `publicKey` (SPKI PEM) keeps the caller's key, so a peer's pin on that
+     * Host still matches.
      */
-    issue?(sans: string[], publicKey?: string): Promise<{ cert: string; key: string }>;
     issueHost?(sans: string[], hostId: string, publicKey: string): Promise<{ cert: string; key: string }>;
     /**
      * Reissue this Host's leaf and swap it in (v4-6 §5 B). A long-running Daemon would otherwise
@@ -3492,8 +3491,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /**
    * Root: does `host`'s uplink still answer? A round-trip, not the `children` map: a Host that just
-   * stopped is still in the map until its close is processed. Any reply counts, including an
-   * `unknown_method` error from an older Daemon.
+   * stopped is still in the map until its close is processed. Any reply counts, an error reply too.
    */
   private async uplinkAlive(host: string, timeoutMs = 1500): Promise<boolean> {
     const peer = this.children.get(host);
@@ -6350,7 +6348,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /**
    * Forward a stop of this Home's task to every other involved Home until each has given a final
    * answer: Stopped, or "not confirmed" (an Agent there cannot confirm). A Home that refuses forwards
-   * (an older release or no enrolment), a forgotten Home, and anything still unanswered a day after the
+   * (no enrolment), a forgotten Home, and anything still unanswered a day after the
    * stop also end the retries; the status keeps saying what is unconfirmed. `settled` (durable) means
    * forwarding is finished — a task with no other Home involved settles at once.
    */
@@ -6424,8 +6422,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * Deliver one queued withdrawal, in chunks. A Host that refuses forwards (an older release, no
-   * enrolment) is dropped from the row: retrying cannot change its answer.
+   * Deliver one queued withdrawal, in chunks. A Host that refuses forwards (no enrolment) is dropped from the row: retrying cannot change its answer.
    */
   private sendWithdrawal(threadId: string): void {
     if (!this.store.withdrawalEntry(threadId)) return;

@@ -348,7 +348,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
         }
       }
     } catch {
-      // An older daemon without /api/doctor: nothing more to add.
+      // Best effort: the daemon did not answer /api/doctor, so there is nothing more to add.
     }
   }
 
