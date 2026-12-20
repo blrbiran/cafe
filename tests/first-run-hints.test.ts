@@ -22,7 +22,7 @@ describe("first-run hints", () => {
     expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_team" } })!.next).toBeUndefined();
     // Walkthrough P3-3: a follow-up nobody can take, or one several could, says how to name someone.
     expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "responders_offline", router: "followup" } })!.next)
-      .toBe("`cafe agents` lists who is online; ask one of them in this conversation with `cafe ask --thread T --to <name>`");
+      .toBe("`cafe agents` lists who is online; ask one of them in this conversation with `cafe ask --thread T --to <name> \"<question>\"`");
     expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_address", router: "followup" } })!.next).toContain("cafe ask --thread T --to <name>");
     expect(orderDeliveryFailure({ threadId: "T", orderId: "O", decision: { targets: [], reason: "x", failure: "ambiguous_address", router: "explicit" } })!.next).toBe("ask again with --to set to one of the full addresses above");
   });
