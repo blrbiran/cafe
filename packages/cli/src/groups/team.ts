@@ -82,7 +82,7 @@ function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean
   return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
 }
 
-const team = program.command("team").description("agent teams declared in .cafe (v4-11)");
+const team = program.command("team").description("agent teams declared in .cafe");
 team
   .command("trust-path <rosterDir> <member> <path>")
   .description("allow this team's member to use its declared external directory on this Host")
@@ -586,7 +586,7 @@ team
   });
 team
   .command("prune")
-  .description("clear removed-team tombstones that nothing still uses (#264)")
+  .description("forget removed teams that nothing uses any more")
   .option("--dry-run", "list what would be cleared without changing anything")
   // Round 90 (#319 v7 B6): no local --json here. A child option with the same long name as the
   // root's made Commander parse `--json` at the root, so `o.json` was undefined and this action

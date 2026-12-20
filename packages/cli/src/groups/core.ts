@@ -210,7 +210,7 @@ const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full
 
 program
   .command("channel")
-  .description("channel-scoped views (v4-11)")
+  .description("channel-scoped views")
   .addCommand(
     new Command("list")
       .description("list channels with Thread counts and teams")

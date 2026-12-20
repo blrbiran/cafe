@@ -14,7 +14,7 @@ export function registerMaintenance(program: Command): void {
 
 const artifacts = program
   .command("artifacts")
-  .description("report and collect attachment blobs no Thread points at (#186)");
+  .description("report and collect attachment blobs no Thread points at");
 artifacts
   .command("report")
   .description("list orphan attachment files (read-only)")
