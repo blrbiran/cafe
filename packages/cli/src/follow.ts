@@ -379,6 +379,8 @@ async function followStream(
   const repliesByOrder = new Map<string, WaitReply[]>();
   const seenFinals = new Set<string>();
   const seenFailures = new Set<string>();
+  /** #332: per Order, members that acknowledged and have not finished (a final, a decline or a failure). */
+  const workingByOrder = new Map<string, Set<string>>();
   const stopWatching = watchClarifications(threadId, opts, deps, state, signal, targetOrderId);
   try {
     const events = followOrder({
@@ -413,6 +415,11 @@ async function followStream(
         repliesByOrder.set(env.orderId, replies);
         if (env.orderId === targetOrderId) state.replies = replies;
       }
+      const working = workingByOrder.get(env.orderId) ?? new Set<string>();
+      workingByOrder.set(env.orderId, working);
+      if (env.event.type === "order.acked") working.add(env.event.agentId);
+      else if (result?.final) working.delete(result.agentId);
+      else if ((env.event.type === "order.declined" || env.event.type === "order.failed") && env.event.agentId) working.delete(env.event.agentId);
       if (env.event.type === "order.closed") {
         status = env.event.status;
         closedOrder = env.orderId;
@@ -503,12 +510,17 @@ async function followStream(
   const { pending, result, taskStatus } = snap;
   const reports = (result?.reports ?? []).map(({ agentId, text }) => ({ from: agents.get(agentId)?.address ?? agentId, text }));
   const replies = selectedOrder ? repliesByOrder.get(selectedOrder) ?? [] : [...repliesByOrder.values()].flat();
+  // #332 (Round 170): the first answer plus grace ends the wait; a member still working then is not
+  // skipped, and its answer is added to the Thread when it comes.
+  const stillWorking = status === "done" && selectedOrder
+    ? [...workingByOrder.get(selectedOrder) ?? []].map((id) => agents.get(id)?.address ?? id)
+    : [];
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
     ? taskStatus
     : pending.length ? "working" : status;
   if (deps.jsonOut) writeResult(deps, opts, {
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
-    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(stillWorking.length ? { stillWorking } : {}), ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
@@ -522,6 +534,7 @@ async function followStream(
     const partial = failureGapNote(result?.failuresPartial);
     if (partial) deps.log(partial);
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
+    for (const address of stillWorking) deps.log(`… ${address} was still working when this question closed; its answer will be added to the Thread: cafe thread ${threadId}`);
     for (const line of linkedTaskEvidenceLines(result)) deps.log(line);
     // #336: the terminal status is unchanged; a positive close-time count is appended as historical
     // evidence. It never becomes "still running" or a promise that a result will arrive.

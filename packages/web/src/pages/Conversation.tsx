@@ -500,7 +500,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           <div className="flex flex-wrap gap-2">
             {meta.targetStates.map((s) => (
               <Pill key={s.agentId} tone={s.state === "replied" ? "ok" : s.state === "declined" ? "warn" : s.state === "failed" ? "danger" : "info"}>
-                <span className="mono">{whoAddress(s.agentId, agents, meta)}</span> · {t.targetState[s.state] ?? s.state}
+                <span className="mono">{whoAddress(s.agentId, agents, meta)}</span> · {s.state === "acked" && meta.closedAt !== undefined ? t.targetStillWorking : t.targetState[s.state] ?? s.state}
               </Pill>
             ))}
           </div>

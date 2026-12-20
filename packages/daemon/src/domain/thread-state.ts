@@ -199,7 +199,9 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         // Round 96: a final answer recorded after this turn closed is marked, because the close's
         // millisecond cannot tell it apart (the last answer closes the turn in the same callback).
         pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}), ...(meta.closedAt !== undefined ? { late: true } : {}) }, MAX_META_REPLIES);
-        if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
+        // #332 (Round 170): a member released at grace answers after the close; this turn's state
+        // says it replied. A late answer to an earlier Order of the Thread leaves this turn alone.
+        if (meta.closedAt === undefined || env.orderId === meta.orderId) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
       }
       break;
     }

@@ -134,6 +134,8 @@ const zh = {
   backToParent: "← 回到父会话",
   closedLabel: "已关闭",
   latestTargets: "最近一轮的目标状态",
+  /** #332: acknowledged, no answer yet, and the question already closed at the first answer. */
+  targetStillWorking: "仍在处理，答复会补到这里",
   targetState: {
     replied: "已回复",
     declined: "婉拒",
@@ -827,6 +829,7 @@ const en: Dict = {
   backToParent: "← Back to the parent conversation",
   closedLabel: "closed",
   latestTargets: "Latest turn targets",
+  targetStillWorking: "still working; its answer will appear here",
   targetState: {
     replied: "replied",
     declined: "declined",
