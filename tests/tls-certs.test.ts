@@ -1,8 +1,17 @@
 import { createPublicKey, X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { fingerprintOf, generateCa, issueLeaf, sanList, type CertPair } from "../packages/daemon/src/tls/certs.ts";
+import { fingerprintOf, generateCa, issueLeaf, randomSerial, sanList, type CertPair } from "../packages/daemon/src/tls/certs.ts";
 
 describe("cafe TLS certificates", () => {
+  it("draws serials that DER encodes minimally: never a leading 0x00, never negative (Round 173)", () => {
+    // A leading 0x00 before a byte < 0x80 made OpenSSL refuse 1 certificate in 256 ("illegal padding").
+    for (let i = 0; i < 2000; i++) {
+      const first = parseInt(randomSerial().slice(0, 2), 16);
+      expect(first).toBeGreaterThanOrEqual(0x40);
+      expect(first).toBeLessThan(0x80);
+    }
+  });
+
   it("generates a CA and a leaf the CA verifies", async () => {
     const ca = await generateCa();
     expect(ca.cert).toContain("BEGIN CERTIFICATE");

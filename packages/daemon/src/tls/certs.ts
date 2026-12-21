@@ -126,12 +126,14 @@ export async function generateCa(): Promise<CertPair> {
   return { cert: certPem, key: pki.privateKeyToPem(keys.privateKey), fingerprint256: fingerprintOf(certPem) };
 }
 
-function randomSerial(): string {
-  // 64 random bits as a positive hex integer. forge reads the serial as an ASN.1 INTEGER, so it
-  // must be hex digits with the top bit clear; arbitrary bytes produce "illegal padding".
+export function randomSerial(): string {
+  // A positive hex integer, written as forge writes it: the bytes as given. DER wants the minimal
+  // encoding, so the first byte must have its top bit clear (else negative) and must not be 0x00
+  // (else a needless leading zero: OpenSSL refuses it as "illegal padding", which failed 1 issue in
+  // 256, Round 173). 0x40–0x7f for the first byte; 62 random bits in all.
   const bytes = new Uint8Array(8);
   globalThis.crypto.getRandomValues(bytes);
-  bytes[0] = (bytes[0] ?? 0) & 0x7f;
+  bytes[0] = ((bytes[0] ?? 0) & 0x3f) | 0x40;
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
