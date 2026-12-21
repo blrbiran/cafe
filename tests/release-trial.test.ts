@@ -127,8 +127,11 @@ describe("promote", () => {
 
   it("holds the release a rollback left, and keeps a followed release followed", () => {
     const h = home();
-    writeFileSync(join(h, "update.json"), JSON.stringify({ current: "0.2.1", lastGood: "0.2.1", previousGood: "0.2.0", log: [{ at: 1, action: "follow", ok: true, to: "0.2.0" }] }));
+    writeFileSync(join(h, "update.json"), JSON.stringify({ current: "0.2.1", lastGood: "0.2.1", previousGood: "0.2.0", install: { version: "0.2.3" }, log: [{ at: 1, action: "follow", ok: true, to: "0.2.0" }] }));
     const s = promote(h, trial({ to: "0.2.0", from: "0.2.1", reason: "rollback" }));
     expect(s).toMatchObject({ current: "0.2.0", lastGood: "0.2.0", previousGood: "0.2.1", followed: "0.2.0", hold: { version: "0.2.1", reason: "rolled_back" } });
+    // The rollback is pinned over the install of that moment (code review M5); the next follow ends it.
+    expect(s.pinned).toEqual({ to: "0.2.0", install: "0.2.3" });
+    expect(promote(h, trial({ to: "0.2.1", from: "0.2.0" })).pinned).toBeUndefined();
   });
 });

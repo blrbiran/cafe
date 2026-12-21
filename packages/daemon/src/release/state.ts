@@ -70,6 +70,14 @@ export interface UpdateState {
   followed?: string;
   trial?: Trial;
   hold?: Hold;
+  /** The installed cafe (npm or a checkout) that last started this Home's daemon, not a managed release. */
+  install?: { version: string };
+  /**
+   * A rollback a person chose (code review M5): the launcher keeps running `to` over an install that is
+   * newer, as long as the install is still the one that was there at the rollback (`install`). A new
+   * install, follow or apply ends it.
+   */
+  pinned?: { to: string; install?: string };
   updatedAt: number;
   log: UpdateLogEntry[];
 }

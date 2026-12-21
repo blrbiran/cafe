@@ -247,6 +247,12 @@ export interface SupervisorOptions {
   /** First read-only probe deadline; each retry doubles it, up to 30 s (default 4 s). */
   probeDeadlineMs?: number;
   /**
+   * Round 172: after the quick retries of a check that only timed out, how long until the worker tries
+   * again by itself (default 5 min). A freshly updated runtime can be slow for a while; a person should
+   * not have to notice and restart the member.
+   */
+  probeSlowRetryMs?: number;
+  /**
    * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime without
    * the isolation probe. Production never sets this; an unknown read-only binary stays refused.
    */
@@ -381,6 +387,7 @@ export class Supervisor {
   private readonly home: string;
   private readonly probeScript?: string;
   private readonly probeDeadlineMs: number;
+  private readonly probeSlowRetryMs: number;
   private readonly trustUnverifiedRuntime: boolean;
 
   constructor(opts: SupervisorOptions) {
@@ -404,6 +411,7 @@ export class Supervisor {
     this.home = opts.home;
     this.probeScript = opts.probeScript;
     this.probeDeadlineMs = opts.probeDeadlineMs ?? 4000;
+    this.probeSlowRetryMs = opts.probeSlowRetryMs ?? 5 * 60_000;
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = workerBaseEnv({ addr: opts.daemonAddr, graceMs: this.graceMs });
   }
@@ -1914,7 +1922,7 @@ export class Supervisor {
           if (transient && w.probeAttempts < this.failAfter) {
             // #242: say it in the worker's own state too, so `barista ls` / the API show a retry.
             w.lastError = `read-only ${agent} isolation probe failed (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
-            this.log(`worker ${bin}: transient probe failure (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
+            this.log(`worker ${bin}: transient probe failure (${probe.code}${probe.reason ? `: ${probe.reason.slice(0, 300)}` : ""}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
             const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
             w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
             this.save();
@@ -1924,11 +1932,26 @@ export class Supervisor {
           w.probeCode = probe.code;
           // r48: a timeout is "the check was slow" (seen at load 60+), not a verdict on the runtime.
           // Walkthrough P2-4: a missing executable is "not found", never "unsupported" (which reads as incompatible).
+          const minutes = Math.round(this.probeSlowRetryMs / 60_000);
           w.lastError = probe.code === "probe_timeout"
-            ? `read-only ${agent} check did not finish in time after ${w.probeAttempts} tries (the machine may be busy); the worker was not started. Retry with \`cafe team start\` (team member) or \`cafe barista start\` once the load drops.`
+            ? `read-only ${agent} check did not finish in time after ${w.probeAttempts} tries (the machine may be busy); the worker was not started. cafe tries again by itself every ${minutes || 1} min; \`cafe team start\` (team member) or \`cafe barista start\` tries now.`
             : probe.code === "not_found" ? `${agent} was not found: ${probe.reason}`
             : `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
           this.log(`worker ${bin}: ${w.lastError}`);
+          // Round 172: a check that only ran out of time is tried again later, by itself; a verdict
+          // (a leak, an unsupported runtime, a missing binary) is final. A worker a new start replaced
+          // (no longer listed) or a person stopped is never relaunched by this timer.
+          if (transient) {
+            w.timer = setTimeout(() => {
+              if (w.stopping || !w.failed || !this.workers.includes(w)) return;
+              w.failed = false;
+              w.probeAttempts = 0;
+              w.probeCode = undefined;
+              this.log(`worker ${bin}: trying the read-only ${agent} check again`);
+              this.launch(w);
+            }, this.probeSlowRetryMs);
+            w.timer.unref?.();
+          }
           this.save();
           return;
         }

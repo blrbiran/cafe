@@ -8291,10 +8291,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { verified: true };
   }
 
-  /** Root: after moving to a new address, tell every known Daemon where it is now. */
+  /**
+   * Root: after moving to a new address, tell every known Daemon where it is now. Only a move: a
+   * restart at the same address announced too, and every child rewrote the `root` its `cafe connect`
+   * wrote (the TLS address) to this plain-port spelling of the same Root (walkthrough P3-11, Round 173).
+   * A Home with no record yet records its address without announcing.
+   */
   async announceRoot(): Promise<void> {
     if (!this.isRoot) return;
     const me = this.mainAddress();
+    const last = this.store.getKv<string>("rootAnnouncedAddress");
+    this.store.setKv("rootAnnouncedAddress", me);
+    if (last === undefined || last === me) return;
     const targets = Object.entries(this.config.knownDaemons).filter(([host]) => !this.children.has(host));
     // Probe in parallel: one dead Daemon must not delay the others.
     const worker = async () => {

@@ -1,8 +1,8 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { ulid } from "ulid";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { cafeHome, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
@@ -116,6 +116,8 @@ export interface RunOptions {
    * embedded daemons): no handover, and a trial record is never this process's.
    */
   handover?: { fromBin: string; options: string[]; execve(file: string, args: string[], env?: NodeJS.ProcessEnv): never; exit(code: number): never };
+  /** The installed cafe this process was started from (`process.argv[1]`) and its version; recorded unless it is a managed release. */
+  install?: { bin: string; version?: string };
 }
 
 /** A trial that lost the writer lease to another daemon (spec §3.4): the CLI exits 0, touching nothing. */
@@ -144,6 +146,17 @@ interface StartupResources {
   onHostLinked?: () => void;
 }
 
+/** Remember which installed cafe starts this Home's daemon (a managed release under releases/ is not one). */
+function recordInstall(home: string, install: RunOptions["install"]): void {
+  if (!install?.version) return;
+  try {
+    const releases = realpathSync(join(home, "releases"));
+    if (realpathSync(install.bin).startsWith(releases + sep)) return;
+  } catch { /* no releases yet: the install is what runs */ }
+  if (readUpdateState(home).install?.version === install.version) return;
+  updateState(home, (s) => ({ ...s, install: { version: install.version! } }));
+}
+
 export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const home = opts.home ?? cafeHome();
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
@@ -162,6 +175,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     throw busy();
   }
   const notes: string[] = [];
+  recordInstall(home, opts.install);
   if (decision.kind === "recover") {
     const recovery = recoverTrial(home, decision.trial, SCHEMA_VERSION, "it stopped before it could serve", alive);
     if (recovery.kind === "forward") {

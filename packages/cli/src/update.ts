@@ -49,7 +49,8 @@ export async function checkUpdate() {
   } catch {
     latest = undefined;
   }
-  return { running: h?.version, latest, upToDate: !!latest && !!h?.version && compareVersions(h.version, latest) >= 0 };
+  const hub = (h as { update?: { hub?: { version?: string } } } | undefined)?.update?.hub?.version;
+  return { running: h?.version, latest, ...(hub ? { hub } : {}), upToDate: !!latest && !!h?.version && compareVersions(h.version, latest) >= 0 };
 }
 
 /**
@@ -57,7 +58,17 @@ export async function checkUpdate() {
  * never `cafe update apply`: almost every release changes the protocol, which `apply` cannot cross.
  * A machine that uses a hub runs the hub's release, so its step is upgrading the hub.
  */
-export function describeUpdateCheck(c: { running?: string; latest?: string }, opts: { usesHub: boolean; checkout?: boolean }): string {
+export function describeUpdateCheck(c: { running?: string; latest?: string; hub?: string }, opts: { usesHub: boolean; checkout?: boolean }): string {
+  // Walkthrough P3-9 (Round 173): on a child the release that matters is the hub's.
+  if (opts.usesHub && c.running && c.hub) {
+    const lines = [`running: ${c.running}`, `hub:     ${c.hub}`, `npm:     ${c.latest ?? "(unreachable)"}`];
+    const vsHub = compareVersions(c.running, c.hub);
+    if (vsHub === 0) lines.push("runs its hub's release");
+    else if (vsHub < 0) lines.push(`will follow the hub to ${c.hub} by itself once no agent here is working (cafe update follow does it now)`);
+    else lines.push(`runs a release newer than its hub's (cafe update status says why); cafe update follow returns to the hub's release`);
+    if (c.latest && compareVersions(c.latest, c.hub) > 0) lines.push(`${c.latest} is on npm: upgrade the hub, and this machine follows it by itself`);
+    return lines.join("\n");
+  }
   const lines = [`running: ${c.running ?? "not running"}`, `latest:  ${c.latest ?? "(npm unreachable)"}`];
   if (!c.running || !c.latest) return lines.join("\n");
   const order = compareVersions(c.running, c.latest);

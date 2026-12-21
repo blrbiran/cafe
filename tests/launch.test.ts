@@ -9,7 +9,7 @@ import { launchTarget } from "../packages/cli/src/launch.ts";
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-type Opts = { version?: string; protocol?: number; lastGood?: string | null; link?: boolean; install?: string; followed?: string; handover?: boolean };
+type Opts = { version?: string; protocol?: number; lastGood?: string | null; link?: boolean; install?: string; followed?: string; handover?: boolean; pinned?: { to: string; install?: string } };
 
 function release(home: string, version: string, protocol: number | undefined, handover = true): string {
   const dir = join(home, "releases", version);
@@ -25,7 +25,7 @@ function setup(opts: Opts = {}) {
   const version = opts.version ?? "0.3.0+abcdef12";
   const dir = release(home, version, "protocol" in opts ? opts.protocol : PROTOCOL_VERSION + 1, opts.handover ?? true);
   if (opts.link !== false) symlinkSync(dir, join(home, "current"), "dir");
-  const state = { ...(opts.lastGood === null ? {} : { lastGood: opts.lastGood ?? version }), ...(opts.followed ? { followed: opts.followed } : {}), log: [] };
+  const state = { ...(opts.lastGood === null ? {} : { lastGood: opts.lastGood ?? version }), ...(opts.followed ? { followed: opts.followed } : {}), ...(opts.pinned ? { pinned: opts.pinned } : {}), log: [] };
   writeFileSync(join(home, "update.json"), JSON.stringify(state));
   const install = join(home, "own-install");
   mkdirSync(join(install, "bin"), { recursive: true });
@@ -61,6 +61,17 @@ describe("launchTarget", () => {
       const s = setup(o);
       expect(launchTarget(s.own, s.env), JSON.stringify(o)).toBeUndefined();
     }
+  });
+
+  it("keeps a chosen rollback over a newer install until the install changes (code review M5)", () => {
+    const pinned = setup({ protocol: PROTOCOL_VERSION, version: "0.2.1", install: "0.2.3", pinned: { to: "0.2.1", install: "0.2.3" } });
+    expect(launchTarget(pinned.own, pinned.env)).toBe(pinned.bin);
+    // A person installed another cafe since: the ordinary rules apply again.
+    const reinstalled = setup({ protocol: PROTOCOL_VERSION, version: "0.2.1", install: "0.2.4", pinned: { to: "0.2.1", install: "0.2.3" } });
+    expect(launchTarget(reinstalled.own, reinstalled.env)).toBeUndefined();
+    // An unknown install at the rollback never pins.
+    const unknown = setup({ protocol: PROTOCOL_VERSION, version: "0.2.1", install: "0.2.3", pinned: { to: "0.2.1" } });
+    expect(launchTarget(unknown.own, unknown.env)).toBeUndefined();
   });
 
   it("lets another build of the same version win only when this Home followed it", () => {

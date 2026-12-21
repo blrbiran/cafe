@@ -146,7 +146,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **Round 172: the daemon updates itself in place (#27 A2, spec 2026-12-21 in-place-handover rev.3).**
   - Every update is one path: stage + preflight while serving (`release/stage.ts`), quiet moment, maintenance lock, drain, shutdown keeping `daemon.lock`, pre-update copy and the `trial` record written under the writer lease, then `process.execve` of `<release>/bin/cafe.js daemon run <options>` in the same PID (`release/handover.ts`). Never re-exec `process.argv`: a CLI-started daemon's argv names `src/main.ts` and skips the launcher. Never spawn an external updater or rewrite the service job for an update.
   - The new image is a trial (`runDaemon`/`startTrial`, `release/trial.ts`): promote on its own `/api/snapshot`, else settle the record under the lease and exec `trial.fromBin`. Recovery by phase: `handover` (alive: cleared; dead: held), `running` (restore the copy if the schema moved), `networked` (never restore; forward when only it opens the database, hold `kept`), `stopped` (a person's stop: settled by the phase it interrupted, no hold). A fallback execs with `CAFE_TRIAL_DONE=<pid>` so nothing sends it back.
-  - The launcher (`packages/cli/src/launch.ts`) is the one selector: (1) the trial in its own PID when the release declares `cafe.handover: 1`; (2) `current` when it is `lastGood` and `preferRelease(current, install, { builds: followed === current })`; (3) the install. `preferRelease` (`@cafe/protocol/version`) is also the follow trigger's rule; another build of the same version wins only where the hub decides.
+  - The launcher (`packages/cli/src/launch.ts`) is the one selector: (1) the trial in its own PID when the release declares `cafe.handover: 1`; (2) `current` when it is `lastGood` and `preferRelease(current, install, { builds: followed === current })`; (2b, Round 173) `current` when a person rolled back to it (`update.json` `pinned.to`) and this install is still the one recorded then (`pinned.install`): a rollback is never undone by a restart over a newer install; (3) the install. The daemon records the install that starts it (`update.json` `install`; never a managed release). `preferRelease` (`@cafe/protocol/version`) is also the follow trigger's rule; another build of the same version wins only where the hub decides.
   - A child checks its hub's release after every completed uplink handshake and every `protocol_mismatch` refusal (`release/follow.ts`); never during a handover or an unpromoted trial; protocol change → now, same protocol → when no owned Order is open and no local agent is busy; transient errors back off 1 → 30 min; a release that failed or was rolled back is held (`update.json` `hold`) until the hub runs another or a person runs `cafe update follow`.
   - `cafe update follow|apply|rollback` POST `/api/update/*` (operator key) and wait for the outcome in `update.json`; `rollback` with no daemon switches offline (`--restore` puts back the pre-update copy). The external updater, `/api/maintenance/v1|v2` and `UpdateMaintenance` are gone; `OperatorCredentials` lives in `api/operator-credentials.ts`.
   - Cross-version contract items 7–8 (`version.ts`): the trial record, the exec, `cafe.handover: 1`, the own-PID `daemon.lock` takeover.
@@ -327,51 +327,47 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 172 — daemon 原地自我更新，子机自己跟上 hub（#27 A2）；外部升级器和维护协议删除；走查修复
+### Round 173 — Round 172 的收尾：回滚优先（M5）、TLS 证书 1/256 失败、只读探测超时自愈、root 地址不再被重启改写、子机 update check 对比 hub
 
-**起因与裁定。**
-- 台账开放项仍只有 #376（等 ssh1）和 #457（等发布），延后项上一轮已逐条复核，本轮没有新条目。最痛的仍是多机升级：A1 之后每台子机还要有人执行 `cafe update follow`。
-- owner 同意的方向：不做 A2 原计划（daemon 起外部升级进程 + `systemd-run`），改成「daemon 原地交接」：同一进程 `process.execve` 换成新版本，先试运行、能服务再转正，失败自己退回。理由：消除「升级进程要比被停的 daemon 活得久」这一整类问题（systemd cgroup、launchd 进程组、改写 job、跨进程排空协调、10 s 重启等待）。0.2.0 等 A2 做完一起发（npm publish 仍由 owner 执行）。
-- owner 本轮其它裁定：`round-171`、`round-171-ux`、`round-113-b2-experiment` 三个本地分支已删。
+**owner 本轮裁定（选项框）。**
+- 0.2.0 本轮先不发（npm publish 仍等 owner）。
+- 停掉以前轮次测试漏下的 daemon：已停 23 个（逐个核对 `CAFE_HOME` 是已删除的 `cafe-hub-invite-*` 临时目录，不是 `~/.cafe`；真实 daemon 未动）。
+- 分支：本地 `round-172` 和工作区 `../cafe-r172`、远端 `round-165`（已并入 main）都删。远端 `round-165` 已删；本地分支和工作区在本轮合并后删。
+- 回滚语义按「回滚优先」改（见下 1）。
 
-**做了什么（分支 round-172，已合并到 main）。**
-1. **spec 与评审。** `docs/superpowers/specs/2026-12-21-cafe-in-place-handover-design.md` rev.3，两轮独立评审：rev.1 2 CRITICAL（启动器把回滚目标重定向到更新的 current；恢复可能在别的 daemon 底下恢复数据库）+ 9 IMPORTANT；rev.2 1 CRITICAL（CLI 拉起的 daemon 的 argv 是 `src/main.ts`，重新执行会绕过启动器、无限交接）+ 3 IMPORTANT。除 M14（转正前要求连上 hub）、N5（输掉写锁的试启动以 0 退出）外全部采纳，理由写在 spec §4、§9。plan：`docs/superpowers/plans/2026-12-21-cafe-in-place-handover.md`。
-2. **实现（`packages/daemon/src/release/`）。** `state.ts`（`update.json` 原子写，新增 `trial`/`followed`/`hold`）、`stage.ts`（异步暂存、预检、旧发布回收、只哈希一次）、`handover.ts`（旧进程侧）、`trial.ts`（试启动判定、按阶段恢复、转正）、`follow.ts` + `hub-client.ts`（子机跟随）、`commands.ts`（`/api/update/*`）、`health.ts`（`/api/health` 的 `update`）。启动器规则 1–3 与 `preferRelease` 见 §4。`maintenance-lock.ts`、`artifact.ts` 从 CLI 挪进 daemon 包。
-3. **删除。** CLI 外部升级器（排空、停、改 job、启动、轮询、回退编排）、`/api/maintenance/v1|v2`、`UpdateMaintenance` 和它的客户端（生产代码从未调用）；`OperatorCredentials` 移到 `api/operator-credentials.ts`。净删约 3000 行（不是卖点，见 refactor priorities）。
-4. **代码评审（独立子 agent）。** 无 CRITICAL；7 IMPORTANT、9 MINOR，除 M5（自己安装的版本比回滚目标新时，重启后会回到安装版本）、M8（health 每次读一个小文件）外全部修掉：试启动期间的 stop、失败回退不会回到自己（`CAFE_TRIAL_DONE`）、网络瞬断不会 hold、等待空闲时不重复下载、暂存只哈希一次、交接中途失败写进 `update.json`、runDaemon 级试启动测试等。
-5. **新用户走查（子 agent，打包安装，两个隔离 Home，2 次付费 pi 提问都答 PONG）。** 修了：P1 离线回滚后 daemon 起在刚离开的版本上（现在启动 `current/bin/cafe.js` 或安装版本）；P2 第一次更新后无法回滚（现在离线回滚回到安装的 cafe）、子机上 `apply` 会被 hub 版本立即覆盖且允许降级（现在拒绝，并拒绝降级）、版本不一致警告和 `cafe connect` 文案与「自己跟上」矛盾、`apply` 排空时无输出；P3 `update status` 说明「安装的 cafe」和回滚目标、apply/rollback 也提示重启会话、回滚说明 hold、hub 上 `follow` 给出 `apply`。未做：P3-9（子机 `update check` 对比 npm 而不是 hub，收益低）、P3-11（hub 公布地址后子机 root 端口改写成明文端口，链路仍走 TLS，疑为既有行为）。
-6. **CI。** 新 job `hub-follow`（Ubuntu，真实发布包端到端）；`native-service` 加 Node 22.19（`process.execve` 是实验 API），并新增两项：真实 launchd/systemd 任务下原地更新 PID 不变、任务定义字节不变；起不来的版本自己退回、任务仍在运行、被 hold。这两项只在 CI 上跑，从未在 owner 的 Mac 上跑。
-7. **顺手修。** `.gitignore` 的 `release/` 曾把 `packages/daemon/src/release/` 整个忽略（已改 `/release/`，见 §8）；`tests/hub-by-invite.test.ts` 每次完整回归漏一个 daemon（main 上也有，清理改为也按 PID 标记停）；0.2.0 发布说明改为协议 10 并写入「升级 hub，网络自己跟上」。
+**做了什么（分支 round-173，已合并到 main）。**
+1. **回滚优先（代码评审 M5）。** daemon 启动时把启动它的安装版本记进 `update.json` `install`（managed release 不算）；回滚转正时写 `pinned: { to, install }`。启动器新规则 2b：`current` 是 `pinned.to` 且本次运行的安装版本等于 `pinned.install` 时，运行 `current`，即使安装版本更新。follow、apply 或换了安装版本都会结束它。见 `packages/cli/src/launch.ts`、`release/trial.ts` `promote`。
+2. **TLS 证书随机失败（生产缺陷）。** `randomSerial` 允许首字节为 0x00，DER INTEGER 出现多余的前导 0，OpenSSL 报 `ERR_OSSL_ASN1_ILLEGAL_PADDING`；每签发 256 张证书约失败 1 张（CA、enroll 的 leaf、续期都走这里）。Round 172 完整回归里的偶发失败就是它。首字节改为 0x40–0x7f。
+3. **只读 agent 探测超时后自愈。** Round 172 重启后 orch 的只读 pi 探测在 daemon 里三次超时，在 scratch daemon 和 shell 里都复现不了（0.7–1.1 s 通过，环境变量与 launchd 下相同也通过）。现在：仅因超时失败的 worker 每 5 分钟自己再试（被新的 start 替换或被停的不会）；重试日志带上探测给出的原因，下次发生时能看到卡在哪。
+4. **root 地址不再被重启改写（走查 P3-11）。** 以前 root 每次启动都把明文端口地址广播给所有已知 daemon，子机把 `cafe connect` 写下的 TLS 地址改成另一种写法。现在 root 记下上次广播的地址（kv `rootAnnouncedAddress`），只有地址真的变了才广播；没有记录的 Home 只记录不广播。
+5. **子机的 `cafe update check` 对比 hub 的版本（走查 P3-9）**，npm 只作参考；npm 比 hub 新时提示升级 hub。
+6. **文档。** operations 指南中英：删除已不存在的 `update_writer_unconfirmed` 说明，改为「更新经本机 daemon，需本机 operator key」；补第一次更新回滚到安装版本、回滚在重启后仍有效。
+7. 没做：doctor 单独报告版本不一致（`cafe daemon status` 已显示，且子机跟随期间是短暂状态，收益低）。
 
 **门禁与现场。**
-- `scripts/check-hub-follow.ts` 13 项全过：无命令跨协议跟随、PID 不变、启动器、扩展链接、重连、hub 提问子机作答、同协议构建空闲后跟随、回滚、hub 重启不会把回滚掉的版本带回、手动 follow 与 restart 竞态后只剩一个健康 daemon、起不来的版本被 hold 且仍运行上一个好版本。
-- `gate:release`（评审修复后）：多 Host 压测 198 s、页闸门、routing eval、authority drill、发布冒烟、hub follow、从 npm 0.1.5 升级全部通过；完整回归那一步 1 个失败（新环境变量未登记进 worker-env 分类，已修）。走查修复后的最终完整回归与 hub-follow 结果见下一条。
-- 走查修复后最终验证：完整回归 2957 个通过、3 个跳过，初跑 1 个偶发失败（`linked-routing` 里 TLS 证书注册时的随机 ASN.1 填充错误，与本轮无关，重跑通过，已记入 `tests/.flaky.jsonl`）；`check-hub-follow` 13 项全过；typecheck 通过；无残留测试进程。
-- 本机现场：合并、推送后 `cafe daemon backup`（`~/.cafe/backups/0.2.0-20261221-040253.db`）、`npm run build:web`、`cafe daemon restart`。`cafe doctor`：protocol 10、schema v14，1 个警告是本轮新提示在起作用：本机有一个终端会话还在跑协议 10 之前的 cafe 而被拒（上一轮协议升级后没重启的会话），需 owner 重启 pi/omp/Claude Code 会话。`cafe update status` 显示「the installed cafe」（本机是 hub，从未原地更新过）。
-- 重启后发现并修掉一个问题（提交 `fix(probe)`）：机器忙时 `pi --version` 超过 5 秒，版本读不到就被报成「主版本没测过」，只读的 orch 被拒；现在按临时探测失败重试。另有一个**未解决**的问题：在 launchd 启动的 daemon 里，orch 的只读 pi 1.7.0 隔离探测 4/8/16 秒三次都超时，而同一个探测在 shell 里（包括用 `~/.cafe` 作 Home、关闭 stdin）0.7 秒就通过；用 shell 里跑出的通过结果写入缓存后，`cafe team start --dir …/teamlab orch` 成功，orch 已在线。缓存在 pi 或 cafe 升级后失效，届时 orch 会再起不来，下一轮要查 daemon 内探测为什么挂住（见下一步）。
+- 完整回归 2963 个通过、3 个跳过、0 个失败（无偶发重跑）；`check-hub-follow` 13 项全过；typecheck 通过；无残留测试进程。
+- 本机：合并推送后 `cafe daemon restart`，结果见本节最后一条。<<LOCAL173>>
 
 **下一步 / 等人。**
-- **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz`（或 owner 习惯的方式）→ 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。
-- **CI（已绿）**：推送后 CI 全部通过，包括 `hub-follow` job 和 `native-service` 四个组合（macOS launchd / Ubuntu systemd × Node 22.19 / 24）上的两项原地更新检查（PID 不变、任务定义不变；起不来的版本自己退回、任务仍在运行）。
+- **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz` → 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。发布前先跑一次 `npm run gate:release`（本轮改了启动器和 TLS 签发）。
 - **stage 2 / #376**：等 ssh1 手动装一次协议 10（之后它会自己跟上 hub）。
-- **遗留进程（等 owner 处理）**：上一个 session（00:29–02:58）的测试漏了 6 个 daemon（命令行 `.../cafe/packages/cli/src/main.ts daemon run`，`CAFE_HOME=/var/folders/.../cafe-hub-invite-*`，目录已删），以及更早轮次的十余个同类进程；本 session 自己漏的 7 个已停。可用 `ps eww -o pid,lstart,command | grep cafe-hub-invite` 找出后停掉。
-- 远端还有分支 `round-165`，删不删等 owner。
-- **下一轮先查**：daemon 内只读 pi 探测挂住（上一条现场记录）。复现：让探测缓存失效（删 `~/.cafe` 里 runtime-probe 缓存或升级 pi），`cafe daemon restart` 后看 `daemon.log` 的 `read-only pi check did not finish in time after 3 tries`；对照 `packages/daemon/src/proc/runtime-probe.ts` 和 `scripts/readonly-runtime-probe.mjs` 在 daemon 进程里的环境、cwd、进程组。
-- 未做：M5、P3-9、P3-11（见上）；canary/分批、Windows、`cafe daemon restart` 走 execve。
+- **本机终端会话**：`cafe doctor` 仍报一个终端会话跑的是协议 10 之前的 cafe 而被拒，owner 重启本机 pi/omp/Claude Code 会话即可。
+- **只读探测超时的根因**仍未知；下次出现时看 `daemon.log` 里 `transient probe failure (probe_timeout: …)` 括号里的原因。
+- 未做：canary/分批、Windows、`cafe daemon restart` 走 execve。
 
 **给台账维护者的建议。**
 ```text
-#27｜建议改为「已修」P2（A1 + A2 都已完成）。判据按新做法：加密网络里，hub 升级后，子机不需要任何命令就会装上 hub 正在运行的版本：daemon 经已认证的连接取得发布，在同一个进程里原地换成新版本（PID 不变，launchd/systemd 的任务定义不改），先试运行，能服务才成为当前版本；起不来就自己退回上一个版本，并且不再自动尝试这个版本，直到 hub 换版本或有人执行 cafe update follow。协议变了立即更新；协议相同则等本机没有 agent 在工作时再更新。cafe update follow 立即执行，cafe update rollback 回到上一个版本（第一次更新后回到安装的 cafe），cafe daemon status 说明进度。复测：两台机器都装当前 main（ssh1 先手动装一次协议 10）；在 hub 上 git pull 或安装新版本并执行任意 cafe 命令；在子机上什么都不做，1 分钟内 cafe --version 变成 hub 的版本，cat ~/.cafe/daemon.lock 的 PID 不变，cafe daemon status 显示已连接，hub 上 cafe ask --to <子机 agent> 能得到回答；再在子机上 cafe update rollback，hub 重启后子机不会自己跟回去，cafe update follow 能跟回去。canary/分批仍不做。
+#27｜建议改为「已修」P2（A1 + A2 都已完成）。判据按新做法：加密网络里，hub 升级后，子机不需要任何命令就会装上 hub 正在运行的版本：daemon 经已认证的连接取得发布，在同一个进程里原地换成新版本（PID 不变，launchd/systemd 的任务定义不改），先试运行，能服务才成为当前版本；起不来就自己退回上一个版本，并且不再自动尝试这个版本，直到 hub 换版本或有人执行 cafe update follow。协议变了立即更新；协议相同则等本机没有 agent 在工作时再更新。cafe update follow 立即执行，cafe update rollback 回到上一个版本（第一次更新后回到安装的 cafe），回滚在重启后仍有效（即使安装的 cafe 更新），cafe daemon status 说明进度，子机上 cafe update check 对比的是 hub 的版本。复测：两台机器都装当前 main（ssh1 先手动装一次协议 10）；在 hub 上 git pull 或安装新版本并执行任意 cafe 命令；在子机上什么都不做，1 分钟内 cafe --version 变成 hub 的版本，cat ~/.cafe/daemon.lock 的 PID 不变，cafe daemon status 显示已连接，hub 上 cafe ask --to <子机 agent> 能得到回答；再在子机上 cafe update rollback，hub 重启后子机不会自己跟回去，cafe update follow 能跟回去。canary/分批仍不做。
 #457｜维持「部分解决」P3。0.2.0 等 owner 执行 npm publish；发布提交会删掉全部 until-published 段（README、README_zh、network 指南中英、站点首页），然后按 README 从 npm 全新安装复测。
-#376｜维持「部分解决」P0。ssh1 仍需手动装一次协议 10 的当前 main；之后它会自己跟上 hub，不用再手动升级。升级后 cafe daemon status 应显示 schema v14；仍请贴回 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"。
+#376｜维持「部分解决」P0。ssh1 仍需手动装一次协议 10 的当前 main；之后它会自己跟上 hub，不用再手动升级。升级后 cafe daemon status 应显示 schema v14；仍请贴回 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"（本轮新增的 kv 键 rootAnnouncedAddress 只在 hub 上出现，属正常）。
 #18、#39、#73、#328、#343｜维持「延后」，理由同上一轮（#39 本机仍无新的误投实例）。
 #33、#329、#330、#378｜维持「决定不改」。#299、#346、#349｜维持「不是缺陷」。
-新增（已修，请测试者按需记账）｜Round 172 走查与评审发现并修掉：P1 离线 cafe update rollback 之后 daemon 起在刚回滚掉的版本上，cafe update follow 还说已是 hub 版本（现在启动回滚到的版本）；P2 npm 安装后的第一次更新无法回滚（现在离线回滚回到安装的 cafe，daemon 运行时的拒绝会说明先 cafe daemon stop 再回滚）；P2 子机上 cafe update apply 显示成功、1 秒后被 hub 版本覆盖，且允许降级（现在在跟随 hub 的子机上拒绝并指向 hub，任何机器上都拒绝降级）；P2 版本不一致警告「install the same release everywhere」和 cafe connect 的「cafe update follow installs it here」与「自己跟上」矛盾（已改）；P2 cafe update apply 排空期间没有任何输出（现在先说明会等最多 30 秒）；P3 cafe update status 在新安装上显示 current: (none) 无解释、不显示回滚目标（已改）；P3 apply/rollback 不提示重启终端会话、回滚不说明 hold（已改）；P3 hub 上 cafe update follow 的下一步只给 npm（现在也给 cafe update apply）。另有一个测试泄漏（tests/hub-by-invite 每次完整回归漏一个 daemon，main 上也有）已修。
-新行为（请测试者知悉，不是缺陷）｜协议仍是 10。daemon 原地更新：cafe update apply/follow/rollback 都经 daemon 执行（新路由 POST /api/update/follow|apply|rollback，需本机 operator key），旧的 /api/maintenance/v1|v2 删除；更新期间 daemon 进程号不变；cafe update apply 不再有 --timeout；cafe update rollback 新增 --restore（daemon 停止时放回更新前的数据库副本，之后的写入会丢失）；更新前的数据库副本在 <CAFE_HOME>/backups/<版本>-pre-update，旧版本和旧副本只保留当前、上一个好版本、再上一个；被拒的终端 pi/omp 会话会被告知重启，cafe daemon status 会列出；/api/health 新增 update 字段（仅供展示）。
+新增（已修，请测试者按需记账）｜Round 172 走查与评审发现并修掉：P1 离线 cafe update rollback 之后 daemon 起在刚回滚掉的版本上（现在启动回滚到的版本）；P2 npm 安装后的第一次更新无法回滚（现在离线回滚回到安装的 cafe）；P2 子机上 cafe update apply 会被 hub 版本立即覆盖且允许降级（现在在跟随 hub 的子机上拒绝并指向 hub，任何机器上都拒绝降级）；P2 版本不一致警告和 cafe connect 文案与「自己跟上」矛盾（已改）；P2 cafe update apply 排空期间没有输出（已改）；P3 cafe update status、apply/rollback 的会话提示、回滚说明 hold、hub 上 follow 的下一步（已改）。Round 173 又修掉：回滚后若安装的 cafe 更新，重启会悄悄撤销回滚（现在回滚优先）；TLS 证书签发每 256 次约失败 1 次（ERR_OSSL_ASN1_ILLEGAL_PADDING，影响 cafe connect、注册和证书续期，现在不会再出现）；只读 agent 的探测在 daemon 里超时三次后就一直停着要人重启（现在每 5 分钟自己再试）；hub 每次重启都把子机 config 里的 root 地址从 TLS 端口改写成明文端口（现在只有 hub 地址真的变了才通知）；子机上 cafe update check 对比的是 npm 而不是 hub（已改）；机器忙时 pi --version 超时被误报成「主版本没测过」（现在按临时失败重试）。
+新行为（请测试者知悉，不是缺陷）｜协议仍是 10。daemon 原地更新：cafe update apply/follow/rollback 都经 daemon 执行（POST /api/update/follow|apply|rollback，需本机 operator key），旧的 /api/maintenance/v1|v2 删除；更新期间 daemon 进程号不变；cafe update apply 不再有 --timeout；cafe update rollback 新增 --restore；更新前的数据库副本在 <CAFE_HOME>/backups/<版本>-pre-update；update.json 新增 install、pinned 两个字段；被拒的终端 pi/omp 会话会被告知重启；/api/health 新增 update 字段（仅供展示）。
 台账文件｜issue-20261119.archive.md 仍不存在，#18、#27 等条目的正文 issuemd 读不到；恢复方法同上一轮（从台账 git 历史取回正文再用 issuemd 重建归档，不建议直接 sync --archive-lost）。
 ```
 
-Earlier rounds (Round 171 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 172 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 

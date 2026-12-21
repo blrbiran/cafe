@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
+import { installVersion } from "../launch.ts";
 import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
@@ -34,6 +35,7 @@ daemon
     try {
       running = await runDaemon({
         mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion(),
+        ...(process.argv[1] ? { install: { bin: process.argv[1], version: installVersion(process.argv[1]) } } : {}),
         handover: {
           fromBin: join(here, "..", "bin", "cafe.js"),
           options: at >= 0 ? process.argv.slice(at + 2) : [],

@@ -303,8 +303,39 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     expect(failed!.lastError).not.toMatch(/unsupported/);
     expect(failed!.lastError).toMatch(/did not finish in time after 3 tries/);
     expect(failed!.lastError).toMatch(/cafe team start|cafe barista start/);
+    expect(failed!.lastError).toMatch(/tries again by itself/);
     await sup.shutdown();
   });
+
+  it("tries a timed-out check again by itself later, and never a worker a new start replaced", async () => {
+    const home = join(root, "slow-retry-home");
+    const dir = join(root, "slow-retry-dir");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".cafe"), "name: slowretry\n");
+    const extension = join(root, "slow-retry-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const seen = join(root, "slow-retry-seen");
+    writeFileSync(seen, "");
+    mkdirSync(join(root, "slow-retry-runtime"), { recursive: true });
+    const bin = fakeRuntime(join("slow-retry-runtime", "pi"), `
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`);
+    const probe = join(root, "slow-retry-probe.mjs");
+    writeFileSync(probe, `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(seen)}, "x");
+await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
+`);
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: probe, probeDeadlineMs: 300, probeSlowRetryMs: 1500 });
+    sup.start({ dir });
+    const attempts = () => readFileSync(seen, "utf8").length;
+    for (let i = 0; i < 500 && attempts() < 4; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    // Three quick attempts, gave up, then the slow retry started a fourth on its own.
+    expect(attempts()).toBeGreaterThanOrEqual(4);
+    await sup.shutdown();
+  }, 60_000);
 
   it("refuses a probe HOME planted as a symlink", async () => {
     const home = join(root, "symlink-home");
