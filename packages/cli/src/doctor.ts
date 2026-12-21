@@ -12,6 +12,7 @@ import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
 import type { RefusalSummary } from "../../daemon/src/replication-refusals.ts";
+import { updateCheck } from "./update-line.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
@@ -105,6 +106,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     }
     const replication = replicationCheck(daemonInfo.replication);
     if (replication) checks.push(replication);
+    const update = updateCheck(daemonInfo.update);
+    if (update) checks.push(update);
   } catch (err) {
     // Round 166: a daemon this Home's person stopped is a state they chose, not a fault; one that is
     // simply not running is said plainly ("fetch failed" read like a crash).

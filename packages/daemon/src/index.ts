@@ -21,7 +21,9 @@ import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, 
 import { createPublicKey } from "node:crypto";
 import { acquireWriterLease } from "./writer-lease.ts";
 import { SCHEMA_VERSION } from "./store.ts";
-import { Handover } from "./release/handover.ts";
+import { Handover, canExecve } from "./release/handover.ts";
+import { FollowController } from "./release/follow.ts";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { readUpdateState, type Trial } from "./release/state.ts";
 import { decideTrial, markTrial, promote, recoverTrial } from "./release/trial.ts";
 
@@ -210,6 +212,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         log: (m) => running.daemon.log(m),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms).unref()),
       });
+      running.daemon.follow = followHub(home, running.daemon, opts.version ?? "dev");
     }
     if (trial) await trial.promoted;
     return running;
@@ -218,6 +221,30 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     try { await stop(); } catch { /* preserve the original startup failure */ }
     throw error;
   }
+}
+
+/**
+ * Round 172 (#27 A2, spec §3.5): how this daemon follows its hub. The texts of the reasons it cannot are
+ * Round 171's (`cafe update follow`), so a person reads the same step whether it ran by itself or not.
+ */
+function followHub(home: string, daemon: Daemon, version: string): FollowController {
+  return new FollowController({
+    home, version, protocol: PROTOCOL_VERSION, handover: daemon.handover!,
+    blocked: () => {
+      const config = daemon.config;
+      if (daemon.isRoot || !config.root) return "this machine does not use a hub";
+      if (config.security?.mode !== "tls") return "this network is not encrypted, so this machine cannot fetch code from its hub\nnext: install the hub's cafe release on this machine, then cafe daemon restart";
+      if (!daemon.rootHostId || !daemon.tlsContext?.network) return "this machine has not joined its hub with an invitation, so it cannot verify the hub\nnext: cafe host invite on the hub, then the cafe connect it prints here";
+      if (!canExecve()) return `this Node (${process.versions.node}) cannot update cafe in place\nnext: install the hub's cafe release on this machine, then cafe daemon restart`;
+      return undefined;
+    },
+    hub: async () => {
+      const ctx = daemon.tlsContext!;
+      const { cert, key } = ctx.current();
+      return { address: await tlsAddressOf(daemon.config.root!, { ca: ctx.ca }), rootHostId: daemon.rootHostId!, tls: { ca: ctx.ca, cert, key } };
+    },
+    log: (m) => daemon.log(m),
+  });
 }
 
 /**

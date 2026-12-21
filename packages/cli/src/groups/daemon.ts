@@ -13,6 +13,7 @@ import { webLine } from "../web-line.ts";
 import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
+import { updateLines } from "../update-line.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
 export function registerDaemon(program: Command): void {
@@ -310,6 +311,7 @@ daemon
           ? [`pending:   ${pending.map(describeConfigChange).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
+        ...updateLines(h.update).map((line) => `update:    ${line}`),
       ].join("\n"),
       { running: true, ...s, threads: s.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), routerModel: h.model, routerError: h.error, pendingConfig: pending },
     );

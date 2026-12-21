@@ -34,6 +34,8 @@ const BUILD_INPUTS = ["packages", "scripts", "skills", "claude-plugin", "package
 export class ReleaseArtifact {
   private started?: Promise<string | undefined>;
   private pending?: Promise<ReleaseInfo & { file: string }>;
+  /** Round 172 (#27 A2, review I11): one fingerprint run shared by the requests of the next 10 s. */
+  private recent?: { at: number; value: Promise<string | undefined> };
 
   private readonly home: string;
   /** The version this daemon process runs: a release-tree hub serves only that (code review M1). */
@@ -60,7 +62,7 @@ export class ReleaseArtifact {
     if (install.kind === "checkout") {
       atStart = await (this.started ?? Promise.resolve(undefined));
       if (!atStart) throw unavailable("this hub cannot tell which source it runs (git is needed in its checkout)");
-      if ((await fingerprint(install.root).catch(() => undefined)) !== atStart) {
+      if ((await this.currentFingerprint(install.root)) !== atStart) {
         this.pending = undefined;
         throw changed();
       }
@@ -70,6 +72,16 @@ export class ReleaseArtifact {
       throw error;
     });
     return this.pending;
+  }
+
+  /**
+   * The checkout's fingerprint now. Every child checks its hub's release after each handshake, so a hub
+   * restart brings N requests at once: they share one git run, reused for 10 s.
+   */
+  private currentFingerprint(root: string): Promise<string | undefined> {
+    const now = Date.now();
+    if (!this.recent || now - this.recent.at > 10_000) this.recent = { at: now, value: fingerprint(root).catch(() => undefined) };
+    return this.recent.value;
   }
 
   private async make(install: { kind: "release" | "checkout"; root: string }, atStart?: string): Promise<ReleaseInfo & { file: string }> {

@@ -29,6 +29,7 @@ import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
 import { AUTHENTICATED_MAINTENANCE_PATH, UPDATE_MAINTENANCE_PATH } from "./api/update-maintenance.ts";
+import { updateHealth, type UpdateHealth } from "./release/health.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -644,7 +645,7 @@ const ROUTES: Route[] = [
       rootExpected: daemon.expectsRoot(),
       ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen, ...(daemon.rootRefusal ? { rootRefusal: daemon.rootRefusal } : {}) }),
     };
-    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
+    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...withUpdate(daemon), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
   // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`
   // answers whole-table questions (event totals, replication lag); a liveness probe that polls every
@@ -1595,6 +1596,12 @@ const PATTERN_ROUTES: Route[] = [];
 for (const route of ROUTES) {
   if (typeof route.path !== "string") PATTERN_ROUTES.push(route);
   else if (!EXACT_ROUTES.has(`${route.method} ${route.path}`)) EXACT_ROUTES.set(`${route.method} ${route.path}`, route);
+}
+
+/** Round 172 (#27 A2): the `update` block of /api/health, present only when it has something to say. */
+function withUpdate(daemon: Daemon): { update?: UpdateHealth } {
+  const update = updateHealth(daemon.store.home, daemon.handover, daemon.follow, daemon.refusedSession);
+  return update ? { update } : {};
 }
 
 /** `method path` for every route, in table order (for the route-set regression test). */

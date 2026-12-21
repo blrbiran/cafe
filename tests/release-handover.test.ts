@@ -13,10 +13,22 @@ const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 class Exec extends Error {
-  constructor(readonly file: string, readonly args: string[], readonly state: ReturnType<typeof readUpdateState>) { super("execve"); }
+  file: string;
+  args: string[];
+  state: ReturnType<typeof readUpdateState>;
+  constructor(file: string, args: string[], state: ReturnType<typeof readUpdateState>) {
+    super("execve");
+    this.file = file;
+    this.args = args;
+    this.state = state;
+  }
 }
 class Exit extends Error {
-  constructor(readonly code: number) { super(`exit ${code}`); }
+  code: number;
+  constructor(code: number) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
 }
 
 function setup(o: { quiet?: () => boolean; stopRequested?: () => boolean } = {}) {

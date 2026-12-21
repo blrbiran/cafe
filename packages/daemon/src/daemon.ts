@@ -31,6 +31,7 @@ import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
 import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
 import type { Handover } from "./release/handover.ts";
+import type { FollowController } from "./release/follow.ts";
 import { OperatorCredentials, type MaintenanceProofs } from "./api/update-maintenance-auth.ts";
 import { HomePerson } from "./home-person.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
@@ -630,6 +631,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   handover?: Handover;
   /** Round 172: called at every completed Host link (a trial's "networked" phase). */
   onHostLinked?: () => void;
+  /** Round 172 (#27 A2): a child following its hub's release (set by runDaemon on a child). */
+  follow?: FollowController;
+  /** Round 172 (review I9): the last terminal session on this machine refused for an older protocol. */
+  refusedSession?: { at: number; version?: string };
   private recoveringOrders: boolean;
   private rootHost?: string;
   /** cafe release of the Root, from the last handshake. */
@@ -1663,6 +1668,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!local && hello.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
       if (hello.protocolVersion !== PROTOCOL_VERSION) {
         this.noteProtocolRefusal(hello, certificate);
+        // Round 172 (#27 A2, review I9): after an unattended update, a terminal session on this machine
+        // still runs the old extension. It hears what to do, and status counts it.
+        if (local && hello.kind === "agent") {
+          this.refusedSession = { at: Date.now(), ...(hello.cafeVersion ? { version: hello.cafeVersion } : {}) };
+          throw new RpcError("protocol_mismatch", `this session runs cafe ${hello.cafeVersion ?? "(older)"}, but this machine now runs cafe ${this.version}; restart this session to load it`);
+        }
         throw new RpcError("protocol_mismatch", this.mismatchMessage(hello));
       }
       const p = InitializeParams.parse(raw);
@@ -8493,6 +8504,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.setRootRefusal(undefined);
         this.setRootOnline(true);
         this.onHostLinked?.();
+        // Round 172 (#27 A2): a completed handshake is when a child checks its hub's release.
+        void this.follow?.check("handshake");
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
         registrySynced = true;
@@ -8513,6 +8526,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
           const next = refusalNext(code, this.host, !!this.tlsContext?.network);
           this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
+          // Round 172 (#27 A2): refused for its protocol, a child follows its hub's release.
+          if (code === "protocol_mismatch") void this.follow?.check("refused");
         } else {
           this.log(`root handshake failed: ${message}`);
         }
