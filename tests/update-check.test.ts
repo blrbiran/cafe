@@ -20,6 +20,15 @@ describe("compareVersions", () => {
 });
 
 describe("describeUpdateCheck", () => {
+  it("on a child, compares with the hub's release, not npm (walkthrough P3-9)", () => {
+    const same = describeUpdateCheck({ running: "0.2.1", hub: "0.2.1", latest: "0.2.0" }, { usesHub: true });
+    expect(same).toContain("hub:     0.2.1");
+    expect(same).toContain("runs its hub's release");
+    expect(same).not.toContain("newer than the latest on npm");
+    expect(describeUpdateCheck({ running: "0.2.0", hub: "0.2.1", latest: "0.2.1" }, { usesHub: true })).toContain("will follow the hub to 0.2.1 by itself");
+    expect(describeUpdateCheck({ running: "0.2.1", hub: "0.2.1", latest: "0.3.0" }, { usesHub: true })).toContain("0.3.0 is on npm: upgrade the hub");
+  });
+
   it("never offers an older release", () => {
     const text = describeUpdateCheck({ running: "0.2.0", latest: "0.1.5" }, { usesHub: false });
     expect(text).toContain("newer than the latest on npm (0.1.5)");
