@@ -347,7 +347,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - `scripts/check-hub-follow.ts` 13 项全过：无命令跨协议跟随、PID 不变、启动器、扩展链接、重连、hub 提问子机作答、同协议构建空闲后跟随、回滚、hub 重启不会把回滚掉的版本带回、手动 follow 与 restart 竞态后只剩一个健康 daemon、起不来的版本被 hold 且仍运行上一个好版本。
 - `gate:release`（评审修复后）：多 Host 压测 198 s、页闸门、routing eval、authority drill、发布冒烟、hub follow、从 npm 0.1.5 升级全部通过；完整回归那一步 1 个失败（新环境变量未登记进 worker-env 分类，已修）。走查修复后的最终完整回归与 hub-follow 结果见下一条。
 - 走查修复后最终验证：完整回归 2957 个通过、3 个跳过，初跑 1 个偶发失败（`linked-routing` 里 TLS 证书注册时的随机 ASN.1 填充错误，与本轮无关，重跑通过，已记入 `tests/.flaky.jsonl`）；`check-hub-follow` 13 项全过；typecheck 通过；无残留测试进程。
-- 本机现场：合并、推送后先 `cafe daemon backup`，再 `cafe daemon restart`（本轮协议仍是 10，无需重启终端会话）；结果见下。<<LOCAL>>
+- 本机现场：合并、推送后 `cafe daemon backup`（`~/.cafe/backups/0.2.0-20261221-040253.db`）、`npm run build:web`、`cafe daemon restart`。`cafe doctor`：protocol 10、schema v14，1 个警告是本轮新提示在起作用：本机有一个终端会话还在跑协议 10 之前的 cafe 而被拒（上一轮协议升级后没重启的会话），需 owner 重启 pi/omp/Claude Code 会话。`cafe update status` 显示「the installed cafe」（本机是 hub，从未原地更新过）。
+- 重启后发现并修掉一个问题（提交 `fix(probe)`）：机器忙时 `pi --version` 超过 5 秒，版本读不到就被报成「主版本没测过」，只读的 orch 被拒；现在按临时探测失败重试。另有一个**未解决**的问题：在 launchd 启动的 daemon 里，orch 的只读 pi 1.7.0 隔离探测 4/8/16 秒三次都超时，而同一个探测在 shell 里（包括用 `~/.cafe` 作 Home、关闭 stdin）0.7 秒就通过；用 shell 里跑出的通过结果写入缓存后，`cafe team start --dir …/teamlab orch` 成功，orch 已在线。缓存在 pi 或 cafe 升级后失效，届时 orch 会再起不来，下一轮要查 daemon 内探测为什么挂住（见下一步）。
 
 **下一步 / 等人。**
 - **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz`（或 owner 习惯的方式）→ 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。
@@ -355,6 +356,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **stage 2 / #376**：等 ssh1 手动装一次协议 10（之后它会自己跟上 hub）。
 - **遗留进程（等 owner 处理）**：上一个 session（00:29–02:58）的测试漏了 6 个 daemon（命令行 `.../cafe/packages/cli/src/main.ts daemon run`，`CAFE_HOME=/var/folders/.../cafe-hub-invite-*`，目录已删），以及更早轮次的十余个同类进程；本 session 自己漏的 7 个已停。可用 `ps eww -o pid,lstart,command | grep cafe-hub-invite` 找出后停掉。
 - 远端还有分支 `round-165`，删不删等 owner。
+- **下一轮先查**：daemon 内只读 pi 探测挂住（上一条现场记录）。复现：让探测缓存失效（删 `~/.cafe` 里 runtime-probe 缓存或升级 pi），`cafe daemon restart` 后看 `daemon.log` 的 `read-only pi check did not finish in time after 3 tries`；对照 `packages/daemon/src/proc/runtime-probe.ts` 和 `scripts/readonly-runtime-probe.mjs` 在 daemon 进程里的环境、cwd、进程组。
 - 未做：M5、P3-9、P3-11（见上）；canary/分批、Windows、`cafe daemon restart` 走 execve。
 
 **给台账维护者的建议。**
