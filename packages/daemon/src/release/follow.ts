@@ -26,6 +26,9 @@ export interface FollowHost {
 
 export type FollowTrigger = "handshake" | "refused" | "manual";
 
+/** Why a machine has nothing to follow (a hub, or a machine on its own): not something to fix. */
+export const NOT_A_CHILD = "this machine does not use a hub";
+
 /** What one check did: nothing to do, or which release a handover started for. */
 export type FollowOutcome =
   | { kind: "current" | "newer_here" | "held" | "busy"; hub?: HubRelease }
@@ -67,6 +70,8 @@ export class FollowController {
     // A handover is in flight, or this process is a trial not yet promoted (its rollback's hold is not
     // written yet): never start another. The trial checks again once promoted.
     if (readUpdateState(host.home).trial) return { kind: "busy" };
+    // A handover already waits for a quiet moment (or the maintenance lock): do not fetch it again (review I4).
+    if (host.handover.status.state !== "idle") return { kind: "busy" };
     if (trigger !== "manual" && Date.now() < this.notBefore) return { kind: "busy" };
     // A refused uplink retries every few seconds: one check a minute is enough for those. A completed
     // handshake is rare (the hub restarted, the network came back) and always checks.
@@ -78,9 +83,14 @@ export class FollowController {
     this.blockedReason = reason;
     if (reason) return { kind: "blocked", reason };
     this.running = true;
+    // Set once this check read the hub's release: only a failure after that can hold that release, and
+    // only that one (code review I3); anything before it (no address, a refused connection) is retried.
+    let release: HubRelease | undefined;
     try {
-      const hub = await host.hub();
-      const release = await (host.read ?? readHubRelease)(hub);
+      const hub = await host.hub().catch((error: unknown) => {
+        throw new HubError("hub_unreachable", `could not reach the hub: ${(error as Error).message}`, true);
+      });
+      release = await (host.read ?? readHubRelease)(hub);
       this.hub = release;
       const own = { version: host.version, protocol: host.protocol };
       const target = { version: release.version, protocol: release.protocolVersion };
@@ -96,8 +106,13 @@ export class FollowController {
       try {
         const file = join(scratch, "release.tgz");
         await (host.fetch ?? fetchHubRelease)(hub, release, file);
+        const announced = release;
         const { to } = await host.handover.start(
-          () => stageRelease(host.home, { file, sha256: release.sha256, protocol: release.protocolVersion, ownProtocol: host.protocol }),
+          async () => {
+            const staged = await stageRelease(host.home, { file, sha256: announced.sha256, protocol: announced.protocolVersion, ownProtocol: host.protocol });
+            if (staged.version !== announced.version) throw new Error(`bad_package: the hub announced cafe ${announced.version} but sent ${staged.version}`);
+            return staged;
+          },
           {
             reason: "follow",
             // Refused by the hub: nothing crosses the link, so now. The same protocol: when idle.
@@ -112,8 +127,8 @@ export class FollowController {
         rmSync(scratch, { recursive: true, force: true });
       }
     } catch (error) {
-      const transient = error instanceof HubError ? error.transient : error instanceof RpcError && error.code === "update_busy";
-      this.failed(error as Error, transient, this.hub?.version);
+      const transient = error instanceof HubError ? error.transient : !release || (error instanceof RpcError && error.code === "update_busy");
+      this.failed(error as Error, transient, release?.version);
       return { kind: "failed", error: (error as Error).message, transient };
     } finally {
       this.running = false;

@@ -1,4 +1,4 @@
-import type { FollowController } from "./follow.ts";
+import { NOT_A_CHILD, type FollowController } from "./follow.ts";
 import type { Handover } from "./handover.ts";
 import { readUpdateState, type Hold } from "./state.ts";
 
@@ -24,7 +24,7 @@ const SESSION_WINDOW_MS = 10 * 60_000;
 export function updateHealth(home: string, handover: Handover | undefined, follow: FollowController | undefined, refusedSession?: { at: number; version?: string }): UpdateHealth | undefined {
   const status = handover?.status;
   const hold = readUpdateState(home).hold;
-  const blocked = follow?.blockedReason && follow.blockedReason !== "this machine does not use a hub" ? follow.blockedReason : undefined;
+  const blocked = follow?.blockedReason && follow.blockedReason !== NOT_A_CHILD ? follow.blockedReason : undefined;
   const out: UpdateHealth = {
     ...(status?.state === "waiting" ? { updating: { to: status.to, state: "waiting" as const, why: status.why, since: status.since } } : {}),
     ...(status?.state === "committing" ? { updating: { to: status.to, state: "committing" as const } } : {}),

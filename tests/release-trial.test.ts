@@ -24,12 +24,17 @@ function schema(h: string, v: number): void {
 const trial = (o: Partial<Trial> = {}): Trial => ({ to: "0.2.1", from: "0.2.0", fromBin: "/old/bin/cafe.js", fromSchema: 14, pid: 4242, reason: "follow", phase: "handover", at: 1, options: [], ...o });
 
 describe("decideTrial", () => {
-  it("is this process's trial only for its own PID and version", () => {
-    const s = { updatedAt: 0, log: [], trial: trial() };
-    expect(decideTrial(s, 4242, "0.2.1").kind).toBe("trial");
-    expect(decideTrial(s, 4242, "0.2.0").kind).toBe("recover");
-    expect(decideTrial(s, 99, "0.2.1").kind).toBe("recover");
-    expect(decideTrial({ updatedAt: 0, log: [] }, 4242, "0.2.1").kind).toBe("none");
+  it("is this process's trial only for its own PID and version, never after a fallback or long after", () => {
+    const now = 10_000_000;
+    const s = { updatedAt: 0, log: [], trial: trial({ at: now }) };
+    expect(decideTrial(s, 4242, "0.2.1", {}, now).kind).toBe("trial");
+    expect(decideTrial(s, 4242, "0.2.0", {}, now).kind).toBe("recover");
+    expect(decideTrial(s, 99, "0.2.1", {}, now).kind).toBe("recover");
+    expect(decideTrial({ updatedAt: 0, log: [] }, 4242, "0.2.1", {}, now).kind).toBe("none");
+    // The fallback of a failed trial in the same PID (code review I2), a stale record, a stopped one.
+    expect(decideTrial(s, 4242, "0.2.1", { CAFE_TRIAL_DONE: "4242" }, now).kind).toBe("recover");
+    expect(decideTrial(s, 4242, "0.2.1", {}, now + 10 * 60_000).kind).toBe("recover");
+    expect(decideTrial({ ...s, trial: trial({ at: now, phase: "stopped" }) }, 4242, "0.2.1", {}, now).kind).toBe("recover");
   });
 });
 
@@ -87,8 +92,24 @@ describe("recoverTrial", () => {
     expect(r).toMatchObject({ kind: "forward", to: "0.2.1" });
     expect(diskSchema(join(h, "cafe.db"))).toBe(15);
     const s = readUpdateState(h);
-    expect(s).toMatchObject({ current: "0.2.1", lastGood: "0.2.1", hold: { version: "0.2.1", reason: "failed" } });
+    expect(s).toMatchObject({ current: "0.2.1", lastGood: "0.2.1", hold: { version: "0.2.1", reason: "kept" } });
     expect(readlinkSync(join(h, "current"))).toContain("0.2.1");
+  });
+});
+
+describe("a trial a person stopped", () => {
+  it("is not held; its database is settled by the phase it was stopped in", () => {
+    const h = home();
+    schema(h, 14);
+    const backup = backUpDatabase(h, "0.2.1")!;
+    schema(h, 15);
+    const stopped = trial({ phase: "stopped", stoppedFrom: "running", backup });
+    writeUpdateState(h, { updatedAt: 0, log: [], trial: stopped });
+    expect(recoverTrial(h, stopped, 14).kind).toBe("start");
+    expect(diskSchema(join(h, "cafe.db"))).toBe(14);
+    const s = readUpdateState(h);
+    expect(s.hold).toBeUndefined();
+    expect(s.trial).toBeUndefined();
   });
 });
 

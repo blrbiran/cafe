@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { RpcError } from "@cafe/protocol/peer";
 import { maintenanceHeld, tryMaintenanceLock } from "./maintenance-lock.ts";
 import { preflight, type StagedRelease } from "./stage.ts";
-import { backUpDatabase, updateState, type HandoverReason } from "./state.ts";
+import { backUpDatabase, logEntry, updateState, type HandoverReason } from "./state.ts";
 
 /** What the handover needs from the running daemon process (injected: tests run it without one). */
 export interface HandoverHost {
@@ -54,7 +54,7 @@ export class Handover {
     this.host = host;
   }
 
-  /** Draining for a handover: the daemon refuses new Orders and operator-key rotation. */
+  /** Draining for a handover: the daemon refuses new Orders. */
   get committing(): boolean {
     return this.status.state === "committing";
   }
@@ -98,18 +98,32 @@ export class Handover {
     }
     this.status = { state: "committing", to };
     host.log(`updating in place to cafe ${to}: draining`);
+    let recorded = false;
     try {
       await host.drain(DRAIN_MS);
-      let backup: string | undefined;
-      await host.shutdownForHandover(() => { backup = backUpDatabase(host.home, to); });
-      if (host.stopRequested()) return host.exit(0);
-      updateState(host.home, (s) => ({
-        ...s,
-        trial: { to, from: host.version, fromBin: host.fromBin, fromSchema: host.schema, pid: process.pid, reason: opts.reason, phase: "handover", at: Date.now(), ...(backup ? { backup } : {}), options: host.options },
-      }));
+      // The copy and the trial record are written while this process still holds the writer lease, so
+      // no starter can take the Home between them and the exec (code review M1).
+      await host.shutdownForHandover(() => {
+        if (host.stopRequested()) return;
+        const backup = backUpDatabase(host.home, to);
+        updateState(host.home, (s) => ({
+          ...s,
+          trial: { to, from: host.version, fromBin: host.fromBin, fromSchema: host.schema, pid: process.pid, reason: opts.reason, phase: "handover", at: Date.now(), ...(backup ? { backup } : {}), options: host.options },
+        }));
+        recorded = true;
+      });
+      if (host.stopRequested() || !recorded) {
+        if (recorded) updateState(host.home, (s) => ({ ...s, trial: undefined }));
+        return host.exit(0);
+      }
     } catch (error) {
-      // After the shutdown began there is no daemon left to return to: exit and let the next start run.
-      host.log(`update to cafe ${to} stopped before the switch: ${(error as Error).message}`);
+      // After the shutdown began there is no daemon left to return to: record why (the CLI waiting for
+      // the outcome reads it, code review I6), exit, and let the next start run what ran before.
+      const message = `stopped before the switch: ${(error as Error).message}`;
+      host.log(`update to cafe ${to} ${message}`);
+      try {
+        updateState(host.home, (s) => ({ ...s, trial: undefined, log: logEntry(s, { at: Date.now(), action: opts.reason, ok: false, from: host.version, to, error: message }) }));
+      } catch { /* the log line above stays */ }
       return host.exit(1);
     }
     try {

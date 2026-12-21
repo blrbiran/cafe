@@ -37,9 +37,9 @@ daemon
         handover: {
           fromBin: join(here, "..", "bin", "cafe.js"),
           options: at >= 0 ? process.argv.slice(at + 2) : [],
-          execve: (file, args) => {
+          execve: (file, args, env = process.env) => {
             if (!execve) throw new Error("this Node cannot replace the process (process.execve)");
-            return execve(file, args, process.env);
+            return execve(file, args, env);
           },
           exit: (code) => process.exit(code),
         },

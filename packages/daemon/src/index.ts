@@ -22,10 +22,10 @@ import { createPublicKey } from "node:crypto";
 import { acquireWriterLease } from "./writer-lease.ts";
 import { SCHEMA_VERSION } from "./store.ts";
 import { Handover, canExecve } from "./release/handover.ts";
-import { FollowController } from "./release/follow.ts";
+import { FollowController, NOT_A_CHILD } from "./release/follow.ts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { readUpdateState, type Trial } from "./release/state.ts";
-import { decideTrial, markTrial, promote, recoverTrial } from "./release/trial.ts";
+import { TRIAL_DONE_ENV, readUpdateState, updateState, type Trial } from "./release/state.ts";
+import { TRIAL_DEADLINE_MS, decideTrial, markTrial, promote, recoverTrial } from "./release/trial.ts";
 
 export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";
 export { advertisedAddress, assertDaemonAddress, bareHost, hostWithPort, joinAddresses, joinCommandsFor, lanAddress } from "./net/addresses.ts";
@@ -115,7 +115,7 @@ export interface RunOptions {
    * code's own `bin/cafe.js`, its `daemon run` options, and the process image calls. Absent (tests,
    * embedded daemons): no handover, and a trial record is never this process's.
    */
-  handover?: { fromBin: string; options: string[]; execve(file: string, args: string[]): never; exit(code: number): never };
+  handover?: { fromBin: string; options: string[]; execve(file: string, args: string[], env?: NodeJS.ProcessEnv): never; exit(code: number): never };
 }
 
 /** A trial that lost the writer lease to another daemon (spec §3.4): the CLI exits 0, touching nothing. */
@@ -123,8 +123,7 @@ export class TrialSuperseded extends Error {
   constructor() { super("another cafe daemon took this Home while the update was starting; it keeps running"); }
 }
 
-/** How long a trial has, from the old image's handover, to serve (spec §3.4). */
-export const TRIAL_DEADLINE_MS = 60_000;
+export { TRIAL_DEADLINE_MS } from "./release/trial.ts";
 
 export interface Running {
   daemon: Daemon;
@@ -150,7 +149,14 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
   // Round 172 (#27 A2, spec §3.4): a handover record decides before anything opens.
   const decision = opts.handover && opts.version ? decideTrial(readUpdateState(home), process.pid, opts.version) : { kind: "none" as const };
-  const releaseLease = acquireWriterLease(home);
+  // Inherited by nothing this process starts, and never by a later handover's image.
+  delete process.env[TRIAL_DONE_ENV];
+  let releaseLease = acquireWriterLease(home);
+  // A trial waits a moment for the lease: a starter that raced the exec may be about to give up (review M1).
+  for (let i = 0; !releaseLease && decision.kind === "trial" && i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    releaseLease = acquireWriterLease(home);
+  }
   if (!releaseLease) {
     if (decision.kind === "trial") throw new TrialSuperseded();
     throw busy();
@@ -184,7 +190,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
     // Round 95: no JSONL drain here. Rows the mirror has not written yet are written by the next
     // start (`Store.startJournal`: persisted cursor + file tail check, no duplicate).
-    for (const close of [opened.stopDiscovery, () => opened.daemon?.supervisor?.shutdown(),
+    for (const close of [opened.stopDiscovery, () => opened.daemon?.follow?.stop(), () => opened.daemon?.supervisor?.shutdown(),
       () => opened.daemon?.stop(), forHandover?.whileLeaseHeld, () => opened.server?.close(), () => opened.log?.close(),
       forHandover ? undefined : releasePid, releaseLease]) {
       try { await close?.(); } catch (error) { errors.push(error); }
@@ -192,7 +198,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     if (errors.length) throw errors[0];
   }
   const shutdownForHandover = (whileLeaseHeld: () => void) => stopping ??= cleanup({ whileLeaseHeld });
-  const trial = decision.kind === "trial" ? startTrial(home, decision.trial, opened, opts.handover!, shutdownForHandover) : undefined;
+  const trial = decision.kind === "trial" ? startTrial(home, decision.trial, opened, opts.handover!, shutdownForHandover, stop) : undefined;
   try {
     // Compatibility with the CLI's PID marker and already-running legacy processes.
     // Its existence is not evidence of the managed writer lock.
@@ -234,7 +240,7 @@ function followHub(home: string, daemon: Daemon, version: string): FollowControl
     home, version, protocol: PROTOCOL_VERSION, handover: daemon.handover!,
     blocked: () => {
       const config = daemon.config;
-      if (daemon.isRoot || !config.root) return "this machine does not use a hub";
+      if (daemon.isRoot || !config.root) return NOT_A_CHILD;
       if (config.security?.mode !== "tls") return "this network is not encrypted, so this machine cannot fetch code from its hub\nnext: install the hub's cafe release on this machine, then cafe daemon restart";
       if (!daemon.rootHostId || !daemon.tlsContext?.network) return "this machine has not joined its hub with an invitation, so it cannot verify the hub\nnext: cafe host invite on the hub, then the cafe connect it prints here";
       if (!canExecve()) return `this Node (${process.versions.node}) cannot update cafe in place\nnext: install the hub's cafe release on this machine, then cafe daemon restart`;
@@ -255,10 +261,17 @@ function followHub(home: string, daemon: Daemon, version: string): FollowControl
  * resolves once the trial is this Home's release; `fail` settles the record while the writer lease is
  * still held (review C2) and `execve`s what ran before (never returns).
  */
-function startTrial(home: string, t: Trial, opened: StartupResources, hooks: NonNullable<RunOptions["handover"]>, shutdown: (whileLeaseHeld: () => void) => Promise<void>) {
+function startTrial(home: string, t: Trial, opened: StartupResources, hooks: NonNullable<RunOptions["handover"]>, shutdown: (whileLeaseHeld: () => void) => Promise<void>, stop: () => Promise<void>) {
   markTrial(home, "running");
   let settled = false;
-  const onStop = () => { if (!settled) markTrial(home, "stopped"); };
+  // A person's stop during the trial (code review I1): the trial ends as a stop, not as a failure and
+  // not by promoting itself; the record keeps the phase it interrupted, and the next start settles it.
+  const onStop = () => {
+    if (settled) return;
+    done();
+    try { markTrial(home, "stopped"); } catch { /* the next start treats it by its last phase */ }
+    void stop().catch(() => {}).finally(() => hooks.exit(0));
+  };
   process.once("SIGTERM", onStop);
   process.once("SIGINT", onStop);
   const done = () => {
@@ -275,7 +288,10 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
       const recovery = recoverTrial(home, { ...t, phase }, t.fromSchema, error.message);
       if (recovery.kind === "forward") bin = join(home, "releases", recovery.to, "bin", "cafe.js");
     }).catch(() => { /* the fallback runs regardless */ });
-    return hooks.execve(process.execPath, [process.execPath, ...process.execArgv, bin, "daemon", "run", ...t.options]);
+    // Whatever recovery managed, this process must not come back here (code review I2): clear the
+    // record if it is still this trial's, and tell the launcher and decideTrial in the environment.
+    try { updateState(home, (s) => (s.trial?.pid === process.pid ? { ...s, trial: undefined } : s)); } catch { /* the environment still says so */ }
+    return hooks.execve(process.execPath, [process.execPath, ...process.execArgv, bin, "daemon", "run", ...t.options], { ...process.env, [TRIAL_DONE_ENV]: String(process.pid) });
   };
   const deadline = setTimeout(() => {
     if (!settled) void fail(new Error(`it did not serve within ${TRIAL_DEADLINE_MS / 1000} s`));

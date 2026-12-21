@@ -75,6 +75,13 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/**
+ * Round 172: set in the environment of a failed trial's fallback `execve` (its PID). The launcher's
+ * rule 1 and `decideTrial` must not send that process back into the trial, even if the record could not
+ * be cleared (code review I2). Deleted at every `daemon run` start, so a later handover never sees it.
+ */
+export const TRIAL_DONE_ENV = "CAFE_TRIAL_DONE";
+
 /** A release as the "which one runs" rule sees it: its version string and the protocol it speaks. */
 export type ReleaseRef = { version: string; protocol: number };
 

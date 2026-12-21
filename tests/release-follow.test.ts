@@ -22,6 +22,7 @@ function setup(hub: Partial<HubRelease> | (() => Promise<HubRelease>), o: Partia
   dirs.push(home);
   const started: { reason: string; waitQuiet: boolean }[] = [];
   const handover = {
+    status: { state: "idle" },
     start: async (prepare: () => Promise<unknown>, opts: { reason: string; waitQuiet: boolean }) => {
       started.push({ reason: opts.reason, waitQuiet: opts.waitQuiet });
       return { to: release().version };
@@ -86,7 +87,7 @@ describe("FollowController", () => {
       hub: async () => ({ address: "hub:4778", rootHostId: "h", tls: { ca: "", cert: "", key: "" } }),
       read: async () => ({ version: "0.2.1", protocolVersion: PROTOCOL_VERSION, bytes: 1, sha256: "0".repeat(64) }),
       fetch: async (_h, _r, file) => { writeFileSync(file, "x"); },
-      handover: { start: async () => { throw new Error("preflight_failed: this database is at schema 15"); } } as unknown as Handover,
+      handover: { status: { state: "idle" }, start: async () => { throw new Error("preflight_failed: this database is at schema 15"); } } as unknown as Handover,
     });
     controllers.push(c);
     expect(await c.check("handshake")).toMatchObject({ kind: "failed", transient: false });
@@ -111,6 +112,22 @@ describe("FollowController", () => {
   });
 });
 
+describe("FollowController failures", () => {
+  it("never holds a release for a failure before this check read the hub's release", async () => {
+    const s = setup({}, { hub: async () => { throw new Error("getaddrinfo ENOTFOUND hub"); } });
+    writeUpdateState(s.home, { updatedAt: 0, log: [] });
+    expect(await s.c.check("handshake")).toMatchObject({ kind: "failed", transient: true });
+    expect(readUpdateState(s.home).hold).toBeUndefined();
+  });
+
+  it("does not fetch again while a handover waits for a quiet moment", async () => {
+    const s = setup({});
+    (s.c as unknown as { host: { handover: { status: unknown } } }).host.handover.status = { state: "waiting", to: "0.2.1", why: "busy", since: 1 };
+    expect(await s.c.check("handshake")).toEqual({ kind: "busy" });
+    expect(s.reads()).toBe(0);
+  });
+});
+
 describe("update status lines", () => {
   it("says what the update is doing in plain words, and nothing when there is nothing", () => {
     expect(updateLines(undefined)).toEqual([]);
@@ -118,6 +135,7 @@ describe("update status lines", () => {
     expect(updateLines({ hold: { version: "0.2.1", reason: "failed", at: 1, error: "boom" } })[0]).toContain("cafe update follow");
     expect(updateCheck({ hold: { version: "0.2.1", reason: "failed", at: 1, error: "boom" } })).toMatchObject({ name: "update", level: "warn" });
     expect(updateCheck({ hold: { version: "0.2.1", reason: "rolled_back", at: 1 } })).toBeUndefined();
+    expect(updateCheck({ hold: { version: "0.2.1", reason: "kept", at: 1, error: "kept" } })?.next).toContain("rollback --restore");
     expect(updateCheck({ staleSession: { at: 1, version: "0.2.0" } })?.next).toContain("restart");
   });
 });

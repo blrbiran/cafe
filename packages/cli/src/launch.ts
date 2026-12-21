@@ -1,7 +1,7 @@
 import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { cafeHomeOf } from "@cafe/protocol/home";
-import { PROTOCOL_VERSION, preferRelease } from "@cafe/protocol/version";
+import { PROTOCOL_VERSION, TRIAL_DONE_ENV, preferRelease } from "@cafe/protocol/version";
 
 type Pkg = { name?: unknown; version?: unknown; cafe?: { protocol?: unknown; handover?: unknown } } | null;
 type State = { lastGood?: unknown; followed?: unknown; trial?: { pid?: unknown; to?: unknown } } | null;
@@ -48,7 +48,8 @@ export function launchTarget(ownBin: string, env: Record<string, string | undefi
     let state: State = null;
     try { state = readJson<State>(join(home, "update.json")); } catch { /* no state: rules 2–3 */ }
     const trial = state?.trial;
-    if (trial && trial.pid === pid && typeof trial.to === "string" && basename(trial.to) === trial.to) {
+    // A process that already fell back from its trial never goes back into it (code review I2).
+    if (trial && trial.pid === pid && env[TRIAL_DONE_ENV] !== String(pid) && typeof trial.to === "string" && basename(trial.to) === trial.to) {
       const dir = join(home, "releases", trial.to);
       if (readJson<Pkg>(join(dir, "package.json"))?.cafe?.handover === 1) return run(dir);
     }

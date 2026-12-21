@@ -78,6 +78,8 @@ describe("launchTarget", () => {
     // The trial's own launcher does not send it on to the newer current (review C1).
     expect(launchTarget(join(trial, "bin", "cafe.js"), s.env, 4242)).toBeUndefined();
     expect(launchTarget(s.own, s.env, 4243), "another process").toBe(s.bin);
+    // The fallback of a failed trial in that same process never goes back into it (code review I2).
+    expect(launchTarget(s.own, { ...s.env, CAFE_TRIAL_DONE: "4242" }, 4242)).toBe(s.bin);
   });
 
   it("ignores a trial whose release does not declare the handover", () => {

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "@cafe/protocol/peer";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import type { FollowController, FollowOutcome } from "./follow.ts";
+import { NOT_A_CHILD, type FollowController, type FollowOutcome } from "./follow.ts";
 import type { Handover } from "./handover.ts";
 import { describeRelease, stageRelease } from "./stage.ts";
 import { readUpdateState, releasesDir, type UpdateState } from "./state.ts";
@@ -19,9 +19,12 @@ function handoverOf(d: Host): Handover {
 }
 
 /** `cafe update follow`: one check now, ignoring a hold and the quiet moment. */
+const notAChild = () => new RpcError("not_a_child", "this machine does not use a hub, so there is no hub release to follow\nnext: on a hub or a single machine, install the new release (npm install -g @blrbiran/cafe) and run any cafe command");
+
 export async function followNow(d: Host): Promise<FollowOutcome> {
-  if (!d.follow) throw new RpcError("not_a_child", "this machine does not use a hub, so there is no hub release to follow\nnext: on a hub or a single machine, install the new release (npm install -g @blrbiran/cafe) and run any cafe command");
+  if (!d.follow) throw notAChild();
   const outcome = await d.follow.check("manual");
+  if (outcome.kind === "blocked" && outcome.reason === NOT_A_CHILD) throw notAChild();
   if (outcome.kind === "blocked") throw new RpcError("follow_blocked", outcome.reason);
   if (outcome.kind === "failed") throw new RpcError("follow_failed", outcome.error);
   if (outcome.kind === "busy") throw new RpcError("update_busy", "an update of this machine is already in progress");

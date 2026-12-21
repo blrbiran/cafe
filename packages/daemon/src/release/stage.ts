@@ -1,14 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { PROTOCOL_UPGRADE_GUIDE, compareVersions } from "@cafe/protocol/version";
-import { prepareReleaseTree, releaseTreeIdentity } from "./artifact.ts";
+import { releaseTreeIdentity } from "./artifact.ts";
 import { createMaintenanceScratch } from "./maintenance-lock.ts";
 import { diskSchema, releasesDir, type UpdateState } from "./state.ts";
 
 const run = promisify(execFile);
+
+/** A release is at most this big (the hub client caps a download the same way). */
+const MAX_RELEASE_BYTES = 64 * 1024 * 1024;
 
 /** A release under `releases/<version>`, checked and ready for a handover (spec §3.2). */
 export interface StagedRelease {
@@ -57,12 +60,11 @@ export async function stageRelease(home: string, opts: { file: string; sha256?: 
   const scratch = createMaintenanceScratch(home, "cafe-release-");
   try {
     const archive = join(scratch, "release.tgz");
-    try {
-      copyFileSync(opts.file, archive);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`no such release file: ${opts.file}`);
-      throw error;
-    }
+    // Only a regular file of a release's size: never a device or a pipe that would block the daemon (review M6).
+    const st = statSync(opts.file, { throwIfNoEntry: false });
+    if (!st) throw new Error(`no such release file: ${opts.file}`);
+    if (!st.isFile() || st.size > MAX_RELEASE_BYTES) throw new Error(`bad_package: ${opts.file} is not a release file (a regular file of at most 64 MB)`);
+    copyFileSync(opts.file, archive);
     chmodSync(archive, 0o400);
     let warning: string | undefined;
     if (opts.sha256) {
@@ -81,9 +83,9 @@ export async function stageRelease(home: string, opts: { file: string; sha256?: 
     for (const f of ["package.json", "bin/cafe.js", "dist/cli.js", "web/index.html"]) {
       if (!statSync(join(unpacked, f), { throwIfNoEntry: false })?.isFile()) throw new Error(`bad_package: missing file ${f}`);
     }
+    // One hash of the tree (code review I5: the daemon keeps serving meanwhile, so no repeated full-tree work).
     const identity = releaseTreeIdentity(unpacked);
     const described = await describeRelease(unpacked, home);
-    if (releaseTreeIdentity(unpacked) !== identity) throw new Error("bad_package: release contents changed during the probes");
     // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
     // every peer still on the old one (#319 v10, review I6). A follow brings the hub's protocol.
     if (described.protocol !== opts.protocol) {
@@ -92,11 +94,32 @@ export async function stageRelease(home: string, opts: { file: string; sha256?: 
         : `protocol_mismatch: the release speaks protocol ${described.protocol}, but its hub said ${opts.protocol}; it was not installed`);
     }
     const dir = join(releasesDir(home), pkg.version);
-    const tree = prepareReleaseTree(unpacked, dir, identity);
-    try { tree.publish(); } finally { tree.dispose(); }
+    publishRelease(unpacked, dir, identity);
     return { ...described, dir, ...(warning ? { warning } : {}) };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Put a checked tree at `releases/<version>`: reuse one already there with the same identity (the same
+ * release staged before), refuse a different one, else copy into a private sibling and rename it in.
+ */
+function publishRelease(unpacked: string, target: string, identity: string): void {
+  if (lstatSync(target, { throwIfNoEntry: false })) {
+    let same = false;
+    try { same = releaseTreeIdentity(target) === identity; } catch { /* unreadable: a conflict */ }
+    if (!same) throw new Error(`release_conflict: ${target} already exists with other contents`);
+    return;
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  const staging = mkdtempSync(join(dirname(target), ".staging-"));
+  try {
+    cpSync(unpacked, staging, { recursive: true, verbatimSymlinks: true });
+    renameSync(staging, target);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
   }
 }
 

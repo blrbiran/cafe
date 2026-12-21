@@ -41,16 +41,21 @@ export interface Trial {
   pid: number;
   reason: HandoverReason;
   phase: "handover" | "running" | "networked" | "stopped";
+  /** With `stopped`: the phase it was in when a person stopped it (decides a restore). */
+  stoppedFrom?: "handover" | "running" | "networked";
   at: number;
   backup?: string;
   /** The `daemon run` options the old process ran with (`--root`, `--port <n>`). */
   options: string[];
 }
 
-/** A hub release automatic follow skips: it failed here, or a person rolled back from it. */
+/**
+ * A hub release automatic follow skips: it failed here, a person rolled back from it, or it failed after
+ * joining the network and was kept because only it opens the migrated database (`kept`).
+ */
 export interface Hold {
   version: string;
-  reason: "failed" | "rolled_back";
+  reason: "failed" | "rolled_back" | "kept";
   at: number;
   error?: string;
 }
@@ -74,6 +79,8 @@ export const currentLink = (home: string) => join(home, "current");
 export const updateStateFile = (home: string) => join(home, "update.json");
 /** Where the pre-update backup of the database for `to` lives (only when one was taken). */
 export const preUpdateBackup = (home: string, to: string) => join(home, "backups", `${to}-pre-update`);
+
+export { TRIAL_DONE_ENV } from "@cafe/protocol/version";
 
 export function readUpdateState(home: string): UpdateState {
   try {

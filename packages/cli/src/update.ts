@@ -9,6 +9,7 @@ import { acquireDaemonLease } from "../../daemon/src/release/maintenance-lock.ts
 import { describeRelease } from "../../daemon/src/release/stage.ts";
 import { currentTarget, diskSchema, preUpdateBackup, readUpdateState, releasesDir, restoreDatabase, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
 import { promote } from "../../daemon/src/release/trial.ts";
+import { processAlive } from "@cafe/protocol/local-daemon";
 import { api, ensureDaemon, localOperatorKey, ownDaemonRunning } from "./context.ts";
 import { CliError } from "./errors.ts";
 
@@ -85,6 +86,9 @@ export async function waitForUpdate(home: string, action: UpdateOutcome["action"
       if (!entry.ok) return { ok: false, action, from, to, error: entry.error ?? "the update did not finish" };
     }
     if (!state.trial && state.hold?.version === to && state.hold.at >= since) return { ok: false, action, from, to, error: state.hold.error ?? "the update did not finish" };
+    // The trial's process is gone and nothing restarted it (no service job): start the daemon, whose
+    // start settles the record (code review I6), then read the outcome on the next turn.
+    if (state.trial && !processAlive(state.trial.pid)) await ensureDaemon({ explicit: true }).catch(() => {});
     const h = await api<Health>("/api/health", {}, { probe: true }).catch(() => undefined);
     if (h && !h.update?.updating && !state.trial && entry === undefined && h.version !== to && h.update?.lastError && h.update.lastError.at >= since) {
       return { ok: false, action, from, to, error: h.update.lastError.error };
