@@ -152,8 +152,10 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   checks.push({ name: "daemon", level: "ok", detail: `${snap.host}${snap.isRoot ? " (hub)" : ""}, ${snap.knownMachines} machine(s) known` });
 
   const configured = snap.router.configured;
-  if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
-  else if (snap.router.loading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
+  if (configured && snap.router.loading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
+  else if (!configured && snap.router.runningModel) {
+    checks.push({ name: "router", level: "warn", detail: `llm (${snap.router.runningModel}); switching to rules is not applied`, next: "cafe router apply" });
+  } else if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
   else if (snap.router.runningName !== "llm" || snap.router.runningModel !== configured) {
     checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${snap.router.runningModel ?? snap.router.runningName}${snap.router.lastError ? ` (${snap.router.lastError})` : ""}`, next: `cafe router set ${configured}` });
   } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });

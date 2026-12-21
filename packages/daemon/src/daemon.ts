@@ -139,7 +139,7 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, routerDefaults, sameRouterConfig } from "./config.ts";
+import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -1187,7 +1187,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private routerIntent?: { supersede: () => void };
   private routerChangesStopped = false;
-  private routerStartup?: { promise: Promise<void>; resolve: () => void };
+  private routerStartup?: { saved: RouterConfig; promise: Promise<void>; resolve: () => void };
   private readonly loadingProviders = new Map<string, Promise<{ complete: CompleteFn } | { router: Router }>>();
   private activeProvider?: { model: string; value: { complete: CompleteFn } | { router: Router } };
 
@@ -1205,9 +1205,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Change one field of the active router and save it only after successful preparation. */
   setRouterSetting(edit: RouterEdit) {
-    const expected = loadConfig(this.store.home).router[edit.key];
-    return this.installRouter({ ...this.config.router, [edit.key]: edit.value }, () => {
-      commitRouterEdit(this.store.home, edit, expected);
+    const startup = edit.key !== "model" ? this.routerStartup?.saved : undefined;
+    const expected = savedRouterField(this.store.home, edit.key);
+    return this.installRouter({ ...(startup ?? this.config.router), [edit.key]: edit.value }, () => {
+      commitRouterEdit(this.store.home, edit, expected, startup);
     });
   }
 
@@ -1217,7 +1218,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Adopt saved settings without writing any file, and leave failed settings pending. */
   applySavedRouter() {
-    const saved = loadConfig(this.store.home).router;
+    return this.reconcileRouter(loadConfig(this.store.home).router);
+  }
+
+  private reconcileRouter(saved: RouterConfig) {
     return this.installRouter(saved, () => {
       if (!sameRouterConfig(loadConfig(this.store.home).router, saved)) {
         throw new RpcError("router_conflict", "saved router settings changed during preparation; apply them again");
@@ -1276,17 +1280,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The first published (or rejected) current startup intent releases waiting Orders. */
   startRouter(): void {
-    if (!this.config.router.model) return;
-    this.config.router = routerDefaults();
+    const saved = this.config.router;
+    if (!saved.model) return;
+    this.config.router = { ...saved, model: undefined };
     let resolve!: () => void;
     const promise = new Promise<void>((done) => { resolve = done; });
-    this.routerStartup = { promise, resolve };
-    try { void this.applySavedRouter(); }
-    catch (error) {
-      this.lastRouterError = (error as Error).message;
-      this.routerStartup.resolve();
-      this.routerStartup = undefined;
-    }
+    this.routerStartup = { saved, promise, resolve };
+    void this.reconcileRouter(saved);
   }
 
   stopRouterChanges(): void {

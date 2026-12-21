@@ -11,7 +11,7 @@ import { publishDaemonEndpoint } from "./daemon-endpoint.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
-import { rosterFileMatches } from "./team-paths.ts";
+import { canonicalPathOrMissing, rosterFileMatches } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { rosterDriftSummary } from "@cafe/protocol";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
@@ -161,7 +161,8 @@ function recordInstall(home: string, install: RunOptions["install"]): void {
 }
 
 export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
-  const home = opts.home ?? cafeHome();
+  // The lease, Store, listener proof and later configuration writes all belong to this Home.
+  const home = canonicalPathOrMissing(opts.home ?? cafeHome());
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
   // Round 172 (#27 A2, spec §3.4): a handover record decides before anything opens.
   const decision = opts.handover && opts.version ? decideTrial(readUpdateState(home), process.pid, opts.version) : { kind: "none" as const };

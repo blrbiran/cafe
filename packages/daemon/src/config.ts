@@ -5,6 +5,7 @@ import { acquireSidecarLock } from "./writer-lease.ts";
 import { RpcError } from "@cafe/protocol/peer";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
@@ -115,18 +116,21 @@ export function parseRouterEdit(key: unknown, value: unknown): RouterEdit {
   return { key: field, value: parsed.data[field] };
 }
 
-export function routerDefaults(): RouterConfig {
-  return RouterSettings.parse(undefined);
+export function savedRouterField(home: string, key: RouterEdit["key"]): unknown {
+  return rawConfig(home)?.router?.[key];
 }
 
 export function sameRouterConfig(a: RouterConfig, b: RouterConfig): boolean {
   return ROUTER_KEYS.every((key) => a[key] === b[key]);
 }
 
-export function commitRouterEdit(home: string, edit: RouterEdit, expected: RouterConfig[RouterEdit["key"]]): void {
+export function commitRouterEdit(home: string, edit: RouterEdit, expected: unknown, startup?: RouterConfig): void {
   patchConfig(home, (raw) => {
-    if (RouterSettings.parse(raw.router)[edit.key] !== expected) {
-      throw new RpcError("router_conflict", "this router setting changed on disk while it was being prepared; retry if you still want to change it");
+    const saved = raw.router ?? {};
+    const candidate = RouterSettings.safeParse({ ...mapping(home, saved), [edit.key]: edit.value });
+    if (!candidate.success) throw new RpcError("bad_config", `saved router settings: ${candidate.error.issues[0]?.message ?? "invalid value"}`);
+    if (!isDeepStrictEqual(saved[edit.key], expected) || (startup && !ROUTER_KEYS.every((key) => key === edit.key || candidate.data[key] === startup[key]))) {
+      throw new RpcError("router_conflict", "router settings changed on disk while they were being prepared; retry if you still want to change them");
     }
     return [[["router", edit.key], edit.value]];
   });

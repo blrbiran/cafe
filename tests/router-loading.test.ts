@@ -74,6 +74,30 @@ describe("a slow router load does not hold the daemon closed", () => {
     expect(d.daemon.routerStatus()).toMatchObject({ router: "llm", model: "fast/b" });
   }, 20_000);
 
+  it("keeps the saved model when a non-model setting is changed during startup", async () => {
+    let finish!: () => void;
+    const load = new Promise<void>((resolve) => { finish = resolve; });
+    const d = await startDaemon("start-router-setting", {
+      mode: "root", config: { router: { model: "slow/a", fallback: "root" } },
+      routerFactory: async () => { await load; return new LlmRouter(async () => ""); },
+    });
+    cleanup.push(d.stop, finish);
+    const change = d.daemon.setRouterSetting({ key: "learn", value: false });
+    finish();
+    expect(await change).toMatchObject({ ok: true, router: "llm", model: "slow/a" });
+    expect(d.daemon.runtimeConfig()).toMatchObject({ router: { learn: false, model: "slow/a", fallback: "root" } });
+  });
+
+  it("keeps the configured rules fallback if the startup model cannot load", async () => {
+    const d = await startDaemon("startup-fallback", {
+      config: { router: { model: "bad/model", fallback: "root", learn: false } },
+      routerFactory: async () => { throw new Error("fixture provider unavailable"); },
+    });
+    cleanup.push(d.stop);
+    expect(await d.daemon.applySavedRouter()).toMatchObject({ ok: false, router: "rules" });
+    expect(d.daemon.runtimeConfig()).toMatchObject({ router: { fallback: "root", learn: false } });
+  });
+
   it("doctor reports a loading router as a warning, not a failure", async () => {
     const d = await startDaemon("docrouter", {
       mode: "root",

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
 import { loadConfig, setConfigValue } from "@cafe/daemon";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import * as routerModule from "../packages/daemon/src/router.ts";
+import { barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -294,6 +295,7 @@ describe("initRouter", () => {
     expect(d.runtimeConfig().pending).toContainEqual({ key: "router.model", file: "bad/model", running: "good/two", mode: "hot" });
 
     setConfigValue("router.model", "", root.home);
+    expect(d.doctor().checks.find(({ name }) => name === "router")).toMatchObject({ level: "warn", detail: expect.stringContaining("good/two") });
     expect(await d.applySavedRouter()).toMatchObject({ ok: true, router: "rules" });
     expect(d.snapshot()).toMatchObject({ router: "rules" });
     expect(d.snapshot().routerModel).toBeUndefined();
@@ -339,6 +341,24 @@ describe("initRouter", () => {
     expect(await switching).toMatchObject({ ok: false, code: "router_conflict", router: "rules" });
     expect(loadConfig(root.home).router.model).toBe("test/newer");
     expect(root.daemon.routerStatus()).toMatchObject({ router: "rules" });
+  });
+
+  it("installs the new timeout for real routing without reloading the same provider", async () => {
+    const load = vi.spyOn(routerModule, "piComplete").mockResolvedValue(async () => new Promise<string>(() => {}));
+    cleanup.push(() => { load.mockRestore(); });
+    const root = await startDaemon("router-limits", { mode: "root" });
+    cleanup.push(root.stop);
+    expect(await root.daemon.setRouterModel("test/model")).toMatchObject({ ok: true });
+    expect(await root.daemon.setRouterSetting({ key: "timeoutMs", value: 1 })).toMatchObject({ ok: true });
+    for (const name of ["one", "two"]) {
+      const { client } = await barista(root.addr, identity(name));
+      cleanup.push(() => client.close());
+    }
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+    const { decision } = await c.ask({ body: "What should we do?" });
+    expect(decision.llmError).toBe("llm timeout after 1ms");
+    expect(load).toHaveBeenCalledTimes(1);
   });
 
   it("setRouterModel applies, preserves the previous model on failure, and clears to rules", async () => {

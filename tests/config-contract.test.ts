@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createPrivateKey, X509Certificate } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -89,6 +89,59 @@ describe("router settings target", () => {
     const apply = await run(a.home, `http://${b.addr}`, "config", "set", "router.timeoutMs", "23456");
     expect(JSON.parse(apply.stdout)).toMatchObject({ applied: true });
     expect(b.daemon.runtimeConfig().router.timeoutMs).toBe(23456);
+  });
+
+  it("uses the Home from startup after its path alias is repointed during preparation", async () => {
+    const b = await startDaemon("router-pinned-b", { mode: "root" });
+    cleanup.push(b.stop);
+    // Use stand-alone directories so the alias can move without replacing either file.
+    const scratch = mkdtempSync(join(tmpdir(), "cafe-router-home-pin-"));
+    cleanup.push(() => rmSync(scratch, { recursive: true, force: true }));
+    const current = join(scratch, "selected");
+    symlinkSync(scratch, current, "dir");
+    writeFileSync(join(scratch, "config.yml"), "mode: root\nhost: router-pinned\nport: 0\nsecurity: {mode: plaintext}\n");
+    let finish!: () => void;
+    const prepared = new Promise<void>((resolve) => { finish = resolve; });
+    const d = await runDaemon({ home: current, noSupervisor: true, bind: "127.0.0.1", log: () => {},
+      routerFactory: async () => { await prepared; return new LlmRouter(async () => ""); } });
+    cleanup.push(d.stop, finish);
+    const switching = d.daemon.setRouterModel("test/model");
+    unlinkSync(current);
+    symlinkSync(b.home, current, "dir");
+    finish();
+    expect(await switching).toMatchObject({ ok: true, model: "test/model" });
+    expect(loadConfig(scratch).router.model).toBe("test/model");
+    expect(loadConfig(b.home).router.model).toBeUndefined();
+  });
+
+  it("can repair an invalid saved router value on a running Home", async () => {
+    const root = await startDaemon("router-bad-value", { mode: "root" });
+    cleanup.push(root.stop);
+    const path = join(root.home, "config.yml");
+    writeFileSync(path, `${readFileSync(path, "utf8")}router: {timeoutMs: 0}\n`);
+    const { stdout } = await run(root.home, "", "config", "set", "router.timeoutMs", "5000");
+    expect(JSON.parse(stdout)).toMatchObject({ applied: true });
+    expect(loadConfig(root.home).router.timeoutMs).toBe(5000);
+  });
+
+  it("edits offline without starting a daemon and reports only a save", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-router-offline-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    writeFileSync(join(home, "config.yml"), "host: router-offline\nport: 0\n");
+    const { stdout } = await run(home, "", "router", "set", "test/on-start");
+    expect(JSON.parse(stdout)).toMatchObject({ applied: false });
+    expect(loadConfig(home).router.model).toBe("test/on-start");
+  });
+
+  it("rejects an old or different listener's implicit instance proof before editing", async () => {
+    const root = await startDaemon("router-guard", { mode: "root" });
+    cleanup.push(root.stop);
+    const res = await fetch(`http://${root.addr}/api/router/settings`, {
+      method: "POST",
+      body: JSON.stringify({ key: "router.model", value: "", instance: { homeId: "another-home", pid: process.pid, startedAt: root.daemon.startedAt } }),
+    });
+    expect(res.status).toBe(409);
+    expect(loadConfig(root.home).router.model).toBeUndefined();
   });
 
   it("does not turn an unreachable explicit target into an offline save", async () => {

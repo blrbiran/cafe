@@ -1573,6 +1573,7 @@ const ROUTES: Route[] = [
     if (id !== undefined && (expectedPid !== String(process.pid) || expectedHome !== id)) {
       throw new RpcError("conflict", "the daemon changed before shutdown; no shutdown was scheduled");
     }
+    daemon.stopRouterChanges();
     send(res, 200, id === undefined ? { ok: true } : { ok: true, pid: process.pid, homeId: id });
     setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
     return;
