@@ -327,38 +327,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 175 — Home 端点、配置写入与排队停止
+### Round 176 — 在线路由配置与 OMP 实机续接
 
-**完成。** 协议 10、schema v14；启动仍由 `packages/cli/src/launch.ts` 选版本，更新仍由 daemon 原地交接。两份规格和计划在 `docs/superpowers/`，各自先独立评审。没有改外部台账、真实子机、复制游标或标记。
+**范围。** 协议 10、schema v14 不变，仍走 daemon 原地升级。Round 175 已推；8 个 CI job 中四组原生服务实测排队停止、以原 job 应用端口均通过，两组 Ubuntu 全量因同值重写后的 YAML 回滚判据失败。
 
-1. **保存端口不影响当前请求（#485 的后续）。** 本机隐式 CLI 用当前 Home 的实际监听线索，确认 Home、PID、启动时刻和协议。`cafe status` 在相容时报告待生效端口，配置损坏时报告实际存活状态和配置错误，不因查询而重启。`threads` 等仍可工作；显式连接保持原目标，生命周期只管理当前 Home。已经直接绑定地址的长会话或外部 SDK 本轮不迁移。
-2. **配置写入不回抹已保存设置（#489 及新发现）。** 普通协作写入在每 Home 短锁内读最新 YAML、修改明确字段、原子替换；不把运行时快照整份写回。保留无关值、字段缺失和未知键，编辑共享 YAML 锚点时不动其他分支。按精确文件版本回滚失败的热加载；较新的配置保留。`config set displayName` 走改名规则，之前的可路由名保留；中文及空格展示名保留，已有坏别名可移除。读旧的链接配置仍可；正常编辑需要常规文件，遇到链接给出迁移提示。区分修订文件与持久数据库，不声称跨两者原子。
-3. **已排队的启动尊重 stop（#493）。** 隔离 launchd 红例证实收到 stop 后原生任务仍会起来。现在 `daemon.stopped` 是非主动启动的准入条件，受阻的 native runner 正常退出、不清标记；显式 start/restart 和实际启动的 install 可以恢复。试运行被人停下记录为 stopped，不当新包失败回退。验收依赖真正执行的新启动链，旧版 `daemon run` 不会自己获得这项保证。仍保持 Home/PID 双守卫和 writer 释放确认，无法确认不会报已退出。
+**完成。** CLI 与 Web 的在线路由操作由目标 Home 先准备后提交；慢候选期间旧路由可用，新意图取代旧意图时只有当前候选能保存和安装。直接编辑只落本字段，手改文件的失败值仍待应用。移除先写再按 inode 回滚。新 CLI 使用独立写入路由，无旧服务兼容回退；同模型限额改动复用提供者而重建路由器。不把外部编辑器的不可观察历史或配置锁说成跨进程事务。规格已独立评审，实施后终审补了固定 Home、启动期间非模型设置、坏值修复和实际路由超时回归。路由文档与计划在 `docs/superpowers/`。
 
-**门禁与现场。** 改动前 37 项定向基线通过。记录过端口/坏配置、配置覆盖、名称绕过、YAML 锚点和排队启动的红例，相关回归转绿。评审找出的并行协议修复、过期提示、停止中断试运行、配置锁冲突和热加载落后的问题均按实现或明确边界处理。发布门禁第一轮 8 项通过（全量 3088 过、3 跳过）。评审后再次跑门禁：多机压力、写页、离线路由、authority、打包、两机原地跟随、npm 0.1.5 升 0.2.0 均通过；全量因新监听测试的 stub 未为 `/api/baristas/stopped` 返回数组而失败。只补齐测试夹具，不改生产代码，定向已过；最终全量复跑见本节末。多机压力三轮本分支每轮 211/211、基线每轮 209/209；写页 182.667 → 182.642 页/单（−0.01%，门槛 +1%）；规则路由 74/74，authority 11/11。未发布 npm。
+**运行时对账。** 真实 OMP 19.4.1 在两次隔离 Home 试跑中完成：先写工具前导、成功 `read`、第二次本地模型请求挂起，重启后约 90 秒原单 `order.failed`（`lost (missed heartbeats)`）且 `order.closed failed`。原 Agent/Order/指派不变，没有重投或 final；两次模型调用均在重启前，临时进程已停。第二次先用路径别名前台启动、再显式启动，复现路径差异后也保住身份。独立红绿测试覆盖同一续接文件的不同路径拼写，真正不同文件仍不合并。OMP `willContinue` 中间帧不再清对话框预算；真正达到上限时，具体原因仍只在 worker 日志。无付费模型调用。
 
-**真实运行时验收。** 隔离 macOS launchd job、临时 Home 和无费用的 loopback 模型。打包版真实 Pi 1.7.0/OMP 19.4.1 均以只读完成注册（这次约 1.5 s / 15.2 s，从 CLI 调用计），各一次正常问答各有一个 final。工具前导 → `read` → 模型等待时 stop：Pi 为 failed、无 final、started=true、原因是一般中断；OMP 重启后首次读为 working，无 final 或 decline。另一次用最终打包版专门跟同一单：成员重新注册后等了 60 秒，仍 working、没有重投到模型（模型调用只有停机前的两次），没有假 final；尚不知最终租约/期限收尾（缺三次心跳的默认窗口为 90 秒）。继续复测应记录双方 agentId/assignmentId、恢复重投和终态，不把 60 秒内未结束判成永久卡住。管理器直接再唤起原 job 被停止标记拦住，标记保留，显式 restart 可恢复。未在真实 systemd 上运行 Pi/OMP 订单；原生 CI 的 Linux job 另核。临时服务独立于本机真实 job；没用付费模型。
+**验证与集成。** 终审后定向 89/89、CLI/daemon 和 Web 类型检查通过。打包安装到临时前缀，两个 Home 验证了离线只保存、显式目标只写目标 Home、模型失败不改配置字节、Web 正常服务。同协议旧 daemon 模拟验证只尝试新路由，没有降级写入或调用旧模型路由。最终包安装后的真实只读 Pi 1.7.0 通过 loopback 模型返回一个 `PONG` final，已停止临时 daemon 和 worker。首轮 `gate:release` 的压力、写页、规则路由、authority、打包、两机跟随、npm 0.1.5 原地升级七项通过。写页 182.717 → 182.692 页/单（−0.01%）；规则 74/74。同期全量发现非法路由值需在连接前返回原错误，定向已修。下一次全量唯一失败是 macOS 附件夹具拿 `/var` 与规范 `/private/var` 绝对路径直接比较；只修夹具。最终全量 3102 通过、3 跳过、0 失败。不要把源目录实机测试当成已部署或 systemd 运行时验收。
 
-**待办与给台账维护者的建议。** 当前外部台账已修 13、开放 11。台账只读，由测试者更新，缺失配套归档/旧导出请从原副本恢复。
+**给台账维护者。** 外部台账只读，当前 10 开放、14 已修；副本缺归档/旧导出，请从原件恢复。
 
 ```text
-#485 后续｜建议已修。保存合法端口不切换正在服务的实例；本机 status 显示当前监听及待生效项，threads 等继续使用旧监听。坏配置提示修复，不把实例说成未运行；重启应用后才使用新端口。显式连接地址不受影响。
-#489｜建议按修订判据复测后关。两个改名入口同规则，中文/空格允许，坏名称不写盘，旧路由保留；验证改名与重启后地址仍可投递。补验改名/后台地址学习不覆盖 retention、router、端口等待生效配置。
-#493｜新版实现与隔离 launchd 已验证。正式验收到两个 Home 的零误停、排队运行保持停止，显式 start/restart 恢复，不修改 job 定义。只对实际运行新版的 job 做该承诺；旧版没有可靠监听记录又改端口的边界另看。
-#473｜部分解决。隔离 launchd 中新包真实 Pi/OMP 冷启动能只读注册，OMP 单次已超过十秒。按自动恢复和可定位阶段验收，不以持久缓存为关单条件。原现场及 systemd 仍待复验。
-#484/#494｜继续开放。正常 Pi/OMP 均恰一个 final；Pi 工具后停机准确标为中断。OMP 没有假 done，但第二次专门复测在重新注册后等 60 秒仍 working，且没有重投到模型。应跟验同一 assignment 的重投/明确终态；补没开工和真实对话框上限的场景，日志对账，不把普通 abort 说成对话框。
-#474/#376｜维持未决/部分解决。真实子机四笔（含取消）需逐条核对原 route ID、终态、后续回合、原 close/cancel 及游标。当前 Root 状态没有可用于现场对账的子机；不清游标/标记、不反向导入旧明文历史。
-#457｜旧包升级门禁已真跑，保持部分解决，等 owner 发布 npm 0.2.0；发布时去掉五处 until-published，再按 README 全新安装验两机。
-#483｜延后，不以父 done 推断整个任务完结；#482｜观察七天窗口，不迁表；#492｜暂不改退出码，脚本按 JSON running 判断。
+#493｜建议已修。两 Home 实测、守卫回归和 Round 175 四组原生启停/迁移都有证据。承诺限于实际执行新版启动程序。
+#494｜建议按行为关闭。正常完成恰一个 final，工具前导被打断没有 final、没有重复执行；Pi 有实机中断证据，OMP 原单跨过租约明确 failed。不能把不必要的重投当作已开工任务的验收条件。
+#484｜建议拆开。普通中断不冒充对话框，已交给运行时但无工作证据不报 started:true；真正的对话框上限由主管计数和记录，继续执行不清预算。若要在订单直接展示专用原因，另验精确本单归因，别把所有 abort 贴同一标签。
+#473｜部分解决。真实 macOS launchd 与隔离 OMP 能自动起，回归覆盖自动重试；原现场/真实 systemd 的 Pi/OMP 冷启动待验，不以持久缓存或固定十秒作判据。
+#376/#474｜继续等真实子机或授权双闭库快照。先对含取消的一笔，再逐项核四笔原路由、close/cancel、终态、后续回合和游标；仅有拒绝诊断不等于补齐。本轮未见任何真实子机，没有动游标或标记。
+#485/#489｜维持已修。路由配置并发回归使用新判据：在线失败不写 YAML，成功只提交指定字段，明确区分已保存与已应用。
+#482｜待七天窗口到期复核，不拆分无法辨别归属的旧统计。#483｜暂缓，不能按父单已答复来拒停仍存在的工作。#492｜暂不改退出码，脚本用 JSON running 判断。
+#457｜保留部分解决，等 owner 发 npm 0.2.0 后更新五处版本提示，并按 README 从干净环境验两机。
 ```
 
-**最终门禁与集成。** 补齐测试夹具后全量 3090 过、3 跳过、0 失败，typecheck 和本机 Web 构建通过。已快进合入本地 `main`，合并后 typecheck 与 6 文件 78/78 通过。用户本轮允许推送，但 auto mode 拦下普通 push，要求在公开仓库对待推交接信息做人工复核；未改用其他推送方式。远端仍在 Round 174，本轮 CI 未触发。请复核待推各笔提交（包括移动到 history 的既有现场文字），获准后推送并核对 8 个 job，尤其 macOS 和 Linux 的排队停机及端口迁移。保留 `round-175` 分支。
+**接手核对。** 先查本地与远端 `main`、对应 CI 以及本机 `cafe daemon status` / `cafe doctor`，以现场为准。`#376/#474` 待有授权的两端闭库副本后，先用 `scripts/legacy-history-evidence.ts` 对一个原 Thread/Order 只读核查；不要靠正常游标已到顶判定补齐。npm 未发布。
 
-**本机。** Web 已重建，发布顺序未走到本机重启。现有 daemon 仍服务，协议 10/schema v14、8 个 agent；doctor 无失败，提示 headless 新鲜度和当前进程尚未加载的新 Web 构建。获准并推送后重启，再确认新进程、status、doctor、启动/worker 日志；不把隔离原生 job 当作本机已部署。
-
-**接手时核对。** 用 `git status -sb`、`git log`、`cafe daemon status`、`cafe doctor`、`gh run list --branch main` 查运行点。现场信息不写外部 issue 文档。Round 174 已推并有 8/8 CI（四组 macOS/Ubuntu 端口迁移都通过），旧交接里其「尚未推」为当时快照。
-
-Earlier rounds (Round 174 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 175 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
