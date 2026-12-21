@@ -35,7 +35,7 @@ async function decoy(health: Record<string, unknown>, shutdown?: (headers: Recor
     const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", protocolVersion: PROTOCOL_VERSION, ...health }
       : url === "/api/snapshot" ? { threads: [], agents: [], daemons: [], webStale: false }
       : url === "/api/config" ? { pending: [] }
-      : url === "/api/agents" || url === "/api/baristas" ? []
+      : ["/api/agents", "/api/baristas", "/api/baristas/stopped"].includes(url) ? []
       : url === "/api/shutdown" && shutdown ? shutdown(req.headers)
       : { ok: true };
     res.end(JSON.stringify(body));
