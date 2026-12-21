@@ -9,7 +9,9 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, editConfigValue, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
+import { RpcError } from "@cafe/protocol/peer";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
@@ -476,18 +478,56 @@ export function assertConfigKey(key: string): void {
   throw new Error(`unknown config key '${key}'${suggestions.length ? `; did you mean ${suggestions.join(", ")}?` : ""}`);
 }
 
+async function setRouterAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
+  let instance: { homeId: string; pid: number; startedAt: number } | undefined;
+  if (!process.env.CAFE_DAEMON) {
+    const scope = (await import("./local-management.ts")).captureHome();
+    const state = await scope.probe();
+    if (state.instance) {
+      const { homeId, pid, startedAt } = state.instance.health;
+      if (!Number.isSafeInteger(startedAt)) throw new CliError("router_update_required", "this daemon cannot confirm its start time; upgrade or restart it before saving router settings");
+      if (!state.instance.ready) throw scope.uncertain(state);
+      instance = { homeId, pid, startedAt: startedAt! };
+    } else {
+      if (state.holder || (state.code && state.code !== "ECONNREFUSED")) throw scope.uncertain(state);
+      const release = acquireWriterLease(scope.home);
+      if (!release) throw scope.uncertain({ ...state, code: "writer_still_active" });
+      try {
+        if (lockHolder(scope.home)) throw scope.uncertain({ ...state, code: "identity_changed" });
+        const edit = parseRouterEdit(key, value);
+        setConfigValue(key, String(edit.value ?? ""), scope.home);
+        return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
+      } catch (error) {
+        if (error instanceof ConfigValidationError || error instanceof RpcError) throw new CliError(error.code, error.message);
+        throw error;
+      } finally { release(); }
+    }
+  }
+  let res: { ok?: boolean; router?: string; model?: string; code?: string; error?: string };
+  try { res = await api("/api/router/settings", { method: "POST", body: JSON.stringify({ key, value, instance }) }); }
+  catch (error) {
+    if (error instanceof CliError && ["404", "not_found"].includes(error.code)) {
+      throw new CliError("router_update_required", "the selected daemon does not support this router operation; upgrade it before retrying");
+    }
+    throw error;
+  }
+  if (res.ok !== true) throw new CliError(res.code ?? "router_unavailable", res.error ?? "the selected daemon did not confirm the router change");
+  return { human: `${key} = ${value}\nrouter: ${res.router}${res.model ? ` (${res.model})` : ""}`, data: { [key]: value, applied: true, ...res } };
+}
+
 export async function setAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
   assertConfigKey(key);
+  if (key === "router") throw new CliError("bad_request", "set a named router setting, such as router.model");
+  if (key.startsWith("router.")) return setRouterAndApply(key, value);
   const home = cafeHome();
   const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";
-  let write: ReturnType<typeof editConfigValue>;
   let runningBefore: boolean;
   try {
     // Port edits are offline, including when repairing an invalid existing listener config.
     if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
     runningBefore = restartKey && !!lockHolder(home);
-    write = editConfigValue(key, value, home);
+    setConfigValue(key, value, home);
   } catch (error) {
     if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
     throw error;
@@ -500,10 +540,7 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   }
   if (!(await healthy())) return { human: `${key} = ${value}`, data: { [key]: value, applied: false } };
   const res = await api<any>("/api/reload", { method: "POST", body: JSON.stringify({ key }) });
-  if (!res.ok) {
-    const restored = write.restore();
-    throw new Error(`${key} was not applied: ${res.error ?? "reload failed"} (still using ${res.router}${res.model ? ` ${res.model}` : ""})${restored ? "" : "\nnext: check cafe config diff; the saved file was left untouched"}`);
-  }
+  if (!res.ok) throw new CliError(res.code ?? "config_not_applied", `${key} was saved but not applied: ${res.error ?? "reload failed"}`);
   const running = `router: ${res.router}${res.model ? ` (${res.model})` : ""}`;
   return { human: `${key} = ${value}\n${running}`, data: { [key]: value, applied: true, ...res } };
 }

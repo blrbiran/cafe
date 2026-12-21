@@ -139,13 +139,13 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, diffConfig, loadConfig, patchConfig } from "./config.ts";
+import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, routerDefaults, sameRouterConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
-import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
+import { LlmRouter, RulesRouter, piComplete, type CompleteFn, type Router } from "./router.ts";
 import { InvariantError, Store, type MissingEventAuthority, type TaskStopRecord } from "./store.ts";
 import type { ThreadCursor } from "./store/threads.ts";
 import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
@@ -1185,69 +1185,120 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { cert: leaf.cert, hostId: input.hostId, caFingerprint: this.tlsContext.caFingerprint };
   }
 
-  /**
-   * Rebuild the router from the current config. Idempotent: switching models and
-   * turning the LLM off both work while the daemon is running. The result says
-   * what is actually running, so `/api/reload` and `cafe config set` can report it.
-   */
-  private routerAttempt?: { model?: string; result: Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> };
+  private routerIntent?: { supersede: () => void };
+  private routerChangesStopped = false;
+  private routerStartup?: { promise: Promise<void>; resolve: () => void };
+  private readonly loadingProviders = new Map<string, Promise<{ complete: CompleteFn } | { router: Router }>>();
+  private activeProvider?: { model: string; value: { complete: CompleteFn } | { router: Router } };
 
-  initRouter(): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
-    const model = this.config.router.model;
-    const pending = this.routerAttempt;
-    if (pending && pending.model === model) return pending.result;
-    const result: ReturnType<typeof this.buildRouter> = Promise.resolve().then(() => this.buildRouter(model, () => this.routerAttempt?.result === result && this.config.router.model === model))
-      .finally(() => { if (this.routerAttempt?.result === result) this.routerAttempt = undefined; });
-    this.routerAttempt = { model, result };
-    return result;
+  private prepareProvider(model: string) {
+    if (this.activeProvider?.model === model) return Promise.resolve(this.activeProvider.value);
+    const existing = this.loadingProviders.get(model);
+    if (existing) return existing;
+    if (this.loadingProviders.size >= 2) throw new RpcError("router_busy", "router models are still loading; retry shortly");
+    const loading = Promise.resolve().then(async () => this.routerFactory
+      ? { router: await this.routerFactory(model) } : { complete: await piComplete(model) })
+      .finally(() => { this.loadingProviders.delete(model); });
+    this.loadingProviders.set(model, loading);
+    return loading;
   }
 
-  private async buildRouter(model: string | undefined, isCurrent: () => boolean): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
-    if (!model) {
-      if (this.hasInjectedRouter) return { ok: true, router: this.router.name };
-      const changed = this.router.name !== "rules";
-      this.router = new RulesRouter();
-      this.routerModel = undefined;
-      this.lastRouterError = undefined;
-      if (changed) this.log("router: rules");
-      return { ok: true, router: "rules" };
-    }
-    if (this.router.name === "llm" && this.routerModel === model) return { ok: true, router: "llm", model };
-    try {
-      const build =
-        this.routerFactory ??
-        (async (m: string) =>
-          new LlmRouter(await piComplete(m), new RulesRouter(), { timeoutMs: this.config.router.timeoutMs, concurrency: this.config.router.concurrency }));
-      const built = await build(model);
-      // The model was switched while this one loaded (a slow startup load): the newer choice stands.
-      if (!isCurrent()) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
-      this.router = built;
-      this.routerModel = model;
-      this.lastRouterError = undefined;
-      this.log(`router: llm (${model})`);
-      return { ok: true, router: this.router.name, model };
-    } catch (err) {
-      if (!isCurrent()) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
-      this.lastRouterError = (err as Error).message;
-      this.log(`router: llm unavailable (${this.lastRouterError}); using ${this.router.name}`);
-      return { ok: false, router: this.router.name, model, error: this.lastRouterError };
-    }
-  }
-
-  /** The startup router load, while it runs; routing waits for it so decisions do not change. */
-  private routerLoading?: Promise<unknown>;
-
-  /** Start loading the configured router without waiting for it (daemon startup). */
-  startRouter(): void {
-    const loading = this.initRouter().finally(() => {
-      if (this.routerLoading === loading) this.routerLoading = undefined;
+  /** Change one field of the active router and save it only after successful preparation. */
+  setRouterSetting(edit: RouterEdit) {
+    const expected = loadConfig(this.store.home).router[edit.key];
+    return this.installRouter({ ...this.config.router, [edit.key]: edit.value }, () => {
+      commitRouterEdit(this.store.home, edit, expected);
     });
-    this.routerLoading = loading;
   }
 
-  /** Wait until the startup router load (if any) has finished. */
+  setRouterModel(model: string | null) {
+    return this.setRouterSetting(parseRouterEdit("router.model", model ?? ""));
+  }
+
+  /** Adopt saved settings without writing any file, and leave failed settings pending. */
+  applySavedRouter() {
+    const saved = loadConfig(this.store.home).router;
+    return this.installRouter(saved, () => {
+      if (!sameRouterConfig(loadConfig(this.store.home).router, saved)) {
+        throw new RpcError("router_conflict", "saved router settings changed during preparation; apply them again");
+      }
+    });
+  }
+
+  private async installRouter(next: RouterConfig, commit: () => void) {
+    const active = () => ({ router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) });
+    const failure = (code: string, error: string) => ({ ok: false as const, ...active(), code, error });
+    if (this.routerChangesStopped) return failure("router_stopped", "this daemon is stopping; no change was applied");
+    let supersede!: () => void;
+    const cancelled = new Promise<undefined>((resolve) => { supersede = () => resolve(undefined); });
+    this.routerIntent?.supersede();
+    const intent = { supersede };
+    this.routerIntent = intent;
+    const current = () => this.routerIntent === intent;
+    const superseded = () => failure("router_superseded", "a newer router setting took precedence; this change was not applied");
+    const { model, timeoutMs, concurrency } = next;
+    try {
+      let router = this.router;
+      let provider = this.activeProvider;
+      if (model && (this.routerModel !== model || this.config.router.timeoutMs !== timeoutMs || this.config.router.concurrency !== concurrency)) {
+        const value = await Promise.race([this.prepareProvider(model), cancelled]);
+        if (!value || !current()) return superseded();
+        provider = { model, value };
+        router = "complete" in value
+          ? new LlmRouter(value.complete, new RulesRouter(), { timeoutMs, concurrency }) : value.router;
+      } else if (!model && (this.routerModel || !this.hasInjectedRouter)) {
+        if (this.router.name !== "rules" || this.routerModel) router = new RulesRouter();
+        provider = undefined;
+      }
+      if (!current()) return superseded();
+      commit();
+      const changed = this.router !== router;
+      this.config.router = next;
+      this.router = router;
+      this.routerModel = model;
+      this.activeProvider = provider;
+      this.lastRouterError = undefined;
+      if (changed) this.log(model ? `router: llm (${model})` : "router: rules");
+      return { ok: true as const, ...active() };
+    } catch (error) {
+      if (!current()) return superseded();
+      this.lastRouterError = (error as Error).message;
+      this.log(`router change failed (${this.lastRouterError}); using ${this.router.name}`);
+      return failure(error instanceof RpcError ? error.code : "router_unavailable", this.lastRouterError);
+    } finally {
+      if (current()) {
+        this.routerIntent = undefined;
+        this.routerStartup?.resolve();
+        this.routerStartup = undefined;
+      }
+    }
+  }
+
+  /** The first published (or rejected) current startup intent releases waiting Orders. */
+  startRouter(): void {
+    if (!this.config.router.model) return;
+    this.config.router = routerDefaults();
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    this.routerStartup = { promise, resolve };
+    try { void this.applySavedRouter(); }
+    catch (error) {
+      this.lastRouterError = (error as Error).message;
+      this.routerStartup.resolve();
+      this.routerStartup = undefined;
+    }
+  }
+
+  stopRouterChanges(): void {
+    this.routerChangesStopped = true;
+    this.routerIntent?.supersede();
+    this.routerIntent = undefined;
+    this.routerStartup?.resolve();
+    this.routerStartup = undefined;
+  }
+
   private async routerReady(): Promise<void> {
-    if (this.routerLoading) await this.routerLoading;
+    await this.routerStartup?.promise;
   }
 
   routerStatus(): { router: string; model?: string; error?: string; routerLoading?: true } {
@@ -1255,29 +1306,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       router: this.router.name,
       ...(this.routerModel ? { model: this.routerModel } : {}),
       ...(this.lastRouterError ? { error: this.lastRouterError } : {}),
-      ...(this.routerLoading ? { routerLoading: true as const } : {}),
+      ...(this.routerStartup ? { routerLoading: true as const } : {}),
     };
-  }
-
-  /**
-   * Choose the router model at runtime. Unlike `setConfigValue` + reload, a model
-   * the running daemon cannot load is rolled back here, so the config file and
-   * the running router never disagree. `null` / "" turns the LLM off (rules).
-   */
-  async setRouterModel(model: string | null): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
-    const next = model?.trim() || undefined;
-    const previous = this.config.router.model;
-    if (next === previous) return this.initRouter();
-    const write = patchConfig(this.store.home, [[["router", "model"], next]]);
-    this.config.router.model = next;
-    const applied = await this.initRouter();
-    if (applied.ok || this.config.router.model !== next) return applied;
-    // A newer edit owns the file, even if its value happens to equal ours.
-    if (write.restore()) this.config.router.model = previous;
-    else this.config.router.model = loadConfig(this.store.home).router.model;
-    if (this.config.router.model === next) return applied;
-    const restored = await this.initRouter();
-    return { ok: false, router: restored.router, ...(restored.model ? { model: restored.model } : {}), error: applied.error };
   }
 
   /**
@@ -9150,16 +9180,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const refused = this.protocolRefusalOf(d.host, now);
       return { displayName: d.displayName, host: d.host, ...(refused ? { refused } : {}) };
     });
+    const pending = this.runtimeConfig().pending;
+    const modelChange = pending.find((value) => value.key === "router.model");
     const snapshot: DoctorSnapshot = {
       host: this.host,
       isRoot: this.isRoot,
       knownMachines: known.length,
-      router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
+      router: { configured: modelChange ? modelChange.file as string | undefined : this.config.router.model, loading: this.routerStartup !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
       rootOnline: this.rootOnline,
       ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       rootExpected: this.expectsRoot(),
       configuredRoot: this.config.root,
-      pending: this.runtimeConfig().pending,
+      pending,
       webStale,
       webBuildBehind,
       waitingCopies: waiting,

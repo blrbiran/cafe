@@ -22,7 +22,7 @@ retention:
   days: 90                 # optional; unset = never auto-prune, use `cafe prune --older-than N [--yes]`
 ```
 
-**What applies hot**: `router.model` and `root` are applied to the running Daemon through `/api/reload`; `mode`, `host`, `port`, `advertise`, `retention` and `discovery` need a restart. `cafe config set` now says which case applies (`applied` vs `saved; restart required: cafe daemon restart`), `cafe config diff` lists every file-vs-running difference, `cafe config apply` applies the hot keys, and `cafe daemon restart` applies the rest. `cafe status` shows daemon, router, root, traffic, pending config and the next command in one screen.
+**What applies hot**: `router.*` and `root` can change without a restart. When you set a router option on a running Daemon, it checks the change before saving it. If the check fails, the previous router continues working and the change is not saved. With an explicit `CAFE_DAEMON`, the router change goes to that Daemon only. If you edit `config.yml` yourself, use `cafe router apply` to apply the saved router settings; a rejected change stays saved and is shown in `cafe config diff`. `cafe config apply` also applies the saved hub address. `mode`, `host`, `port`, `advertise`, `retention` and `discovery` take effect on `cafe daemon restart`.
 
 `cafe root set <addr>` and `cafe config set <k> <v>` both update the file; `cafe root set` also updates the live connection. A Daemon in a container or behind NAT must set `advertise` to an address the Root can reach, otherwise the Root will not record an unreachable dial-back address.
 

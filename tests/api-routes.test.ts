@@ -10,6 +10,7 @@ const BEFORE: string[] = [
   "GET /api/metrics",
   "GET /api/router/models",
   "POST /api/router",
+  "POST /api/router/settings",
   "GET /api/events/history",
   "GET /api/events",
   "GET /api/snapshot",

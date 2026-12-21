@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { cafeHome, configKeyPath, describeConfigChange, diffConfig, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
+import { cafeHome, configKeyPath, type ConfigDiff, describeConfigChange, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
 
 import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
 import { CliError } from "../errors.ts";
@@ -53,13 +53,11 @@ config
   .command("diff")
   .description("compare config.yml with the running daemon; mark each change hot or restart-required")
   .action(async () => {
-    const file = loadConfig();
-    if (!(await healthy())) {
+    if (!process.env.CAFE_DAEMON && !(await healthy())) {
       out("daemon is not running; config.yml will be used on the next start", { running: false });
       return;
     }
-    const running = await api<any>("/api/config");
-    const rows = diffConfig(file, running);
+    const { pending: rows } = await api<{ pending: ConfigDiff[] }>("/api/config");
     if (!rows.length) {
       out("no differences: the running daemon uses config.yml", rows);
       return;
@@ -70,12 +68,17 @@ config
   .command("apply")
   .description("apply hot changes (router/root) to the running daemon and list what still needs a restart")
   .action(async () => {
-    if (!(await healthy())) throw new Error("daemon is not running; start it with `cafe daemon start`");
+    if (!process.env.CAFE_DAEMON && !(await healthy())) throw new Error("daemon is not running; start it with `cafe daemon start`");
     const res = await api<any>("/api/reload", { method: "POST" });
-    const running = await api<any>("/api/config");
-    const pending = diffConfig(loadConfig(), running).filter((r) => r.mode === "restart-required");
+    const { pending } = await api<{ pending: ConfigDiff[] }>("/api/config");
+    const restart = pending.filter((r) => r.mode === "restart-required");
     const lines = [`router: ${res.router}${res.model ? ` (${res.model})` : ""}`];
-    lines.push(pending.length ? `restart required for: ${pending.map((r) => r.key).join(", ")}; run \`cafe daemon restart\`` : "no restart-required changes");
+    if (res.rootApplied) lines.push("Root address applied");
+    if (!res.ok) {
+      lines.push(`router settings were not applied: ${res.error ?? "reload failed"}`);
+      process.exitCode = 1;
+    }
+    lines.push(restart.length ? `restart required for: ${restart.map((r) => r.key).join(", ")}; run \`cafe daemon restart\`` : "no restart-required changes");
     out(lines.join("\n"), { ...res, pending });
   });
 
@@ -101,20 +104,23 @@ router
   .command("status")
   .description("show the configured router and the one actually running")
   .action(async () => {
-    const c = loadConfig();
-    const running: any = (await healthy()) ? await api("/api/health") : { router: "daemon not running" };
+    const online = !!process.env.CAFE_DAEMON || await healthy();
+    const running: any = online ? await api("/api/health") : { router: "daemon not running" };
+    const config = online ? await api<{ router: { model?: string }; pending: ConfigDiff[] }>("/api/config") : loadConfig();
+    const pending = "pending" in config ? config.pending.find((item) => item.key === "router.model") : undefined;
+    const configured = pending ? pending.file as string | undefined : config.router.model;
     const lines = [
-      `configured: ${c.router.model ? `llm (${c.router.model})` : "rules"}`,
+      `configured: ${configured ? `llm (${configured})` : "rules"}`,
       `running:    ${running.routerLoading ? "loading (Orders wait for it)" : `${running.router}${running.model ? ` (${running.model})` : ""}`}`,
       ...(running.error ? [`last error: ${running.error}`] : []),
     ];
-    out(lines.join("\n"), { configured: c.router.model ?? null, running });
+    out(lines.join("\n"), { configured: configured ?? null, running });
   });
 router
   .command("apply")
   .description("apply the configured router to the running daemon")
   .action(async () => {
-    const res = await api<any>("/api/reload", { method: "POST" });
+    const res = await api<any>("/api/reload", { method: "POST", body: JSON.stringify({ key: "router.model" }) });
     out(`router: ${res.router}${res.model ? ` (${res.model})` : ""}${res.error ? `\nlast error: ${res.error}` : ""}`, res);
     if (!res.ok) process.exitCode = 1;
   });

@@ -22,7 +22,7 @@ retention:
   days: 90                 # 可选；不设则永不自动清理，用 `cafe prune --older-than N [--yes]` 手动清
 ```
 
-**哪些配置会热生效**：`router.model`、`root` 会通过 `/api/reload` 应用到运行中的 Daemon；`mode`、`host`、`port`、`advertise`、`retention`、`discovery` 需要重启。`cafe config set` 会直接告诉你属于哪种（`applied` 或 `saved; restart required: cafe daemon restart`）；`cafe config diff` 列出文件与运行值的全部差异，`cafe config apply` 应用热更新项，`cafe daemon restart` 应用其余项。`cafe status` 一屏显示 daemon、router、root、流量、pending 配置和下一条命令。
+**哪些配置会热生效**：`router.*` 和 `root` 不需要重启。在线修改路由设置时，Daemon 先确认能用，再保存和切换；检查失败会保留原设置和正在工作的路由器。显式设置了 `CAFE_DAEMON` 时，路由修改只发给该 Daemon。手改 `config.yml` 后，可用 `cafe router apply` 应用已保存的路由设置；如果应用失败，文件仍保留修改，`cafe config diff` 会列出差异。`cafe config apply` 还会应用保存的中心节点地址。`mode`、`host`、`port`、`advertise`、`retention`、`discovery` 则在 `cafe daemon restart` 后生效。
 
 `cafe root set <addr>` 和 `cafe config set <k> <v>` 会同时更新文件；`cafe root set` 还会更新正在运行的连接。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
 

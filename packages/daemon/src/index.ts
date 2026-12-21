@@ -209,6 +209,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
    */
   async function cleanup(forHandover?: { whileLeaseHeld: () => void }): Promise<void> {
     opened.stopping = true;
+    opened.daemon?.stopRouterChanges();
     const errors: unknown[] = [];
     // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
     // Round 95: no JSONL drain here. Rows the mirror has not written yet are written by the next

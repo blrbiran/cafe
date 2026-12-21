@@ -20,7 +20,7 @@ import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
-import { ConfigValidationError, homeId, loadConfig, patchConfig } from "./config.ts";
+import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
 import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
@@ -669,9 +669,20 @@ const ROUTES: Route[] = [
     return send(res, 200, { models: await routerModels(url.searchParams.get("search") ?? undefined) });
   } },
   { method: "POST", path: "/api/router", handler: async ({ daemon, req, res }) => {
-    const { model } = await readJsonObject(req);
-    if (model !== null && model !== undefined && typeof model !== "string") throw new RpcError("bad_request", "model must be a string or null");
-    return send(res, 200, await daemon.setRouterModel(model ?? null));
+    const body = await readJsonObject(req);
+    if (Object.keys(body).length !== 1 || (body.model !== null && typeof body.model !== "string")) {
+      throw new RpcError("bad_request", "expected only model, a string or null");
+    }
+    return send(res, 200, await daemon.setRouterModel(body.model));
+  } },
+  { method: "POST", path: "/api/router/settings", handler: async ({ daemon, req, res }) => {
+    const { key, value, instance } = await readJsonObject(req);
+    if (instance !== undefined && (!instance || typeof instance !== "object" ||
+        !("homeId" in instance && "pid" in instance && "startedAt" in instance) ||
+        instance.homeId !== homeId(daemon.store.home) || instance.pid !== process.pid || instance.startedAt !== daemon.startedAt)) {
+      throw new RpcError("conflict", "the selected daemon changed; no router setting was saved");
+    }
+    return send(res, 200, await daemon.setRouterSetting(parseRouterEdit(key, value)));
   } },
   { method: "GET", path: "/api/events/history", handler: async ({ res, url, recent }) => {
     const after = url.searchParams.get("after") ?? undefined;
@@ -1543,15 +1554,17 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/reload", handler: async ({ daemon, req, res }) => {
     const { key } = await readJsonObject(req);
-    const fresh = loadConfig(daemon.store.home);
-    // Apply the saved Root synchronously; an unrelated model load can neither postpone this
-    // change nor write an old address over one that arrived while that model was loading.
-    if ((key === undefined || key === "root") && !daemon.isRoot && fresh.root && fresh.root !== daemon.config.root) {
-      daemon.setRoot(fresh.root, { alreadySaved: true });
+    // Apply the saved Root synchronously; an unrelated model load cannot postpone it.
+    let rootApplied = false;
+    if ((key === undefined || key === "root") && !daemon.isRoot) {
+      const root = loadConfig(daemon.store.home).root;
+      if (root && root !== daemon.config.root) {
+        daemon.setRoot(root, { alreadySaved: true });
+        rootApplied = true;
+      }
     }
-    if (typeof key === "string" && !key.startsWith("router.")) return send(res, 200, { ok: true, ...daemon.routerStatus() });
-    daemon.config.router = fresh.router;
-    return send(res, 200, await daemon.initRouter());
+    if (typeof key === "string" && key !== "router" && !key.startsWith("router.")) return send(res, 200, { ok: true, ...daemon.routerStatus(), ...(rootApplied ? { rootApplied } : {}) });
+    return send(res, 200, { ...await daemon.applySavedRouter(), ...(rootApplied ? { rootApplied } : {}) });
   } },
   { method: "POST", path: "/api/shutdown", handler: async ({ daemon, req, res }) => {
     const expectedPid = req.headers["x-cafe-expected-pid"];

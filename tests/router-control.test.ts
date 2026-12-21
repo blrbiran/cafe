@@ -1,10 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
-import { loadConfig } from "@cafe/daemon";
+import { loadConfig, setConfigValue } from "@cafe/daemon";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const rec = (id: string, name: string): AgentRecord => ({
   name,
@@ -273,29 +279,69 @@ describe("initRouter", () => {
     cleanup.push(root.stop);
     const d = root.daemon;
 
-    d.config.router.model = "good/one";
-    expect(await d.initRouter()).toMatchObject({ ok: true, router: "llm", model: "good/one" });
+    setConfigValue("router.model", "good/one", root.home);
+    expect(await d.applySavedRouter()).toMatchObject({ ok: true, router: "llm", model: "good/one" });
     expect(d.snapshot()).toMatchObject({ router: "llm", routerModel: "good/one" });
 
-    d.config.router.model = "good/two";
-    expect(await d.initRouter()).toMatchObject({ ok: true, router: "llm", model: "good/two" });
+    setConfigValue("router.model", "good/two", root.home);
+    expect(await d.applySavedRouter()).toMatchObject({ ok: true, router: "llm", model: "good/two" });
     expect(d.snapshot()).toMatchObject({ router: "llm", routerModel: "good/two" });
 
-    const failed = await d.initRouter();
-    d.config.router.model = "bad/model";
-    const bad = await d.initRouter();
-    expect(bad).toMatchObject({ ok: false, router: "llm" });
-    expect(bad.error).toMatch(/unknown model/);
-    expect(failed.ok).toBe(true);
+    setConfigValue("router.model", "bad/model", root.home);
+    const bad = await d.applySavedRouter();
+    expect(bad).toMatchObject({ ok: false, router: "llm", model: "good/two", error: expect.stringContaining("unknown model") });
     expect(d.snapshot()).toMatchObject({ router: "llm", routerModel: "good/two", routerError: expect.stringContaining("unknown model") });
+    expect(d.runtimeConfig().pending).toContainEqual({ key: "router.model", file: "bad/model", running: "good/two", mode: "hot" });
 
-    d.config.router.model = undefined;
-    expect(await d.initRouter()).toMatchObject({ ok: true, router: "rules" });
+    setConfigValue("router.model", "", root.home);
+    expect(await d.applySavedRouter()).toMatchObject({ ok: true, router: "rules" });
     expect(d.snapshot()).toMatchObject({ router: "rules" });
     expect(d.snapshot().routerModel).toBeUndefined();
   });
 
-  it("setRouterModel applies, rolls back a bad model, and clears to rules", async () => {
+  it("prepares the same model once without saving it until the latest intent commits", async () => {
+    const entered = latch();
+    const prepared = latch();
+    const build = vi.fn(async () => {
+      entered.resolve();
+      await prepared.promise;
+      return new LlmRouter(async () => '');
+    });
+    const root = await startDaemon("router-prepare", { mode: "root", routerFactory: build });
+    cleanup.push(root.stop);
+    const d = root.daemon;
+    const older = d.setRouterModel("test/slow");
+    await entered.promise;
+    const before = loadConfig(root.home).router.model;
+    const newer = d.setRouterModel("test/slow");
+    setConfigValue("retention.days", "17", root.home);
+    prepared.resolve();
+    expect(await older).toMatchObject({ ok: false, code: "router_superseded" });
+    expect(before).toBeUndefined();
+    expect(await newer).toMatchObject({ ok: true, model: "test/slow" });
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(loadConfig(root.home)).toMatchObject({ router: { model: "test/slow" }, retention: { days: 17 } });
+  });
+
+  it("does not overwrite a later disk edit to the setting while the candidate loads", async () => {
+    const entered = latch();
+    const prepared = latch();
+    const root = await startDaemon("router-conflict", { mode: "root", routerFactory: async () => {
+      entered.resolve();
+      await prepared.promise;
+      return new LlmRouter(async () => '');
+    } });
+    cleanup.push(root.stop);
+    const switching = root.daemon.setRouterModel("test/slow");
+    await entered.promise;
+    setConfigValue("router.model", "test/newer", root.home);
+    prepared.resolve();
+    expect(await switching).toMatchObject({ ok: false, code: "router_conflict", router: "rules" });
+    expect(loadConfig(root.home).router.model).toBe("test/newer");
+    expect(root.daemon.routerStatus()).toMatchObject({ router: "rules" });
+  });
+
+  it("setRouterModel applies, preserves the previous model on failure, and clears to rules", async () => {
     const root = await startDaemon("root", {
       mode: "root",
       routerFactory: async (model) => {
@@ -310,8 +356,7 @@ describe("initRouter", () => {
     expect(loadConfig(root.home).router.model).toBe("good/one");
 
     const bad = await d.setRouterModel("bad/model");
-    expect(bad).toMatchObject({ ok: false, router: "llm", model: "good/one" });
-    expect(bad.error).toMatch(/unknown model/);
+    expect(bad).toMatchObject({ ok: false, router: "llm", model: "good/one", error: expect.stringMatching(/unknown model/) });
     // A rejected switch is not written: config and the running router still agree.
     expect(loadConfig(root.home).router.model).toBe("good/one");
     expect(d.routerStatus()).toMatchObject({ router: "llm", model: "good/one" });

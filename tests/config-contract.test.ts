@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { createPrivateKey, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { configApplyMode, describeConfigChange, diffConfig, editConfigValue, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { configApplyMode, describeConfigChange, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
 import { runDaemon } from "../packages/daemon/src/index.ts";
+import { LlmRouter } from "../packages/daemon/src/router.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -64,10 +68,48 @@ describe("config diff", () => {
   });
 });
 
+describe("router settings target", () => {
+  const run = (home: string, target: string, ...args: string[]) => promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL("../packages/cli/bin/cafe.js", import.meta.url)), ...args, "--json"],
+    { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: "" }, timeout: 5000 });
+
+  it("changes only the explicitly selected Home and keeps other pending router fields", async () => {
+    const a = await startDaemon("router-cli-a", { mode: "root" });
+    cleanup.push(a.stop);
+    const b = await startDaemon("router-cli-b", { mode: "root", routerFactory: async () => new LlmRouter(async () => "") });
+    cleanup.push(b.stop);
+    setConfigValue("router.timeoutMs", "12345", b.home);
+    const { stdout } = await run(a.home, `http://${b.addr}`, "router", "set", "test/model");
+    expect(JSON.parse(stdout)).toMatchObject({ ok: true, applied: true, model: "test/model" });
+    expect(loadConfig(a.home).router.model).toBeUndefined();
+    expect(loadConfig(b.home).router).toMatchObject({ model: "test/model", timeoutMs: 12345 });
+    expect(b.daemon.runtimeConfig()).toMatchObject({ router: { model: "test/model", timeoutMs: 10000 }, pending: [expect.objectContaining({ key: "router.timeoutMs" })] });
+    const diff = await run(a.home, `http://${b.addr}`, "config", "diff");
+    expect(JSON.parse(diff.stdout)).toContainEqual({ key: "router.timeoutMs", running: 10000, file: 12345, mode: "hot" });
+    const apply = await run(a.home, `http://${b.addr}`, "config", "set", "router.timeoutMs", "23456");
+    expect(JSON.parse(apply.stdout)).toMatchObject({ applied: true });
+    expect(b.daemon.runtimeConfig().router.timeoutMs).toBe(23456);
+  });
+
+  it("does not turn an unreachable explicit target into an offline save", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-router-unreachable-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const path = join(home, "config.yml");
+    const original = "host: router-cli-local\nport: 0\n";
+    writeFileSync(path, original);
+    const b = await startDaemon("router-cli-gone", { mode: "root" });
+    await b.stop();
+    await expect(run(home, `http://${b.addr}`, "config", "set", "router.model", "test/example")).rejects.toMatchObject({ code: 1 });
+    expect(readFileSync(path, "utf8")).toBe(original);
+  });
+});
+
 describe("runtime config endpoint", () => {
   it("exposes what the daemon is actually running, without the token", async () => {
-    const d = await startDaemon("pc1", { config: { router: { model: "p/m" }, retention: { days: 7 }, displayName: "desk" } });
+    const d = await startDaemon("pc1", { config: { router: { model: "p/m" }, retention: { days: 7 }, displayName: "desk" },
+      routerFactory: async () => new LlmRouter(async () => "") });
     cleanup.push(d.stop);
+    expect(await d.daemon.applySavedRouter()).toMatchObject({ ok: true, model: "p/m" });
     const res = await fetch(`http://${d.addr}/api/config`);
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -160,20 +202,6 @@ it("changes only the requested branch when YAML maps share an anchor", () => {
   writeFileSync(join(home, "config.yml"), "knownDaemons: &directory\n  child: 127.0.0.1:4001\npinnedDaemons: *directory\n");
   setConfigValue("knownDaemons.child", "127.0.0.1:4002", home);
   expect(loadConfig(home)).toMatchObject({ knownDaemons: { child: "127.0.0.1:4002" }, pinnedDaemons: { child: "127.0.0.1:4001" } });
-});
-
-it("does not roll back a config edit over a newer write", () => {
-  const home = mkdtempSync(join(tmpdir(), "cafe-config-image-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  setConfigValue("router.model", "p/old", home);
-  const mine = editConfigValue("router.model", "p/first", home);
-  expect(mine.restore()).toBe(true);
-  expect(loadConfig(home).router.model).toBe("p/old");
-  const stale = editConfigValue("router.model", "p/first", home);
-  setConfigValue("router.model", "p/newer", home);
-  setConfigValue("router.model", "p/first", home); // same value, different commit
-  expect(stale.restore()).toBe(false);
-  expect(loadConfig(home).router.model).toBe("p/first");
 });
 
 it("applying a saved Root does not await an unrelated router load or write the Root back later", async () => {

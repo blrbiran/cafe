@@ -13,6 +13,19 @@ import { DEFAULT_PORT } from "@cafe/protocol";
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
 
+const RouterFields = z.object({
+  /** `provider/model`, resolved through pi's ModelRuntime. Unset = rules only. */
+  model: z.string().optional(),
+  fallback: z.enum(["rules", "root"]).default("rules"),
+  /** Use recent declines as a weak tie-breaker between Baristas (docs/specs/v2-1-routing-hints.md). */
+  learn: z.boolean().default(true),
+  /** Give up on the model after this long and route with rules. */
+  timeoutMs: z.number().int().positive().default(10_000),
+  /** At most this many new Order routings may ask the model at once. */
+  concurrency: z.number().int().min(1).default(2),
+});
+const RouterSettings = RouterFields.default({});
+
 export const CafeConfig = z.object({
   mode: z.enum(["daemon", "root"]).default("daemon"),
   host: z.string().default(() => hostname().replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-")),
@@ -28,19 +41,7 @@ export const CafeConfig = z.object({
   token: z.string().default(() => randomBytes(16).toString("hex")),
   /** host:port of the Root Daemon (mode=daemon). */
   root: z.string().optional(),
-  router: z
-    .object({
-      /** `provider/model`, resolved through pi's ModelRuntime. Unset = rules only. */
-      model: z.string().optional(),
-      fallback: z.enum(["rules", "root"]).default("rules"),
-      /** Use recent declines as a weak tie-breaker between Baristas (docs/specs/v2-1-routing-hints.md). */
-      learn: z.boolean().default(true),
-      /** Give up on the model after this long and route with rules. */
-      timeoutMs: z.number().int().positive().default(10_000),
-      /** At most this many Order routings may ask the model at once. */
-      concurrency: z.number().int().min(1).default(2),
-    })
-    .default({}),
+  router: RouterSettings,
   /** Automatic pruning: delete finished threads and stats older than `days`. Unset = never (use `cafe prune`). */
   retention: z.object({ days: z.number().int().positive().optional() }).default({}),
   /** Order / reply files. Blobs live under CAFE_HOME/artifacts, never in the Thread JSONL. */
@@ -96,6 +97,40 @@ export const CafeConfig = z.object({
     .default({}),
 });
 export type CafeConfig = z.infer<typeof CafeConfig>;
+export type RouterConfig = CafeConfig["router"];
+const ROUTER_KEYS = Object.keys(RouterFields.shape) as (keyof RouterConfig)[];
+const numericInput = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+export type RouterEdit = { key: keyof RouterConfig; value: string | number | boolean | undefined };
+
+export function parseRouterEdit(key: unknown, value: unknown): RouterEdit {
+  if (typeof key !== "string" || !key.startsWith("router.") || !(ROUTER_KEYS as string[]).includes(key.slice(7)) || typeof value !== "string") {
+    throw new RpcError("bad_request", "expected a router setting such as router.model and a string value");
+  }
+  const field = key.slice(7) as keyof RouterConfig;
+  const input = value.trim();
+  const parsed = RouterSettings.safeParse({ [field]: input === "" ? undefined
+    : (field === "timeoutMs" || field === "concurrency") && numericInput.test(input) ? Number(input)
+    : field === "learn" && /^(true|false)$/.test(input) ? input === "true" : input });
+  if (!parsed.success) throw new RpcError("bad_config", `${key}: ${parsed.error.issues[0]?.message ?? "invalid value"}`);
+  return { key: field, value: parsed.data[field] };
+}
+
+export function routerDefaults(): RouterConfig {
+  return RouterSettings.parse(undefined);
+}
+
+export function sameRouterConfig(a: RouterConfig, b: RouterConfig): boolean {
+  return ROUTER_KEYS.every((key) => a[key] === b[key]);
+}
+
+export function commitRouterEdit(home: string, edit: RouterEdit, expected: RouterConfig[RouterEdit["key"]]): void {
+  patchConfig(home, (raw) => {
+    if (RouterSettings.parse(raw.router)[edit.key] !== expected) {
+      throw new RpcError("router_conflict", "this router setting changed on disk while it was being prepared; retry if you still want to change it");
+    }
+    return [[["router", edit.key], edit.value]];
+  });
+}
 
 /** The object shape under defaults/optionals, or undefined for a leaf. */
 function shapeOf(type: unknown): Record<string, unknown> | undefined {
@@ -401,14 +436,8 @@ function editConfig<T>(home: string, edit: (raw: ConfigMapping) => { value: T; p
     const raw = mapping(home, rawConfig(home, before?.bytes.toString("utf8") ?? null));
     const { value, prepared = raw } = edit(raw);
     const bytes = Buffer.from(stringify(prepared));
-    const written = before?.bytes.equals(bytes) ? before : replaceConfigBytes(home, bytes, 0o600, () => assertFileImage(path, before));
-    return { value, restore: () => withConfigLock(home, () => {
-      // A later write, including an edit to a sibling key, owns the file now.
-      if (!before || written === before) return false;
-      try { assertFileImage(path, written); } catch { return false; }
-      replaceConfigBytes(home, before.bytes, before.mode, () => assertFileImage(path, written));
-      return true;
-    }) };
+    if (!before?.bytes.equals(bytes)) replaceConfigBytes(home, bytes, 0o600, () => assertFileImage(path, before));
+    return value;
   });
 }
 
@@ -439,10 +468,6 @@ export function patchConfig(home: string, edits: readonly ConfigChange[] | ((raw
 
 /** Set a dotted key (e.g. `router.model`) and persist. Returns the new config. */
 export function setConfigValue(key: string, value: string, home = cafeHome()): CafeConfig {
-  return editConfigValue(key, value, home).value;
-}
-
-export function editConfigValue(key: string, value: string, home = cafeHome()) {
   if (!isConfigKey(key)) throw new Error(`unknown config key '${key}'`);
   if (["displayName", "aliases", "legacyAliases", "hostNames"].includes(configKeyPath(key)[0]!)) {
     throw new RpcError("bad_request", "use cafe host rename, alias or unalias to change Host names");
@@ -461,7 +486,7 @@ export function editConfigValue(key: string, value: string, home = cafeHome()) {
     while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
     const port = key === "port" || key === "security.tls.port";
     let input: unknown = value === "" && !port ? undefined : value;
-    if (field instanceof z.ZodNumber && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) input = Number(value);
+    if (field instanceof z.ZodNumber && numericInput.test(value)) input = Number(value);
     if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
     setRaw(obj, last, input);
     if (key === "port") {
