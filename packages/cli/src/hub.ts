@@ -22,7 +22,7 @@ export async function restartDaemon(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
-    await (await import("./maintenance-lock.ts")).waitDaemonLeaseFree(home);
+    await (await import("../../daemon/src/release/maintenance-lock.ts")).waitDaemonLeaseFree(home);
   };
   const mark = stdoutLogMark(home);
   const managed = await (await import("./service.ts")).restartManagedService(home, {

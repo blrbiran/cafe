@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { canonicalPathOrMissing } from "../../daemon/src/team-paths.ts";
-import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
+import { canonicalPathOrMissing } from "../team-paths.ts";
+import { acquireSidecarLock } from "../writer-lease.ts";
 
 export function maintenancePathInside(home: string, path: string): boolean {
   const tail = relative(realpathSync(home), canonicalPathOrMissing(path));
@@ -52,6 +52,23 @@ export function acquireMaintenanceLock(home: string): () => void {
     release();
     throw error;
   }
+}
+
+/**
+ * Round 172 (#27 A2): one non-blocking attempt at the maintenance lock (inside the daemon, which must
+ * not block its event loop), or undefined when another process holds it. `execve` releases it.
+ */
+export function tryMaintenanceLock(home: string): (() => void) | undefined {
+  const held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  if (!held) return undefined;
+  heldHere++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    heldHere--;
+    held();
+  };
 }
 
 /**

@@ -1,17 +1,21 @@
 /**
- * Round 171 (#27): a child follows its hub across a protocol change, end to end, on real releases.
+ * Round 171/172 (#27): a child follows its hub's release by itself, end to end, on real releases.
  *
  *   node scripts/check-hub-follow.ts [--keep]
  *
- * 1. Build release R (this checkout, stamped) and make R+1 and R+2 from it (the protocol constant and
- *    `cafe.protocol` raised; R+2 also cannot start its daemon). The hub serves R+1/R+2 from a release
- *    tree; the checkout path is covered by tests/release-route.test.ts.
- * 2. A TLS hub on R+1 invites a child on R (two scratch Homes, scratch HOME, no service job).
- * 3. The child is refused for its protocol; `cafe update follow` on the child installs R+1.
- * 4. The child reconnects; its R `cafe` runs R+1 through the launcher; its extension link points into
- *    R+1; a question from the hub reaches a `cafe serve --exec` agent on the child.
- * 5. The hub moves to R+2, whose daemon cannot start on the child: the child's follow fails, falls back
- *    to R+1 (its last good release), and the CLI keeps working.
+ * 1. Build release R (this checkout, stamped); make R+1 (protocol + 1), R+1b (another build of R+1, the
+ *    same protocol) and R+2 (protocol + 2, whose daemon cannot start on the child). The hub serves them
+ *    from release trees; the checkout path is covered by tests/release-route.test.ts.
+ * 2. A TLS hub on R+1 invites a child on R (two scratch Homes, scratch HOME, no service job; the child's
+ *    daemon is started by its CLI, detached).
+ * 3. Refused for its protocol, the child installs R+1 with no command, in the same process (same PID).
+ * 4. Its R `cafe` runs R+1 through the launcher; its extension link points into R+1; it reconnects; a
+ *    question from the hub reaches a `cafe serve --exec` agent on the child.
+ * 5. The hub moves to R+1b: the child follows (same protocol, idle), still the same PID.
+ * 6. `cafe update rollback` returns to R+1; a hub restart does not bring R+1b back (held); a manual
+ *    `cafe update follow` racing a `cafe daemon restart` leaves one healthy daemon.
+ * 7. The hub moves to R+2, which cannot start on the child: the child is back on its last good release,
+ *    R+2 is held, and the CLI keeps working.
  *
  * Scratch only: never ~/.cafe, never a launchd/systemd job. Spends no model calls.
  */
@@ -50,7 +54,7 @@ async function freePort(): Promise<number> {
 }
 
 /** A release one or two protocols ahead of `base`, made by raising the constant in its bundles. */
-function bumped(base: string, dir: string, step: number, opts: { cannotStart?: boolean } = {}): string {
+function bumped(base: string, dir: string, step: number, opts: { cannotStart?: boolean; build?: string } = {}): string {
   cpSync(base, dir, { recursive: true });
   const from = JSON.parse(readFileSync(join(base, "package.json"), "utf8")) as { version: string; cafe: { protocol: number } };
   const to = from.cafe.protocol + step;
@@ -69,8 +73,8 @@ function bumped(base: string, dir: string, step: number, opts: { cannotStart?: b
     writeFileSync(cli, text.slice(0, at) + guard + text.slice(at));
   }
   const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, any>;
-  pkg.version = `${from.version.split("+")[0]}+p${to}test`;
-  pkg.cafe = { protocol: to };
+  pkg.version = `${from.version.split("+")[0]}+p${to}${opts.build ?? "test"}`;
+  pkg.cafe = { ...pkg.cafe, protocol: to };
   writeFileSync(join(dir, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
   return dir;
 }
@@ -80,6 +84,7 @@ async function main(): Promise<void> {
   const r = join(work, "r");
   execFileSync(process.execPath, [join(repo, "scripts/build-release.mjs"), "--build-id", "--out", r], { cwd: repo, stdio: ["ignore", "ignore", "inherit"] });
   const r1 = bumped(r, join(work, "r1"), 1);
+  const r1b = bumped(r, join(work, "r1b"), 1, { build: "b" });
   const r2 = bumped(r, join(work, "r2"), 2, { cannotStart: true });
   const version = (dir: string) => (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string }).version;
 
@@ -91,9 +96,23 @@ async function main(): Promise<void> {
   delete base.CAFE_TOKEN;
   const env = (home: string) => ({ ...base, CAFE_HOME: home });
   const cafe = (bin: string, home: string, ...args: string[]) =>
-    execFileSync(process.execPath, [join(bin, "bin/cafe.js"), ...args], { env: env(home), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 180_000 });
+    execFileSync(process.execPath, [join(bin, "bin/cafe.js"), ...args], { env: env(home), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 300_000 });
   const tryCafe = (bin: string, home: string, ...args: string[]) => {
     try { return { ok: true, out: cafe(bin, home, ...args) }; } catch (e) { const x = e as { stdout?: string; stderr?: string }; return { ok: false, out: `${x.stdout ?? ""}${x.stderr ?? ""}` }; }
+  };
+  const childPid = () => { try { return Number(readFileSync(join(homes.child, "daemon.lock"), "utf8")); } catch { return undefined; } };
+  const updateJson = () => { try { return JSON.parse(readFileSync(join(homes.child, "update.json"), "utf8")) as { current?: string; hold?: { version: string; reason: string }; trial?: unknown }; } catch { return {}; } };
+  /** Wait until the child's healthy release is `v` (by its own daemon's health, no CLI start). */
+  const childRuns = async (v: string, ms = 180_000) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      if (updateJson().current === v && !updateJson().trial) {
+        const h = tryCafe(r, homes.child, "--json", "update", "status");
+        if (h.ok && h.out.includes(`"version": "${v}"`)) return true;
+      }
+      await sleep(500);
+    }
+    return false;
   };
   for (const home of Object.values(homes)) {
     mkdirSync(home);
@@ -101,23 +120,18 @@ async function main(): Promise<void> {
     writeFileSync(join(home, "config.yml"), `port: ${port}\nadvertise: 127.0.0.1\nsecurity:\n  mode: tls\n  tls:\n    port: ${tls}\n`);
   }
 
-  // 2. The hub (R+1) invites the child (R).
+  // 2. The hub (R+1) invites the child (R); the child's CLI starts its daemon (detached, review N1).
   const invite = cafe(r1, homes.hub, "host", "invite", "--name", "child");
   const connect = /^\s*cafe connect (.+)$/m.exec(invite);
   assert(connect, `no connect command in: ${invite}`);
   cafe(r, homes.child, "connect", ...connect[1]!.trim().split(/\s+/));
   cafe(r, homes.child, "daemon", "start");
+  const pid = childPid();
 
-  // 3. Refused for its protocol, then the follow.
-  let status = "";
-  for (let i = 0; i < 50; i++) {
-    status = tryCafe(r, homes.child, "daemon", "status").out;
-    if (/protocol/.test(status) && /cafe update follow/.test(status)) break;
-    await sleep(200);
-  }
-  check("the child is refused for its protocol and told to follow", () => assert(/cafe update follow/.test(status), status));
-  const followed = tryCafe(r, homes.child, "update", "follow");
-  check("cafe update follow installs the hub's release", () => assert(followed.ok && followed.out.includes(`→ ${version(r1)}`), followed.out));
+  // 3. Refused for its protocol, the child installs the hub's release by itself, in place.
+  const auto = await childRuns(version(r1));
+  check("the child installs its hub's release with no command", () => assert(auto, `${JSON.stringify(updateJson())}\n${tryCafe(r, homes.child, "update", "status").out}`));
+  check("the update kept the daemon's process (same PID)", () => assert(pid && childPid() === pid, `${pid} → ${childPid()}`));
 
   // 4. Every entry point on the child runs R+1.
   check("the child's own cafe runs the hub's release through the launcher", () => {
@@ -129,7 +143,7 @@ async function main(): Promise<void> {
   });
   let online = false;
   for (let i = 0; i < 100 && !online; i++) {
-    online = /root:\s+online|hub link: online|online/.test(tryCafe(r, homes.child, "root", "test").out);
+    online = /online/.test(tryCafe(r, homes.child, "root", "test").out);
     if (!online) await sleep(200);
   }
   check("the child reconnects to its hub", () => assert(online, tryCafe(r, homes.child, "root", "test").out));
@@ -145,16 +159,56 @@ async function main(): Promise<void> {
   });
   serve.kill();
 
-  // 5. The hub moves to R+2, whose daemon cannot start on the child: the follow falls back to R+1.
+  // 5. Another build of the same protocol: followed once the child is idle, in place again.
   cafe(r1, homes.hub, "daemon", "stop");
+  cafe(r1b, homes.hub, "daemon", "start");
+  const same = await childRuns(version(r1b));
+  check("a same-protocol build is followed by itself too", () => assert(same, JSON.stringify(updateJson())));
+  check("still the same daemon process", () => assert(childPid() === pid, `${pid} → ${childPid()}`));
+
+  // 6. Rollback, not undone by the hub; a manual follow racing a restart.
+  const back = tryCafe(r, homes.child, "update", "rollback");
+  check("cafe update rollback returns to the previous release", () => assert(back.ok && back.out.includes(`→ ${version(r1)}`) && updateJson().current === version(r1), back.out));
+  cafe(r1b, homes.hub, "daemon", "restart");
+  await sleep(8_000);
+  check("a hub restart does not bring the rolled-back release back", () => {
+    const u = updateJson();
+    assert(u.current === version(r1) && u.hold?.version === version(r1b) && u.hold.reason === "rolled_back", JSON.stringify(u));
+  });
+  const follow = spawn(process.execPath, [join(r, "bin/cafe.js"), "update", "follow"], { env: env(homes.child), stdio: "ignore" });
+  kids.push(follow);
+  // Listen before anything else can let it exit: a missed exit would leave nothing to wait on.
+  const followed = new Promise((done) => follow.once("exit", done));
+  await sleep(300);
+  tryCafe(r, homes.child, "daemon", "restart");
+  await followed;
+  let healthy = false;
+  for (let i = 0; i < 300 && !healthy; i++) {
+    const st = tryCafe(r, homes.child, "--json", "update", "status");
+    healthy = st.ok && /"running": \{/.test(st.out) && !updateJson().trial;
+    if (!healthy) await sleep(500);
+  }
+  check("a follow racing a restart leaves one healthy daemon on a good release", () => {
+    const u = updateJson();
+    assert(healthy && [version(r1), version(r1b)].includes(u.current ?? ""), `${JSON.stringify(u)}\n${tryCafe(r, homes.child, "update", "status").out}`);
+  });
+
+  // 7. R+2 cannot start on the child: it returns to its last good release and holds R+2.
+  const good = updateJson().current!;
+  cafe(r1b, homes.hub, "daemon", "stop");
   cafe(r2, homes.hub, "daemon", "start");
-  for (let i = 0; i < 50 && !/protocol/.test(tryCafe(r, homes.child, "daemon", "status").out); i++) await sleep(200);
-  const failed = tryCafe(r, homes.child, "update", "follow");
-  check("a follow whose candidate cannot start fails and says so", () => assert(!failed.ok && /follow FAILED/.test(failed.out), failed.out));
-  check("after the failed follow the child still runs its last good release", () => {
-    assert(cafe(r, homes.child, "--version").trim() === version(r1), cafe(r, homes.child, "--version"));
+  let held = false;
+  for (let i = 0; i < 360 && !held; i++) {
+    // A detached daemon whose trial died is started again by the next command (here: an explicit start).
+    tryCafe(r, homes.child, "daemon", "start");
+    held = updateJson().hold?.version === version(r2) && !updateJson().trial;
+    if (!held) await sleep(500);
+  }
+  check("a hub release that cannot start here is held", () => assert(held, JSON.stringify(updateJson())));
+  check("after the failed update the child still runs its last good release", () => {
+    assert(cafe(r, homes.child, "--version").trim() === good, cafe(r, homes.child, "--version"));
     const st = tryCafe(r, homes.child, "update", "status");
-    assert(st.ok && /follow failed/.test(st.out), st.out);
+    assert(st.ok && st.out.includes(version(r2)) && /failed/.test(st.out), st.out);
   });
   console.log(failures ? `${failures} check(s) failed` : "all checks passed");
 }

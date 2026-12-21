@@ -42,7 +42,7 @@ describe("worker environments (#319 v9 E1)", () => {
   it("classifies every CAFE_* variable the code reads (a new identity variable cannot leak silently)", () => {
     // Literal reads only: a dynamically built name escapes this check (spec §6).
     const INHERITED = new Set(["CAFE_DAEMON", "CAFE_HEADLESS", "CAFE_GUARD_FD", "CAFE_GUARD_GRACE_MS", "CAFE_HOME", "CAFE_HOST_AGENT", "CAFE_DISCOVERY", "CAFE_PROBE", "CAFE_PROBE_OUT"]);
-    const tuning = (n: string) => /_(MS|MAX|BIN|BYTES|FRAMES|TRIES|BACKOFF_MS|MAX_RESTARTS)$/.test(n) || /^CAFE_(NODE|PI_EXTENSION|MDNS_SERVICE|SERVICE_ACCOUNT_HOME|TEST_[A-Z_]+|SSE_[A-Z_]+|KNOWN_ORDERS_MAX|META_CACHE_MAX)$/.test(n);
+    const tuning = (n: string) => /_(MS|MAX|BIN|BYTES|FRAMES|TRIES|BACKOFF_MS|MAX_RESTARTS)$/.test(n) || /^CAFE_(NODE|PI_EXTENSION|MDNS_SERVICE|SERVICE_ACCOUNT_HOME|TRIAL_DONE|TEST_[A-Z_]+|SSE_[A-Z_]+|KNOWN_ORDERS_MAX|META_CACHE_MAX)$/.test(n);
     const identity = new Set<string>(WORKER_IDENTITY_VARS);
     const names = new Set<string>();
     const walk = (dir: string): void => {

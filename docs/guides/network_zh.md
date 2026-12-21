@@ -2,7 +2,7 @@
 
 [项目首页](../../README_zh.md) · [English](network.md)
 
-在哪台机器上发出第一份邀请（`cafe host invite`），哪台就成为中心节点（Root Daemon）：命令会把角色存进 `config.yml`，必要时重启本机 daemon，并在第一行说明。已经加入别人网络的机器不会因此变成第二个中心节点，命令会告诉你去哪台机器上发邀请。脚本化部署也可以直接用 `cafe daemon start --root`（daemon 已在运行时会重启成中心节点）。每台机器安装同一版本，再按[地址与访问](#地址与访问)登记。局域网发现不能替代登记所需的凭证。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 配置当前目录的 agent 身份，不会把本机设为中心节点。
+在哪台机器上发出第一份邀请（`cafe host invite`），哪台就成为中心节点（Root Daemon）：命令会把角色存进 `config.yml`，必要时重启本机 daemon，并在第一行说明。已经加入别人网络的机器不会因此变成第二个中心节点，命令会告诉你去哪台机器上发邀请。脚本化部署也可以直接用 `cafe daemon start --root`（daemon 已在运行时会重启成中心节点）。每台机器先安装一次同一版本（之后通过加密网络加入的机器会自己跟上中心节点），再按[地址与访问](#地址与访问)登记。局域网发现不能替代登记所需的凭证。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 配置当前目录的 agent 身份，不会把本机设为中心节点。
 
 主监听端口默认是 4777，TLS 端口默认是 4778。由发起方的 daemon 按规则或配置的模型选择 agent。中心节点同步名册并转发跨机器的 Order。中心节点离线时，本机仍可接单，能够互通的机器可以直连。中心节点恢复后会补齐记录。详见[传输与恢复相关的架构决策](../adr)。
 
@@ -32,7 +32,7 @@ cafe host invite --name laptop
 
 ### 机器 A · 连接、提问并追问
 
-先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。A 加入 B 的网络后运行 B 的 cafe 版本：B 升级到新版本时，在 A 上执行 `cafe update follow` 即可装上（[跨协议升级](operations_zh.md#跨协议升级)）。
+先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。A 加入 B 的网络后运行 B 的 cafe 版本：B 升级到新版本后，A 会自己跟上（立即执行用 `cafe update follow`；[跨协议升级](operations_zh.md#跨协议升级)）。
 
 ```bash
 cafe daemon start

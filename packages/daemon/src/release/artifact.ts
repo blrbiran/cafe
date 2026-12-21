@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 
 function containedLink(root: string, path: string): boolean {
@@ -46,56 +46,4 @@ export function releaseTreeIdentity(path: string): string {
   };
   entry("");
   return digest.digest("hex");
-}
-
-export function assertReleaseIdentity(path: string, expected: string, phase: string): void {
-  if (releaseTreeIdentity(path) !== expected) throw new Error(`bad_package: release contents changed ${phase}`);
-}
-
-export interface PreparedRelease {
-  publish(): void;
-  dispose(): void;
-}
-
-function reuseInstalled(expected: string, target: string): boolean {
-  if (!lstatSync(target, { throwIfNoEntry: false })) return false;
-  const message = `release_conflict: ${target} already exists and cannot be reused for this artifact`;
-  let actual: string;
-  try {
-    actual = releaseTreeIdentity(target);
-  } catch (cause) {
-    throw new Error(message, { cause });
-  }
-  if (actual !== expected) throw new Error(message);
-  return true;
-}
-
-/** Copy into a private sibling before drain; the caller holds the maintenance lock. */
-export function prepareReleaseTree(unpacked: string, target: string, identity: string): PreparedRelease {
-  if (reuseInstalled(identity, target)) return {
-    publish() {
-      if (!reuseInstalled(identity, target)) throw new Error(`release_conflict: ${target} disappeared after preflight`);
-    },
-    dispose() {},
-  };
-  const parent = dirname(target);
-  mkdirSync(parent, { recursive: true });
-  const staging = mkdtempSync(join(parent, ".staging-"));
-  const dispose = () => rmSync(staging, { recursive: true, force: true });
-  try {
-    cpSync(unpacked, staging, { recursive: true, verbatimSymlinks: true });
-    assertReleaseIdentity(staging, identity, "while staging");
-  } catch (error) {
-    dispose();
-    throw error;
-  }
-  return {
-    // Never make a new artifact selectable until backup and pointer switching hold the writer lease.
-    publish() {
-      if (reuseInstalled(identity, target)) return;
-      assertReleaseIdentity(staging, identity, "before publication");
-      renameSync(staging, target);
-    },
-    dispose,
-  };
 }

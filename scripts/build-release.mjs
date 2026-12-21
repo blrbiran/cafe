@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
-import { releaseTreeIdentity } from "../packages/cli/src/update-artifact.ts";
+import { releaseTreeIdentity } from "../packages/daemon/src/release/artifact.ts";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
@@ -186,8 +186,9 @@ const pkg = {
   keywords: ["agents", "pi", "claude-code", "codex", "multi-agent", "routing"],
   publishConfig: { access: "public" },
   // Round 171 (#27, the cross-version contract): the protocol this release speaks, read by an older
-  // launcher and updater without running it.
-  cafe: { protocol: PROTOCOL_VERSION },
+  // launcher and updater without running it. Round 172 (A2): `handover: 1` — its launcher honours a
+  // handover's trial record and its `daemon run` the trial (spec 2026-12-21 in-place handover §3.10).
+  cafe: { protocol: PROTOCOL_VERSION, handover: 1 },
 };
 writeFileSync(join(out, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
 if (buildId) {

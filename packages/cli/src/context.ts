@@ -430,7 +430,7 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
  * or the autostart job: that is how the updater starts its candidate. True when it waited.
  */
 export async function waitForMaintenance(home: string): Promise<boolean> {
-  const { maintenanceHeld } = await import("./maintenance-lock.ts");
+  const { maintenanceHeld } = await import("../../daemon/src/release/maintenance-lock.ts");
   if (!maintenanceHeld(home)) return false;
   process.stderr.write("cafe: cafe is being updated on this machine; waiting for the update to finish\n");
   const until = Date.now() + (Number(process.env.CAFE_MAINTENANCE_WAIT_MS) || 90_000);
@@ -743,7 +743,8 @@ export function cafeVersion(): string {
 export function versionLines(daemons: DaemonRecord[]): string[] {
   if (onlineVersions(daemons).length <= 1) return [];
   return [
-    "warning:   machines run different cafe versions; install the same release everywhere",
+    // Round 172: a child on an encrypted network follows its hub by itself; the others need it installed.
+    "warning:   machines run different cafe versions; a machine that joined over an encrypted network follows its hub by itself (cafe daemon status there says how far), others need the same release installed",
     ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown"}`),
   ];
 }

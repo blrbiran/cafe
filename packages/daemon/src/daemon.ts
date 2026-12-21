@@ -29,8 +29,15 @@ import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
-import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
-import { OperatorCredentials, type MaintenanceProofs } from "./api/update-maintenance-auth.ts";
+/** What a drain returns (`cafe daemon drain`, `POST /api/drain`, part of the cross-version contract). */
+export interface DrainResult {
+  waitedMs: number;
+  openThreads: number;
+  retryable: string[];
+}
+import type { Handover } from "./release/handover.ts";
+import type { FollowController } from "./release/follow.ts";
+import { OperatorCredentials } from "./api/operator-credentials.ts";
 import { HomePerson } from "./home-person.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
@@ -130,7 +137,7 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, diffConfig, homeId, loadConfig, saveRuntimeConfig } from "./config.ts";
+import { type CafeConfig, diffConfig, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -624,7 +631,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private stopped = false;
   /** Explicit operator drain stays in place until restart. */
   private manualDraining = false;
-  readonly updateMaintenance: UpdateMaintenance;
+  /** Round 172 (#27 A2): this process's in-place update (set by runDaemon when `daemon run` started it). */
+  handover?: Handover;
+  /** Round 172: called at every completed Host link (a trial's "networked" phase). */
+  onHostLinked?: () => void;
+  /** Round 172 (#27 A2): a child following its hub's release (set by runDaemon on a child). */
+  follow?: FollowController;
+  /** Round 172 (review I9): the last terminal session on this machine refused for an older protocol. */
+  refusedSession?: { at: number; version?: string };
   private recoveringOrders: boolean;
   private rootHost?: string;
   /** cafe release of the Root, from the last handshake. */
@@ -691,10 +705,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         read: () => this.store.getKv<string>("operator-key-digest"),
         commit: (digest) => { this.store.durably(() => this.store.setKv("operator-key-digest", digest)); },
       }, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
-      this.updateMaintenance = new UpdateMaintenance(homeId(this.store.home), this.version,
-        (key) => this.verifyOperatorCredential(key),
-        (timeoutMs, deadline, signal) => this.waitForDrain(timeoutMs, deadline, signal),
-        () => this.maintenanceProofs);
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
       // write (a backfill again if the home ran as a child since); a child stops claiming that.
@@ -1008,7 +1018,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private get operatorKeyDigest(): string { return this.#operatorCredentials.digest; }
 
-  get maintenanceProofs(): MaintenanceProofs | undefined { return this.#operatorCredentials.maintenance; }
 
   verifyOperatorCredential(candidate: string | undefined): boolean {
     return this.#operatorCredentials.verify(candidate);
@@ -1016,14 +1025,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Rotate the local operator key in place; `reset` is the explicit recovery when the old key is lost. */
   rotateOperatorKey(opts: { currentKey?: string; reset?: boolean }): { rotated: true } {
-    this.updateMaintenance.assertRotationAllowed();
     this.store.flushBeforeDurableWrite();
-    const prior = this.maintenanceProofs;
-    try {
-      this.#operatorCredentials.rotate(opts, (m) => this.log(m));
-    } finally {
-      if (this.maintenanceProofs !== prior) this.updateMaintenance.operatorGenerationChanged();
-    }
+    this.#operatorCredentials.rotate(opts, (m) => this.log(m));
     return { rotated: true };
   }
 
@@ -1658,6 +1661,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!local && hello.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
       if (hello.protocolVersion !== PROTOCOL_VERSION) {
         this.noteProtocolRefusal(hello, certificate);
+        // Round 172 (#27 A2, review I9): after an unattended update, a terminal session on this machine
+        // still runs the old extension. It hears what to do, and status counts it.
+        if (local && hello.kind === "agent") {
+          this.refusedSession = { at: Date.now(), ...(hello.cafeVersion ? { version: hello.cafeVersion } : {}) };
+          throw new RpcError("protocol_mismatch", `this session runs cafe ${hello.cafeVersion ?? "(older)"}, but this machine now runs cafe ${this.version}; restart this session to load it`);
+        }
         throw new RpcError("protocol_mismatch", this.mismatchMessage(hello));
       }
       const p = InitializeParams.parse(raw);
@@ -1691,6 +1700,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // "online · idle" forever. A dead socket is closed and the ordinary close path runs; there is
       // no separate "unresponsive" state. Browser (`ui`) sockets are not pinged.
       if (p.kind === "agent") peer.meta.liveness = this.watchSocket(ws, this.timing.agentPingMs, 3);
+      if (hostLink) this.onHostLinked?.();
       if (p.kind === "daemon") return this.onChildDaemon(peer, p);
       if (p.kind === "peer") {
         peer.meta.host = p.host;
@@ -6561,7 +6571,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * until it restarts.
    */
   async drain(timeoutMs = 30_000): Promise<DrainResult> {
-    this.updateMaintenance.assertManualAllowed();
     this.manualDraining = true;
     return this.waitForDrain(timeoutMs);
   }
@@ -6592,7 +6601,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   get isDraining(): boolean {
-    return this.manualDraining || this.updateMaintenance.isDraining;
+    return this.manualDraining || !!this.handover?.committing;
+  }
+
+  /**
+   * Round 172 (#27 A2, spec §3.5): a quiet moment for a same-protocol update: no Order this daemon owns
+   * is open, and no agent on this machine is busy (it may be working for another Home's Order).
+   */
+  quiet(): boolean {
+    for (const t of this.tracking.values()) if (t.state.status === "open") return false;
+    for (const rec of this.local.values()) if (rec.status === "busy") return false;
+    return true;
   }
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
@@ -8476,6 +8495,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootAddresses.rememberReachable(target);
         this.setRootRefusal(undefined);
         this.setRootOnline(true);
+        this.onHostLinked?.();
+        // Round 172 (#27 A2): a completed handshake is when a child checks its hub's release.
+        void this.follow?.check("handshake");
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
         registrySynced = true;
@@ -8496,6 +8518,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // A refusal repeats on every retry: log it once per reason, keep it for status and doctor.
           const next = refusalNext(code, this.host, !!this.tlsContext?.network);
           this.setRootRefusal({ code, message, at: Date.now(), ...(next ? { next } : {}) });
+          // Round 172 (#27 A2): refused for its protocol, a child follows its hub's release.
+          if (code === "protocol_mismatch") void this.follow?.check("refused");
         } else {
           this.log(`root handshake failed: ${message}`);
         }

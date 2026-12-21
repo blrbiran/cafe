@@ -3,12 +3,12 @@ import { once } from "node:events";
 import { statSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { acquireMaintenanceLock, daemonLeaseFree, waitDaemonLeaseFree } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireMaintenanceLock, daemonLeaseFree, waitDaemonLeaseFree } from "../packages/daemon/src/release/maintenance-lock.ts";
 import { acquireSidecarLock } from "../packages/daemon/src/writer-lease.ts";
 import { tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
-const entry = resolve(import.meta.dirname, "../packages/cli/src/maintenance-lock.ts");
+const entry = resolve(import.meta.dirname, "../packages/daemon/src/release/maintenance-lock.ts");
 
 it("serializes aliases across processes and reuses the same lock inode after SIGKILL", async () => {
   const home = tempDir(cleanup);

@@ -22,7 +22,7 @@ import type { Command } from "commander";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { cafeHome, loadConfig } from "../../daemon/src/config.ts";
 import { Store } from "../../daemon/src/store.ts";
-import { acquireMaintenanceLock, createMaintenanceScratch, maintenancePathInside } from "./maintenance-lock.ts";
+import { acquireMaintenanceLock, createMaintenanceScratch, maintenancePathInside } from "../../daemon/src/release/maintenance-lock.ts";
 
 /** What `cafe connector` understands in `cafe-connector.json` (or package.json `cafe.connector`). */
 export interface ConnectorManifest {

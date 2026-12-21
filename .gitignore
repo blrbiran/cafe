@@ -12,7 +12,7 @@ output/
 
 *.log
 .cafe
-release/
+/release/
 release-out/
 
 cafe_dogfooding

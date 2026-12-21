@@ -13,6 +13,7 @@ import { webLine } from "../web-line.ts";
 import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
+import { updateLines } from "../update-line.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
 export function registerDaemon(program: Command): void {
@@ -25,8 +26,29 @@ daemon
   .option("--root", "run as the Root Daemon")
   .option("--port <port>", "listen port", Number)
   .action(async (o) => {
-    const { runDaemon } = await import("@cafe/daemon");
-    const running = await runDaemon({ mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion() });
+    const { runDaemon, TrialSuperseded } = await import("@cafe/daemon");
+    // Round 172 (#27 A2): an in-place update re-runs `<release>/bin/cafe.js daemon run <these options>`.
+    const at = process.argv.findIndex((a, i) => a === "daemon" && process.argv[i + 1] === "run");
+    const execve = (process as { execve?: (file: string, args: string[], env?: NodeJS.ProcessEnv) => never }).execve;
+    let running: Awaited<ReturnType<typeof runDaemon>>;
+    try {
+      running = await runDaemon({
+        mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion(),
+        handover: {
+          fromBin: join(here, "..", "bin", "cafe.js"),
+          options: at >= 0 ? process.argv.slice(at + 2) : [],
+          execve: (file, args, env = process.env) => {
+            if (!execve) throw new Error("this Node cannot replace the process (process.execve)");
+            return execve(file, args, env);
+          },
+          exit: (code) => process.exit(code),
+        },
+      });
+    } catch (err) {
+      // A trial that lost this Home to another daemon leaves without touching anything (spec §3.4).
+      if (err instanceof TrialSuperseded) { console.error(`cafe: ${err.message}`); process.exit(0); }
+      throw err;
+    }
     // Round 161: an upgraded cafe reaches the next Claude Code session (spec 2026-12-19 member failure truth
     // §2.3). After start, so this Home's daemon lease is held; a failure never stops the daemon.
     try {
@@ -228,7 +250,7 @@ daemon
         },
         waitStopped: async () => {
           for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-          await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
+          await (await import("../../../daemon/src/release/maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
         },
         prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
       }));
@@ -289,6 +311,7 @@ daemon
           ? [`pending:   ${pending.map(describeConfigChange).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
+        ...updateLines(h.update).map((line) => `update:    ${line}`),
       ].join("\n"),
       { running: true, ...s, threads: s.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), routerModel: h.model, routerError: h.error, pendingConfig: pending },
     );
