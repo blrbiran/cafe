@@ -46,21 +46,32 @@ describe("a slow router load does not hold the daemon closed", () => {
     expect(after.routerLoading).toBeUndefined();
   }, 20_000);
 
-  it("a model switched during the startup load wins over the slower startup load", async () => {
+  it("publishing a newer model releases waiting Orders before the old startup load finishes", async () => {
+    let finishOld!: () => void;
+    const old = new Promise<void>((resolve) => { finishOld = resolve; });
     const make = (reason: string) => new LlmRouter(async () => JSON.stringify({ targets: [], mode: "broadcast", reason }), new RulesRouter());
     const d = await startDaemon("switchrouter", {
       mode: "root",
       config: { router: { model: "slow/a" } },
       routerFactory: async (model) => {
-        if (model === "slow/a") await new Promise((r) => setTimeout(r, 1200));
+        if (model === "slow/a") await old;
         return make(model);
       },
     });
-    cleanup.push(d.stop);
+    cleanup.push(d.stop, finishOld);
+    const b = await barista(d.addr, identity("helper"));
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const waiting = c.ask({ body: "who can help?" });
+    void waiting.catch(() => {});
     expect(await d.daemon.setRouterModel("fast/b")).toMatchObject({ ok: true, model: "fast/b" });
-    await new Promise((r) => setTimeout(r, 1600));
+    expect(d.daemon.routerStatus().routerLoading).toBeUndefined();
+    const res = await waiting;
+    expect(res.decision.router).toBe("llm");
+    await untilClosed(c, res.threadId, res.orderId);
+    finishOld();
     expect(d.daemon.routerStatus()).toMatchObject({ router: "llm", model: "fast/b" });
-    // While loading, doctor says so instead of failing the router check.
   }, 20_000);
 
   it("doctor reports a loading router as a warning, not a failure", async () => {

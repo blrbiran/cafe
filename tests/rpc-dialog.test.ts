@@ -58,6 +58,16 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     expect(limits.filter((l) => l.startsWith("abort"))).toEqual([]);
   });
 
+  it("keeps the same dialog budget across an OMP continuation", () => {
+    const dialog = (id: number) => `${JSON.stringify({ type: "extension_ui_request", id: `d${id}`, method: "select" })}\n`;
+    const { sent } = run([
+      ...Array.from({ length: 6 }, (_, i) => dialog(i)),
+      `${JSON.stringify({ type: "agent_end", willContinue: true, messages: [] })}\n`,
+      ...Array.from({ length: 4 }, (_, i) => dialog(i + 6)),
+    ]);
+    expect(sent.filter((frame) => frame.type === "abort")).toEqual([{ type: "abort" }]);
+  });
+
   it("leaves fire-and-forget requests and other frames alone", () => {
     const { sent } = run([
       `${JSON.stringify({ type: "extension_ui_request", id: "n", method: "notify", message: "hi" })}\n`,
