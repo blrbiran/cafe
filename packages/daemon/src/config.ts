@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
-import { assertRootAddress } from "./net/addresses.ts";
+import { assertRootAddress, parseRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
 
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
@@ -358,22 +358,28 @@ export function configuredListenerPort(home: string): number | undefined {
 function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
   const key = issue.path.join(".") || editing || "config";
   const port = key === "port" || key === "security.tls.port";
-  const value = port ? leaf(raw, key) : undefined;
-  const shown = typeof value === "number" || typeof value === "string" ? ` ${JSON.stringify(value).slice(0, 100)}` : "";
+  const value = leaf(raw, key);
+  // A malformed string can be a secret pasted into the wrong field; only show safe scalars.
+  const shown = typeof value === "number" && Number.isFinite(value) ? ` ${value}` : "";
   const part = port && (issue.code === "too_small" || issue.code === "too_big")
     ? `expected a port from ${key === "port" && editing ? 1 : 0} to 65535`
+    : issue.code === "invalid_enum_value" ? `expected one of: ${issue.options.join(", ")}`
     : issue.message.replace(/\s+/g, " ");
   return new ConfigValidationError(editing ? "bad_config_value" : "bad_config", `${configPath(home)}: ${key}${shown}: ${part}`,
     port ? `cafe config set ${key} ${key === "port" ? DEFAULT_PORT : 0}` : editing ? `cafe config set ${key} <valid-value>` : `fix ${key} in ${configPath(home)}, then retry`);
 }
 
+function validatedConfig<T extends z.ZodTypeAny>(home: string, schema: T, text: string | null): z.output<T> {
+  const raw = rawConfig(home, text);
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
+  return parsed.data;
+}
+
 export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}): CafeConfig {
   const path = configPath(home);
   const text = readConfigText(home);
-  const raw = rawConfig(home, text ?? null);
-  const parsed = CafeConfig.safeParse(raw);
-  if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
-  const cfg = parsed.data;
+  const cfg = validatedConfig(home, CafeConfig, text ?? null);
   // Persist generated defaults (token, host) so they stay stable across runs.
   if (!opts.persist || text !== undefined) return cfg;
   return withConfigLock(home, () => {
@@ -395,9 +401,14 @@ function readConfigText(home: string): string | undefined {
 }
 
 /** A config inspection may show operational defaults, but never invent an enrollment credential. */
-export function readConfigForDisplay(home: string): z.infer<typeof DisplayConfig> | undefined {
+export function readConfigForDisplay(home: string, key?: string): z.infer<typeof DisplayConfig> | undefined {
   const text = readConfigText(home);
-  return text === undefined ? undefined : DisplayConfig.parse(parse(text) ?? {});
+  if (text === undefined) return;
+  const cfg = validatedConfig(home, DisplayConfig, text);
+  if ((!key || key === "root") && cfg.root && !parseRootAddress(cfg.root)) {
+    throw new ConfigValidationError("bad_config", `${configPath(home)}: root: ${ROOT_ADDRESS_REQUIREMENT}`, ROOT_ADDRESS_NEXT);
+  }
+  return cfg;
 }
 
 export function replaceConfigBytes(home: string, bytes: Buffer, mode: number, beforeReplace?: () => void) {

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
+import { ConfigValidationError } from "../../daemon/src/config.ts";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, jsonOut, similar } from "./context.ts";
 import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, PlainCliError, splitNext, type AskReceipt } from "./errors.ts";
@@ -95,12 +96,12 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   if (err instanceof CafeFileValidationError) {
     return fail("bad_request", WANTS_JSON ? err.validation.message : err.message, { issues: err.validation.issues, receipt });
   }
-  if (err instanceof CliError || err instanceof RpcError) {
+  if (err instanceof CliError || err instanceof RpcError || err instanceof ConfigValidationError) {
     const json = WANTS_JSON || jsonOut();
     const message = json || err instanceof PlainCliError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
     const linkedWork = err instanceof CliError ? err.linkedWork : undefined;
     const advice = json ? [] : cancelLinkedWorkLines(linkedWork);
-    return fail(err.code, message, { issues: err.issues, receipt, linkedWork, hint: advice.join("\n") });
+    return fail(err.code, message, { issues: "issues" in err ? err.issues : undefined, receipt, linkedWork, hint: advice.join("\n") });
   }
   fail("failed", (err as Error).message, { receipt });
 });

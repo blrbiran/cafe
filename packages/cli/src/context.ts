@@ -9,7 +9,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
@@ -518,9 +518,6 @@ async function settingsWriter<T>(kind: "root" | "router", save: (home: string) =
   try {
     if (lockHolder(scope.home) || (fresh && configInitialized(scope.home))) throw scope.uncertain({ ...state, code: "identity_changed" });
     return { saved: save(scope.home) };
-  } catch (error) {
-    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
-    throw error;
   } finally { release(); }
 }
 
@@ -551,12 +548,7 @@ export async function setRootAndApply(value: string) {
 }
 
 async function setRouterAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
-  let edit;
-  try { edit = parseRouterEdit(key, value); }
-  catch (error) {
-    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
-    throw error;
-  }
+  const edit = parseRouterEdit(key, value);
   const writer = await settingsWriter("router", (home) => setConfigValue(key, String(edit.value ?? ""), home));
   if ("saved" in writer) return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
   let res: { ok?: boolean; router?: string; model?: string; code?: string; error?: string };
@@ -579,16 +571,10 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   const home = cafeHome();
   const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";
-  let runningBefore: boolean;
-  try {
-    // Port edits are offline, including when repairing an invalid existing listener config.
-    if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
-    runningBefore = restartKey && !!lockHolder(home);
-    setConfigValue(key, value, home);
-  } catch (error) {
-    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
-    throw error;
-  }
+  // Port edits are offline, including when repairing an invalid existing listener config.
+  if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
+  const runningBefore = restartKey && !!lockHolder(home);
+  setConfigValue(key, value, home);
   // Only hot keys can be applied to a running daemon; say which mode a key has instead of pretending.
   if (restartKey) {
     return runningBefore

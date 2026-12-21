@@ -53,15 +53,22 @@
 
 ### Task 3: Use shared config diagnostics for inspection
 
-**Files:** `packages/daemon/src/config.ts`, `packages/cli/src/groups/config.ts`, `packages/cli/src/main.ts`, `tests/config-contract.test.ts`.
+**Files:** `packages/daemon/src/config.ts`, `packages/cli/src/groups/config.ts`, `packages/cli/src/main.ts`, `tests/config-inspection.test.ts`.
 
 **Interfaces:** Share `rawConfig`, schema issue rendering and the existing `ConfigValidationError`, keeping `DisplayConfig` token-optional. `readConfigForDisplay(home, key?)` diagnoses malformed Root syntax for all-config and `root` reads, not otherwise valid single-key inspections. The JSON envelope is `{error:"bad_config", message, next}` and exits 1.
 
 - [ ] Write failing invalid sibling (negative timeout, no-key/keyed, text + JSON) and YAML syntax tests. Assert no parser stack, raw YAML or credential; test a string accidentally placed in a numeric port is not echoed. Preserve ordinary key reads, whole-file redaction/reveal and missing-token/unset semantics without changing bytes.
-- [ ] Run `npm test -- tests/config-contract.test.ts`; confirm red assertions.
+- [ ] Run `npm test -- tests/config-inspection.test.ts`; confirm red assertions.
 - [ ] Use shared config reads and safe issue formatting; map the existing typed error once in CLI `main`. Preserve display's no-generation/no-write behavior.
-- [ ] Run `npm test -- tests/config-contract.test.ts tests/config-keys.test.ts tests/cli.test.ts tests/root-settings.test.ts`; expect zero failures.
+- [ ] Run `npm test -- tests/config-inspection.test.ts tests/config-contract.test.ts tests/config-keys.test.ts tests/cli.test.ts tests/root-settings.test.ts`; expect zero failures.
 - [ ] Review/stage the scoped files and commit `fix(cafe): report config inspection errors consistently`.
+
+### Execution record
+
+- The host permission check did not allow running the plugin's external workspace script. Track completed outcomes here; no alternate workspace script was run.
+- Task 1: complete (`c92b933`), eight RED→GREEN contract cases; 84 focused tests and typecheck passed.
+- Task 2: complete (`8d0935d`), invalid saved address, deletion advice, on-disk TLS recovery, and superseded-attempt RED→GREEN; 64 focused tests and typecheck passed.
+- Task 3 ruling: keep subprocess inspection scenarios together in `tests/config-inspection.test.ts`, rather than continuing to grow the mixed API/config contract file. The observable CLI behavior, not a particular file, is the gate.
 
 ### Integration
 

@@ -16,7 +16,7 @@ config
   .action((key: string | undefined, o: { reveal?: boolean }) => {
     if (key) assertConfigKey(key);
     const home = cafeHome();
-    const c = readConfigForDisplay(home);
+    const c = readConfigForDisplay(home, key);
     if (!c) throw notInitialized(home);
     if (key === "token" && c.token === undefined) {
       throw new CliError("token_not_configured", "this CAFE_HOME has no token in config.yml.\nnext: set a stable token with `cafe config set token <token>` and restart the daemon if it is running");
