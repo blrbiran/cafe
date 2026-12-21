@@ -352,7 +352,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 #483｜延后，不以父 done 推断整个任务完结；#482｜观察七天窗口，不迁表；#492｜暂不改退出码，脚本按 JSON running 判断。
 ```
 
-**最终门禁。** 补齐测试夹具后全量 3090 过、3 跳过、0 失败，typecheck 和本机 Web 构建通过。规范落盘后按普通快进集成到 `main`；远端 CI 和本机当前进程以接手核对为准。
+**最终门禁与集成。** 补齐测试夹具后全量 3090 过、3 跳过、0 失败，typecheck 和本机 Web 构建通过。已快进合入本地 `main`，合并后 typecheck 与 6 文件 78/78 通过。用户本轮允许推送，但 auto mode 拦下普通 push，要求在公开仓库对待推交接信息做人工复核；未改用其他推送方式。远端仍在 Round 174，本轮 CI 未触发。请复核待推各笔提交（包括移动到 history 的既有现场文字），获准后推送并核对 8 个 job，尤其 macOS 和 Linux 的排队停机及端口迁移。保留 `round-175` 分支。
+
+**本机。** Web 已重建，发布顺序未走到本机重启。现有 daemon 仍服务，协议 10/schema v14、8 个 agent；doctor 无失败，提示 headless 新鲜度和当前进程尚未加载的新 Web 构建。获准并推送后重启，再确认新进程、status、doctor、启动/worker 日志；不把隔离原生 job 当作本机已部署。
 
 **接手时核对。** 用 `git status -sb`、`git log`、`cafe daemon status`、`cafe doctor`、`gh run list --branch main` 查运行点。现场信息不写外部 issue 文档。Round 174 已推并有 8/8 CI（四组 macOS/Ubuntu 端口迁移都通过），旧交接里其「尚未推」为当时快照。
 
