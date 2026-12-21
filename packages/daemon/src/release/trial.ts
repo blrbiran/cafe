@@ -95,6 +95,7 @@ export function promote(home: string, trial: Trial, opts: { kept?: string } = {}
       followed: followed ? trial.to : undefined,
       trial: undefined,
       hold,
+      pinned: trial.reason === "rollback" ? { to: trial.to, ...(s.install ? { install: s.install.version } : {}) } : undefined,
       log: logEntry(s, { at: Date.now(), action: trial.reason, ok: !opts.kept, from: trial.from, to: trial.to, ...(opts.kept ? { error: opts.kept } : {}) }),
     };
   });

@@ -4,12 +4,12 @@ import { cafeHomeOf } from "@cafe/protocol/home";
 import { PROTOCOL_VERSION, TRIAL_DONE_ENV, preferRelease } from "@cafe/protocol/version";
 
 type Pkg = { name?: unknown; version?: unknown; cafe?: { protocol?: unknown; handover?: unknown } } | null;
-type State = { lastGood?: unknown; followed?: unknown; trial?: { pid?: unknown; to?: unknown } } | null;
+type State = { lastGood?: unknown; followed?: unknown; trial?: { pid?: unknown; to?: unknown }; pinned?: { to?: unknown; install?: unknown } } | null;
 
 const readJson = <T>(file: string): T => JSON.parse(readFileSync(file, "utf8")) as T;
 
 /** The version of the install `ownBin` belongs to: a release's package.json, or a checkout's root one. */
-function ownVersion(ownBin: string): string | undefined {
+export function installVersion(ownBin: string): string | undefined {
   for (const rel of ["../package.json", "../../../package.json"]) {
     try {
       const pkg = readJson<Pkg>(resolve(dirname(ownBin), rel));
@@ -31,6 +31,8 @@ function ownVersion(ownBin: string): string | undefined {
  *   2. This Home's `current`, when it passed its health check (`lastGood`) and `preferRelease` says it
  *      should run instead of this install: a newer version or protocol, or another build of a version
  *      this Home followed from its hub (never another build over a hub's or a developer's own install).
+ *   2b. `current` when a person rolled back to it (`pinned`) and this install is the one that was there
+ *      then: a rollback is not undone by a restart because the install is newer (code review M5).
  *   3. Otherwise this install.
  *
  * Part of the cross-version contract (version.ts): an older install's launcher reads a newer Home.
@@ -59,7 +61,10 @@ export function launchTarget(ownBin: string, env: Record<string, string | undefi
     const name = basename(release);
     if (state?.lastGood !== name) return undefined;
     const pkg = readJson<Pkg>(join(release, "package.json"));
-    const own = ownVersion(ownBin);
+    const own = installVersion(ownBin);
+    // A rollback a person chose holds over this install while it is still the install of that moment (M5).
+    const pinned = state.pinned;
+    if (pinned?.to === name && typeof pinned.install === "string" && pinned.install === own) return run(release);
     if (typeof pkg?.version !== "string" || typeof pkg.cafe?.protocol !== "number" || !own) return undefined;
     const prefer = preferRelease({ version: pkg.version, protocol: pkg.cafe.protocol }, { version: own, protocol: PROTOCOL_VERSION }, { builds: state.followed === name });
     return prefer ? run(release) : undefined;
