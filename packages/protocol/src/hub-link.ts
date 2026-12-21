@@ -25,6 +25,8 @@ export interface HubLinkInput {
   rootOnline?: boolean;
   rootLastSeenAt?: number;
   rootRefusal?: RootRefusal;
+  /** A local configuration problem, not a fact about the current link. */
+  rootConfigError?: string;
   /** #384: whether this daemon expects a hub at all; absent from older daemons. */
   rootExpected?: boolean;
 }

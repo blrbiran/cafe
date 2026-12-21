@@ -95,6 +95,8 @@ export class RootAddresses {
     this.preferLast = false;
   }
 
+  get discoveryAvailable(): boolean { return this.discoveryTries < DISCOVERY_MAX_TRIES; }
+
   /**
    * The rediscovery budget (v4-10): 30 s → 1 m → 2 m → 4 m → 5 m, then stop — a permanently orphaned
    * child must not multicast forever. The caller checks stopped/online/config first; this checks the

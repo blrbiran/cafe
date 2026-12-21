@@ -103,9 +103,12 @@ export function parseRootAddress(input: string): string | undefined {
   } catch { /* malformed host */ }
 }
 
+export const ROOT_ADDRESS_REQUIREMENT = "Root address must be host:port, without a scheme or path";
+export const ROOT_ADDRESS_NEXT = "cafe root set <host:port>";
+
 export function assertRootAddress(input: string): string {
   const address = parseRootAddress(input);
-  if (!address) throw new RpcError("bad_request", "Root address must be host:port, without a scheme or path\nnext: cafe root set <host:port>");
+  if (!address) throw new RpcError("bad_request", `${ROOT_ADDRESS_REQUIREMENT}\nnext: ${ROOT_ADDRESS_NEXT}`);
   return address;
 }
 

@@ -21,6 +21,7 @@ import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
+import { assertRootAddress } from "./net/addresses.ts";
 import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
@@ -662,7 +663,7 @@ const ROUTES: Route[] = [
   { method: "GET", path: "/api/health", handler: async ({ daemon, res }) => {
     const root = {
       rootExpected: daemon.expectsRoot(),
-      ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen, ...(daemon.rootRefusal ? { rootRefusal: daemon.rootRefusal } : {}) }),
+      ...(daemon.isRoot ? {} : { root: daemon.rootAddressSetting.address, rootConfigError: daemon.rootConfigError, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen, ...(daemon.rootRefusal ? { rootRefusal: daemon.rootRefusal } : {}) }),
     };
     return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...withUpdate(daemon), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
@@ -1567,8 +1568,9 @@ const ROUTES: Route[] = [
     // Apply the saved Root synchronously; an unrelated model load cannot postpone it.
     let rootApplied = false;
     if ((key === undefined || key === "root") && !daemon.isRoot) {
-      const root = loadConfig(daemon.store.home).root;
-      if (root && root !== daemon.config.root) {
+      const saved = loadConfig(daemon.store.home).root;
+      const root = saved ? assertRootAddress(saved) : undefined;
+      if (root && root !== daemon.rootAddressSetting.address) {
         daemon.setRoot(root, { alreadySaved: true });
         rootApplied = true;
       }

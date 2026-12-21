@@ -16,6 +16,7 @@
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { refusedMachineNext } from "@cafe/protocol/protocol-advice";
+import { ROOT_ADDRESS_NEXT } from "./net/addresses.ts";
 import type { RuntimeChange } from "./proc/runtime-freshness.ts";
 
 export type { RootRefusal };
@@ -59,6 +60,8 @@ export interface DoctorSnapshot {
   rootRefusal?: RootRefusal;
   rootExpected: boolean;
   configuredRoot?: string;
+  rootConnected?: string;
+  rootConfigError?: string;
   /** `runtimeConfig().pending`: saved-but-not-applied config keys and how each applies. */
   pending: Array<{ key: string; mode: "restart-required" | "hot" | string }>;
   webStale: boolean;
@@ -89,7 +92,10 @@ export interface DoctorSnapshot {
  * classification (`hubLink`). `next` adds the advice only the caller can give (it knows the config).
  * A refusal (#428) is a failure, not "unreachable": retrying will not fix it.
  */
-export function rootCheck(link: HubLink, next: { local?: string; offline?: string } = {}): Check {
+export function rootCheck(link: HubLink, next: { local?: string; offline?: string; configError?: string } = {}): Check {
+  if (next.configError) return { name: "root", level: link.kind === "online" ? "warn" : "fail",
+    detail: `config.yml: ${next.configError}${link.kind === "online" ? `; connected via ${link.hub ?? "a known address"}` : "; local agents can still talk"}`,
+    next: ROOT_ADDRESS_NEXT };
   switch (link.kind) {
     case "self": return { name: "root", level: "ok", detail: "this machine is the hub" };
     case "online": return { name: "root", level: "ok", detail: `hub ${link.hub ?? "discovered"} online` };
@@ -160,8 +166,8 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
     checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${snap.router.runningModel ?? snap.router.runningName}${snap.router.lastError ? ` (${snap.router.lastError})` : ""}`, next: `cafe router set ${configured}` });
   } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
 
-  checks.push(rootCheck(hubLink({ isRoot: snap.isRoot, root: snap.configuredRoot, rootOnline: snap.rootOnline, rootRefusal: snap.rootRefusal, rootExpected: snap.rootExpected }),
-    snap.configuredRoot ? { offline: "cafe root test" } : {}));
+  checks.push(rootCheck(hubLink({ isRoot: snap.isRoot, root: snap.configuredRoot, rootConnected: snap.rootConnected, rootOnline: snap.rootOnline, rootRefusal: snap.rootRefusal, rootExpected: snap.rootExpected }),
+    { ...(snap.configuredRoot ? { offline: "cafe root test" } : {}), configError: snap.rootConfigError }));
 
   const restart = snap.pending.filter((p) => p.mode === "restart-required");
   const hot = snap.pending.filter((p) => p.mode === "hot");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { runDaemon, advertisedAddress } from "@cafe/daemon";
@@ -48,5 +48,19 @@ describe("daemon addresses (#76)", () => {
     const r = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "no-web") });
     cleanup.push(r.stop);
     expect(r.daemon.config.root).toBe("1.2.3.4:4777:4777");
+    const base = `http://127.0.0.1:${r.server.port}`;
+    expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true, rootExpected: true, rootOnline: false, rootConfigError: expect.stringContaining("host:port") });
+    expect(r.daemon.rootCandidates()).toEqual([]);
+    const doctor = await (await fetch(`${base}/api/doctor`)).json();
+    expect(doctor.checks).toEqual(expect.arrayContaining([expect.objectContaining({ name: "root", next: "cafe root set <host:port>" })]));
+    const configBefore = readFileSync(join(home, "config.yml"));
+    const apply = await fetch(`${base}/api/reload`, { method: "POST", body: JSON.stringify({ key: "root" }) });
+    expect(await apply.json()).toMatchObject({ error: "bad_request" });
+    expect(readFileSync(join(home, "config.yml"))).toEqual(configBefore);
+    const repaired = await fetch(`${base}/api/root/settings`, { method: "POST", body: JSON.stringify({ root: "127.0.0.1:1" }) });
+    expect(await repaired.json()).toMatchObject({ root: "127.0.0.1:1", applied: true });
+    const health = await (await fetch(`${base}/api/health`)).json();
+    expect(health).toMatchObject({ root: "127.0.0.1:1", rootExpected: true });
+    expect(health).not.toHaveProperty("rootConfigError");
   });
 });

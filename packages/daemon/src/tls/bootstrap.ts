@@ -5,6 +5,7 @@ import { request as httpRequest } from "node:http";
 import { setDefaultCACertificates, getCACertificates } from "node:tls";
 import { ensureCaAsync, tlsPaths } from "./store.ts";
 import { enrollFingerprint, type TlsConfig } from "./trust.ts";
+import { parseRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../net/addresses.ts";
 import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, pinnedServerIdentity, type CertPair } from "./certs.ts";
 
 /**
@@ -80,8 +81,13 @@ export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrap
   }
 
   if (opts.root) {
+    const address = parseRootAddress(opts.root);
+    if (!address) {
+      opts.log(`config.yml: ${ROOT_ADDRESS_REQUIREMENT}; starting with temporary local TLS`);
+      return { ca: await generateCa(), fetchedFromRoot: false, pendingRoot: { root: opts.root, reason: ROOT_ADDRESS_REQUIREMENT } };
+    }
     try {
-      const ca = await fetchRootCa(opts.root, opts.security.caFingerprint, opts.token);
+      const ca = await fetchRootCa(address, opts.security.caFingerprint, opts.token);
       mkdirSync(join(caPath, ".."), { recursive: true });
       writeFileSync(caPath, ca.cert, { mode: 0o644 });
       return { ca, fetchedFromRoot: true, enroll: ca.fingerprint256 };

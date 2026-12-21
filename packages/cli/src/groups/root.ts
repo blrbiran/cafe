@@ -9,7 +9,8 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { hubLink, type HubLinkInput } from "@cafe/protocol";
-import { joinAddresses } from "../../../daemon/src/net/addresses.ts";
+import { joinAddresses, parseRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
+import { CliError } from "../errors.ts";
 import { joinText } from "../join-text.ts";
 
 import { api, base, out, ownDaemonRunning, setRootAndApply } from "../context.ts";
@@ -119,7 +120,12 @@ root
       const detail = `${rootCheck(link).detail}${own ? "" : link.kind === "self" ? " (its daemon is not running; cafe daemon start)" : ""}`;
       return out(detail, { hub: link.kind === "self" ? "self" : "none", ok: true, detail });
     }
-    if (!c.root) {
+    const configured = (own?.root ?? c.root) || undefined;
+    const address = configured ? parseRootAddress(configured) : undefined;
+    if (own?.rootConfigError || (configured && !address)) {
+      throw new CliError("bad_config", `config.yml: ${ROOT_ADDRESS_REQUIREMENT}\nnext: ${ROOT_ADDRESS_NEXT}`);
+    }
+    if (!address) {
       // An encrypted child may know its hub only by the pinned Host ID: its daemon finds the address.
       throw new Error(own
         ? `${rootCheck(link).detail}; this machine knows its hub only by Host ID ${tls.rootHostId ?? "(unknown)"}\nnext: cafe doctor`
@@ -134,7 +140,7 @@ root
       }
       // The daemon's own rule for a Root address (resolveDaemonUrl): a main address is upgraded by
       // asking that machine for its TLS port. The daemon may save the hub's main address as `root`.
-      const target = tls.mode === "tls" ? await tlsAddressOf(c.root, { ca }) : c.root;
+      const target = tls.mode === "tls" ? await tlsAddressOf(address, { ca }) : address;
       const res = await fetch(`${daemonHttpUrl(target, { tls: tls.mode === "tls" })}/api/health`, {
         headers: { authorization: `Bearer ${c.token}` },
         signal: AbortSignal.timeout(2000),
@@ -142,14 +148,14 @@ root
       if (res.status === 401) throw new Error("unauthorized: the token differs from the Root's (`cafe config get token` on both hosts)");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const info: any = await res.json();
-      out(`root ${c.root} online (${info.host}${info.isRoot ? ", root" : ""}${info.version ? `, cafe ${info.version}` : ""})`, info);
+      out(`root ${address} online (${info.host}${info.isRoot ? ", root" : ""}${info.version ? `, cafe ${info.version}` : ""})`, info);
     } catch (err) {
       // Round 164: undici's "fetch failed" hid whether the Root is stopped, asleep or unreachable.
-      const why = describeFetchError(err, c.root);
+      const why = describeFetchError(err, address);
       const next = why.code === "ECONNREFUSED" ? "\nnext: the Root machine is reachable, but no cafe daemon listens on that port: start it there (cafe daemon start); `cafe root show` on the Root prints the address to use"
         : why.code === "ETIMEDOUT" || why.code === "EHOSTUNREACH" || why.code === "ENETUNREACH" ? "\nnext: check that the Root machine is on, awake and on a network this machine can reach"
         : "";
-      throw new Error(`root ${c.root}: ${why.error}${next}`);
+      throw new Error(`root ${address}: ${why.error}${next}`);
     }
   });
 }

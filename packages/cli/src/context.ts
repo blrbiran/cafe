@@ -10,7 +10,7 @@ import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineSta
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
-import { assertRootAddress } from "../../daemon/src/net/addresses.ts";
+import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
@@ -981,6 +981,7 @@ export function threadCount(h: { metrics?: { threadsTotal?: unknown } }, recent:
  * address differs after a move (#104); `(offline, last heard Ns ago)`.
  */
 export function rootLine(h: HubLinkInput): string {
+  if (h.rootConfigError) return `config.yml: ${h.rootConfigError}${h.rootOnline ? ` (online via ${h.rootConnected ?? "a known address"})` : ""}\n  next: ${ROOT_ADDRESS_NEXT}`;
   // Round 165: said even when discovery is off or (TLS) cannot join by itself; a hub comes from an invitation.
   if (!h.root) return "none, this machine only (cafe host invite adds another machine)";
   const link = hubLink(h);

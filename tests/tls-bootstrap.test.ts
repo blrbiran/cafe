@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 import { eventAssignments } from "@cafe/protocol";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
@@ -177,6 +178,64 @@ describe("CA bootstrap", () => {
     expect(tls?.detail).toContain("needs enrollment");
     expect(tls?.next).toContain("cafe host invite");
     expect(tls?.next).toContain("cafe connect <root> --invite <code>");
+  }, 30_000);
+
+  it("keeps a malformed saved TLS address repairable without replacing enrollment or starting a new network", async () => {
+    const root = await startDaemon("repair-tls-root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(root.stop);
+    const home = tempDir(cleanup, "cafe-repair-tls-");
+    const enrolled = await enrollChild(root, root.daemon.hostId, home, "repair-tls-child");
+    // The saved hint has a path. The legacy TLS endpoint discovery stripped it and dialed anyway.
+    const path = join(home, "tls", "ca.crt");
+    const child = await startDaemon("repair-tls-child", { home, config: {
+      root: `${root.addr}/bad`, security: { mode: "tls", tls: { port: 0, caFingerprint: fingerprintOf(enrolled.ca), rootHostId: enrolled.rootHostId } },
+    } });
+    cleanup.push(child.stop);
+    expect(await (await fetch(`http://${child.addr}/api/health`)).json()).toMatchObject({
+      rootExpected: true, rootOnline: false, rootConfigError: expect.stringContaining("host:port"), tls: { network: false },
+    });
+    expect(existsSync(path)).toBe(false);
+    const repaired = await fetch(`http://${child.addr}/api/root/settings`, { method: "POST", body: JSON.stringify({ root: root.addr }) });
+    expect(await repaired.json()).toMatchObject({ root: root.addr, applied: true });
+    await waitFor(() => child.daemon.rootOnline, 10_000);
+    expect(readFileSync(path, "utf8")).toBe(enrolled.ca);
+    expect(child.daemon.hostId).toBe(enrolled.hostId);
+    expect(child.daemon.rootHostId).toBe(enrolled.rootHostId);
+  }, 30_000);
+
+  it("does not publish a waiting TLS recovery after its Root setting was superseded", async () => {
+    const root = await startDaemon("superseded-tls-root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(root.stop);
+    const home = tempDir(cleanup, "cafe-superseded-tls-");
+    const { ca, rootHostId } = await enrollChild(root, root.daemon.hostId, home, "superseded-tls-child");
+    const child = await startDaemon("superseded-tls-child", { home, config: {
+      root: "not a Root address", security: { mode: "tls", tls: { port: 0, caFingerprint: fingerprintOf(ca), rootHostId } },
+    }, timing: { enrolRetryBaseMs: 50 } });
+    cleanup.push(child.stop);
+    const tlsInfo = await (await fetch(`http://${root.addr}/api/tls`)).text();
+    let entered!: () => void;
+    let release!: () => void;
+    const probing = new Promise<void>((done) => { entered = done; });
+    const held = new Promise<void>((done) => { release = done; });
+    let probes = 0;
+    const first = createServer(async (_req, res) => {
+      probes++;
+      entered();
+      await held;
+      res.end(tlsInfo);
+    });
+    await new Promise<void>((done) => first.listen(0, "127.0.0.1", done));
+    cleanup.push(() => { release(); first.closeAllConnections(); return new Promise<void>((done) => { first.close(() => done()); }); });
+    const slowAddress = `127.0.0.1:${(first.address() as { port: number }).port}`;
+    child.daemon.setRoot(slowAddress);
+    await probing;
+    child.daemon.setRoot(root.addr);
+    release();
+    await waitFor(() => child.daemon.rootOnline, 10_000);
+    expect(child.daemon.rootConnected).toBe(root.addr);
+    expect(child.daemon.config.root).toBe(root.addr);
+    expect(readFileSync(join(home, "tls", "ca.crt"), "utf8")).toBe(ca);
+    expect(probes).toBe(1); // the superseded address was never consulted for leaf renewal
   }, 30_000);
 
   it("a child without an invite does not silently join a Root that appears later", async () => {

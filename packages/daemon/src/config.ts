@@ -252,7 +252,7 @@ export function diffConfig(file: unknown, running: unknown): ConfigDiff[] {
     // port: 0 means "pick a free port"; the running daemon reports the one it got.
     if (key === "port" && (a === 0 || a == null)) continue;
     if (JSON.stringify(a) === JSON.stringify(b)) continue;
-    out.push({ key, file: a, running: b, mode: configApplyMode(key) });
+    out.push({ key, file: a, running: b, mode: key === "root" && !a ? "restart-required" : configApplyMode(key) });
   }
   return out;
 }

@@ -45,6 +45,8 @@ import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   assertDaemonAddress,
   assertRootAddress,
+  parseRootAddress,
+  ROOT_ADDRESS_REQUIREMENT,
   bareHost,
   hostWithPort,
   joinAddresses,
@@ -6885,7 +6887,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearTimeout(this.enrolTimer);
     let delay = this.timing.enrolRetryBaseMs;
     const attempt = () => {
-      if (this.stopped || !this.tlsContext?.enrol || this.tlsContext.network) return;
+      if (this.stopped || !this.tlsContext?.enrol || this.tlsContext.network || !this.rootAddressSetting.address) return;
       void this.tlsContext
         .enrol()
         .then(() => {
@@ -8513,7 +8515,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   connectRoot(): void {
     if (this.isRoot || this.stopped) return;
     // Round 102: no Root to wait for — the registry this Host has is the only one it will get.
-    if (!this.rootCandidates().length) return this.markRemoteRoutesFresh();
+    const candidates = this.rootCandidates();
+    if (!candidates.length) {
+      // Only rediscover a known Root; a malformed explicit hint does not authorize a new hub.
+      if (this.rootConfigError && (this.rootHost || this.rootHostId) && this.config.discovery &&
+          process.env.CAFE_DISCOVERY !== "0" && this.rootAddresses.discoveryAvailable) {
+        this.discoverRootOnce();
+        this.scheduleReconnect();
+      }
+      return this.markRemoteRoutesFresh();
+    }
     // Fail-closed (v4-6 §10.3, #79): a TLS Host that has not enrolled the network CA does not dial its
     // Root at all — a plaintext uplink is exactly the downgrade TLS exists to prevent. The enrolment
     // retry reconnects once it succeeds.
@@ -8524,16 +8535,26 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return;
     }
     const gen = ++this.dialGen;
-    void this.dialRoot(this.nextRootTarget(), gen);
+    void this.dialRoot(this.rootAddresses.pick(candidates, candidates[0]!), gen);
+  }
+
+  private rootHint: Readonly<{ raw?: string; address?: string }> = {};
+
+  /** Identifies one configured intent, independently of the last good uplink or learned addresses. */
+  get rootAddressSetting(): Readonly<{ raw?: string; address?: string }> {
+    const raw = this.config.root;
+    if (raw !== this.rootHint.raw) this.rootHint = { raw, address: raw ? parseRootAddress(raw) : undefined };
+    return this.rootHint;
+  }
+
+  get rootConfigError(): string | undefined {
+    const { raw, address } = this.rootAddressSetting;
+    return !this.isRoot && raw && !address ? ROOT_ADDRESS_REQUIREMENT : undefined;
   }
 
   /** Where this Host may look for its Root: the configured address, the last one that worked, learned ones. */
   rootCandidates(): string[] {
-    return this.rootAddresses.candidates(this.config.root);
-  }
-
-  private nextRootTarget(): string {
-    return this.rootAddresses.pick(this.rootCandidates(), this.config.root!);
+    return this.rootAddresses.candidates(this.rootAddressSetting.address);
   }
 
   /** A dial failed or a working address dropped: try the next candidate, and rediscover now and then. */
@@ -8654,7 +8675,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // A rotated candidate may answer from a different Root (same token, a sibling network, a
         // spoofed discovery answer). Only an address the person set is trusted to change the Root.
         const knownRoot = this.rootHost ?? this.store.getKv<string>("rootHost");
-        if (target !== this.config.root && knownRoot && hello.host !== knownRoot) {
+        if (target !== this.rootAddressSetting.address && knownRoot && hello.host !== knownRoot) {
           throw new Error(`this address answers as root '${hello.host}', but the Root was '${knownRoot}'; refusing it (run \`cafe root set <host:port>\` if the Root really moved)`);
         }
         if (this.tlsContext?.network) {
@@ -8869,8 +8890,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.assertSettingsWritable();
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
     const alreadyExpected = this.expectsRoot();
+    const hadAddress = !!this.rootAddressSetting.address;
     const clean = opts.alreadySaved ? assertRootAddress(addr) : saveRootAddress(this.store.home, addr);
     this.config.root = clean;
+    this.rootHint = { raw: clean, address: clean };
+    clearTimeout(this.reconnectTimer);
+    ++this.dialGen;
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
@@ -8887,7 +8912,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         oldPeer.closed();
       }
       this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
-      this.connectRoot();
+      if (!hadAddress && this.tlsContext?.enrol && !this.tlsContext.network) this.startEnrolmentRetry();
+      else this.connectRoot();
     } catch (error) {
       // The save and adoption already happened. Do not report a pre-commit refusal.
       this.log(`could not start the Root reconnection: ${(error as Error).message}`);
@@ -9204,7 +9230,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       rootOnline: this.rootOnline,
       ...(this.rootRefusal && !this.isRoot ? { rootRefusal: this.rootRefusal } : {}),
       rootExpected: this.expectsRoot(),
-      configuredRoot: this.config.root,
+      configuredRoot: this.rootAddressSetting.address,
+      rootConnected: this.rootConnected,
+      rootConfigError: this.rootConfigError,
       pending,
       webStale,
       webBuildBehind,

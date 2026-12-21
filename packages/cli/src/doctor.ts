@@ -8,6 +8,7 @@ import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, foreignDaemonStep, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
 import { describeFetchError } from "../../daemon/src/net-errors.ts";
+import { parseRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../daemon/src/net/addresses.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
@@ -301,6 +302,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     );
   }
 
+  const configuredRoot = !daemonInfo && cfg.root ? parseRootAddress(cfg.root) : undefined;
   if (daemonInfo) {
     const verifiedLocal = !!opts.verifyHome && isLoopbackAddr(opts.base);
     // #384: use the same explicit expectation as the Web. The absence of a configured address
@@ -308,18 +310,20 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const local = verifiedLocal && !usesHub(cfg)
       ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
       : undefined;
-    checks.push(rootCheck(hubLink(daemonInfo), { ...(local ? { local } : {}), ...(verifiedLocal && cfg.root ? { offline: "cafe root test" } : {}) }));
+    checks.push(rootCheck(hubLink(daemonInfo), { ...(local ? { local } : {}), ...(verifiedLocal && cfg.root ? { offline: "cafe root test" } : {}), configError: daemonInfo.rootConfigError }));
   } else if (cfg.mode === "root") {
     checks.push({ name: "root", level: "ok", detail: "configured as the hub; daemon not running" });
   } else if (!usesHub(cfg)) {
     // Round 166: nothing to check on a machine that uses no hub; "unknown" was jargon on a first run.
     checks.push({ name: "root", level: "ok", detail: "this machine only (no hub set)" });
-  } else if (cfg.security.mode !== "plaintext") {
+  } else if (cfg.root && !configuredRoot) {
+    checks.push(rootCheck(hubLink({ rootExpected: true }), { configError: ROOT_ADDRESS_REQUIREMENT }));
+  } else if (cfg.security.mode !== "plaintext" || !configuredRoot) {
     // TLS invariant (v4-6 §10.3): the CLI never dials the Root in plaintext with the token.
     checks.push({ name: "root", level: "warn", detail: `${cfg.root ?? "the hub"}: cannot check the hub while the daemon is not running (it holds the encrypted link)`, next: "cafe daemon start" });
   } else {
     try {
-      const res = await get(`http://${cfg.root}/api/health`, { signal: AbortSignal.timeout(1500), headers });
+      const res = await get(`http://${configuredRoot}/api/health`, { signal: AbortSignal.timeout(1500), headers });
       if (!res.ok) {
         throw new Error(
           res.status === 401

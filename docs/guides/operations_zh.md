@@ -24,7 +24,7 @@ retention:
 
 **哪些配置会热生效**：`router.*` 和 `root` 不需要重启。在线修改路由设置时，Daemon 先确认能用，再保存和切换；检查失败会保留原设置和正在工作的路由器。显式设置了 `CAFE_DAEMON` 时，路由修改只发给该 Daemon。手改 `config.yml` 后，可用 `cafe router apply` 应用已保存的路由设置；如果应用失败，文件仍保留修改，`cafe config diff` 会列出差异。`cafe config apply` 还会应用保存的中心节点地址。`mode`、`host`、`port`、`advertise`、`retention`、`discovery` 则在 `cafe daemon restart` 后生效。
 
-`cafe root set <addr>` 和 `cafe config set <k> <v>` 会同时更新文件；`cafe root set` 还会更新正在运行的连接。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
+`cafe root set <host:port>` 和 `cafe config set root <host:port>` 是同一个操作。Daemon 在线时会保存地址并开始重连；JSON 的 `applied: true` 表示地址已生效，不表示中心节点已经连上。用 `CAFE_DAEMON` 指定目标后只会修改该目标，连不到也不会改本机文件。未指定目标且本机 Daemon 已停止时，只保存，等下次启动生效。格式错误的地址不落盘；连接结果用 `cafe status` 查看。容器或 NAT 里的 Daemon 要把 `advertise` 设成 Root 能访问的地址，否则 Root 不会记录一个不可达的回连地址。
 
 同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 找到 Root，`cafe root discover` 可手动查看。明文网络上只找到一个时会自动连（token 仍需手动设置）。加密网络（默认）上中心节点只接受登记过的机器，所以 Daemon 只在日志里说明怎么加入：在中心节点上运行 `cafe host invite`，再在本机运行它打印的 `cafe connect` 命令。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。`cafe daemon install --root` 同时把本机设为 Root，和 `cafe daemon start --root` 一样：角色先存进 `config.yml`，即使自启动没装上也保留；安装失败只撤掉它自己写的服务定义。如果 launchd 里这个作业被禁用了（`launchctl disable`），`cafe daemon install` 会重新启用并说明；`cafe daemon start` 不会替你启用。作业下的 daemon 起不来时（比如端口被占），install、start、restart 会直接打印 daemon 自己给出的原因，作业每 10 秒重试一次，原因消除后自己起来（`cafe daemon uninstall` 可停止重试）。Linux 上请在该用户的真实登录里运行：用 `su` 或 `sudo -u` 切过来的，先 `export XDG_RUNTIME_DIR=/run/user/$(id -u)`；完全没有用户会话的，用 `sudo loginctl enable-linger <用户名>`。详见 [`docs/specs/v2-3-discovery-autostart.md`](../specs/v2-3-discovery-autostart.md)。
 

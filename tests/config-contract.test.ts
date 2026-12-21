@@ -51,6 +51,12 @@ describe("config diff", () => {
     expect(diffConfig(file, running)).toEqual([{ key: "router.model", file: "p/new", running: "p/old", mode: "hot" }]);
   });
 
+  it("does not suggest hot apply when a saved Root hint has been removed", () => {
+    expect(diffConfig({}, { root: "10.0.0.1:4877" })).toEqual([
+      { key: "root", file: undefined, running: "10.0.0.1:4877", mode: "restart-required" },
+    ]);
+  });
+
   it("returns nothing when the running daemon already matches the file", () => {
     const same = { host: "a", router: { model: "p/m", learn: true }, retention: { days: 7 } };
     expect(diffConfig(same, structuredClone(same))).toEqual([]);

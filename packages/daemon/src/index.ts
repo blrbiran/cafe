@@ -15,7 +15,7 @@ import { canonicalPathOrMissing, rosterFileMatches } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { rosterDriftSummary } from "@cafe/protocol";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
-import { advertisedAddress } from "./net/addresses.ts";
+import { advertisedAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
 import { ensureLeaf, leafNeedsRenewal, readLeaf, tlsPaths, writeLeaf } from "./tls/store.ts";
 import { bootstrapCa, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
@@ -286,6 +286,7 @@ function followHub(home: string, daemon: Daemon, version: string): FollowControl
     blocked: () => {
       const config = daemon.config;
       if (daemon.isRoot || !config.root) return NOT_A_CHILD;
+      if (daemon.rootConfigError) return `${daemon.rootConfigError}\nnext: ${ROOT_ADDRESS_NEXT}`;
       if (config.security?.mode !== "tls") return "this network is not encrypted, so this machine cannot fetch code from its hub\nnext: install the hub's cafe release on this machine, then cafe daemon restart";
       if (!daemon.rootHostId || !daemon.tlsContext?.network) return "this machine has not joined its hub with an invitation, so it cannot verify the hub\nnext: cafe host invite on the hub, then the cafe connect it prints here";
       if (!canExecve()) return `this Node (${process.versions.node}) cannot update cafe in place\nnext: install the hub's cafe release on this machine, then cafe daemon restart`;
@@ -294,7 +295,9 @@ function followHub(home: string, daemon: Daemon, version: string): FollowControl
     hub: async () => {
       const ctx = daemon.tlsContext!;
       const { cert, key } = ctx.current();
-      return { address: await tlsAddressOf(daemon.config.root!, { ca: ctx.ca }), rootHostId: daemon.rootHostId!, tls: { ca: ctx.ca, cert, key } };
+      const address = daemon.rootAddressSetting.address;
+      if (!address) throw new Error(ROOT_ADDRESS_REQUIREMENT);
+      return { address: await tlsAddressOf(address, { ca: ctx.ca }), rootHostId: daemon.rootHostId!, tls: { ca: ctx.ca, cert, key } };
     },
     log: (m) => daemon.log(m),
   });
@@ -401,7 +404,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           let ca = boot.ca;
           let pendingRoot = boot.pendingRoot;
           const remote = !isRoot && !!config.root;
-          if (remote) ca = { ...ca, key: "" };
+          if (remote && !pendingRoot) ca = { ...ca, key: "" };
           trustCaForClient(ca.cert);
           if (boot.enroll && !security.caFingerprint) {
             patchConfig(home, (raw) => raw.security?.tls?.caFingerprint ? [] : [[["security", "tls", "caFingerprint"], boot.enroll]]);
@@ -416,10 +419,11 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           const rootHostId = config.security.tls.rootHostId ?? daemon.rootHostId;
           daemon.tlsNeedsEnrollment = remote && (!enrolledHostId || !rootHostId);
           const enrollmentRequired = "this Host needs enrollment with a one-use Root invitation";
-          const renewFromRoot = async (sans: string[], key: string, rootCa = ca.cert) => {
-            if (!config.root || !rootHostId || !enrolledHostId) throw new Error("run `cafe connect <root> --invite <code>` to enroll this Host");
+          const renewFromRoot = async (sans: string[], key: string, rootCa = ca.cert, address = daemon.rootAddressSetting.address) => {
+            if (!address && daemon.rootConfigError) throw new Error(daemon.rootConfigError);
+            if (!address || !rootHostId || !enrolledHostId) throw new Error("run `cafe connect <root> --invite <code>` to enroll this Host");
             const publicKey = createPublicKey(key).export({ format: "pem", type: "spki" }).toString();
-            return renewHostFromRoot(await tlsAddressOf(config.root, { ca: rootCa }), rootCa, config.token, {
+            return renewHostFromRoot(await tlsAddressOf(address, { ca: rootCa }), rootCa, config.token, {
               rootHostId, hostId, privateKey: key, publicKey, sans,
             });
           };
@@ -444,7 +448,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
             }
           }
           if (pendingRoot) {
-            ca = await generateCa();
+            if (!boot.pendingRoot) ca = await generateCa();
             active = await issueHostLeaf(ca, leafSans(), hostId);
             trustCaForClient(ca.cert);
           }
@@ -516,13 +520,20 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
             ...(pendingRoot && config.root
               ? {
                   enrol: async () => {
-                    const enrolled = await fetchRootCa(config.root!, config.security.tls.caFingerprint, config.token);
+                    const intent = daemon.rootAddressSetting;
+                    if (!intent.address) throw new Error(ROOT_ADDRESS_REQUIREMENT);
+                    const assertCurrent = () => {
+                      assertCanWriteLeaf();
+                      if (daemon.rootAddressSetting !== intent) throw new Error("the configured Root changed; retrying with the new address");
+                    };
+                    const enrolled = await fetchRootCa(intent.address, config.security.tls.caFingerprint, config.token);
+                    assertCurrent();
                     if (!enrolledHostId || !rootHostId || !existingHostLeaf) {
                       throw new Error("this Host has no Host identity yet: on the Root run `cafe host invite`, then run `cafe connect <root> --invite <code>` here");
                     }
-                    const renewed = await renewFromRoot(leafSans(), existingHostLeaf.key, enrolled.cert);
+                    const renewed = await renewFromRoot(leafSans(), existingHostLeaf.key, enrolled.cert, intent.address);
                     if (!issuedBy(enrolled.cert, renewed.cert)) throw new Error("renewal was not signed by the pinned Root CA");
-                    assertCanWriteLeaf();
+                    assertCurrent();
                     const caFile = config.security.tls.ca ?? tlsPaths(home, "unused").caPath;
                     mkdirSync(join(caFile, ".."), { recursive: true });
                     writeFileSync(caFile, enrolled.cert, { mode: 0o644 });
@@ -534,7 +545,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
                     recordLocal(renewed.cert);
                     trustCaForClient(enrolled.cert);
                     daemon.tlsContext!.network = true;
-                    daemon.setRoot(config.root!);
+                    daemon.connectRoot();
                   },
                 }
               : {}),
