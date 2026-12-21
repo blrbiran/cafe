@@ -350,6 +350,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 #457｜保留部分解决，等 owner 发 npm 0.2.0 后更新五处版本提示，并按 README 从干净环境验两机。
 ```
 
+**集成与部署。** 本轮已快进合入本地 `main`，合并后 typecheck、定向 66/66 通过。owner 已授权推送；普通 `git push origin main` 被 auto mode 拦截，理由是公开仓库的交接内容来自私有测试台账，需要人工复核。未换方式推送。远端仍在 Round 175，Round 176 未触发 CI。Web 本机已构建，旧 daemon 仍健康，未重启。人工确认并推送后，核对 8 个 CI job；通过再重启本机，回读新进程、协议/schema、Web 构建、doctor 和 daemon/worker 日志。保留 `round-176` 分支。
+
 **接手核对。** 先查本地与远端 `main`、对应 CI 以及本机 `cafe daemon status` / `cafe doctor`，以现场为准。`#376/#474` 待有授权的两端闭库副本后，先用 `scripts/legacy-history-evidence.ts` 对一个原 Thread/Order 只读核查；不要靠正常游标已到顶判定补齐。npm 未发布。
 
 Earlier rounds (Round 175 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
