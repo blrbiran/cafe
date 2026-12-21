@@ -352,7 +352,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **下一步 / 等人。**
 - **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz`（或 owner 习惯的方式）→ 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。
-- **CI**：推送后看 `native-service`（macOS + Ubuntu × Node 22.19/24）的两项原地更新检查和 `hub-follow` job；它们是第一次在 CI 上跑，红了由下一轮修。
+- **CI（已绿）**：推送后 CI 全部通过，包括 `hub-follow` job 和 `native-service` 四个组合（macOS launchd / Ubuntu systemd × Node 22.19 / 24）上的两项原地更新检查（PID 不变、任务定义不变；起不来的版本自己退回、任务仍在运行）。
 - **stage 2 / #376**：等 ssh1 手动装一次协议 10（之后它会自己跟上 hub）。
 - **遗留进程（等 owner 处理）**：上一个 session（00:29–02:58）的测试漏了 6 个 daemon（命令行 `.../cafe/packages/cli/src/main.ts daemon run`，`CAFE_HOME=/var/folders/.../cafe-hub-invite-*`，目录已删），以及更早轮次的十余个同类进程；本 session 自己漏的 7 个已停。可用 `ps eww -o pid,lstart,command | grep cafe-hub-invite` 找出后停掉。
 - 远端还有分支 `round-165`，删不删等 owner。
