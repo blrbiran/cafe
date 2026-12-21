@@ -45,7 +45,7 @@ import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   assertDaemonAddress,
   assertRootAddress,
-  parseRootAddress,
+  parseSavedRootAddress,
   ROOT_ADDRESS_REQUIREMENT,
   bareHost,
   hostWithPort,
@@ -3540,7 +3540,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Where to dial `host` directly: its pin, its record, the configured Root, then the last known address. */
   private dialAddress(host: string, rec: DaemonRecord | undefined): string | undefined {
-    return this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
+    const root = host === "root" ? this.rootAddressSetting.address : undefined;
+    return this.pinnedAddress(host) || rec?.url || (root ? `ws://${root}` : undefined) || this.config.knownDaemons[host];
   }
 
   /** What another Host actually remembered for `host`, for tests and diagnosis. */
@@ -6849,6 +6850,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private lagTimer?: ReturnType<typeof setInterval>;
   private leafTimer?: ReturnType<typeof setInterval>;
   private enrolTimer?: ReturnType<typeof setTimeout>;
+  private enrolling = false;
+  private enrolDelay = 0;
 
   /**
    * Reissue the leaf while running, once it is inside the renewal window (v4-6 §5 B). Called on a
@@ -6885,29 +6888,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   startEnrolmentRetry(): void {
     clearTimeout(this.enrolTimer);
-    let delay = this.timing.enrolRetryBaseMs;
-    const attempt = () => {
-      if (this.stopped || !this.tlsContext?.enrol || this.tlsContext.network || !this.rootAddressSetting.address) return;
-      void this.tlsContext
-        .enrol()
-        .then(() => {
-          this.tlsWaiting = undefined;
-          this.waitingLogged = false;
-          this.log(`tls: joined the network (ca ${this.tlsContext?.caFingerprint})`);
-          // Our own address now names the TLS endpoint; tell the UIs (and, via the uplink, the Root).
-          this.emitDaemons();
-        })
-        .catch((err) => {
-          const reason = (err as Error).message;
-          if (reason !== this.tlsWaiting) this.log(`tls: waiting to join the network: ${reason}`);
-          this.tlsWaiting = reason;
-          if (this.stopped) return;
-          this.enrolTimer = setTimeout(attempt, delay);
-          this.enrolTimer.unref?.();
-          delay = Math.min(this.timing.enrolRetryMaxMs, delay * 2);
-        });
-    };
-    attempt();
+    this.enrolDelay = this.timing.enrolRetryBaseMs;
+    void this.attemptEnrolment();
+  }
+
+  private async attemptEnrolment(): Promise<void> {
+    const intent = this.rootAddressSetting;
+    const tls = this.tlsContext;
+    if (this.enrolling || this.stopped || this.routerChangesStopped || !tls?.enrol || tls.network || !intent.address) return;
+    this.enrolling = true;
+    try {
+      await tls.enrol();
+      if (this.stopped || this.routerChangesStopped || intent !== this.rootAddressSetting) return;
+      this.tlsWaiting = undefined;
+      this.waitingLogged = false;
+      this.log(`tls: joined the network (ca ${tls.caFingerprint})`);
+      this.emitDaemons();
+    } catch (error) {
+      if (this.stopped || this.routerChangesStopped || intent !== this.rootAddressSetting) return;
+      const reason = (error as Error).message;
+      if (reason !== this.tlsWaiting) this.log(`tls: waiting to join the network: ${reason}`);
+      this.tlsWaiting = reason;
+      this.enrolTimer = setTimeout(() => void this.attemptEnrolment(), this.enrolDelay);
+      this.enrolTimer.unref?.();
+      this.enrolDelay = Math.min(this.timing.enrolRetryMaxMs, this.enrolDelay * 2);
+    } finally {
+      this.enrolling = false;
+      // Coalesce repeated edits: the newest address starts at the next I/O boundary, never after
+      // a previous address's backoff, and we do not accumulate requests to superseded addresses.
+      if (intent !== this.rootAddressSetting) void this.attemptEnrolment();
+    }
   }
 
   /**
@@ -8513,7 +8523,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
 
   connectRoot(): void {
-    if (this.isRoot || this.stopped) return;
+    if (this.isRoot || this.stopped || this.routerChangesStopped || this.rootOnline) return;
+    clearTimeout(this.reconnectTimer);
     // Round 102: no Root to wait for — the registry this Host has is the only one it will get.
     const candidates = this.rootCandidates();
     if (!candidates.length) {
@@ -8543,7 +8554,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Identifies one configured intent, independently of the last good uplink or learned addresses. */
   get rootAddressSetting(): Readonly<{ raw?: string; address?: string }> {
     const raw = this.config.root;
-    if (raw !== this.rootHint.raw) this.rootHint = { raw, address: raw ? parseRootAddress(raw) : undefined };
+    if (raw !== this.rootHint.raw) this.rootHint = { raw, address: raw ? parseSavedRootAddress(raw) : undefined };
     return this.rootHint;
   }
 
@@ -8840,7 +8851,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Review (Round 98 #3): an acknowledgement is the Root's, on this connection; a later Root (or the
     // same one after a restore) is published to again on connect, and only its answer counts.
     if (!online) this.rosterAcked.clear();
-    const rootAddr = this.rootConnectedAddr ?? this.config.root;
+    const rootAddr = this.rootConnectedAddr ?? this.rootAddressSetting.address;
     const rec: DaemonRecord = this.daemonRecords.get("__root__") ?? { host: this.rootHost ?? "root", hostId: this.rootHost, aliases: [], legacyAliases: [], url: rootAddr ? `ws://${rootAddr}` : "", isRoot: true, online, lastSeenAt: Date.now() };
     rec.online = online;
     if (this.rootHost) rec.host = this.rootHost;
@@ -8890,7 +8901,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.assertSettingsWritable();
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
     const alreadyExpected = this.expectsRoot();
-    const hadAddress = !!this.rootAddressSetting.address;
     const clean = opts.alreadySaved ? assertRootAddress(addr) : saveRootAddress(this.store.home, addr);
     this.config.root = clean;
     this.rootHint = { raw: clean, address: clean };
@@ -8912,7 +8922,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         oldPeer.closed();
       }
       this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
-      if (!hadAddress && this.tlsContext?.enrol && !this.tlsContext.network) this.startEnrolmentRetry();
+      if (this.tlsContext?.enrol && !this.tlsContext.network) this.startEnrolmentRetry();
       else this.connectRoot();
     } catch (error) {
       // The save and adoption already happened. Do not report a pre-commit refusal.

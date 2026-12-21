@@ -66,6 +66,21 @@ describe("Root address failover (#104)", () => {
     expect(child.daemon.rootConnected).toBe(root2.addr);
   }, 20_000);
 
+  it("keeps a valid fallback without dialing a malformed previously saved candidate", async () => {
+    const root = await startDaemon("known-root", { mode: "root" });
+    cleanup.push(root.stop);
+    const child = await startDaemon("stored-root-hints", { config: { root: "a bad address", discovery: false } });
+    cleanup.push(child.stop);
+    child.daemon.store.setKv("lastRoot", "old.test:1234/path");
+    child.daemon.store.setKv("rootAddresses", ["another.test:1234/path", root.addr]);
+    child.daemon.rootAddresses.load();
+    expect(child.daemon.rootCandidates()).toEqual([root.addr]);
+    child.daemon.connectRoot();
+    await waitFor(() => child.daemon.rootOnline);
+    expect(child.daemon.rootConnected).toBe(root.addr);
+    expect(child.daemon.rootConfigError).toContain("host:port");
+  });
+
   it("merges, dedupes and bounds the candidate list", async () => {
     const child = await startDaemon("pc1", { config: { root: "127.0.0.1:1" }, timing: FAST });
     cleanup.push(child.stop);

@@ -210,7 +210,7 @@ describe("CA bootstrap", () => {
     const { ca, rootHostId } = await enrollChild(root, root.daemon.hostId, home, "superseded-tls-child");
     const child = await startDaemon("superseded-tls-child", { home, config: {
       root: "not a Root address", security: { mode: "tls", tls: { port: 0, caFingerprint: fingerprintOf(ca), rootHostId } },
-    }, timing: { enrolRetryBaseMs: 50 } });
+    }, timing: { enrolRetryBaseMs: 20_000 } });
     cleanup.push(child.stop);
     const tlsInfo = await (await fetch(`http://${root.addr}/api/tls`)).text();
     let entered!: () => void;

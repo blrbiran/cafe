@@ -103,6 +103,11 @@ export function parseRootAddress(input: string): string | undefined {
   } catch { /* malformed host */ }
 }
 
+/** Historical join commands accepted one trailing slash. Never persist that spelling again. */
+export function parseSavedRootAddress(input: string): string | undefined {
+  return parseRootAddress(input.trim().replace(/\/$/, ""));
+}
+
 export const ROOT_ADDRESS_REQUIREMENT = "Root address must be host:port, without a scheme or path";
 export const ROOT_ADDRESS_NEXT = "cafe root set <host:port>";
 

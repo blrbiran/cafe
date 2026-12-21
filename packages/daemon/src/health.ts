@@ -94,7 +94,7 @@ export interface DoctorSnapshot {
  */
 export function rootCheck(link: HubLink, next: { local?: string; offline?: string; configError?: string } = {}): Check {
   if (next.configError) return { name: "root", level: link.kind === "online" ? "warn" : "fail",
-    detail: `config.yml: ${next.configError}${link.kind === "online" ? `; connected via ${link.hub ?? "a known address"}` : "; local agents can still talk"}`,
+    detail: `config.yml: ${next.configError}${link.kind === "online" ? `; connected via ${link.hub ?? "a known address"}` : ""}`,
     next: ROOT_ADDRESS_NEXT };
   switch (link.kind) {
     case "self": return { name: "root", level: "ok", detail: "this machine is the hub" };
@@ -211,7 +211,9 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
     if (snap.artifacts.orphanFiles) checks.push({ name: "artifact-blobs", level: "warn", detail: `${snap.artifacts.orphanFiles} orphan attachment file(s), ${snap.artifacts.orphanBytes} bytes, no record points at them`, next: "cafe artifacts gc" });
   }
 
-  checks.push(tlsCheck(snap.tls, snap.now));
+  const tls = tlsCheck(snap.tls, snap.now);
+  checks.push(snap.rootConfigError && snap.tls.mode === "tls" && !snap.tls.network
+    ? { ...tls, next: ROOT_ADDRESS_NEXT } : tls);
   if (snap.legacyHosts) {
     if (snap.legacyHosts.length) checks.push({
       name: "host-auth",

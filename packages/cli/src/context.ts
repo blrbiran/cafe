@@ -521,29 +521,36 @@ async function settingsWriter<T>(kind: "root" | "router", save: (home: string) =
   } finally { release(); }
 }
 
-async function writeSetting<T>(writer: LiveSettingsWriter, path: string, body: object, signal?: AbortSignal): Promise<T> {
-  const res = await requestAt(writer.endpoint, path, {
+function writeSetting(writer: LiveSettingsWriter, path: string, body: object, signal?: AbortSignal): Promise<Response> {
+  return requestAt(writer.endpoint, path, {
     method: "POST", headers: apiHeaders(), body: JSON.stringify({ ...body, instance: writer.instance }), signal,
   });
-  return readApiResponse<T>(res, path);
 }
+
+const ROOT_SETTINGS_PATH = "/api/root/settings";
+const rootRejectionStatuses = new Map([
+  ["bad_request", 400], ["bad_config", 400], ["is_root", 400], ["config_busy", 400], ["daemon_draining", 400],
+  ["unauthorized", 401], ["tls_required", 403], ["conflict", 409], ["not_ready", 503],
+]);
 
 export async function setRootAndApply(value: string) {
   const root = assertRootAddress(value);
   const writer = await settingsWriter("root", (home) => saveRootAddress(home, root, true));
   if ("saved" in writer) return { human: `root: ${root}\n(saved; takes effect when the daemon starts)`, data: { root: writer.saved, applied: false } };
   const unknown = () => new CliError("root_outcome_unknown", `could not confirm whether ${writer.endpoint.origin} saved the Root address\nnext: on the same selected daemon, run cafe status --json and cafe config diff --json`);
-  let result: { root?: unknown; applied?: unknown } | null;
+  let response: Response;
+  let result: { root?: unknown; applied?: unknown; error?: unknown; message?: unknown } | null;
   try {
-    result = await writeSetting(writer, "/api/root/settings", { root }, AbortSignal.timeout(8000));
-  } catch (error) {
-    if (error instanceof CliError) {
-      if (["404", "not_found"].includes(error.code)) throw new CliError("root_update_required", "the selected daemon does not support this Root operation\nnext: upgrade the selected daemon, then retry");
-      if (["bad_request", "bad_config", "is_root", "conflict", "config_busy", "not_ready", "daemon_draining", "unauthorized", "tls_required"].includes(error.code)) throw error;
+    response = await writeSetting(writer, ROOT_SETTINGS_PATH, { root }, AbortSignal.timeout(8000));
+    result = await response.json();
+  } catch { throw unknown(); }
+  if (!response.ok && typeof result?.message === "string" && typeof result.error === "string") {
+    if (response.status === 404 && result.error === "not_found" && result.message === `no such API route: POST ${ROOT_SETTINGS_PATH}`) {
+      throw new CliError("root_update_required", "the selected daemon does not support this Root operation\nnext: upgrade the selected daemon, then retry");
     }
-    throw unknown();
+    if (rootRejectionStatuses.get(result.error) === response.status) throw new CliError(result.error, result.message);
   }
-  if (result?.root !== root || result.applied !== true) throw unknown();
+  if (!response.ok || result?.root !== root || result.applied !== true) throw unknown();
   return { human: `root: ${root}\n(applied; use cafe status to check the connection)`, data: { root, applied: true } };
 }
 
@@ -552,7 +559,7 @@ async function setRouterAndApply(key: string, value: string): Promise<{ human: s
   const writer = await settingsWriter("router", (home) => setConfigValue(key, String(edit.value ?? ""), home));
   if ("saved" in writer) return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
   let res: { ok?: boolean; router?: string; model?: string; code?: string; error?: string };
-  try { res = await writeSetting(writer, "/api/router/settings", { key, value }); }
+  try { res = await readApiResponse(await writeSetting(writer, "/api/router/settings", { key, value }), "/api/router/settings"); }
   catch (error) {
     if (error instanceof CliError && ["404", "not_found"].includes(error.code)) {
       throw new CliError("router_update_required", "the selected daemon does not support this router operation; upgrade it before retrying");

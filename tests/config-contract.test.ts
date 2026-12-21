@@ -51,6 +51,10 @@ describe("config diff", () => {
     expect(diffConfig(file, running)).toEqual([{ key: "router.model", file: "p/new", running: "p/old", mode: "hot" }]);
   });
 
+  it("does not leave a semantically identical manually edited Root pending", () => {
+    expect(diffConfig({ root: "EXAMPLE.test:04777/" }, { root: "example.test:4777" })).toEqual([]);
+  });
+
   it("does not suggest hot apply when a saved Root hint has been removed", () => {
     expect(diffConfig({}, { root: "10.0.0.1:4877" })).toEqual([
       { key: "root", file: undefined, running: "10.0.0.1:4877", mode: "restart-required" },

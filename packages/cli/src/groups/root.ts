@@ -9,7 +9,7 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { hubLink, type HubLinkInput } from "@cafe/protocol";
-import { joinAddresses, parseRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
+import { joinAddresses, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
 import { CliError } from "../errors.ts";
 import { joinText } from "../join-text.ts";
 
@@ -121,7 +121,7 @@ root
       return out(detail, { hub: link.kind === "self" ? "self" : "none", ok: true, detail });
     }
     const configured = (own?.root ?? c.root) || undefined;
-    const address = configured ? parseRootAddress(configured) : undefined;
+    const address = configured ? parseSavedRootAddress(configured) : undefined;
     if (own?.rootConfigError || (configured && !address)) {
       throw new CliError("bad_config", `config.yml: ${ROOT_ADDRESS_REQUIREMENT}\nnext: ${ROOT_ADDRESS_NEXT}`);
     }

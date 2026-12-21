@@ -1,3 +1,5 @@
+import { parseSavedRootAddress } from "../net/addresses.ts";
+
 /** What the Root address book reads from the Daemon, each evaluated when used (#319 v9 rule 6). */
 export interface RootAddressesDeps {
   kv: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void };
@@ -33,8 +35,15 @@ export class RootAddresses {
 
   /** Where the Root was reachable last time, and where it said it could be reached. */
   load(): void {
-    this.learned = this.deps.kv.get<string[]>("rootAddresses") ?? [];
-    this.last = this.deps.kv.get<string>("lastRoot") ?? undefined;
+    const learned = this.deps.kv.get<string[]>("rootAddresses") ?? [];
+    this.learned = RootAddresses.valid(learned).slice(0, MAX_LEARNED);
+    const last = this.deps.kv.get<string>("lastRoot");
+    this.last = typeof last === "string" ? parseSavedRootAddress(last) : undefined;
+  }
+
+  private static valid(values: readonly string[]): string[] {
+    return [...new Set(values.map((value) => typeof value === "string" ? parseSavedRootAddress(value) : undefined)
+      .filter((address): address is string => address !== undefined))];
   }
 
   /** The configured address, the last one that worked, then learned ones; deduplicated, in that order. */
@@ -51,7 +60,7 @@ export class RootAddresses {
 
   /** Merge reported addresses: only `host:port`, deduplicated, newest first, bounded; kv only on change. */
   remember(addresses: string[]): void {
-    const clean = addresses.filter((a) => typeof a === "string" && /^[^\s:]+:\d+$|^\[[^\]]+\]:\d+$/.test(a));
+    const clean = RootAddresses.valid(addresses);
     if (!clean.length) return;
     const merged = [...new Set([...clean, ...this.learned])].slice(0, MAX_LEARNED);
     if (merged.join() === this.learned.join()) return;

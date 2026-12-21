@@ -198,9 +198,10 @@ describe("cafe connect --ca-fingerprint", () => {
     writeLeaf(h, "desk", { cert: "cert", key: "key" });
     const ca = await generateCa();
     // `connect` requires --token; a matching fingerprint is stored verbatim.
-    const r = cafe(h, "connect", "10.0.0.5:4778", "--token", "shared", "--ca-fingerprint", ca.fingerprint256);
+    const r = cafe(h, "connect", "10.0.0.5:4778/", "--token", "shared", "--ca-fingerprint", ca.fingerprint256);
     expect(r.status, r.stderr).toBe(0);
     const cfg = parse(readFileSync(join(h, "config.yml"), "utf8"));
+    expect(cfg.root).toBe("10.0.0.5:4778");
     expect(readTlsConfig(cfg).caFingerprint).toBe(ca.fingerprint256);
   });
 

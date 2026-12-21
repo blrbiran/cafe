@@ -17,7 +17,7 @@ import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, ke
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
-import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
+import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
 import { apiErrorFields, CliError, PlainCliError, cancelLinkedWorkLines } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
@@ -593,7 +593,8 @@ program
     if (/^<[^>]*>$/.test(token.trim()) || /^(TOKEN|CODE)$/i.test(token.trim())) {
       throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
     }
-    const clean = assertDaemonAddress(addr);
+    const clean = parseSavedRootAddress(addr);
+    if (!clean) throw new CliError("bad_request", `${ROOT_ADDRESS_REQUIREMENT}\nnext: cafe connect --help`);
     // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
     // write so the config cannot drift into "mode: daemon pointing at this machine".
     const pre = loadConfig(cafeHome());

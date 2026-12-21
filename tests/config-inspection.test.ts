@@ -35,6 +35,14 @@ it("reports an invalid sibling through the same config error in text and JSON", 
   expect(await run(home, "port", "--json")).toMatchObject({ rc: 0, stdout: "4777\n" });
 });
 
+it("reads a recoverable YAML value without printing parser warnings", async () => {
+  const text = "host: !label sample-host\n";
+  const { home, path } = fixture(text);
+  const r = await run(home, "host");
+  expect(r).toEqual({ rc: 0, stdout: "sample-host\n", stderr: "" });
+  expect(readFileSync(path, "utf8")).toBe(text);
+});
+
 it("reports a broken YAML location without dumping the source line", async () => {
   const { home, path } = fixture("router: [fake-private-fixture\n");
   const r = await run(home, "--json");

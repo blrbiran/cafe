@@ -114,10 +114,31 @@ it("never falls back to either the old Root route or a local save when the selec
     if (req.url === "/api/health") return res.end(JSON.stringify({ host: "older", protocolVersion: PROTOCOL_VERSION }));
     paths.push(req.url!);
     res.statusCode = 404;
-    res.end(JSON.stringify({ error: "not_found" }));
+    res.end(JSON.stringify({ error: "not_found", message: `no such API route: ${req.method} ${req.url}` }));
   });
   expect(await run(home, target, "root", "set", "127.0.0.1:1")).toMatchObject({ rc: 1, body: { error: "root_update_required" } });
   expect(paths).toEqual(["/api/root/settings"]);
+  expect(readFileSync(config(home))).toEqual(before);
+});
+
+it("does not save locally when an explicitly selected daemon is stopped", async () => {
+  const home = offline();
+  const before = readFileSync(config(home));
+  const d = await startDaemon("root-settings-stopped");
+  await d.stop();
+  expect((await run(home, `http://${d.addr}`, "root", "set", "127.0.0.1:1")).rc).toBe(1);
+  expect(readFileSync(config(home))).toEqual(before);
+});
+
+it("does not infer a missing route from a non-Cafe response", async () => {
+  const home = offline();
+  const before = readFileSync(config(home));
+  const target = await fixture((req, res) => {
+    if (req.url === "/api/health") return res.end(JSON.stringify({ host: "fixture", protocolVersion: PROTOCOL_VERSION }));
+    res.statusCode = 404;
+    res.end("not available");
+  });
+  expect(await run(home, target, "root", "set", "127.0.0.1:1")).toMatchObject({ rc: 1, body: { error: "root_outcome_unknown" } });
   expect(readFileSync(config(home))).toEqual(before);
 });
 

@@ -508,7 +508,9 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
                 swap({ cert: next.cert, key: prev.key });
                 return;
               }
-              const renewed = await renewFromRoot(names, prev.key);
+              const intent = daemon.rootAddressSetting;
+              const renewed = await renewFromRoot(names, prev.key, ca.cert, intent.address);
+              if (daemon.rootAddressSetting !== intent) throw new Error("the configured Root changed; retry renewal with the new address");
               swap({ cert: renewed.cert, key: prev.key });
             },
             /**

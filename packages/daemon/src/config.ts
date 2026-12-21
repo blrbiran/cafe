@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
-import { assertRootAddress, parseRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
+import { assertRootAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
 
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
@@ -252,6 +252,10 @@ export function diffConfig(file: unknown, running: unknown): ConfigDiff[] {
     // port: 0 means "pick a free port"; the running daemon reports the one it got.
     if (key === "port" && (a === 0 || a == null)) continue;
     if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    if (key === "root" && typeof a === "string" && typeof b === "string") {
+      const address = parseSavedRootAddress(a);
+      if (address && address === parseSavedRootAddress(b)) continue;
+    }
     out.push({ key, file: a, running: b, mode: key === "root" && !a ? "restart-required" : configApplyMode(key) });
   }
   return out;
@@ -339,7 +343,7 @@ export class ConfigValidationError extends Error {
 }
 
 function rawConfig(home: string, text = readConfigText(home) ?? null): any {
-  try { return text === null ? {} : parse(text) ?? {}; }
+  try { return text === null ? {} : parse(text, { logLevel: "error" }) ?? {}; }
   catch (error) {
     const line = (error as { linePos?: { line: number; col: number }[] }).linePos?.[0];
     throw new ConfigValidationError("bad_config", `${configPath(home)}: invalid YAML${line ? ` (line ${line.line}, column ${line.col})` : ""}`, `fix the YAML in ${configPath(home)}, then retry`);
@@ -356,9 +360,11 @@ export function configuredListenerPort(home: string): number | undefined {
 }
 
 function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
-  const key = issue.path.join(".") || editing || "config";
+  const field = issue.path.join(".") || editing || "config";
+  const record = RECORD_KEYS.find((name) => field.startsWith(`${name}.`));
+  const key = record ? `${record}.<entry>` : field;
   const port = key === "port" || key === "security.tls.port";
-  const value = leaf(raw, key);
+  const value = issue.code === "too_small" || issue.code === "too_big" || issue.code === "not_finite" ? leaf(raw, key) : undefined;
   // A malformed string can be a secret pasted into the wrong field; only show safe scalars.
   const shown = typeof value === "number" && Number.isFinite(value) ? ` ${value}` : "";
   const part = port && (issue.code === "too_small" || issue.code === "too_big")
@@ -405,7 +411,7 @@ export function readConfigForDisplay(home: string, key?: string): z.infer<typeof
   const text = readConfigText(home);
   if (text === undefined) return;
   const cfg = validatedConfig(home, DisplayConfig, text);
-  if ((!key || key === "root") && cfg.root && !parseRootAddress(cfg.root)) {
+  if ((!key || key === "root") && cfg.root && !parseSavedRootAddress(cfg.root)) {
     throw new ConfigValidationError("bad_config", `${configPath(home)}: root: ${ROOT_ADDRESS_REQUIREMENT}`, ROOT_ADDRESS_NEXT);
   }
   return cfg;

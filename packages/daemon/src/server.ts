@@ -21,7 +21,7 @@ import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
-import { assertRootAddress } from "./net/addresses.ts";
+import { parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
 import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
@@ -1569,7 +1569,8 @@ const ROUTES: Route[] = [
     let rootApplied = false;
     if ((key === undefined || key === "root") && !daemon.isRoot) {
       const saved = loadConfig(daemon.store.home).root;
-      const root = saved ? assertRootAddress(saved) : undefined;
+      const root = saved ? parseSavedRootAddress(saved) : undefined;
+      if (saved && !root) throw new RpcError("bad_request", `${ROOT_ADDRESS_REQUIREMENT}\nnext: ${ROOT_ADDRESS_NEXT}`);
       if (root && root !== daemon.rootAddressSetting.address) {
         daemon.setRoot(root, { alreadySaved: true });
         rootApplied = true;

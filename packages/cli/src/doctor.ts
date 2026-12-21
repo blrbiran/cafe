@@ -8,7 +8,7 @@ import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { cafeHome, foreignDaemonStep, homeId, loadConfig, stoppedMarker, usesHub } from "../../daemon/src/config.ts";
 import { describeFetchError } from "../../daemon/src/net-errors.ts";
-import { parseRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../daemon/src/net/addresses.ts";
+import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../daemon/src/net/addresses.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { rootCheck } from "../../daemon/src/health.ts";
@@ -302,7 +302,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     );
   }
 
-  const configuredRoot = !daemonInfo && cfg.root ? parseRootAddress(cfg.root) : undefined;
+  const configuredRoot = !daemonInfo && cfg.root ? parseSavedRootAddress(cfg.root) : undefined;
   if (daemonInfo) {
     const verifiedLocal = !!opts.verifyHome && isLoopbackAddr(opts.base);
     // #384: use the same explicit expectation as the Web. The absence of a configured address
