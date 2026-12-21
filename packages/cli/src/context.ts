@@ -9,7 +9,8 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, editConfigValue, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, stoppedMarker } from "../../daemon/src/config.ts";
+import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -46,6 +47,21 @@ function entryOf(): { main: string; here: string } {
 // Daemon access
 // ---------------------------------------------------------------------------
 
+/** A bound listener hint is considered only while the same Home's PID marker still points to it. */
+export function homeListenerHint(home: string, holder = lockHolder(home)) {
+  const hint = readDaemonEndpoint(home);
+  return hint && holder === hint.pid && hint.homeId === homeId(home) ? hint : undefined;
+}
+
+let replacedHint: string | undefined;
+
+function implicitTarget(home = cafeHome()) {
+  const hint = homeListenerHint(home);
+  const target = { home, hint, origin: daemonHttpUrl(`127.0.0.1:${hint?.port ?? loadConfig(home).port}`) };
+  if (!hint || replacedHint !== targetKey(target)) return target;
+  return { home, hint: undefined, origin: daemonHttpUrl(`127.0.0.1:${configuredListenerPort(home) ?? loadConfig(home).port}`) };
+}
+
 export function base(): string {
   const configured = process.env.CAFE_DAEMON;
   if (configured) {
@@ -57,10 +73,10 @@ export function base(): string {
     if (/^http:\/\//i.test(configured)) return configured.replace(/\/+$/, "");
     return daemonHttpUrl(configured);
   }
-  return daemonHttpUrl(`127.0.0.1:${loadConfig().port}`);
+  return implicitTarget().origin;
 }
 
-let remoteRequest: Promise<DaemonRequest> | undefined;
+let remoteRequest: { origin: string; result: Promise<DaemonRequest> } | undefined;
 /**
  * The request that must work across a protocol bump: stopping the old daemon. `/api/health` is the
  * protocol probe itself (`probe: true`, only `checkProtocol` and `healthy`); every other health read
@@ -68,34 +84,50 @@ let remoteRequest: Promise<DaemonRequest> | undefined;
  * refused by it (Round 171, walkthrough P2-1: a read sent in parallel showed the replaced daemon).
  */
 const PROTOCOL_EXEMPT = new Set(["/api/shutdown"]);
-export async function daemonRequest(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<Response> {
+type RequestOptions = { probe?: boolean; readOnly?: boolean };
+
+export async function daemonRequest(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<Response> {
   init.signal?.throwIfAborted();
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
   // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
   // every audit found the next missing one. A local request now proves the answering daemon belongs
   // to this CAFE_HOME before it is sent. `/api/health` is the probe itself and stays open, and an
   // explicit CAFE_DAEMON says the caller chose the target.
-  const endpoint = new URL(base());
-  if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
-  // Round 169: one protocol for the whole network; every request but the probe and the stop that an
-  // upgrade needs is refused before it is sent to a daemon on another protocol (checked once per process).
+  const local = process.env.CAFE_DAEMON ? undefined : implicitTarget();
+  let endpoint = new URL(local?.origin ?? base());
   if (path === "/api/health") {
-    if (!opts.probe) await requireProtocol().catch(() => undefined);
-  } else if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol();
+    if (!opts.probe && !opts.readOnly) {
+      await requireProtocol().catch(() => undefined);
+      endpoint = new URL(base()); // the user's terminal may have restarted an old release
+    }
+  } else {
+    let target = local;
+    for (let attempt = 0; ; attempt++) {
+      const proof = target && await assertOwnDaemon(target);
+      if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol({ origin: endpoint.origin, proof, readOnly: opts.readOnly });
+      if (!target) break;
+      const next = implicitTarget(target.home);
+      if (targetKey(next) === targetKey(target) && (!next.hint || (proof?.pid === next.hint.pid && proof?.startedAt === next.hint.startedAt))) break;
+      if (attempt) throw new CliError("daemon_changed", "the local daemon changed while checking it; no request was sent\nnext: retry the command");
+      target = next;
+      endpoint = new URL(next.origin);
+    }
+  }
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
-  if (!remoteRequest) {
+  if (remoteRequest?.origin !== endpoint.origin) {
     const config = loadConfig();
     const tls = readTlsConfig(config);
-    remoteRequest = pinnedRootRequest(endpoint, {
+    const result = pinnedRootRequest(endpoint, {
       caPath: tls.ca ?? tlsPaths(cafeHome(), "unused").caPath,
       caFingerprint: tls.caFingerprint,
       rootHostId: tls.rootHostId,
     }).catch((err) => {
-      remoteRequest = undefined;
+      if (remoteRequest?.result === result) remoteRequest = undefined;
       throw err;
     });
+    remoteRequest = { origin: endpoint.origin, result };
   }
-  return (await remoteRequest)(path, init);
+  return (await remoteRequest.result)(path, init);
 }
 
 /** #461: agents a person stopped on this daemon, with how they last ran (best effort: none on a failure). */
@@ -103,7 +135,7 @@ export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
 
-export async function api<T = any>(path: string, init: RequestInit = {}, opts: { probe?: boolean } = {}): Promise<T> {
+export async function api<T = any>(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<T> {
   const headers = new Headers({ "content-type": "application/json" });
   if (process.env.CAFE_TOKEN) headers.set("authorization", `Bearer ${process.env.CAFE_TOKEN}`);
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
@@ -184,9 +216,9 @@ export function localOperatorKey(): string {
 let lastHealthCode: string | undefined;
 let lastHealthError: string | undefined;
 
-export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number };
+export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number; pid?: number; startedAt?: number };
 
-let protocolChecked: Promise<DaemonHealth> | undefined;
+let protocolChecked: { key: string; result: Promise<DaemonHealth> } | undefined;
 
 /**
  * Refuse a daemon on another protocol (#319 v10 B1; Round 169: one release per network). Checked
@@ -200,36 +232,46 @@ let protocolChecked: Promise<DaemonHealth> | undefined;
  * script or `--json` gets the refusal and its next step instead: restarting the daemon that runs the
  * agent from inside its own command would cut its work off.
  */
-export function requireProtocol(): Promise<DaemonHealth> {
-  protocolChecked ??= checkProtocol().catch((err: unknown) => {
-    // An unreachable daemon is not an answer; the next call asks again.
-    if (!(err instanceof CliError)) protocolChecked = undefined;
-    throw err;
-  });
-  return protocolChecked;
+export function requireProtocol(opts: { origin?: string; proof?: DaemonHealth | false; readOnly?: boolean } = {}): Promise<DaemonHealth> {
+  const proof = opts.proof || undefined;
+  const key = JSON.stringify([opts.origin ?? base(), !!opts.readOnly, proof?.pid, proof?.startedAt, proof?.protocolVersion]);
+  if (protocolChecked?.key !== key) {
+    const result = checkProtocol(proof, !!opts.readOnly).catch((err: unknown) => {
+      // An unreachable daemon is not an answer; the next call asks again.
+      if (!(err instanceof CliError) && protocolChecked?.result === result) protocolChecked = undefined;
+      throw err;
+    });
+    protocolChecked = { key, result };
+  }
+  return protocolChecked.result;
 }
 
 /** At most one automatic restart per process: a failed or useless one is not tried again by a retry loop. */
-let restartTried = false;
+let protocolRestart: Promise<DaemonHealth> | undefined;
 
-async function checkProtocol(): Promise<DaemonHealth> {
+async function checkProtocol(proof?: DaemonHealth, readOnly = false): Promise<DaemonHealth> {
   const local = isLocalDaemon();
-  let h = await api<DaemonHealth>("/api/health", {}, { probe: true });
-  let advice = protocolAdvice(h, local);
-  if (advice?.restartFixes && !restartTried && restartsOldDaemon()) {
-    restartTried = true;
-    process.stderr.write(`cafe: this machine's daemon runs an older build (protocol ${h.protocolVersion ?? 1}); restarting it on this one (protocol ${PROTOCOL_VERSION})\n`);
-    try {
-      await (await import("./hub.ts")).restartDaemon();
-    } catch (error) {
-      throw new CliError("protocol_mismatch", `${advice.message}; restarting this machine's daemon failed: ${(error as Error).message}\nnext: cafe daemon restart`);
-    }
-    h = await api<DaemonHealth>("/api/health", {}, { probe: true });
-    advice = protocolAdvice(h, local);
-    // Restarted, still the old protocol: the autostart job runs another install of cafe.
-    if (advice?.restartFixes) {
-      throw new CliError("protocol_mismatch", `${advice.message}, even after a restart: this Home's autostart job runs another installation of cafe\nnext: run cafe daemon install from the cafe you want it to run`);
-    }
+  const h = proof ?? (process.env.CAFE_DAEMON
+    ? await api<DaemonHealth>("/api/health", {}, { probe: true })
+    : await assertOwnDaemon(implicitTarget()));
+  const advice = protocolAdvice(h, local);
+  if (advice?.restartFixes && !readOnly && restartsOldDaemon()) {
+    // A health read and a business read can arrive with independently confirmed observations.
+    // Both must wait for the same single restart, not race the attempt flag against each other.
+    protocolRestart ??= (async () => {
+      process.stderr.write(`cafe: this machine's daemon runs an older build (protocol ${h.protocolVersion ?? 1}); restarting it on this one (protocol ${PROTOCOL_VERSION})\n`);
+      try {
+        await (await import("./hub.ts")).restartDaemon(undefined, { auto: true });
+      } catch (error) {
+        throw new CliError("protocol_mismatch", `${advice.message}; restarting this machine's daemon failed: ${(error as Error).message}\nnext: cafe daemon restart`);
+      }
+      const current = await assertOwnDaemon(implicitTarget());
+      const mismatch = protocolAdvice(current, true);
+      if (mismatch?.restartFixes) throw new CliError("protocol_mismatch", `${mismatch.message}, even after a restart: this Home's autostart job runs another installation of cafe\nnext: run cafe daemon install from the cafe you want it to run`);
+      if (mismatch) throw new CliError("protocol_mismatch", protocolRefusal(mismatch));
+      return current;
+    })();
+    return protocolRestart;
   }
   if (advice) throw new CliError("protocol_mismatch", protocolRefusal(advice));
   return h;
@@ -244,7 +286,20 @@ export function restartsOldDaemon(at: { env: Record<string, string | undefined>;
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;
 
-type HomeHealth = { host?: string; homeId?: string; pid?: number };
+type HomeHealth = Partial<DaemonHealth>;
+type HomeTarget = ReturnType<typeof implicitTarget>;
+
+function targetKey({ home, origin, hint }: HomeTarget): string {
+  return JSON.stringify([home, origin, hint?.pid, hint?.startedAt]);
+}
+
+function assertListenerHint(target: HomeTarget, health: HomeHealth): void {
+  const { home, origin, hint } = target;
+  assertHealthIsMine(health, home, origin);
+  if (hint && (hint.pid !== health.pid || hint.startedAt !== health.startedAt || lockHolder(home) !== hint.pid)) {
+    throw new CliError("daemon_unconfirmed", `the listener at ${origin} no longer matches this Home's running instance\nnext: cafe daemon status`);
+  }
+}
 
 async function probeHealth(target = base(), token = process.env.CAFE_TOKEN): Promise<HomeHealth | undefined> {
   try {
@@ -273,41 +328,61 @@ export function assertHealthIsMine(h: HomeHealth, home: string, target = base())
   );
 }
 
-const ownershipChecks = new Map<string, Promise<void>>();
+const ownershipChecks = new Map<string, Promise<DaemonHealth>>();
 
-/** Share a probe across simultaneous requests to the same endpoint and Home. */
-async function assertOwnDaemon(target: string): Promise<void> {
-  if (process.env.CAFE_DAEMON) return;
-  const home = cafeHome();
-  if (!configInitialized(home)) throw notInitialized(home);
-  const key = JSON.stringify([home, target]);
+/** Share one health proof across simultaneous requests to the same candidate. */
+async function assertOwnDaemon(target: HomeTarget): Promise<DaemonHealth> {
+  const { home, hint, origin } = target;
+  if (!hint && !configInitialized(home)) throw notInitialized(home);
+  const key = targetKey(target);
   const checking = ownershipChecks.get(key);
   if (checking) return checking;
-  const check = probeHealth(target).then((h) => {
-    if (!h) throw existsSync(stoppedMarker(home))
+  const check = (async () => {
+    const h = await probeHealth(origin, "");
+    let rejected: unknown;
+    if (h) {
+      try {
+        assertListenerHint(target, h);
+        return { ...h, host: h.host ?? "?" };
+      } catch (error) { rejected = error; }
+    }
+    const configured = hint && configuredListenerPort(home);
+    if (configured) {
+      const fallback = daemonHttpUrl(`127.0.0.1:${configured}`);
+      const live = origin === fallback ? h : await probeHealth(fallback, "");
+      if (live && live.pid === lockHolder(home)) {
+        assertHealthIsMine(live, home, fallback);
+        replacedHint = key;
+        return { ...live, host: live.host ?? "?" };
+      }
+    }
+    if (rejected) throw rejected;
+    throw existsSync(stoppedMarker(home))
       ? new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start")
-      : new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${target}.\nnext: check 'cafe daemon status'`);
-    assertHealthIsMine(h, home, target);
-  }).finally(() => { ownershipChecks.delete(key); });
+      : new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${origin}.\nnext: check 'cafe daemon status'`);
+  })().finally(() => { ownershipChecks.delete(key); });
   ownershipChecks.set(key, check);
   return check;
 }
 
 export async function healthy(): Promise<boolean> {
   try {
+    const target = process.env.CAFE_DAEMON ? undefined : implicitTarget();
+    if (target?.hint) {
+      await assertOwnDaemon(target);
+      lastHealthCode = lastHealthError = undefined;
+      return true;
+    }
     const token = process.env.CAFE_TOKEN;
-    const r = await daemonRequest("/api/health", {
-      // A busy local daemon (startup recovery, a long probe) can take over a second to answer; a
-      // stopped one refuses at once, so the wider budget costs nothing when nothing is listening.
-      signal: AbortSignal.timeout(isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000),
-      ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
-    }, { probe: true });
+    const signal = AbortSignal.timeout(target || isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000);
+    const r = target
+      ? await fetch(`${target.origin}/api/health`, { signal, redirect: "error" })
+      : await daemonRequest("/api/health", { signal, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}) }, { probe: true });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
     lastHealthError = r.ok ? undefined : `HTTP ${r.status}`;
-    if (r.ok && !process.env.CAFE_DAEMON) {
-      const home = cafeHome();
-      if (!configInitialized(home)) throw notInitialized(home);
-      assertHealthIsMine(await r.json() ?? {}, home);
+    if (r.ok && target) {
+      if (!target.hint && !configInitialized(target.home)) throw notInitialized(target.home);
+      assertListenerHint(target, await r.json() ?? {});
     }
     return r.ok;
   } catch (err) {
@@ -336,11 +411,12 @@ export async function ownDaemonRunning(): Promise<boolean> {
 /** True when a daemon answers on this home's port; throws if it belongs to another home. */
 export async function assertNotForeign(home: string, scope: "current-target" | "local-preview" = "current-target", localPort?: number, expectedPid?: number): Promise<boolean> {
   const preview = scope === "local-preview";
-  const target = preview ? daemonHttpUrl(`127.0.0.1:${localPort ?? loadConfig(home).port}`) : base();
-  // The preview checks the local listener, not the target a shell token may authorize.
-  const h = await probeHealth(target, preview ? "" : process.env.CAFE_TOKEN);
+  const target = preview
+    ? { home, origin: daemonHttpUrl(`127.0.0.1:${localPort ?? loadConfig(home).port}`), hint: undefined }
+    : implicitTarget(home);
+  const h = await probeHealth(target.origin, "");
   if (!h) return false;
-  assertHealthIsMine(h, home, target);
+  assertListenerHint(target, h);
   return expectedPid === undefined || expectedPid === h.pid;
 }
 
@@ -405,14 +481,13 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   const home = cafeHome();
   const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";
-  let old: unknown;
+  let write: ReturnType<typeof editConfigValue>;
   let runningBefore: boolean;
   try {
     // Port edits are offline, including when repairing an invalid existing listener config.
     if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
-    if (!restartKey) old = configKeyPath(key).reduce<any>((o, k) => o?.[k], loadConfig(home));
     runningBefore = restartKey && !!lockHolder(home);
-    setConfigValue(key, value, home);
+    write = editConfigValue(key, value, home);
   } catch (error) {
     if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
     throw error;
@@ -424,10 +499,10 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
       : { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
   }
   if (!(await healthy())) return { human: `${key} = ${value}`, data: { [key]: value, applied: false } };
-  const res = await api<any>("/api/reload", { method: "POST" });
+  const res = await api<any>("/api/reload", { method: "POST", body: JSON.stringify({ key }) });
   if (!res.ok) {
-    setConfigValue(key, old === undefined ? "" : String(old));
-    throw new Error(`${key} was not applied: ${res.error ?? "reload failed"} (still using ${res.router}${res.model ? ` ${res.model}` : ""})`);
+    const restored = write.restore();
+    throw new Error(`${key} was not applied: ${res.error ?? "reload failed"} (still using ${res.router}${res.model ? ` ${res.model}` : ""})${restored ? "" : "\nnext: check cafe config diff; the saved file was left untouched"}`);
   }
   const running = `router: ${res.router}${res.model ? ` (${res.model})` : ""}`;
   return { human: `${key} = ${value}\n${running}`, data: { [key]: value, applied: true, ...res } };

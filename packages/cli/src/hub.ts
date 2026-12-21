@@ -12,8 +12,8 @@ import { api, base, ownDaemonRunning } from "./context.ts";
 import { captureHome, localStatusApi, type HomeManagement } from "./local-management.ts";
 
 /** Stop this Home's daemon and start it again: through the autostart job when there is one. */
-export function restartDaemon(scope = captureHome()) {
-  return scope.restart();
+export function restartDaemon(scope = captureHome(), opts?: { auto?: boolean }) {
+  return scope.restart(opts);
 }
 
 /** `inProgress`: conversations working when the daemon was restarted (100 means 100 or more). */

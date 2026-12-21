@@ -35,7 +35,7 @@ async function decoy(health: Record<string, unknown>, shutdown?: (headers: Recor
     const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", protocolVersion: PROTOCOL_VERSION, ...health }
       : url === "/api/snapshot" ? { threads: [], agents: [], daemons: [], webStale: false }
       : url === "/api/config" ? { pending: [] }
-      : url === "/api/agents" ? []
+      : url === "/api/agents" || url === "/api/baristas" ? []
       : url === "/api/shutdown" && shutdown ? shutdown(req.headers)
       : { ok: true };
     res.end(JSON.stringify(body));
@@ -130,6 +130,9 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     const r = await cafe(home, "daemon", "start");
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain(`http://127.0.0.1:${listener.port}`);
+    const ordinary = await cafe(home, "agents", "--json");
+    expect(ordinary.status, ordinary.stderr || ordinary.stdout).toBe(0);
+    expect(listener.hits).toContain("GET /api/agents");
   });
 
   it("refuses an older daemon that cannot report its CAFE_HOME (fail closed, #382)", async () => {

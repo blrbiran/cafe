@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { Command } from "commander";
 import { loadConfig } from "../../../daemon/src/config.ts";
-import { api, base, ensureDaemon, localOperatorKey, orderOwnerKey, out } from "../context.ts";
+import { api, base, ensureDaemon, localOperatorKey, orderOwnerKey, out, requireProtocol } from "../context.ts";
 
 /**
  * Spec 2026-12-19 one person §4.2: `cafe web` opens the Web UI linked to you. It mints a one-use
@@ -18,6 +18,7 @@ export function registerWeb(program: Command): void {
     .action(async (o: { print?: boolean; link?: boolean; unlinkAll?: boolean }) => {
       // Opening the Web is a person asking for cafe to run, even after a `cafe daemon stop`.
       await ensureDaemon({ explicit: true });
+      await requireProtocol(); // a terminal protocol repair may move the bound listener
       const headers = { "x-cafe-operator-key": localOperatorKey(), "x-cafe-order-owner": orderOwnerKey() };
       if (o.unlinkAll) {
         const r = await api<{ removed: number }>("/api/owner/unlink-all", { method: "POST", headers, redirect: "error" });

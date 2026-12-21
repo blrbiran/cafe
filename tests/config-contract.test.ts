@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { configApplyMode, describeConfigChange, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { configApplyMode, describeConfigChange, diffConfig, editConfigValue, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
 import { runDaemon } from "../packages/daemon/src/index.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
@@ -117,8 +117,9 @@ describe("effective startup role", () => {
     const d = await startDaemon("pending-settings", { config: { mode: "daemon", discovery: false } });
     cleanup.push(d.stop);
     writeFileSync(join(d.home, "config.yml"), "mode: root\nretention:\n  days: invalid\n");
-    d.daemon.setHostIdentity("new name");
-    expect(loadConfig(d.home)).toMatchObject({ mode: "root", displayName: "new name" });
+    const renamed = d.daemon.setHostIdentity("new name");
+    expect(readFileSync(join(d.home, "config.yml"), "utf8")).toContain("days: invalid");
+    expect(renamed.displayName).toBe("new name");
   });
 
   it("preserves the live Root address when a role read prevents a config save", async () => {
@@ -130,13 +131,15 @@ describe("effective startup role", () => {
     expect(readFileSync(join(d.home, "config.yml"), "utf8")).toBe("mode: invalid\n");
   });
 
-  it("keeps a saved port when the running daemon saves its display name", async () => {
+  it("keeps unrelated pending values when the running daemon saves its display name", async () => {
     const d = await startDaemon("saved-port");
     cleanup.push(d.stop);
     setConfigValue("port", "48111", d.home);
     setConfigValue("security.tls.port", "48112", d.home);
+    setConfigValue("retention.days", "17", d.home);
+    setConfigValue("router.model", "p/pending", d.home);
     d.daemon.setHostIdentity("new name");
-    expect(loadConfig(d.home)).toMatchObject({ port: 48111, displayName: "new name", security: { tls: { port: 48112 } } });
+    expect(loadConfig(d.home)).toMatchObject({ port: 48111, displayName: "new name", retention: { days: 17 }, router: { model: "p/pending" }, security: { tls: { port: 48112 } } });
   });
 
   it("keeps a completed persistent role edit when a running child saves other settings", async () => {
@@ -149,6 +152,56 @@ describe("effective startup role", () => {
       { key: "mode", file: "root", running: "daemon", mode: "restart-required" },
     ]) });
   });
+});
+
+it("changes only the requested branch when YAML maps share an anchor", () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-config-alias-"));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, "config.yml"), "knownDaemons: &directory\n  child: 127.0.0.1:4001\npinnedDaemons: *directory\n");
+  setConfigValue("knownDaemons.child", "127.0.0.1:4002", home);
+  expect(loadConfig(home)).toMatchObject({ knownDaemons: { child: "127.0.0.1:4002" }, pinnedDaemons: { child: "127.0.0.1:4001" } });
+});
+
+it("does not roll back a config edit over a newer write", () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-config-image-"));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  setConfigValue("router.model", "p/old", home);
+  const mine = editConfigValue("router.model", "p/first", home);
+  expect(mine.restore()).toBe(true);
+  expect(loadConfig(home).router.model).toBe("p/old");
+  const stale = editConfigValue("router.model", "p/first", home);
+  setConfigValue("router.model", "p/newer", home);
+  setConfigValue("router.model", "p/first", home); // same value, different commit
+  expect(stale.restore()).toBe(false);
+  expect(loadConfig(home).router.model).toBe("p/first");
+});
+
+it("applying a saved Root does not await an unrelated router load or write the Root back later", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const loading = new Promise<void>((resolve) => { entered = resolve; });
+  const d = await startDaemon("reload-root", { config: { discovery: false }, routerFactory: async () => {
+    entered();
+    await blocked;
+    throw new Error("the selected model is unavailable");
+  } });
+  cleanup.push(() => { release(); return d.stop(); });
+  setConfigValue("root", "127.0.0.1:41001", d.home);
+  setConfigValue("router.model", "p/slow", d.home);
+  const api = (path: string, body?: object) => fetch(`http://${d.addr}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(2_000) });
+  const older = api("/api/reload");
+  try {
+    await loading;
+    d.daemon.setRoot("127.0.0.1:41002");
+    setConfigValue("root", "127.0.0.1:41003", d.home);
+    const newer = await api("/api/reload", { key: "root" });
+    expect(await newer.json()).toMatchObject({ ok: true });
+    expect(d.daemon.config.root).toBe("127.0.0.1:41003");
+  } finally { release(); }
+  expect(await (await older).json()).toMatchObject({ ok: false });
+  expect(loadConfig(d.home).root).toBe("127.0.0.1:41003");
+  expect(d.daemon.config.root).toBe("127.0.0.1:41003");
 });
 
 describe("config write API", () => {

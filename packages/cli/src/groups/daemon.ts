@@ -4,7 +4,8 @@ import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
 import { installVersion } from "../launch.ts";
-import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, patchConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { authorizeDaemonStart } from "../../../daemon/src/daemon-stop.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -28,7 +29,7 @@ daemon
   .option("--root", "run as the Root Daemon")
   .option("--port <port>", "listen port", Number)
   .action(async (o) => {
-    const { runDaemon, TrialSuperseded } = await import("@cafe/daemon");
+    const { runDaemon, TrialSuperseded, DaemonStartStopped } = await import("@cafe/daemon");
     // Round 172 (#27 A2): an in-place update re-runs `<release>/bin/cafe.js daemon run <these options>`.
     const at = process.argv.findIndex((a, i) => a === "daemon" && process.argv[i + 1] === "run");
     const execve = (process as { execve?: (file: string, args: string[], env?: NodeJS.ProcessEnv) => never }).execve;
@@ -49,7 +50,7 @@ daemon
       });
     } catch (err) {
       // A trial that lost this Home to another daemon leaves without touching anything (spec §3.4).
-      if (err instanceof TrialSuperseded) { console.error(`cafe: ${err.message}`); process.exit(0); }
+      if (err instanceof TrialSuperseded || err instanceof DaemonStartStopped) { console.error(`cafe: ${err.message}`); process.exit(0); }
       throw err;
     }
     const stop = async () => {
@@ -146,8 +147,11 @@ daemon
     // Extra names are remembered, so the next automatic renewal keeps them (#91).
     const added = o.san.map((s) => s.trim()).filter((s) => s && !cfg.security.tls.sans.includes(s));
     if (added.length) {
-      cfg.security.tls.sans = [...cfg.security.tls.sans, ...added];
-      saveConfig(cfg, cafeHome());
+      patchConfig(cafeHome(), () => {
+        const current = loadConfig().security.tls.sans;
+        cfg.security.tls.sans = [...new Set([...current, ...added])];
+        return [[["security", "tls", "sans"], cfg.security.tls.sans]];
+      });
     }
     const sans = sanList({ host: cfg.host, advertise: cfg.advertise, lan: localAddresses(), extra: cfg.security.tls.sans });
     if (await healthy()) {
@@ -234,7 +238,8 @@ daemon
     let reenabled = false;
     const mark = stdoutLogMark(f.cafeHome);
     try {
-      ({ reenabled } = await (await import("../service.ts")).installManagedService(f, {
+      const { installManagedService } = await import("../service.ts");
+      ({ reenabled } = await captureHome(f.cafeHome).manage(() => installManagedService(f, {
         verifyRunning: runningHere,
         shutdown: async () => {
           const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
@@ -245,7 +250,12 @@ daemon
           await (await import("../../../daemon/src/release/maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
         },
         prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
-      }));
+        beforeStart: () => {
+          // There is a Home to stop even before a newly registered job first gets CPU time.
+          loadConfig(f.cafeHome, { persist: true });
+          authorizeDaemonStart(f.cafeHome);
+        },
+      })));
     } catch (error) {
       if (roleSaved && error instanceof Error) {
         error.message += "\nAutostart was not installed, but mode: root is saved in config.yml: the daemon runs as the Root from its next start (cafe daemon restart if it is running).";

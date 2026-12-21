@@ -132,13 +132,23 @@ try {
     return `${before} -> ${after}`;
   });
 
-  await check("daemon stop stays stopped (no restart by the manager)", async () => {
+  await check("daemon stop also fences a queued native start", async () => {
+    const before = readFileSync(definition);
     const r = cafe("daemon", "stop");
     expect(r.code === 0, `rc ${r.code}: ${r.out}`);
     await until("the daemon to stop", 20_000, async () => (await health()) ? undefined : true);
-    await sleep(15_000); // longer than launchd's ThrottleInterval and systemd's RestartSec
-    expect(!(await health()), "the daemon came back after cafe daemon stop");
-    expect(existsSync(definition), "the definition disappeared");
+    const marker = join(home, "daemon.stopped");
+    const stopped = readFileSync(marker);
+    const log = join(home, "daemon.stdout.log");
+    const offset = readFileSync(log).length;
+    // Force the same job/argv a restart queued by the manager would run; do not use CLI start.
+    const queued = platform === "darwin" ? sh("launchctl", ["kickstart", `gui/${uid}/${label}`]) : sh("systemctl", ["--user", "start", label]);
+    expect(queued.code === 0, show(queued));
+    const blocked = () => (readFileSync(log).subarray(offset).toString().match(/this Cafe Home was stopped/g) ?? []).length;
+    await until("the native invocation to observe the stop", 20_000, () => blocked() === 1 || undefined);
+    await sleep(12_000); // longer than launchd's ThrottleInterval and systemd's RestartSec
+    expect(blocked() === 1 && !job().pid && !(await health()), "the manager retried or the daemon served after stop");
+    expect(readFileSync(marker).equals(stopped) && readFileSync(definition).equals(before), "the attempted start modified the marker or job definition");
   });
 
   await check("daemon start starts it through the job", async () => {

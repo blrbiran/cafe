@@ -70,11 +70,11 @@ open http://127.0.0.1:4777/
 
 只有端口上确实没有服务在听时，命令才会自动启动 daemon。如果检查因为别的原因失败（典型是沙箱屏蔽了 localhost，比如 Codex 的只读模式），会直接说明连不上 daemon，而不是再启动一个。
 
-需要 daemon 的命令（`cafe ask`、`cafe agents`、编辑器里的 cafe 扩展）在 daemon 没运行时会顺手启动它，并在 stderr 说明；但在 `cafe daemon stop` 之后不会：它们会说 daemon 已停止，并提示 `cafe daemon start`。停止状态一直保持，直到人再次启动 cafe（`cafe daemon start` / `restart`、`cafe barista start`、`cafe web`），或装了自启动时下次登录。
+需要 daemon 的命令（`cafe ask`、`cafe agents`、编辑器里的 cafe 扩展）在 daemon 没运行时会顺手启动它，并在 stderr 说明；但在 `cafe daemon stop` 之后不会：它们会说 daemon 已停止，并提示 `cafe daemon start`。停机也会阻止服务管理器中已排队的启动，下次登录仍保持停止。用 `cafe daemon start` 或 `restart` 恢复。主动运行 `cafe barista start` 或打开 `cafe web` 也会恢复 daemon。
 
 `cafe daemon start`、`stop`、`restart` 和 `status` 只管理**当前 `CAFE_HOME`** 的 daemon，忽略继承的 `CAFE_DAEMON` 和 `CAFE_TOKEN`。`cafe status`、`cafe ask` 等普通请求仍遵循这两个变量。若测试时也要隔离普通请求，可以用 `env -u CAFE_DAEMON -u CAFE_TOKEN CAFE_HOME=/path/to/test-home cafe …`。停止前会核对进程属于当前 Home。
 
-执行 `cafe config set port <空闲端口>` 后，`daemon status` 仍显示当前正在监听的地址。`daemon restart` 会停止这个进程，再按保存的新端口启动。若 `config.yml` 里的端口无效，`start` 和 `restart` 会提示如何修复，并保留当前 daemon；已确认归属的 daemon 仍可查看或停止。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","next"?,"suggestions"?}`，`next` 是下一步），退出码 1。
+执行 `cafe config set port <空闲端口>` 后，未指定地址的本机 CLI 命令继续使用当前监听。`cafe status` 显示待生效设置，`cafe daemon restart` 应用新端口。若 `config.yml` 里的端口无效，`start` 和 `restart` 会提示如何修复，并保留当前 daemon；已确认归属的 daemon 仍可查看或停止。只读命令不再在空的 `CAFE_HOME` 里生成 `config.yml`，只有 `cafe daemon start`（或 `cafe config set`）才会。加 `--json` 时，所有错误（包括命令拼错）都在 stdout 输出一个 JSON 对象（`{"error","message","next"?,"suggestions"?}`，`next` 是下一步），退出码 1。
 
 `GET /api/health` 还返回 `startedAt` 和分清口径的指标（整表的事件权威计数 `eventAuthority` 已移到 `GET /api/metrics`，鉴权为 loopback 或 daemon token，避免 100 ms 存活探测去跑全表）：`*SinceStart` 是本次启动以来的累计，重启归零（`eventsSinceStart`、`appendBytesSinceStart`、`metaWritesSinceStart`、`metaBytesSinceStart`）；`*Total` 是库里的总量（`threadsTotal`、`indexedEventsTotal`）；`last*` 是最近一次操作的耗时（`lastSnapshotMs`、`lastSearchMs`）；`subscribedThreads` 是当前的 thread 订阅数。
 

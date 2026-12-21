@@ -20,7 +20,7 @@ import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
-import { homeId, loadConfig, saveConfig } from "./config.ts";
+import { ConfigValidationError, homeId, loadConfig, patchConfig } from "./config.ts";
 import { checkEventFilter, eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { createSseWriter, type SseWriter } from "./sse-writer.ts";
@@ -881,17 +881,15 @@ const ROUTES: Route[] = [
     const { advertise, retentionDays } = await readJsonObject(req);
     if (advertise !== undefined && advertise !== null && (typeof advertise !== "string" || !advertise.trim())) throw new RpcError("bad_request", "advertise must be a non-empty string or null");
     if (retentionDays !== undefined && retentionDays !== null && (typeof retentionDays !== "number" || !Number.isInteger(retentionDays) || retentionDays < 1)) throw new RpcError("bad_request", "retentionDays must be a positive integer or null");
-    const cfg = loadConfig(daemon.store.home);
-    if (advertise !== undefined) {
-      if (advertise === null) delete cfg.advertise;
-      else cfg.advertise = advertise.trim();
+    patchConfig(daemon.store.home, [
+      ...(advertise === undefined ? [] : [[["advertise"], advertise?.trim()]] as const),
+      ...(retentionDays === undefined ? [] : [[["retention", "days"], retentionDays ?? undefined]] as const),
+    ]);
+    try { return send(res, 200, { ok: true, restartRequired: true, pending: daemon.runtimeConfig().pending }); }
+    catch (error) {
+      if (!(error instanceof ConfigValidationError)) throw error;
+      return send(res, 200, { ok: true, restartRequired: true, pending: null, configError: error.message });
     }
-    if (retentionDays !== undefined) {
-      if (retentionDays === null) delete cfg.retention.days;
-      else cfg.retention.days = retentionDays;
-    }
-    saveConfig(cfg, daemon.store.home);
-    return send(res, 200, { ok: true, restartRequired: true, pending: daemon.runtimeConfig().pending });
   } },
   { method: "GET", path: "/api/doctor", handler: async ({ daemon, res, webStale, buildBehind }) => {
     return send(res, 200, daemon.doctor(webStale(), buildBehind()));
@@ -1543,12 +1541,17 @@ const ROUTES: Route[] = [
     daemon.setRoot(root);
     return send(res, 200, { root });
   } },
-  { method: "POST", path: "/api/reload", handler: async ({ daemon, res }) => {
+  { method: "POST", path: "/api/reload", handler: async ({ daemon, req, res }) => {
+    const { key } = await readJsonObject(req);
     const fresh = loadConfig(daemon.store.home);
+    // Apply the saved Root synchronously; an unrelated model load can neither postpone this
+    // change nor write an old address over one that arrived while that model was loading.
+    if ((key === undefined || key === "root") && !daemon.isRoot && fresh.root && fresh.root !== daemon.config.root) {
+      daemon.setRoot(fresh.root, { alreadySaved: true });
+    }
+    if (typeof key === "string" && !key.startsWith("router.")) return send(res, 200, { ok: true, ...daemon.routerStatus() });
     daemon.config.router = fresh.router;
-    const applied = await daemon.initRouter();
-    if (!daemon.isRoot && fresh.root && fresh.root !== daemon.config.root) daemon.setRoot(fresh.root);
-    return send(res, 200, applied);
+    return send(res, 200, await daemon.initRouter());
   } },
   { method: "POST", path: "/api/shutdown", handler: async ({ daemon, req, res }) => {
     const expectedPid = req.headers["x-cafe-expected-pid"];

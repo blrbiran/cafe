@@ -4,9 +4,10 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join, sep } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
-import { cafeHome, homeId, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
+import { cafeHome, homeId, loadConfig, patchConfig } from "./config.ts";
+import { checkStartAllowed, DaemonStartStopped, stopRequested } from "./daemon-stop.ts";
+export { DaemonStartStopped } from "./daemon-stop.ts";
 import { publishDaemonEndpoint } from "./daemon-endpoint.ts";
-import { assertFileImage, readFileImage, type FileImage } from "./proc/file-image.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
@@ -176,6 +177,13 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     if (decision.kind === "trial") throw new TrialSuperseded();
     throw busy();
   }
+  try { checkStartAllowed(home); }
+  catch (error) {
+    try {
+      if (error instanceof DaemonStartStopped && decision.kind === "trial") markTrial(home, "stopped");
+    } finally { releaseLease(); }
+    throw error;
+  }
   const notes: string[] = [];
   recordInstall(home, opts.install);
   if (decision.kind === "recover") {
@@ -186,7 +194,6 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     }
     if (recovery.note) notes.push(recovery.note);
   }
-  const marker = stoppedMarker(home);
   const opened: StartupResources = {};
   let releasePid: (() => void) | undefined;
   let unpublishEndpoint: (() => void) | undefined;
@@ -220,9 +227,9 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     // Its existence is not evidence of the managed writer lock.
     releasePid = acquireLock(home);
     if (!releasePid) throw busy();
-    let stopped: FileImage | undefined;
-    try { stopped = readFileImage(marker); } catch { /* leave an unreadable marker alone */ }
+    checkStartAllowed(home);
     const running = await startOwnedDaemon(home, opts, opened, stop);
+    checkStartAllowed(home);
     for (const note of notes) running.daemon.log(note);
     if (opts.handover) {
       running.daemon.handover = new Handover({
@@ -249,18 +256,21 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         // release must keep serving; the CLI can still verify it on the configured address.
         running.daemon.log(`could not publish the daemon listener hint: ${(error as Error).message}`);
       }
-      // Failed startup must not undo a stop, nor may startup clear a newer stop request.
-      if (stopped) {
-        try { assertFileImage(marker, stopped); rmSync(marker); } catch { /* a changed marker stays */ }
-      }
     }
+    checkStartAllowed(home);
     // The uplink may have completed before the follow existed, or during the trial (when checks wait).
     if (running.daemon.rootOnline) void running.daemon.follow?.check("handshake");
     return running;
   } catch (error) {
-    if (trial && !trial.settled) await trial.fail(error as Error);
+    // An async startup step can reject after a stop was written, before its next admission check.
+    let recordedStop = error instanceof DaemonStartStopped;
+    try { recordedStop ||= stopRequested(home); } catch { /* keep the original startup error */ }
+    if (trial && !trial.settled) {
+      if (recordedStop) trial.stopTrial();
+      else await trial.fail(error as Error);
+    }
     try { await stop(); } catch { /* preserve the original startup failure */ }
-    throw error;
+    throw recordedStop ? new DaemonStartStopped() : error;
   }
 }
 
@@ -299,10 +309,14 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
   let settled = false;
   // A person's stop during the trial (code review I1): the trial ends as a stop, not as a failure and
   // not by promoting itself; the record keeps the phase it interrupted, and the next start settles it.
-  const onStop = () => {
+  const stopTrial = () => {
     if (settled) return;
     done();
     try { markTrial(home, "stopped"); } catch { /* the next start treats it by its last phase */ }
+  };
+  const onStop = () => {
+    if (settled) return;
+    stopTrial();
     void stop().catch(() => {}).finally(() => hooks.exit(0));
   };
   process.once("SIGTERM", onStop);
@@ -327,7 +341,9 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
     return hooks.execve(process.execPath, [process.execPath, ...process.execArgv, bin, "daemon", "run", ...t.options], { ...process.env, [TRIAL_DONE_ENV]: String(process.pid) });
   };
   const deadline = setTimeout(() => {
-    if (!settled) void fail(new Error(`it did not serve within ${TRIAL_DEADLINE_MS / 1000} s`));
+    if (settled) return;
+    if (stopRequested(home)) { onStop(); return; }
+    void fail(new Error(`it did not serve within ${TRIAL_DEADLINE_MS / 1000} s`));
   }, Math.max(1_000, t.at + TRIAL_DEADLINE_MS - Date.now()));
   opened.onHostLinked = () => { if (!settled && readUpdateState(home).trial?.phase === "running") markTrial(home, "networked"); };
   const promoted = (async () => {
@@ -344,11 +360,12 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
       await new Promise((r) => setTimeout(r, 200));
     }
     if (settled) return;
+    if (stopRequested(home)) return; // the startup caller owns cleanup and the stopped trial record
     done();
     promote(home, t);
     opened.daemon?.log(`updated in place: cafe ${t.from} → ${t.to} (${t.reason})`);
   })();
-  return { promoted, fail, get settled() { return settled; } };
+  return { promoted, fail, stopTrial, get settled() { return settled; } };
 }
 
 async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"]): Promise<Running> {
@@ -385,8 +402,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           if (remote) ca = { ...ca, key: "" };
           trustCaForClient(ca.cert);
           if (boot.enroll && !security.caFingerprint) {
+            patchConfig(home, (raw) => raw.security?.tls?.caFingerprint ? [] : [[["security", "tls", "caFingerprint"], boot.enroll]]);
             config.security.tls.caFingerprint = boot.enroll;
-            saveRuntimeConfig(config, home);
           }
           const leafSans = () => daemon.desiredSans();
           const storedHostIdentity = daemon.store.hosts.getHostIdentityByHost(config.host);
@@ -525,9 +542,11 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           return { ca: ca.cert, currentCa: () => daemon.tlsContext!.ca, current: () => active, onRenew: (fn: () => void) => daemon.tlsContext!.onRenew(fn), ...(enrol ? { enrol } : {}) };
         })()
       : undefined;
+  checkStartAllowed(home);
   // A partially committed cancellation must be terminal before the first actor can reconnect.
   daemon.repairInterruptedCancellations();
   const server = opened.server = await startServer(daemon, { port: config.port, bind: opts.bind, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
+  checkStartAllowed(home);
   tls = tlsOpts && server.tlsPort !== undefined ? { tlsPort: server.tlsPort, current: tlsOpts.current } : undefined;
   // Our TLS endpoint, for `url()` and `/api/tls` (v4-6 §10.3).
   if (tls) daemon.tlsPort = tls.tlsPort;
@@ -580,6 +599,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
       daemon.setSupervisorBooting(false);
     }
   }
+  checkStartAllowed(home);
   let stopAdvert: (() => void) | undefined;
   let searching: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;

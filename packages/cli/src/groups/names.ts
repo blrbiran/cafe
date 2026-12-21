@@ -1,27 +1,44 @@
 import { Command } from "commander";
 import { type AgentRecord, type DaemonRecord } from "@cafe/protocol";
-import { cafeHome, loadConfig, saveConfig } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts";
+import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
 import { editHostNames, type HostNameEdit } from "../../../daemon/src/host-names.ts";
 import { joinCommandsFor } from "../../../daemon/src/net/addresses.ts";
 import { CliError } from "../errors.ts";
 import { inviteText } from "../join-text.ts";
 
-import { api, healthy, localOperatorKey, lockHolder, out } from "../context.ts";
+import { api, base, healthy, localOperatorKey, lockHolder, out } from "../context.ts";
 
-async function editCurrentHost(edit: HostNameEdit) {
+export async function editCurrentHost(edit: HostNameEdit, localOnly = false) {
+  const target = process.env.CAFE_DAEMON;
+  const home = cafeHome();
+  if (localOnly && target) {
+    const scope = (await import("../local-management.ts")).captureHome(home);
+    if ((await scope.status()).instance?.url !== base()) {
+      throw new CliError("foreign_daemon", "config set displayName only edits the current Home\nnext: unset CAFE_DAEMON, or use cafe host rename to change the selected daemon");
+    }
+  }
   if (await healthy()) {
     return { record: await api<DaemonRecord>("/api/host", { method: "POST", body: JSON.stringify(edit) }) };
   }
-  const target = process.env.CAFE_DAEMON;
-  const home = cafeHome();
-  if (target || lockHolder(home)) {
-    throw new CliError("daemon_unreachable", `Cannot reach ${target || "this Home's running daemon"}; no names were saved.\nnext: cafe daemon status`);
-  }
-  // Offline validation has only this Home's data; on reconnect route selection still handles collisions.
-  const config = loadConfig(home);
-  const { removedAliases, ...saved } = editHostNames(config, edit);
-  saveConfig({ ...config, ...saved }, home);
-  return { saved };
+  const unavailable = () => new CliError("daemon_unreachable", `Cannot reach ${target || "this Home's running daemon"}; no names were saved.\nnext: cafe daemon status`);
+  if (target || lockHolder(home)) throw unavailable();
+  const release = acquireWriterLease(home);
+  if (!release) throw unavailable();
+  try {
+    // Offline validation has only this Home's data; on reconnect route selection handles collisions.
+    let saved!: ReturnType<typeof editHostNames>;
+    patchConfig(home, (raw) => {
+      const config = loadConfig(home);
+      saved = editHostNames(config, edit);
+      return [
+        ...(raw.host === undefined ? [[["host"], config.host]] as const : []),
+        ...(raw.token === undefined ? [[["token"], config.token]] as const : []),
+        [["displayName"], saved.displayName], [["aliases"], saved.aliases], [["legacyAliases"], saved.legacyAliases],
+      ];
+    });
+    return { saved };
+  } finally { release(); }
 }
 
 /** Round 92 (#319 v9 E2): the `names` commands, registered by main.ts in their original order. */

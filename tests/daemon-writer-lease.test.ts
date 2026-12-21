@@ -93,6 +93,9 @@ it("publishes the bound listener and still finds it when the next port is invali
   expect((await status.exit).code).toBe(0);
   expect(status.output()).toContain(base);
   expect(status.output()).toMatch(/config\.yml.*port.*70000/);
+  const summary = cli(dir, "status", "--json");
+  expect((await summary.exit).code, summary.output()).toBe(0);
+  expect(JSON.parse(summary.output())).toMatchObject({ running: true, base, configError: expect.stringMatching(/port.*70000/) });
   expect(JSON.parse(readFileSync(join(dir, "daemon.endpoint.json"), "utf8"))).toMatchObject({ pid, homeId, startedAt, port: Number(new URL(base).port) });
   const stop = cli(dir, "daemon", "stop");
   expect((await stop.exit).code, stop.output()).toBe(0);
@@ -131,9 +134,11 @@ it("restarts the same Home from its bound endpoint onto a newly saved port", asy
   expect((await changed.exit).code, changed.output()).toBe(0);
   expect(changed.output()).toContain("restart required");
   const next = `http://127.0.0.1:${address.port}`;
-  const pending = cli(dir, "ask", "--json", "a pending port must not claim the daemon started");
-  expect((await pending.exit).code, pending.output()).toBe(1);
-  expect(JSON.parse(pending.output())).toMatchObject({ error: "daemon_config_pending", message: expect.stringContaining(base), next: "cafe daemon restart" });
+  const status = cli(dir, "status", "--json");
+  expect((await status.exit).code, status.output()).toBe(0);
+  expect(JSON.parse(status.output())).toMatchObject({ running: true, base, pending: [expect.objectContaining({ key: "port" })] });
+  const threads = cli(dir, "threads", "--json");
+  expect((await threads.exit).code, threads.output()).toBe(0);
   const previous = await (await fetch(`${base}/api/health`)).json();
   const restart = cli(dir, "daemon", "restart");
   try {
@@ -178,17 +183,38 @@ it("rejects a contender before first config or business writes without a PID mar
 it("releases ownership when config parsing fails", async () => {
   const dir = home();
   const opts = { home: dir, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {} };
-  const marker = join(dir, "daemon.stopped");
-  writeFileSync(marker, "stopped by the operator\n");
   writeFileSync(join(dir, "config.yml"), "security: [unterminated\n");
   await expect(runDaemon(opts)).rejects.toThrow(/config\.yml: invalid YAML \(line \d+, column \d+\)/i);
   expect(existsSync(join(dir, "daemon.lock"))).toBe(false);
-  expect(readFileSync(marker, "utf8")).toBe("stopped by the operator\n");
   configure(dir);
   const running = await runDaemon(opts);
-  try { expect(existsSync(marker)).toBe(false); }
-  finally { await running.stop(); }
+  await running.stop();
 });
+
+it("leaves a stopped Home offline when an already queued service runner starts", async () => {
+  const dir = home();
+  configure(dir);
+  const socket = createServer();
+  await new Promise<void>((done) => socket.listen(0, "127.0.0.1", done));
+  const port = (socket.address() as { port: number }).port;
+  await new Promise<void>((done) => socket.close(() => done()));
+  expect((await cli(dir, "config", "set", "port", String(port)).exit).code).toBe(0);
+  const stop = cli(dir, "daemon", "stop");
+  expect((await stop.exit).code, stop.output()).toBe(0);
+  const marker = join(dir, "daemon.stopped");
+  const stopped = readFileSync(marker, "utf8");
+  const queued = cli(dir, "daemon", "run");
+  await waitFor(() => !!queued.result() || existsSync(join(dir, "cafe.db")));
+  expect(existsSync(join(dir, "cafe.db")), queued.output()).toBe(false);
+  expect((await queued.exit).code).toBe(0);
+  expect(readFileSync(marker, "utf8")).toBe(stopped);
+  for (const command of ["start", "restart"] as const) {
+    const resume = cli(dir, "daemon", command);
+    expect((await resume.exit).code, resume.output()).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect((await cli(dir, "daemon", "stop").exit).code).toBe(0);
+  }
+}, 30_000 * timeScale);
 
 it("restores saved Supervisor state using one business connection per daemon start", async () => {
   const dir = home();

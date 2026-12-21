@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
+import { stopRequested } from "../../daemon/src/daemon-stop.ts";
 import { join } from "node:path";
 import { compareVersions, preferRelease } from "@cafe/protocol/version";
 import type { FollowOutcome } from "../../daemon/src/release/follow.ts";
@@ -147,7 +148,8 @@ export async function waitForUpdate(home: string, action: UpdateOutcome["action"
     if (!state.trial && state.hold?.version === to && state.hold.at >= since) return { ok: false, action, from, to, error: state.hold.error ?? "the update did not finish" };
     // The trial's process is gone and nothing restarted it (no service job): start the daemon, whose
     // start settles the record (code review I6), then read the outcome on the next turn.
-    if (state.trial && !processAlive(state.trial.pid)) await ensureDaemon({ explicit: true }).catch(() => {});
+    if (state.trial?.phase === "stopped" || stopRequested(home)) return { ok: false, action, from, to, error: "the daemon was stopped; run cafe daemon start to resume it" };
+    if (state.trial && !processAlive(state.trial.pid)) await ensureDaemon().catch(() => {});
     const h = await api<Health>("/api/health", {}, { probe: true }).catch(() => undefined);
     if (h && !h.update?.updating && !state.trial && entry === undefined && h.version !== to && h.update?.lastError && h.update.lastError.at >= since) {
       return { ok: false, action, from, to, error: h.update.lastError.error };

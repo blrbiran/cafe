@@ -11,7 +11,7 @@ import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
-import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
@@ -608,6 +608,20 @@ program
         throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
       }
     }
+    const saveJoin = (home: string, cert?: { host: string; rootHostId: string; fingerprint: string; publish: () => void }, expectedRoot?: string) => patchConfig(home, (raw) => {
+      if (raw.mode === "root") throw new CliError("bad_config", "this Home is now configured as a Root; no join settings were saved");
+      const existingRoot = raw.security?.tls?.rootHostId;
+      if ((cert && existingRoot && existingRoot !== cert.rootHostId) || (expectedRoot && existingRoot !== expectedRoot)) {
+        throw new CliError("bad_config", "this Home is now configured for a different Root; no join settings were saved");
+      }
+      cert?.publish(); // hold the same config lock across admission and publishing credentials
+      const fingerprint = cert?.fingerprint ?? pin;
+      return [
+        [["mode"], "daemon"], [["root"], clean], [["token"], token],
+        ...(fingerprint ? [[["security", "tls", "caFingerprint"], fingerprint]] as const : []),
+        ...(cert ? [[["host"], cert.host], [["security", "mode"], "tls"], [["security", "tls", "rootHostId"], cert.rootHostId]] as const : []),
+      ];
+    });
     let enrolledHostId: string | undefined;
     let enrolledRootId: string | undefined;
     if (o.invite) {
@@ -627,10 +641,7 @@ program
       // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
       // re-pointing an already-enrolled machine.
       const repoint = async (reason: string) => {
-        setConfigValue("mode", "daemon");
-        setConfigValue("root", clean);
-        setConfigValue("token", token);
-        if (pin) setConfigValue("security.tls.caFingerprint", pin);
+        saveJoin(home, undefined, enrolledRoot);
         out(`${reason}; this machine already belongs to the Root at ${clean}; saved that address and the new token\n${await applyNext()}`,
           { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
       };
@@ -695,17 +706,11 @@ program
           { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
         return;
       }
-      writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
-      const caFile = config.security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
-      writeFileSync(caFile, rootCa, { mode: 0o644 });
-      config.host = enrolled.host;
-      config.mode = "daemon";
-      config.root = clean;
-      config.token = token;
-      config.security.mode = "tls";
-      config.security.tls.caFingerprint = fingerprint;
-      config.security.tls.rootHostId = saved.rootHostId;
-      saveConfig(config, home);
+      saveJoin(home, { host: enrolled.host, rootHostId: saved.rootHostId, fingerprint, publish: () => {
+        writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
+        const caFile = loadConfig(home).security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
+        writeFileSync(caFile, rootCa, { mode: 0o644 });
+      } });
       pin = fingerprint;
       enrolledHostId = enrolled.hostId;
       enrolledRootId = saved.rootHostId;
@@ -721,10 +726,7 @@ program
       if (!enrolledRoot || !leaf) {
         throw new Error("this machine has not joined a Root yet: run `cafe host invite` on the Root, then re-run cafe connect with --invite <code>. Without an invitation there is no certificate to connect with, so nothing was written.");
       }
-      setConfigValue("mode", "daemon");
-      setConfigValue("root", clean);
-      setConfigValue("token", token);
-      if (pin) setConfigValue("security.tls.caFingerprint", pin);
+      saveJoin(home, undefined, enrolledRoot);
     }
     // Plain words for the person (the Host and Root IDs stay in --json); the next step depends on
     // whether this Home's daemon is running, so a fresh machine is not told to "restart" (Round 164).

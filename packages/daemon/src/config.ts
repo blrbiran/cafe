@@ -1,6 +1,8 @@
 import { cafeHomeOf } from "@cafe/protocol/home";
-import { readFileSync, realpathSync, existsSync } from "node:fs";
-import { replaceFileImage } from "./proc/file-image.ts";
+import { readFileSync, realpathSync, existsSync, lstatSync } from "node:fs";
+import { assertFileImage, readFileImage, replaceFileImage } from "./proc/file-image.ts";
+import { acquireSidecarLock } from "./writer-lease.ts";
+import { RpcError } from "@cafe/protocol/peer";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -295,9 +297,8 @@ export class ConfigValidationError extends Error {
   }
 }
 
-function rawConfig(home: string): any {
-  const text = readConfigText(home);
-  try { return text === undefined ? {} : parse(text) ?? {}; }
+function rawConfig(home: string, text = readConfigText(home) ?? null): any {
+  try { return text === null ? {} : parse(text) ?? {}; }
   catch (error) {
     const line = (error as { linePos?: { line: number; col: number }[] }).linePos?.[0];
     throw new ConfigValidationError("bad_config", `${configPath(home)}: invalid YAML${line ? ` (line ${line.line}, column ${line.col})` : ""}`, `fix the YAML in ${configPath(home)}, then retry`);
@@ -327,13 +328,19 @@ function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: st
 
 export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}): CafeConfig {
   const path = configPath(home);
-  const raw = rawConfig(home);
+  const text = readConfigText(home);
+  const raw = rawConfig(home, text ?? null);
   const parsed = CafeConfig.safeParse(raw);
   if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
   const cfg = parsed.data;
   // Persist generated defaults (token, host) so they stay stable across runs.
-  if (opts.persist && !existsSync(path)) saveConfig(cfg, home);
-  return cfg;
+  if (!opts.persist || text !== undefined) return cfg;
+  return withConfigLock(home, () => {
+    const current = readFileImage(path);
+    if (current) return loadConfig(home);
+    replaceConfigBytes(home, Buffer.from(stringify(cfg)), 0o600, () => assertFileImage(path, undefined));
+    return cfg;
+  });
 }
 
 const DisplayConfig = CafeConfig.partial({ token: true });
@@ -357,51 +364,114 @@ export function replaceConfigBytes(home: string, bytes: Buffer, mode: number, be
 }
 
 export function saveConfig(cfg: CafeConfig, home = cafeHome(), beforeReplace?: () => void) {
-  return replaceConfigBytes(home, Buffer.from(stringify(cfg)), 0o600, beforeReplace);
+  return withConfigLock(home, () => replaceConfigBytes(home, Buffer.from(stringify(cfg)), 0o600, beforeReplace));
 }
 
-/** A long-lived daemon can save a runtime-owned change, not undo an explicit disk role edit. */
-export function saveRuntimeConfig(cfg: CafeConfig, home: string): void {
-  const text = readConfigText(home);
-  if (text === undefined) { saveConfig(cfg, home); return; }
-  const saved = parse(text) ?? {};
-  const { mode } = PersistedRole.parse(saved);
-  // Listener settings belong to the next start. Do not replace them with this process's bound ports,
-  // even when the saved value is absent or needs repair.
-  saveConfig({ ...cfg, mode, port: saved.port, security: {
-    ...cfg.security, tls: { ...cfg.security.tls, port: saved.security?.tls?.port },
-  } }, home);
+function withConfigLock<T>(home: string, fn: () => T): T {
+  const release = acquireSidecarLock(home, "config-lock.db", "config lock");
+  if (!release) throw new RpcError("config_busy", "another command is saving this Home's configuration\nnext: retry the command");
+  try { return fn(); }
+  finally { release(); }
+}
+
+type ConfigMapping = Record<string, any>;
+type ConfigChange = readonly [path: readonly [string, ...string[]], value: unknown];
+
+function mapping(home: string, value: unknown): ConfigMapping {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as ConfigMapping;
+  throw new ConfigValidationError("bad_config", `${configPath(home)}: expected a mapping`, `fix the mapping in ${configPath(home)}, then retry`);
+}
+
+function editableConfigImage(path: string) {
+  try { return readFileImage(path); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || (!code && lstatSync(path).nlink > 1)) {
+      throw new ConfigValidationError("bad_config", `${path}: configuration edits require a regular file owned by this Home`, `back up and replace the linked config with a local file, then retry`);
+    }
+    throw error;
+  }
+}
+
+/** Edit the actual on-disk image, preserving fields outside the synchronous edit. */
+function editConfig<T>(home: string, edit: (raw: ConfigMapping) => { value: T; prepared?: ConfigMapping }) {
+  const path = configPath(home);
+  return withConfigLock(home, () => {
+    const before = editableConfigImage(path);
+    const raw = mapping(home, rawConfig(home, before?.bytes.toString("utf8") ?? null));
+    const { value, prepared = raw } = edit(raw);
+    const bytes = Buffer.from(stringify(prepared));
+    const written = before?.bytes.equals(bytes) ? before : replaceConfigBytes(home, bytes, 0o600, () => assertFileImage(path, before));
+    return { value, restore: () => withConfigLock(home, () => {
+      // A later write, including an edit to a sibling key, owns the file now.
+      if (!before || written === before) return false;
+      try { assertFileImage(path, written); } catch { return false; }
+      replaceConfigBytes(home, before.bytes, before.mode, () => assertFileImage(path, written));
+      return true;
+    }) };
+  });
+}
+
+function setRaw(data: ConfigMapping, key: string, value: unknown): void {
+  if (value === undefined) delete data[key];
+  else Object.defineProperty(data, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
+function copyBranch(home: string, data: ConfigMapping, key: string): ConfigMapping {
+  // YAML aliases can share object identity. An edit to one path must not affect another branch.
+  const child = !Object.hasOwn(data, key) || data[key] == null ? {} : { ...mapping(home, data[key]) };
+  setRaw(data, key, child);
+  return child;
+}
+
+/** Runtime/domain writes own a known set of fields; absent or broken sibling values are not ours to normalize. */
+export function patchConfig(home: string, edits: readonly ConfigChange[] | ((raw: ConfigMapping) => readonly ConfigChange[])) {
+  return editConfig(home, (raw) => {
+    PersistedRole.parse(raw);
+    for (const [path, value] of typeof edits === "function" ? edits(raw) : edits) {
+      let obj = raw;
+      for (const key of path.slice(0, -1)) obj = copyBranch(home, obj, key);
+      setRaw(obj, path.at(-1)!, value);
+    }
+    return { value: undefined };
+  });
 }
 
 /** Set a dotted key (e.g. `router.model`) and persist. Returns the new config. */
 export function setConfigValue(key: string, value: string, home = cafeHome()): CafeConfig {
+  return editConfigValue(key, value, home).value;
+}
+
+export function editConfigValue(key: string, value: string, home = cafeHome()) {
   if (!isConfigKey(key)) throw new Error(`unknown config key '${key}'`);
-  const raw = rawConfig(home);
-  const parts = configKeyPath(key);
-  let obj = raw;
-  let schema: z.ZodTypeAny = CafeConfig;
-  for (const p of parts.slice(0, -1)) {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new ConfigValidationError("bad_config", `${configPath(home)}: ${key} needs a mapping`, `fix ${configPath(home)}, then retry`);
-    // A map entry is data, not an object prototype property.
-    if (!Object.hasOwn(obj, p) || obj[p] == null) Object.defineProperty(obj, p, { value: {}, enumerable: true, configurable: true, writable: true });
-    obj = obj[p];
-    schema = (shapeOf(schema)?.[p] as z.ZodTypeAny | undefined) ?? schema;
+  if (["displayName", "aliases", "legacyAliases", "hostNames"].includes(configKeyPath(key)[0]!)) {
+    throw new RpcError("bad_request", "use cafe host rename, alias or unalias to change Host names");
   }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new ConfigValidationError("bad_config", `${configPath(home)}: ${key} needs a mapping`, `fix ${configPath(home)}, then retry`);
-  const last = parts.at(-1)!;
-  let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
-  while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
-  const port = key === "port" || key === "security.tls.port";
-  let input: unknown = value === "" && !port ? undefined : value;
-  if (field instanceof z.ZodNumber && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) input = Number(value);
-  if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
-  Object.defineProperty(obj, last, { value: input, enumerable: true, configurable: true, writable: true });
-  if (key === "port") {
-    const direct = SetPlaintextPort.safeParse(input);
-    if (!direct.success) throw configIssue(home, { ...direct.error.issues[0]!, path: parts }, raw, key);
-  }
-  const next = CafeConfig.safeParse(raw);
-  if (!next.success) throw configIssue(home, next.error.issues[0]!, raw, key);
-  saveConfig(next.data, home);
-  return next.data;
+  return editConfig(home, (raw) => {
+    const newHome = !configInitialized(home);
+    const parts = configKeyPath(key);
+    let obj = raw;
+    let schema: z.ZodTypeAny = CafeConfig;
+    for (const p of parts.slice(0, -1)) {
+      obj = copyBranch(home, obj, p);
+      schema = (shapeOf(schema)?.[p] as z.ZodTypeAny | undefined) ?? schema;
+    }
+    const last = parts.at(-1)!;
+    let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
+    while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
+    const port = key === "port" || key === "security.tls.port";
+    let input: unknown = value === "" && !port ? undefined : value;
+    if (field instanceof z.ZodNumber && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) input = Number(value);
+    if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
+    setRaw(obj, last, input);
+    if (key === "port") {
+      const direct = SetPlaintextPort.safeParse(input);
+      if (!direct.success) throw configIssue(home, { ...direct.error.issues[0]!, path: parts }, raw, key);
+    }
+    const next = CafeConfig.safeParse(raw);
+    if (!next.success) throw configIssue(home, next.error.issues[0]!, raw, key);
+    if (!raw.host) raw.host = next.data.host;
+    if (raw.token === undefined) raw.token = next.data.token;
+    return { value: next.data, ...(newHome ? { prepared: next.data } : {}) };
+  });
 }

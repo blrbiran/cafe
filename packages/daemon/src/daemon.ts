@@ -139,7 +139,7 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, diffConfig, loadConfig, saveRuntimeConfig } from "./config.ts";
+import { type CafeConfig, diffConfig, loadConfig, patchConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -1190,8 +1190,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * turning the LLM off both work while the daemon is running. The result says
    * what is actually running, so `/api/reload` and `cafe config set` can report it.
    */
-  async initRouter(): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
+  private routerAttempt?: { model?: string; result: Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> };
+
+  initRouter(): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
     const model = this.config.router.model;
+    const pending = this.routerAttempt;
+    if (pending && pending.model === model) return pending.result;
+    const result: ReturnType<typeof this.buildRouter> = Promise.resolve().then(() => this.buildRouter(model, () => this.routerAttempt?.result === result && this.config.router.model === model))
+      .finally(() => { if (this.routerAttempt?.result === result) this.routerAttempt = undefined; });
+    this.routerAttempt = { model, result };
+    return result;
+  }
+
+  private async buildRouter(model: string | undefined, isCurrent: () => boolean): Promise<{ ok: boolean; router: Router["name"]; model?: string; error?: string }> {
     if (!model) {
       if (this.hasInjectedRouter) return { ok: true, router: this.router.name };
       const changed = this.router.name !== "rules";
@@ -1209,14 +1220,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           new LlmRouter(await piComplete(m), new RulesRouter(), { timeoutMs: this.config.router.timeoutMs, concurrency: this.config.router.concurrency }));
       const built = await build(model);
       // The model was switched while this one loaded (a slow startup load): the newer choice stands.
-      if (this.config.router.model !== model) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
+      if (!isCurrent()) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
       this.router = built;
       this.routerModel = model;
       this.lastRouterError = undefined;
       this.log(`router: llm (${model})`);
       return { ok: true, router: this.router.name, model };
     } catch (err) {
-      if (this.config.router.model !== model) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
+      if (!isCurrent()) return { ok: true, router: this.router.name, ...(this.routerModel ? { model: this.routerModel } : {}) };
       this.lastRouterError = (err as Error).message;
       this.log(`router: llm unavailable (${this.lastRouterError}); using ${this.router.name}`);
       return { ok: false, router: this.router.name, model, error: this.lastRouterError };
@@ -1257,13 +1268,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const next = model?.trim() || undefined;
     const previous = this.config.router.model;
     if (next === previous) return this.initRouter();
+    const write = patchConfig(this.store.home, [[["router", "model"], next]]);
     this.config.router.model = next;
-    saveRuntimeConfig(this.config, this.store.home);
     const applied = await this.initRouter();
-    if (applied.ok) return applied;
-    // Roll the config back and keep the previous router running; report the failure.
-    this.config.router.model = previous;
-    saveRuntimeConfig(this.config, this.store.home);
+    if (applied.ok || this.config.router.model !== next) return applied;
+    // A newer edit owns the file, even if its value happens to equal ours.
+    if (write.restore()) this.config.router.model = previous;
+    else this.config.router.model = loadConfig(this.store.home).router.model;
+    if (this.config.router.model === next) return applied;
     const restored = await this.initRouter();
     return { ok: false, router: restored.router, ...(restored.model ? { model: restored.model } : {}), error: applied.error };
   }
@@ -3232,12 +3244,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       { displayName, aliases: addAliases, removeAliases },
       (label) => this.assertHostNameFree(label),
     );
+    patchConfig(this.store.home, [
+      ...(displayName === undefined ? [] : [[["displayName"], next.displayName]] as const),
+      [["aliases"], next.aliases], [["legacyAliases"], next.legacyAliases],
+    ]);
     if (displayName !== undefined) this.config.displayName = this.displayName = next.displayName!;
-    this.hostAliases = next.aliases;
-    this.hostLegacyAliases = next.legacyAliases;
-    this.config.aliases = this.hostAliases;
-    this.config.legacyAliases = this.hostLegacyAliases;
-    saveRuntimeConfig(this.config, this.store.home);
+    this.hostAliases = this.config.aliases = next.aliases;
+    this.hostLegacyAliases = this.config.legacyAliases = next.legacyAliases;
     const rec = this.daemonRecords.get(this.host)!;
     rec.displayName = this.displayName;
     rec.aliases = this.hostAliases;
@@ -3253,9 +3266,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rec = this.daemonRecords.get(host);
     if (!rec) throw new RpcError("not_found", `no daemon '${host}'`);
     const { removedAliases, ...next } = editHostNames(rec, { ...opts, displayName }, (label) => this.assertHostNameFree(label, host));
+    patchConfig(this.store.home, [[["hostNames", host], next]]);
     Object.assign(rec, next);
     this.config.hostNames[host] = next;
-    saveRuntimeConfig(this.config, this.store.home);
     this.children.get(host)?.notify(Methods.hostIdentity, { ...next, removeAliases: removedAliases });
     this.emitDaemons();
     return rec;
@@ -3340,8 +3353,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const record = this.daemons().find((d) => d.host === host);
     if (!record && !host) throw new RpcError("bad_request", "host is required");
     if (url === null) {
+      patchConfig(this.store.home, [[["pinnedDaemons", host], undefined]]);
       delete this.config.pinnedDaemons[host];
-      saveRuntimeConfig(this.config, this.store.home);
       const rec = this.daemonRecords.get(host);
       // A cleared pin must fall back to the address the Root verified, not keep the stale pin (#75).
       // A cleared pin goes back to what the child itself reports, then to the address the Root verified —
@@ -3359,8 +3372,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const probe = await this.rememberChildUrl(host, pin);
     const online = this.children.has(host);
     if (probe.verified) {
+      patchConfig(this.store.home, [[["pinnedDaemons", host], pin]]);
       this.config.pinnedDaemons[host] = pin;
-      saveRuntimeConfig(this.config, this.store.home);
       const rec = this.daemonRecords.get(host);
       if (rec) rec.url = this.pinnedAddress(host)!;
       this.emitDaemons();
@@ -3368,8 +3381,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else if (!online) {
       // The Host is away: remember where to look for it when it comes back. It stays unverified, so
       // it is never broadcast and never hides a reachable address (see `daemons()`).
+      patchConfig(this.store.home, [[["pinnedDaemons", host], pin]]);
       this.config.pinnedDaemons[host] = pin;
-      saveRuntimeConfig(this.config, this.store.home);
       this.log(`saved unverified address for ${host} -> ${pin} (not reachable from the Root)`);
     } else {
       this.log(`not saving ${host} address ${pin}: not reachable from the Root; keeping ${record?.url ?? "its current address"}`);
@@ -3413,12 +3426,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Written first, so a failed write leaves the forget undone rather than half-done (review §6.3).
     // Only a TLS network checks bindings; a Root switched to plaintext would revoke nothing that matters.
     const identity = this.tlsContext?.network ? this.store.hosts.getHostIdentityByHost(host) : undefined;
-    if (identity?.state === "enrolled" || identity?.state === "revoked") {
-      // The revision moves on: an invitation issued against the binding, or one being redeemed right
-      // now, no longer matches it (review §6.1); `--replace` reads the new one. #429: this holds for a
-      // machine already removed too, so every removal cancels the `--replace` invitations before it.
-      this.store.transaction(() => this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 }));
-    }
+    const maps = ["knownDaemons", "pinnedDaemons", "hostNames"] as const;
+    const config: string[] = [];
+    this.store.transaction(() => {
+      if (identity?.state === "enrolled" || identity?.state === "revoked") {
+        // A new revision invalidates even outstanding `--replace` invitations for an already revoked host.
+        this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 });
+      }
+      // A rejected file edit rolls back the binding before we change live registrations.
+      patchConfig(this.store.home, (raw) => maps.filter((key) => Object.hasOwn(raw[key] ?? {}, host)).map((key) => {
+        config.push(`${key}.${host}`);
+        return [[key, host], undefined] as const;
+      }));
+    });
     if (pinged) {
       // A connection that no longer answers: close it, so a machine that is in fact alive reconnects.
       this.children.delete(host);
@@ -3432,14 +3452,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.refusedPlaintext.delete(host);
     const ids = this.registry.all().filter((r) => r.host === host).map((r) => r.agentId);
     if (ids.length) this.broadcastDelta(this.registry.remove(ids));
-    const config: string[] = [];
-    for (const key of ["knownDaemons", "pinnedDaemons", "hostNames"] as const) {
-      if (host in this.config[key]) {
-        delete this.config[key][host];
-        config.push(`${key}.${host}`);
-      }
-    }
-    if (config.length) saveRuntimeConfig(this.config, this.store.home);
+    for (const key of maps) delete this.config[key][host];
     // A forgotten Host's rosters must not linger: a stale member name could make a bare team
     // address ambiguous or resolve to a machine that is no longer part of the network.
     this.rosterBook.deleteMany(this.rosterBook.entries().map(([key]) => key).filter((key) => key.startsWith(`${host}/`)));
@@ -8245,7 +8258,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.noteHostSeen(host, true);
     if (p.cafeVersion && p.cafeVersion !== this.version) this.log(`daemon ${host} runs cafe ${p.cafeVersion}; this root runs ${this.version}`);
     if (p.url) this.reportedUrls.set(host, p.url);
-    if (p.url) void this.rememberChildUrl(host, p.url);
+    if (p.url) {
+      const url = p.url;
+      void this.rememberChildUrl(host, url).catch(async (error) => {
+        // Learning is optional. A short config edit on the hub must not crash the uplink owner.
+        if (error instanceof RpcError && error.code === "config_busy") {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          if (this.children.get(host) === peer && !this.stopped) await this.rememberChildUrl(host, url);
+        } else throw error;
+      }).catch((error) => this.log(`could not save learned address for ${host}: ${(error as Error).message}`));
+    }
     peer.on(Methods.hostIdentity, (x: { displayName?: string; aliases?: string[]; removeAliases?: string[]; legacyAliases?: string[] }) => {
       const rec = this.daemonRecords.get(host);
       if (rec) {
@@ -8412,8 +8434,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.config.knownDaemons[host] === url) return { verified: true };
     // Forgotten while this probe was in flight (v4-8): writing it back would resurrect the Host.
     if ((this.forgotten.get(host) ?? -1) >= probeStarted) return { verified: false, error: "forgotten while the address was being checked" };
+    patchConfig(this.store.home, [[["knownDaemons", host], url]]);
     this.config.knownDaemons[host] = url;
-    saveRuntimeConfig(this.config, this.store.home);
     this.log(`known daemon ${host} -> ${url}`);
     // Children only learn verified addresses (#75); now that this one is verified, share it.
     this.emitDaemons();
@@ -8708,31 +8730,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.rootMoved, (x: { addresses?: string[] }) => this.rootAddresses.remember(x?.addresses ?? []));
     peer.on(Methods.hostForgotten, (x: { host: string }) => this.onHostForgotten(x));
+    let nameEdit = Promise.resolve();
     peer.on(Methods.hostIdentity, (x: { displayName?: string; aliases?: string[]; removeAliases?: string[]; legacyAliases?: string[] }) => {
-      if (x.displayName) {
-        this.displayName = x.displayName;
-        this.config.displayName = x.displayName;
-      }
-      if (x.removeAliases?.length) {
-        this.hostAliases = this.hostAliases.filter((a) => !x.removeAliases!.includes(a));
-        this.config.aliases = this.hostAliases;
-      }
-      if (x.aliases) {
-        this.hostAliases = [...new Set([...this.hostAliases, ...x.aliases])];
-        this.config.aliases = this.hostAliases;
-      }
-      if (x.legacyAliases) {
-        this.hostLegacyAliases = [...new Set([...this.hostLegacyAliases, ...x.legacyAliases])];
-        this.config.legacyAliases = this.hostLegacyAliases;
-      }
-      saveRuntimeConfig(this.config, this.store.home);
-      const self = this.daemonRecords.get(this.host);
-      if (self) {
-        self.displayName = this.displayName;
-        self.aliases = this.hostAliases;
-        self.legacyAliases = this.hostLegacyAliases;
-      }
-      this.emitDaemons();
+      const apply = () => {
+        if (this.uplinkSocket !== ws || this.stopped) return;
+        const aliases = [...new Set([...this.hostAliases.filter((a) => !x.removeAliases?.includes(a)), ...(x.aliases ?? [])])];
+        const legacyAliases = [...new Set([...this.hostLegacyAliases, ...(x.legacyAliases ?? [])])];
+        patchConfig(this.store.home, [
+          ...(x.displayName ? [[["displayName"], x.displayName]] as const : []),
+          [["aliases"], aliases], [["legacyAliases"], legacyAliases],
+        ]);
+        if (x.displayName) this.displayName = this.config.displayName = x.displayName;
+        this.hostAliases = this.config.aliases = aliases;
+        this.hostLegacyAliases = this.config.legacyAliases = legacyAliases;
+        const self = this.daemonRecords.get(this.host);
+        if (self) {
+          self.displayName = this.displayName;
+          self.aliases = this.hostAliases;
+          self.legacyAliases = this.hostLegacyAliases;
+        }
+        this.emitDaemons();
+      };
+      // Preserve notification order if one must wait for a short local config edit.
+      nameEdit = nameEdit.then(async () => {
+        for (let attempt = 0; ; attempt++) {
+          try { apply(); return; }
+          catch (error) {
+            if (!(error instanceof RpcError) || error.code !== "config_busy" || attempt === 5) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+          }
+        }
+      }).catch((error) => this.log(`could not save Host names from the hub: ${(error as Error).message}`));
       return {};
     });
     peer.on(Methods.hintsUpdate, (x: { hints: Record<string, RoutingHint> }) => {
@@ -8799,11 +8827,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Change the Root address at runtime (CLI `cafe root set`, or Root dial-back). Persists to config.yml. */
-  setRoot(addr: string): void {
+  setRoot(addr: string, opts: { alreadySaved?: boolean } = {}): void {
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
     const clean = assertDaemonAddress(addr);
     const alreadyExpected = this.expectsRoot();
-    saveRuntimeConfig({ ...this.config, root: clean }, this.store.home);
+    if (!opts.alreadySaved) patchConfig(this.store.home, [[["root"], clean]]);
     this.config.root = clean;
     if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
     // The old hub's refusal says nothing about the new one; the new hub answers for itself.

@@ -40,6 +40,12 @@ config
   .argument("<value>")
   .description("set a value (e.g. router.model anthropic/claude-haiku-4-5) and reload the running daemon")
   .action(async (key: string, value: string) => {
+    if (key === "displayName") {
+      const { editCurrentHost } = await import("./names.ts");
+      const { record, saved } = await editCurrentHost({ displayName: value }, true);
+      const displayName = record?.displayName ?? saved?.displayName;
+      return out(record ? `renamed ${record.host} to ${displayName}` : `${displayName} (saved; takes effect when the daemon starts)`, { displayName, applied: !!record });
+    }
     const r = await setAndApply(key, value);
     out(r.human, r.data);
   });

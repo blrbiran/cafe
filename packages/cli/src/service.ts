@@ -207,7 +207,7 @@ export function assertServiceInstallable(f: ServiceFile, opts: ServiceJobOptions
  * every ownership and state check has passed, before any process or file changes, and is never
  * rolled back: a role the person asked for (`--root`) is theirs whether or not autostart installs.
  */
-type InstallHooks = { verifyRunning: (expectedPid?: number) => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; prepare?: () => void };
+type InstallHooks = { verifyRunning: (expectedPid?: number) => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; prepare?: () => void; beforeStart?: () => void };
 
 /** Check the job before modifying the definition; never restore over a definition someone else changed. */
 function restoreInstallDefinition(locked: LockedServiceJob, home: string, prior: FileImage | undefined, candidate: FileImage | undefined,
@@ -323,6 +323,7 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
     if (!priorLinux) {
       // Like the role, lifting a disabled override is what the person asked for and is never undone.
       reenabled = locked.enableLaunchd();
+      hooks.beforeStart?.();
       locked.bootstrapUnloadedLaunchd(candidate);
       const active = locked.inspect(home);
       if (active.kind !== "owned" || !active.loaded) throw new Error("launchd did not confirm the installed job");
@@ -345,6 +346,7 @@ async function installChecked(f: ServiceFile, locked: LockedServiceJob, initial:
         verify(false);
       }
       if (oldRunning || enablement !== "disabled") {
+        hooks.beforeStart?.();
         candidateMayHaveRun = true;
         locked.linuxInstallCommand("start");
         verify(true);

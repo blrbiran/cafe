@@ -1,15 +1,15 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { canonicalPathOrMissing } from "../../daemon/src/team-paths.ts";
-import { cafeHome, configInitialized, configuredListenerPort, ConfigValidationError, homeId, loadConfig, stoppedMarker } from "../../daemon/src/config.ts";
-import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
+import { cafeHome, configInitialized, configuredListenerPort, ConfigValidationError, homeId, loadConfig } from "../../daemon/src/config.ts";
+import { authorizeDaemonStart, recordDaemonStop, stopRequested } from "../../daemon/src/daemon-stop.ts";
 import { daemonLeaseFree, tryMaintenanceLock, waitDaemonLeaseFree } from "../../daemon/src/release/maintenance-lock.ts";
 import { readUpdateState } from "../../daemon/src/release/state.ts";
 import type { UpdateHealth } from "../../daemon/src/release/health.ts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { waitForMaintenance, assertHealthIsMine, lockHolder, LOCAL_HEALTH_TIMEOUT_MS, notInitialized, startLocalDaemon, awaitManagedStart, stdoutLogMark } from "./context.ts";
+import { waitForMaintenance, assertHealthIsMine, lockHolder, homeListenerHint, LOCAL_HEALTH_TIMEOUT_MS, notInitialized, startLocalDaemon, awaitManagedStart, stdoutLogMark } from "./context.ts";
 import { CliError } from "./errors.ts";
 
 export type LocalInstance = { url: string; health: { host: string; pid: number; homeId: string; isRoot?: boolean; startedAt?: number; orderRecovery?: string; protocolVersion?: number; version?: string; draining?: boolean; update?: UpdateHealth; metrics?: { threadsTotal?: unknown }; [key: string]: any }; ready: boolean };
@@ -54,9 +54,10 @@ export interface HomeManagement {
   ready(pid?: number): Promise<LocalInstance | undefined>;
   managedReady(): Promise<LocalInstance | undefined>;
   uncertain(state: LocalProbe): CliError;
+  manage<T>(operation: () => Promise<T>): Promise<T>;
   start(opts?: { auto?: boolean }): Promise<LocalInstance>;
   stop(): Promise<boolean>;
-  restart(): Promise<LocalInstance>;
+  restart(opts?: { auto?: boolean }): Promise<LocalInstance>;
 }
 
 export function captureHome(path = cafeHome()): HomeManagement {
@@ -83,9 +84,7 @@ export function captureHome(path = cafeHome()): HomeManagement {
   };
   async function probe(): Promise<LocalProbe> {
     const holder = lockHolder(home);
-    const endpoint = readDaemonEndpoint(home);
-    const recorded = endpoint && endpoint.pid === holder && endpoint.homeId === id ? endpoint : undefined;
-    const configured = configuredListenerPort(home);
+    const recorded = homeListenerHint(home, holder);
     async function sample(port: number, allowLegacy: boolean): Promise<LocalProbe> {
       const target = localUrl(port);
       try {
@@ -105,14 +104,20 @@ export function captureHome(path = cafeHome()): HomeManagement {
         return { target, holder, code: errorCode(error) };
       }
     }
-    if (!recorded) return configured ? sample(configured, true) : { holder };
-    try {
-      const result = await sample(recorded.port, recorded.port === configured);
-      if (result.instance || !configured || configured === recorded.port) return result;
-    } catch (error) {
-      if (!configured || configured === recorded.port) throw error;
+    let previous: LocalProbe | undefined;
+    let rejected: unknown;
+    if (recorded) {
+      try { previous = await sample(recorded.port, false); }
+      catch (error) { rejected = error; }
     }
-    return sample(configured, true);
+    if (previous?.instance) return previous;
+    const configured = configuredListenerPort(home);
+    if (configured) {
+      const fallback = await sample(configured, true);
+      if (!rejected || fallback.instance) return fallback;
+    }
+    if (rejected) throw rejected;
+    return previous ?? { holder };
   }
   function uncertain(state: LocalProbe): CliError {
     const at = state.target ? ` at ${state.target}` : "";
@@ -144,13 +149,17 @@ export function captureHome(path = cafeHome()): HomeManagement {
   async function startOwned(opts: { auto?: boolean } = {}): Promise<LocalInstance> {
     config(); // No spawn or manager command can succeed on an invalid desired configuration.
     const state = await probe();
-    if (state.instance?.ready && state.holder === state.instance.health.pid) return state.instance;
-    if (state.instance && !state.holder) throw uncertain(state);
-    if (opts.auto && existsSync(stoppedMarker(home))) {
+    if (opts.auto && stopRequested(home)) {
       throw new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
     }
+    if (state.instance?.ready && state.holder === state.instance.health.pid) {
+      if (!opts.auto) authorizeDaemonStart(home);
+      return state.instance;
+    }
+    if (state.instance && !state.holder) throw uncertain(state);
     if (!state.holder && state.code !== "ECONNREFUSED" && state.code !== undefined) throw uncertain(state);
     if (!state.holder && hasWriter()) throw uncertain({ ...state, code: "writer_still_active" });
+    if (!opts.auto) authorizeDaemonStart(home);
     return startLocalDaemon({ local: scope });
   }
   async function shutdown(state: LocalProbe): Promise<void> {
@@ -196,25 +205,27 @@ export function captureHome(path = cafeHome()): HomeManagement {
     finally { release(); }
   }
   async function stopOwned(): Promise<boolean> {
-    const state = await status();
-    if (state.instance && (state.holder !== state.instance.health.pid || !state.instance.ready)) throw uncertain(state);
-    const marker = stoppedMarker(home);
-    mkdirSync(home, { recursive: true });
-    let wrote = false;
-    try {
-      writeFileSync(marker, `${new Date().toISOString()}\n`, { flag: "wx", mode: 0o600 });
-      wrote = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (!configInitialized(home) && !lockHolder(home) && !hasWriter()) {
+      const { serviceJob, observeServiceJob } = await import("./service-job.ts");
+      const job = serviceJob(home);
+      if (!job || observeServiceJob(job, home).kind !== "owned") throw notInitialized(home);
     }
-    if (!state.instance) return false;
-    try { await shutdown(state); }
-    catch (error) {
-      if (wrote && error instanceof CliError && error.code === "shutdown_rejected") rmSync(marker, { force: true });
-      throw error;
+    recordDaemonStop(home);
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const state = await probe();
+      if (state.instance?.ready && state.holder === state.instance.health.pid) {
+        await shutdown(state);
+        await waitStopped(state);
+        return true;
+      }
+      if (!state.instance && !state.holder && (!state.code || state.code === "ECONNREFUSED") && !hasWriter()) return false;
+      if (Date.now() >= deadline || (state.instance && !state.holder)) {
+        const detail = uncertain(state);
+        throw new CliError(detail.code, `the stop was recorded, but the daemon's exit was not confirmed: ${detail.message}`);
+      }
+      await sleep(100);
     }
-    await waitStopped(state);
-    return true;
   }
   async function checkPendingPorts(instance: LocalInstance): Promise<void> {
     const cfg = config();
@@ -232,8 +243,9 @@ export function captureHome(path = cafeHome()): HomeManagement {
       catch (error) { if (errorCode(error) === "http_port_blocked") throw uncertain({ target: localUrl(cfg.port), code: "http_port_blocked" }); }
     }
   }
-  async function restartOwned(): Promise<LocalInstance> {
+  async function restartOwned(opts: { auto?: boolean } = {}): Promise<LocalInstance> {
     config();
+    if (opts.auto && stopRequested(home)) throw new CliError("daemon_stopped", "this Cafe Home was stopped\nnext: cafe daemon start");
     let checked: LocalProbe | undefined;
     const mark = stdoutLogMark(home);
     const managed = await (await import("./service.ts")).restartManagedService(home, {
@@ -246,7 +258,7 @@ export function captureHome(path = cafeHome()): HomeManagement {
       },
       shutdown: () => shutdown(checked!),
       waitStopped: () => waitStopped(checked!),
-      beforeStart: () => { config(); },
+      beforeStart: () => { config(); if (!opts.auto) authorizeDaemonStart(home); },
     });
     if (managed) {
       let instance: LocalInstance | undefined;
@@ -259,7 +271,7 @@ export function captureHome(path = cafeHome()): HomeManagement {
       await shutdown(state);
       await waitStopped(state);
     } else if (state.holder || (state.code && state.code !== "ECONNREFUSED") || hasWriter()) throw uncertain(state);
-    return startOwned();
+    return startOwned(opts);
   }
   async function managedReady(): Promise<LocalInstance | undefined> {
     const instance = await ready();
@@ -271,8 +283,8 @@ export function captureHome(path = cafeHome()): HomeManagement {
     if (observed.kind === "owned" && observed.active && observed.mainPid === instance.health.pid && lockHolder(home) === observed.mainPid) return instance;
   }
   const scope: HomeManagement = {
-    home, config, configIssue, probe, status, ready, managedReady, uncertain,
-    start: (opts) => manage(() => startOwned(opts)), stop: () => manage(stopOwned), restart: () => manage(restartOwned),
+    home, config, configIssue, probe, status, ready, managedReady, uncertain, manage,
+    start: (opts) => manage(() => startOwned(opts)), stop: () => manage(stopOwned), restart: (opts) => manage(() => restartOwned(opts)),
   };
   return scope;
 }

@@ -12,7 +12,7 @@ import { hubLink, type HubLinkInput } from "@cafe/protocol";
 import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
 import { joinText } from "../join-text.ts";
 
-import { api, assertNotForeign, base, healthy, out, ownDaemonRunning } from "../context.ts";
+import { api, assertNotForeign, base, out, ownDaemonRunning } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `root` commands, registered by main.ts in their original order. */
 export function registerRoot(program: Command): void {
@@ -26,9 +26,12 @@ root
     // Validate before writing: a bad address used to land in config.yml first and only the live API
     // (when one was running) refused it, leaving a stopped daemon pointed at an unparsable Root (#76).
     const clean = assertDaemonAddress(addr);
-    if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
-    setConfigValue("root", clean);
-    if (await healthy()) await api("/api/root", { method: "POST", body: JSON.stringify({ root: clean }) });
+    const online = process.env.CAFE_DAEMON || await assertNotForeign(cafeHome());
+    if (online) {
+      await api("/api/root", { method: "POST", body: JSON.stringify({ root: clean }) });
+    } else {
+      setConfigValue("root", clean);
+    }
     out(`root set to ${clean}`, { root: clean });
   });
 root
