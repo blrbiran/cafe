@@ -348,6 +348,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - 多机压力对比 1 轮，本分支 209/209、基线 202/202，无新增失败。写页门禁每单 182.800 → 182.817 页（+0.01%，上限 +1%）。`perf-read --quick` 2,000 Threads：200 行 snapshot p50 28.9ms，列表 44.0ms，50 行 full channel 10.5ms；共享机高负载，数字只作本次 smoke。
 - 本地新包从临时 prefix 安装，20/20 冒烟检查通过。真实 Pi 1.7.0、OMP 19.4.1 均以默认只读启动并完成注册；这不是原生服务停机/冷启动现场复现。未调用付费模型。`round-174` 保留以便审阅，不删分支。接手用 `git log`、`cafe daemon status`、`cafe doctor` 和 `gh run list --branch main` 核对当前提交、现场、CI。
 
+- 已快进合入本地 `main`，合并后 typecheck 和 6 文件 88/88 通过。**尚未推送、尚无本轮 CI**：auto mode 拦下 `git push origin main`，需要审查待推各提交中外部台账的现场标识及归档历史。不要只看最终文件状态。经用户确认公开范围后再推送、看 CI（含原生端口迁移）。
+- **本机未重启**：auto mode 要求确认后才能重启既有 daemon。命令未执行；旧进程仍在服务（0.2.0、协议 10、schema v14，8 个 agent）。`cafe doctor` 无失败，仍有 headless 新鲜度和 Web 构建提示。获准后重建 Web（分支切换会更新 mtime），再重启并复查 daemon 日志、status、doctor。没有远程改动或现场数据写入。
+
 已发布版本升级走查需从 npm 下载并实际运行已发布的 Cafe。auto mode 阻止了这一步，本轮未改用其他方式执行；本地新包走查与该步骤分开。发布仍需补跑完整 `gate:release`，包括明确授权的旧包升级。
 
 **待办与给台账维护者的建议。**（台账由测试者修改；下列是新判据，不要求依旧评）。
