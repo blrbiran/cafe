@@ -61,13 +61,33 @@ jobs:
     # launchd and systemd --user, judged by launchctl/systemctl themselves. Hosted runners are throwaway
     # accounts with no cafe service, so the production job name is safe here (the script refuses to run
     # where one is installed).
+    # Round 172 (#27 A2): it also updates cafe in place under the real job (process.execve, experimental
+    # in Node), so it runs on the lowest Node the package allows as well.
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
-    name: native service (${{ matrix.os }})
+        node: [22.19.0, 24.22.3]
+    name: native service (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - if: runner.os == 'Linux'
+        # The runner's user manager is up; linger keeps it from going away between steps.
+        run: sudo loginctl enable-linger "$USER" && echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - run: node scripts/check-native-service.ts --real-service
+
+  hub-follow:
+    # Round 171/172 (#27): a child follows its hub's release by itself, on real releases built from this
+    # commit (two scratch Homes, no service job, no model calls).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -75,10 +95,7 @@ jobs:
           node-version: 24.22.3
           cache: npm
       - run: npm ci
-      - if: runner.os == 'Linux'
-        # The runner's user manager is up; linger keeps it from going away between steps.
-        run: sudo loginctl enable-linger "$USER" && echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-      - run: node scripts/check-native-service.ts --real-service
+      - run: node scripts/check-hub-follow.ts
 
   claude-plugin:
     # `cafe claude install` and the plugin's own tests need Claude Code on PATH and a login. Without

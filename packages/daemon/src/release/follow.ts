@@ -64,6 +64,9 @@ export class FollowController {
   async check(trigger: FollowTrigger): Promise<FollowOutcome> {
     const { host } = this;
     if (this.running) return { kind: "busy" };
+    // A handover is in flight, or this process is a trial not yet promoted (its rollback's hold is not
+    // written yet): never start another. The trial checks again once promoted.
+    if (readUpdateState(host.home).trial) return { kind: "busy" };
     if (trigger !== "manual" && Date.now() < this.notBefore) return { kind: "busy" };
     // A refused uplink retries every few seconds: one check a minute is enough for those. A completed
     // handshake is rare (the hub restarted, the network came back) and always checks.

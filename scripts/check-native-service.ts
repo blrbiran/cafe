@@ -97,6 +97,7 @@ async function check(name: string, fn: () => Promise<string | void> | string | v
   console.log(results.at(-1));
 }
 function expect(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }
+const show = (r: { code: number; out: string }) => `rc ${r.code}: ${r.out}`;
 
 console.log(`# ${platform} ${label}, CAFE_HOME=${home}, port ${port}`);
 try {
@@ -162,6 +163,57 @@ try {
     return `${before} -> ${h.pid}`;
   });
 
+  // Round 172 (#27 A2): an in-place update under the real job keeps the process and the definition.
+  const release = (name: string, opts: { cannotStart?: boolean } = {}) => {
+    const dir = join(work, name, "package");
+    const built = sh(process.execPath, [join(repo, "scripts", "build-release.mjs"), "--build-id", "--out", dir]);
+    expect(built.code === 0, `build-release: ${built.out}`);
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string };
+    const [maj, min, patch] = pkg.version.split(/[+-]/)[0]!.split(".").map(Number);
+    pkg.version = `${maj}.${min}.${patch! + 1}-${name}`;
+    writeFileSync(join(dir, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
+    if (opts.cannotStart) {
+      const cliFile = join(dir, "dist", "cli.js");
+      const text = readFileSync(cliFile, "utf8");
+      const at = text.startsWith("#!") ? text.indexOf("\n") + 1 : 0;
+      writeFileSync(cliFile, `${text.slice(0, at)}if (process.argv.includes("run")) { process.stderr.write("this test release cannot start\\n"); process.exit(3); }\n${text.slice(at)}`);
+    }
+    const tgz = join(work, `${name}.tgz`);
+    const packed = sh("tar", ["-czf", tgz, "-C", join(work, name), "package"]);
+    expect(packed.code === 0, `tar: ${packed.out}`);
+    return { tgz, version: pkg.version };
+  };
+  const definitionBytes = () => readFileSync(definition, "utf8");
+
+  await check("an in-place update keeps the job's process and its definition", async () => {
+    const r1 = release("inplace");
+    const before = (await managed()).pid;
+    const unit = definitionBytes();
+    const r = cafe("update", "apply", "--file", r1.tgz);
+    expect(r.code === 0 && r.out.includes(`→ ${r1.version}`), show(r));
+    const h = await managed() as { pid: number; version?: string };
+    expect(h.pid === before, `pid ${before} -> ${h.pid}`);
+    expect(h.version === r1.version, `health says ${h.version}`);
+    expect(definitionBytes() === unit, "the job definition was rewritten");
+    expect(job().pid === before, "the service manager tracks another process");
+    return `pid ${before}, ${r1.version}`;
+  });
+
+  await check("a release that cannot start falls back, with the job still active", async () => {
+    const good = ((await managed()) as { version?: string }).version;
+    const bad = release("broken", { cannotStart: true });
+    const r = cafe("update", "apply", "--file", bad.tgz);
+    expect(r.code !== 0 && /FAILED/.test(r.out), show(r));
+    const h = await until("the last good release to answer", 90_000, async () => {
+      const x = await managed().catch(() => undefined) as { pid: number; version?: string } | undefined;
+      return x?.version === good ? x : undefined;
+    });
+    expect(job().loaded, "the job is gone");
+    const state = JSON.parse(readFileSync(join(home, "update.json"), "utf8")) as { hold?: { version?: string } };
+    expect(state.hold?.version === bad.version, `hold: ${JSON.stringify(state.hold)}`);
+    return `back on ${good} (pid ${h.pid})`;
+  });
+
   await check("uninstall stops the daemon and removes the job", async () => {
     const r = cafe("daemon", "uninstall");
     expect(r.code === 0 && r.out.startsWith("removed "), `rc ${r.code}: ${r.out}`);
@@ -173,7 +225,6 @@ try {
   });
 
   const asDaemon = () => writeFileSync(config, readFileSync(config, "utf8").replace(/^mode:.*\n/m, ""));
-  const show = (r: { code: number; out: string }) => `rc ${r.code}: ${r.out}`;
   if (platform === "darwin") {
     await check("install lifts a launchd disable on the label and says so", async () => {
       asDaemon();

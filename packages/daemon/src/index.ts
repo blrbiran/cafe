@@ -215,6 +215,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       running.daemon.follow = followHub(home, running.daemon, opts.version ?? "dev");
     }
     if (trial) await trial.promoted;
+    // The uplink may have completed before the follow existed, or during the trial (when checks wait).
+    if (running.daemon.rootOnline) void running.daemon.follow?.check("handshake");
     return running;
   } catch (error) {
     if (trial && !trial.settled) await trial.fail(error as Error);

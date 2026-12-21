@@ -177,9 +177,11 @@ async function main(): Promise<void> {
   });
   const follow = spawn(process.execPath, [join(r, "bin/cafe.js"), "update", "follow"], { env: env(homes.child), stdio: "ignore" });
   kids.push(follow);
+  // Listen before anything else can let it exit: a missed exit would leave nothing to wait on.
+  const followed = new Promise((done) => follow.once("exit", done));
   await sleep(300);
   tryCafe(r, homes.child, "daemon", "restart");
-  await new Promise((done) => follow.once("exit", done));
+  await followed;
   let healthy = false;
   for (let i = 0; i < 300 && !healthy; i++) {
     const st = tryCafe(r, homes.child, "--json", "update", "status");

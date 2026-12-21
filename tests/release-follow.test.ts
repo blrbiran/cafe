@@ -93,6 +93,13 @@ describe("FollowController", () => {
     expect(readUpdateState(s.home).hold).toMatchObject({ version: "0.2.1", reason: "failed", error: expect.stringContaining("schema 15") });
   });
 
+  it("never starts another update while a handover or an unpromoted trial is recorded", async () => {
+    const s = setup({});
+    writeUpdateState(s.home, { updatedAt: 0, log: [], trial: { to: "0.2.0", from: "0.2.1", fromBin: "", fromSchema: 14, pid: process.pid, reason: "rollback", phase: "running", at: 1, options: [] } });
+    expect(await s.c.check("handshake")).toEqual({ kind: "busy" });
+    expect(s.reads()).toBe(0);
+  });
+
   it("checks a refusing hub at most once a minute; a blocked machine never asks it", async () => {
     const s = setup({ version: "0.2.0" });
     await s.c.check("refused");
