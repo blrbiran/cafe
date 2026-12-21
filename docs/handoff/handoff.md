@@ -353,7 +353,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **stage 2 / #376**：等 ssh1 手动装一次协议 10（之后它会自己跟上 hub）。
 - **本机终端会话**：`cafe doctor` 仍报一个终端会话跑的是协议 10 之前的 cafe 而被拒，owner 重启本机 pi/omp/Claude Code 会话即可。
 - **只读探测超时的根因**仍未知；下次出现时看 `daemon.log` 里 `transient probe failure (probe_timeout: …)` 括号里的原因。
-- 未做：canary/分批、Windows、`cafe daemon restart` 走 execve。
+- **owner 裁定（2026-12-21，Round 173 之后的第二次盘点）**：0.2.0 继续不发；`cafe daemon restart` 不改成 execve 原地重启（现有重启可靠、CI 覆盖，收益只是 PID 不变）；canary/分批更新不做（每台子机已经先试运行、起不来自己退回，目前没有用户、机器少）。M8（health 每次读一个小 `update.json`）不做：换成 mtime 缓存也要一次 stat，省不下什么。再次提出这些之前要有新的理由（例如真实用户、机器数量变多、重启造成的实际问题）。
+- 未做：Windows。
 
 **给台账维护者的建议。**
 ```text
