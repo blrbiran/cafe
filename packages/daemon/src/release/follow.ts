@@ -64,6 +64,11 @@ export class FollowController {
     clearTimeout(this.retry);
   }
 
+  /** This machine follows its hub by itself now (a child that can fetch and replace itself). */
+  follows(): boolean {
+    return this.host.blocked() === undefined;
+  }
+
   async check(trigger: FollowTrigger): Promise<FollowOutcome> {
     const { host } = this;
     if (this.running) return { kind: "busy" };

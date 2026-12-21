@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "@cafe/protocol/peer";
-import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { PROTOCOL_VERSION, compareVersions } from "@cafe/protocol/version";
 import { NOT_A_CHILD, type FollowController, type FollowOutcome } from "./follow.ts";
 import type { Handover } from "./handover.ts";
 import { describeRelease, stageRelease } from "./stage.ts";
@@ -19,7 +19,7 @@ function handoverOf(d: Host): Handover {
 }
 
 /** `cafe update follow`: one check now, ignoring a hold and the quiet moment. */
-const notAChild = () => new RpcError("not_a_child", "this machine does not use a hub, so there is no hub release to follow\nnext: on a hub or a single machine, install the new release (npm install -g @blrbiran/cafe) and run any cafe command");
+const notAChild = () => new RpcError("not_a_child", "this machine does not use a hub (it is the hub, or on its own), so there is no hub release to follow\nnext: install the new release here (npm install -g @blrbiran/cafe, then any cafe command), or cafe update apply --file <release.tgz>");
 
 export async function followNow(d: Host): Promise<FollowOutcome> {
   if (!d.follow) throw notAChild();
@@ -33,9 +33,13 @@ export async function followNow(d: Host): Promise<FollowOutcome> {
 
 /** `cafe update apply`: a release file of this daemon's protocol. */
 export async function applyFile(d: Host, file: string, sha256?: string): Promise<{ to: string; warning?: string }> {
+  // A child runs its hub's release: an apply here would be followed back within seconds (walkthrough P2-3).
+  if (d.follow?.follows()) throw new RpcError("follows_hub", "this machine runs its hub's release and follows it by itself\nnext: update the hub (cafe update apply there, or install the new release on it); this machine follows");
+  const handover = handoverOf(d);
   let warning: string | undefined;
-  const started = await handoverOf(d).start(async () => {
+  const started = await handover.start(async () => {
     const staged = await stageRelease(d.home, { file, sha256, protocol: PROTOCOL_VERSION, ownProtocol: PROTOCOL_VERSION });
+    if (compareVersions(staged.version, handover.version) < 0) throw new RpcError("older_release", `cafe ${staged.version} is older than the running ${handover.version}\nnext: cafe update rollback goes back to the previous release`);
     warning = staged.warning;
     return staged;
   }, { reason: "apply", waitQuiet: false });
@@ -51,6 +55,9 @@ export function rollbackTarget(s: UpdateState): string | undefined {
 export async function rollbackNow(d: Host): Promise<{ to: string }> {
   const to = rollbackTarget(readUpdateState(d.home));
   const dir = to && join(releasesDir(d.home), to);
-  if (!to || !dir || !existsSync(dir)) throw new RpcError("no_rollback", "there is no previous release on this machine to roll back to");
+  if (!to || !dir || !existsSync(dir)) {
+    if (readUpdateState(d.home).current) throw new RpcError("no_rollback", "the release before this one is the cafe installed on this machine\nnext: cafe daemon stop, then cafe update rollback (it switches back to the installed cafe and starts it)");
+    throw new RpcError("no_rollback", "there is no earlier release on this machine to roll back to");
+  }
   return handoverOf(d).start(() => describeRelease(dir, d.home), { reason: "rollback", waitQuiet: false });
 }

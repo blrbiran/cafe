@@ -20,8 +20,9 @@ update
     const { updateLines } = await import("../update-line.ts");
     const last = s.log.at(-1);
     const lines = [
-      `current:  ${s.current ?? "(none)"}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}`,
-      `lastGood: ${s.lastGood ?? "(none)"}`,
+      // Round 172 (walkthrough P3-8): a machine that never updated runs the installed cafe, said plainly.
+      `current:  ${s.current ? `${s.current}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}` : "the installed cafe (no update has run on this machine)"}`,
+      ...(s.current ? [`lastGood: ${s.lastGood ?? "(none)"}`, `previous: ${s.previousGood ?? (s.current ? "the installed cafe" : "(none)")} (cafe update rollback goes back to it)`] : []),
       `running:  ${s.running ? `${s.running.version} (pid ${s.running.pid})${s.running.draining ? " [draining]" : ""}` : `unconfirmed (${s.runningUnconfirmed})`}`,
       ...(s.trial ? [`updating: to ${s.trial.to} (${s.trial.phase}) since ${new Date(s.trial.at).toISOString()}`] : []),
       ...(last ? [`last:     ${last.action} ${last.from ?? "?"} → ${last.to ?? "?"} ${last.ok ? "ok" : `failed: ${last.error ?? ""}`}`] : []),
@@ -58,7 +59,8 @@ update
     if (!file) throw new Error("give --file <tgz> or --version <x>");
     try {
       const r = await updater.requestUpdate(cafeHome(), "apply", { file, ...(o.sha256 ? { sha256: o.sha256 } : {}) });
-      printOutcome(r as import("../update.ts").UpdateOutcome);
+      const outcome = r as import("../update.ts").UpdateOutcome;
+      printOutcome(outcome, outcome.ok ? await sessionsLine(cafeHome()) : undefined);
     } finally {
       if (tmp) rmSync(tmp, { recursive: true, force: true });
     }
@@ -84,8 +86,12 @@ update
     const { ownDaemonRunning } = await import("../context.ts");
     const r = !o.restore && (await ownDaemonRunning())
       ? await updater.requestUpdate(cafeHome(), "rollback") as import("../update.ts").UpdateOutcome
-      : await updater.rollbackOffline(cafeHome(), { restore: !!o.restore });
-    printOutcome(r);
+      : await updater.rollbackOffline(cafeHome(), { restore: !!o.restore, installBin: process.argv[1]! });
+    const usesAHub = usesHub(loadConfig());
+    printOutcome(r, r.ok ? [
+      ...(usesAHub ? [`cafe ${r.from ?? "the release you left"} is not installed again by itself; cafe update follow brings this machine back to its hub's release`] : []),
+      await sessionsLine(cafeHome()),
+    ].join("\n") : undefined);
   });
 
 program

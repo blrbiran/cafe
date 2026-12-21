@@ -23,7 +23,14 @@ async function freePort(): Promise<number> {
 async function scratch(extra: Record<string, unknown> = {}): Promise<string> {
   const home = tempDir(cleanup, "cafe-hub-invite-");
   writeFileSync(join(home, "config.yml"), stringify({ host: "desk", port: await freePort(), discovery: false, security: { mode: "tls", tls: { port: await freePort() } }, ...extra }));
-  cleanup.push(() => void cafe(home, "daemon", "stop"));
+  cleanup.push(() => {
+    // The PID first: a test that moved the port in config.yml leaves `daemon stop` aiming elsewhere,
+    // and a daemon whose Home is then removed would run on forever (Round 172: 1 leak per full run).
+    let pid = 0;
+    try { pid = Number(readFileSync(join(home, "daemon.lock"), "utf8")); } catch { /* not running */ }
+    cafe(home, "daemon", "stop");
+    try { if (pid > 0) process.kill(pid); } catch { /* already gone */ }
+  });
   return home;
 }
 

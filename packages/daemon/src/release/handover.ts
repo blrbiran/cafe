@@ -54,6 +54,11 @@ export class Handover {
     this.host = host;
   }
 
+  /** The version this process runs. */
+  get version(): string {
+    return this.host.version;
+  }
+
   /** Draining for a handover: the daemon refuses new Orders. */
   get committing(): boolean {
     return this.status.state === "committing";

@@ -24,13 +24,27 @@ export interface StagedRelease {
   engines?: string;
 }
 
-/** Run a staged release's CLI in a scratch Home: never this Home's daemon, token or discovery. */
-async function probe(dir: string, args: string[], scratch: string): Promise<string> {
+/** Run a release's CLI (`bin`) in a scratch Home: never this Home's daemon, token, discovery or `current`. */
+async function probeBin(bin: string, args: string[], scratch: string): Promise<string> {
   const env: Record<string, string | undefined> = { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, CAFE_HOME: scratch, CAFE_DISCOVERY: "0" };
   delete env.CAFE_DAEMON;
   delete env.CAFE_TOKEN;
-  const { stdout } = await run(process.execPath, [resolve(dir, "bin", "cafe.js"), ...args], { cwd: scratch, env, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+  const { stdout } = await run(process.execPath, [bin, ...args], { cwd: scratch, env, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
   return stdout.trim();
+}
+const probe = (dir: string, args: string[], scratch: string) => probeBin(resolve(dir, "bin", "cafe.js"), args, scratch);
+
+/** What an installed cafe (its `bin/cafe.js`, run as itself) reports: its version and schema ceiling. */
+export async function describeInstall(bin: string, scratchHome: string): Promise<{ version: string; schema: number }> {
+  const scratch = createMaintenanceScratch(scratchHome, "cafe-probe-");
+  try {
+    const version = await probeBin(bin, ["--version"], scratch);
+    const schema = Number(await probeBin(bin, ["schema-version"], scratch));
+    if (!Number.isInteger(schema) || schema < 1) throw new Error(`the cafe at ${bin} did not report its schema`);
+    return { version, schema };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 type Pkg = { name?: unknown; version?: unknown; engines?: { node?: unknown }; cafe?: { protocol?: unknown; handover?: unknown } };

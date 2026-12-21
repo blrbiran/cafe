@@ -164,13 +164,13 @@ try {
   });
 
   // Round 172 (#27 A2): an in-place update under the real job keeps the process and the definition.
-  const release = (name: string, opts: { cannotStart?: boolean } = {}) => {
+  const release = (name: string, opts: { cannotStart?: boolean; bump?: number } = {}) => {
     const dir = join(work, name, "package");
     const built = sh(process.execPath, [join(repo, "scripts", "build-release.mjs"), "--build-id", "--out", dir]);
     expect(built.code === 0, `build-release: ${built.out}`);
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string };
     const [maj, min, patch] = pkg.version.split(/[+-]/)[0]!.split(".").map(Number);
-    pkg.version = `${maj}.${min}.${patch! + 1}-${name}`;
+    pkg.version = `${maj}.${min}.${patch! + (opts.bump ?? 1)}-${name}`;
     writeFileSync(join(dir, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
     if (opts.cannotStart) {
       const cliFile = join(dir, "dist", "cli.js");
@@ -201,7 +201,7 @@ try {
 
   await check("a release that cannot start falls back, with the job still active", async () => {
     const good = ((await managed()) as { version?: string }).version;
-    const bad = release("broken", { cannotStart: true });
+    const bad = release("broken", { cannotStart: true, bump: 2 });
     const r = cafe("update", "apply", "--file", bad.tgz);
     expect(r.code !== 0 && /FAILED/.test(r.out), show(r));
     const h = await until("the last good release to answer", 90_000, async () => {

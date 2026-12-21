@@ -1,13 +1,13 @@
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { compareVersions } from "@cafe/protocol/version";
 import type { FollowOutcome } from "../../daemon/src/release/follow.ts";
 import type { UpdateHealth } from "../../daemon/src/release/health.ts";
 import { rollbackTarget } from "../../daemon/src/release/commands.ts";
 import { acquireDaemonLease } from "../../daemon/src/release/maintenance-lock.ts";
-import { describeRelease } from "../../daemon/src/release/stage.ts";
-import { currentTarget, diskSchema, preUpdateBackup, readUpdateState, releasesDir, restoreDatabase, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
+import { describeInstall, describeRelease } from "../../daemon/src/release/stage.ts";
+import { currentTarget, diskSchema, logEntry, preUpdateBackup, readUpdateState, releasesDir, restoreDatabase, updateState, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
 import { promote } from "../../daemon/src/release/trial.ts";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { api, ensureDaemon, localOperatorKey, ownDaemonRunning } from "./context.ts";
@@ -108,6 +108,8 @@ export async function requestUpdate(home: string, action: UpdateOutcome["action"
   });
   if (action === "follow" && r.kind !== "started") return r as FollowOutcome & { kind: "current" | "newer_here" | "held" };
   const to = r.to!;
+  // The daemon gives open work up to 30 s before it switches; say so instead of going quiet (walkthrough P2-6).
+  process.stderr.write(`cafe: updating this machine to cafe ${to}; open work gets up to 30 s to finish first\n`);
   const outcome = await waitForUpdate(home, action, before.version, to, since);
   return r.warning ? { ...outcome, warning: r.warning } : outcome;
 }
@@ -116,22 +118,30 @@ export async function requestUpdate(home: string, action: UpdateOutcome["action"
  * `cafe update rollback` with no daemon running: the repair path for a release that cannot start
  * (spec §3.7). Holds the writer lease, checks that the previous release opens this database (with
  * `restore`, puts back the copy taken before the current release, losing what was written since),
- * switches, then starts the daemon on it.
+ * switches, then starts the daemon on that release (walkthrough P1: never on the CLI's own files, which
+ * are the release just left). The release before the first update is this machine's installed cafe.
  */
-export async function rollbackOffline(home: string, opts: { restore?: boolean } = {}): Promise<UpdateOutcome> {
+export async function rollbackOffline(home: string, opts: { restore?: boolean; installBin: string }): Promise<UpdateOutcome> {
   if (await ownDaemonRunning()) throw new CliError("daemon_running", "the daemon is running: cafe update rollback (without --restore) rolls back through it\nnext: cafe daemon stop first to restore the database copy");
   const outcome = await switchBack(home, opts);
-  await ensureDaemon({ explicit: true });
-  return outcome;
+  const r = spawnSync(process.execPath, [outcome.bin, "daemon", "start"], { env: process.env, encoding: "utf8", timeout: 120_000 });
+  const started = r.status === 0;
+  return { ok: true, action: "rollback", from: outcome.from, to: outcome.to, ...(started ? {} : { warning: `the daemon did not start: ${`${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").at(-1)}; next: cafe daemon start` }) };
 }
 
-/** The switch of an offline rollback (the caller has made sure no daemon runs; the writer lease proves it). */
-export async function switchBack(home: string, opts: { restore?: boolean } = {}): Promise<UpdateOutcome> {
+/**
+ * The switch of an offline rollback (no daemon runs; the writer lease proves it). To the previous
+ * managed release, or, after the first update, back to the installed cafe (`installBin`): `current` is
+ * removed, so the launcher runs the install. Returns the `bin/cafe.js` to start.
+ */
+export async function switchBack(home: string, opts: { restore?: boolean; installBin?: string } = {}): Promise<UpdateOutcome & { bin: string }> {
   const state = readUpdateState(home);
-  const to = rollbackTarget(state);
-  const dir = to && join(releasesDir(home), to);
-  if (!to || !dir || !existsSync(dir)) throw new CliError("no_rollback", "there is no previous release on this machine to roll back to");
-  const target = await describeRelease(dir, home);
+  const managed = rollbackTarget(state);
+  const dir = managed && join(releasesDir(home), managed);
+  const toManaged = !!dir && existsSync(dir);
+  if (!toManaged && !(state.current && opts.installBin)) throw new CliError("no_rollback", "there is no earlier release on this machine to roll back to");
+  const target = toManaged ? await describeRelease(dir!, home) : await describeInstall(opts.installBin!, home);
+  const to = toManaged ? managed! : target.version;
   const from = state.current ?? state.lastGood ?? "?";
   const releaseLease = acquireDaemonLease(home);
   try {
@@ -145,9 +155,18 @@ export async function switchBack(home: string, opts: { restore?: boolean } = {})
       }
       restoreDatabase(home, usable);
     }
-    promote(home, { to, from, fromBin: "", fromSchema: target.schema, pid: process.pid, reason: "rollback", phase: "running", at: Date.now(), options: [] });
+    if (toManaged) {
+      promote(home, { to, from, fromBin: "", fromSchema: target.schema, pid: process.pid, reason: "rollback", phase: "running", at: Date.now(), options: [] });
+    } else {
+      rmSync(join(home, "current"), { force: true });
+      updateState(home, (s) => ({
+        ...s, current: undefined, lastGood: undefined, previousGood: undefined, followed: undefined,
+        hold: { version: from, reason: "rolled_back", at: Date.now() },
+        log: logEntry(s, { at: Date.now(), action: "rollback", ok: true, from, to }),
+      }));
+    }
   } finally {
     releaseLease();
   }
-  return { ok: true, action: "rollback", from, to };
+  return { ok: true, action: "rollback", from, to, bin: toManaged ? join(home, "current", "bin", "cafe.js") : opts.installBin! };
 }

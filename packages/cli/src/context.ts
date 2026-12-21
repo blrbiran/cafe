@@ -743,7 +743,8 @@ export function cafeVersion(): string {
 export function versionLines(daemons: DaemonRecord[]): string[] {
   if (onlineVersions(daemons).length <= 1) return [];
   return [
-    "warning:   machines run different cafe versions; install the same release everywhere",
+    // Round 172: a child on an encrypted network follows its hub by itself; the others need it installed.
+    "warning:   machines run different cafe versions; a machine that joined over an encrypted network follows its hub by itself (cafe daemon status there says how far), others need the same release installed",
     ...daemons.filter((d) => d.online).map((d) => `           ${d.host}${d.isRoot ? " (root)" : ""}: ${d.version ?? "unknown"}`),
   ];
 }

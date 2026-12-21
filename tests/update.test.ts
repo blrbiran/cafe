@@ -55,6 +55,23 @@ describe("offline rollback", () => {
     expect(diskSchema(join(h, "cafe.db"))).toBe(14);
   });
 
+  it("after the first update, goes back to the installed cafe (removing current) and holds the release it left", async () => {
+    const h = temp("cafe-rollback-install-");
+    const work = temp("cafe-rollback-install-work-");
+    const elsewhere = temp("cafe-install-");
+    const install = await stageRelease(elsewhere, { file: fakeRelease(work, "0.2.0", { schema: 14 }), ...own });
+    await stageRelease(h, { file: fakeRelease(work, "0.2.1", { schema: 14 }), ...own });
+    writeUpdateState(h, { current: "0.2.1", lastGood: "0.2.1", followed: "0.2.1", updatedAt: 1, log: [] });
+    schema(join(h, "cafe.db"), 14);
+    const bin = join(install.dir, "bin", "cafe.js");
+    await expect(switchBack(h, { installBin: bin })).resolves.toMatchObject({ ok: true, from: "0.2.1", to: "0.2.0", bin });
+    expect(existsSync(join(h, "current"))).toBe(false);
+    const s = readUpdateState(h);
+    expect(s.current).toBeUndefined();
+    expect(s.lastGood).toBeUndefined();
+    expect(s.hold).toMatchObject({ version: "0.2.1", reason: "rolled_back" });
+  });
+
   it("refuses while a daemon holds this Home", async () => {
     const h = await home({ previous: 14, current: 14 });
     const lease = acquireWriterLease(h)!;
