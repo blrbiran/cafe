@@ -112,7 +112,8 @@ export function parseRouterEdit(key: unknown, value: unknown): RouterEdit {
   const parsed = RouterSettings.safeParse({ [field]: input === "" ? undefined
     : (field === "timeoutMs" || field === "concurrency") && numericInput.test(input) ? Number(input)
     : field === "learn" && /^(true|false)$/.test(input) ? input === "true" : input });
-  if (!parsed.success) throw new RpcError("bad_config", `${key}: ${parsed.error.issues[0]?.message ?? "invalid value"}`);
+  if (!parsed.success) throw new ConfigValidationError("bad_config_value", `${key}: ${parsed.error.issues[0]?.message ?? "invalid value"}`,
+    `cafe config set ${key} <valid-value>`);
   return { key: field, value: parsed.data[field] };
 }
 

@@ -11,7 +11,6 @@ import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineSta
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
-import { RpcError } from "@cafe/protocol/peer";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
@@ -479,6 +478,12 @@ export function assertConfigKey(key: string): void {
 }
 
 async function setRouterAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
+  let edit;
+  try { edit = parseRouterEdit(key, value); }
+  catch (error) {
+    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
+    throw error;
+  }
   let instance: { homeId: string; pid: number; startedAt: number } | undefined;
   if (!process.env.CAFE_DAEMON) {
     const scope = (await import("./local-management.ts")).captureHome();
@@ -494,11 +499,10 @@ async function setRouterAndApply(key: string, value: string): Promise<{ human: s
       if (!release) throw scope.uncertain({ ...state, code: "writer_still_active" });
       try {
         if (lockHolder(scope.home)) throw scope.uncertain({ ...state, code: "identity_changed" });
-        const edit = parseRouterEdit(key, value);
         setConfigValue(key, String(edit.value ?? ""), scope.home);
         return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
       } catch (error) {
-        if (error instanceof ConfigValidationError || error instanceof RpcError) throw new CliError(error.code, error.message);
+        if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
         throw error;
       } finally { release(); }
     }
