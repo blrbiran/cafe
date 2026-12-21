@@ -327,49 +327,58 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 173 — Round 172 的收尾：回滚优先（M5）、TLS 证书 1/256 失败、只读探测超时自愈、root 地址不再被重启改写、子机 update check 对比 hub
+### Round 174 — Home 生命周期、任务收尾与 dogfooding 复核
 
-**owner 本轮裁定（选项框）。**
-- 0.2.0 本轮先不发（npm publish 仍等 owner）。
-- 停掉以前轮次测试漏下的 daemon：已停 23 个（逐个核对 `CAFE_HOME` 是已删除的 `cafe-hub-invite-*` 临时目录，不是 `~/.cafe`；真实 daemon 未动）。
-- 分支：本地 `round-172`、`round-173`、工作区 `../cafe-r172`、远端 `round-165`（已并入 main）都已删除。
-- 回滚语义按「回滚优先」改（见下 1）。
+**范围与决策。** 本轮继续用协议 10、schema v14，一个网络一个协议；跨版本引导仍在 `packages/protocol/src/version.ts`，更新仍走 daemon 原地交接，启动版本由 `launch.ts` 统一选。不做 canary、`daemon restart` 改 execve、M8 或 Web 列表虚拟化。0.2.0 未发布，npm publish 仍由 owner 决定。外部信号、旧台账归档及生产库未改动。
 
-**做了什么（分支 round-173，已合并到 main）。**
-1. **回滚优先（代码评审 M5）。** daemon 启动时把启动它的安装版本记进 `update.json` `install`（managed release 不算）；回滚转正时写 `pinned: { to, install }`。启动器新规则 2b：`current` 是 `pinned.to` 且本次运行的安装版本等于 `pinned.install` 时，运行 `current`，即使安装版本更新。follow、apply 或换了安装版本都会结束它。见 `packages/cli/src/launch.ts`、`release/trial.ts` `promote`。
-2. **TLS 证书随机失败（生产缺陷）。** `randomSerial` 允许首字节为 0x00，DER INTEGER 出现多余的前导 0，OpenSSL 报 `ERR_OSSL_ASN1_ILLEGAL_PADDING`；每签发 256 张证书约失败 1 张（CA、enroll 的 leaf、续期都走这里）。Round 172 完整回归里的偶发失败就是它。首字节改为 0x40–0x7f。
-3. **只读 agent 探测超时后自愈。** Round 172 重启后 orch 的只读 pi 探测在 daemon 里三次超时，在 scratch daemon 和 shell 里都复现不了（0.7–1.1 s 通过，环境变量与 launchd 下相同也通过）。现在：仅因超时失败的 worker 每 5 分钟自己再试（被新的 start 替换或被停的不会）；重试日志带上探测给出的原因，下次发生时能看到卡在哪。
-4. **root 地址不再被重启改写（走查 P3-11）。** 以前 root 每次启动都把明文端口地址广播给所有已知 daemon，子机把 `cafe connect` 写下的 TLS 地址改成另一种写法。现在 root 记下上次广播的地址（kv `rootAnnouncedAddress`），只有地址真的变了才广播；没有记录的 Home 只记录不广播。
-5. **子机的 `cafe update check` 对比 hub 的版本（走查 P3-9）**，npm 只作参考；npm 比 hub 新时提示升级 hub。
-6. **文档。** operations 指南中英：删除已不存在的 `update_writer_unconfirmed` 说明，改为「更新经本机 daemon，需本机 operator key」；补第一次更新回滚到安装版本、回滚在重启后仍有效。
-7. 没做：doctor 单独报告版本不一致（`cafe daemon status` 已显示，且子机跟随期间是短暂状态，收益低）。
+**设计与实现。** 规格和计划按 Home 管理、运行收尾、只读探测、历史补齐拆分在 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`，均先经独立规格评审再实施。#483 独立审查发现无父子链接的委派、仍未记账的 replacement 和重启后未重连的执行都可造成错误终态判定；本轮不加依赖历史扫描的猜测逻辑，保留原强停止准入。
+
+1. **#493/#485/#487：Home 生命周期与配置。** 本机 `daemon start/stop/restart/status` 从同一 Home 找实际监听实例；普通命令仍尊重显式连接地址。`daemon.endpoint.json` 是在 writer lease 下发布的定位线索，PID/健康归属才用来确认，不靠裸 PID 停进程。拒绝无效端口、保留待生效设置；重启验证新配置后才动旧进程，合法换端口可沿原生 job 或独立启动路径。`config set` 错误按目标字段给出简明 `error`/`next`。
+2. **CLI 的真实结果。** #476/#477 修复根版本选项和更新参数冲突、npm 下载失败后清理、坏包与协议不匹配的稳定诊断。#475/#479 子机用 hub 而非 npm 判版本，排空区分手动和正在交接。#478 显式目标和广播冲突拒绝。#480 命名查团队的筛选选项不冒充独立入口；#481 保留附件读/上传/下载的错误类别。#488 频道名提示复用规范化；#491 取消成功回执带实际请求的精确 Thread/Order。
+3. **成员与地址。** #486 Web 复用按 rosterDir/member 停单成员，零停止如实报告；即使列表刷新失败，已确认的停止也单独显示，CLI 明确列出团队成员。#490 在 daemon 校验有效启动目录，不把不存在目录说成 Node 不存在。#489 中文或带空格的展示名可保留，命令可复制地址优先使用确定能解析到该 Host 的标签或稳定标识。
+4. **#484/#494：headless 运行收尾。** 模型失败或明确中断后的文字不当 final；缺少完成证据不报成功。保留可归属的中间结果，只凭证据归因和报告 `started`。对话框上限的确切原因由 supervisor 记录；测试者遇到现场停机可看 daemon/worker 日志核对。
+5. **#473：只读探测首批。** 每次现场探测确认真实工具，忽略无法确认对应实际运行内容的旧缓存。版本和工具探测用同一隔离环境和选定命令；用实际文件身份发现启动间的普通替换，不整读大二进制。发布包走查发现 `barista start` 会把临时超时当成终止失败、删除正等重试的 worker：现保留短、慢重试，只有确定失败才清理。持久复用、checkout 构建产物和托管服务最初超时根因未宣称解决。
+
+6. **#376/#474：关闭历史的窄修复。** 当前认证 Root 的复制链路上线后，child 分页查本地缺路由的旧 Order，用现有 `log/prior` 的一页完整记录匹配创建和实际关闭（若有取消也须匹配），以 Root 日志的位置确认先后。只追加可证明的原路由，不重折叠实时任务状态、不倒退复制游标。旧位置已被占用时复用 Store 的保留事件逻辑；无足够证据则在 health/doctor 留诊断，不扩大授权。反向明文 child 的独有旧史导入不在本轮范围。
 
 **门禁与现场。**
-- 完整回归 2963 个通过、3 个跳过、0 个失败（无偶发重跑）；`check-hub-follow` 13 项全过；typecheck 通过；无残留测试进程。
-- 本机：合并推送后 `cafe daemon restart`，`cafe daemon backup`（`~/.cafe/backups/0.2.0-20261221-064357.db`）后重启：8 个 agent 全部在线（含 orch），`update.json` 已记下 `install: 0.2.0`，doctor 只剩终端会话那 1 个警告。CI 全绿（verify × 2、native-service × 4、hub-follow、claude-plugin）。
 
-**下一步 / 等人。**
-- **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz` → 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。发布前先跑一次 `npm run gate:release`（本轮改了启动器和 TLS 签发）。
-- **stage 2 / #376**：等 ssh1 手动装一次协议 10（之后它会自己跟上 hub）。
-- **本机终端会话**：`cafe doctor` 仍报一个终端会话跑的是协议 10 之前的 cafe 而被拒，owner 重启本机 pi/omp/Claude Code 会话即可。
-- **只读探测超时的根因**仍未知；下次出现时看 `daemon.log` 里 `transient probe failure (probe_timeout: …)` 括号里的原因。
-- **owner 裁定（2026-12-21，Round 173 之后的第二次盘点）**：0.2.0 继续不发；`cafe daemon restart` 不改成 execve 原地重启（现有重启可靠、CI 覆盖，收益只是 PID 不变）；canary/分批更新不做（每台子机已经先试运行、起不来自己退回，目前没有用户、机器少）。M8（health 每次读一个小 `update.json`）不做：换成 mtime 缓存也要一次 stat，省不下什么。再次提出这些之前要有新的理由（例如真实用户、机器数量变多、重启造成的实际问题）。
-- **Web 列表性能已实测（owner 选「先量再定」）**：2 万条 Thread 下首屏 0.87 s、无长任务；连续加载 40 页（约 2,200 条、3.4 万个节点）只出现 1 次 54 ms 的长任务。没有达到阈值，虚拟化和 snapshot 分页不做，数字记在 §7；真实 Home 出现超过约 100 ms 的长任务或有人反馈卡顿时再做。
-- 未做：Windows。
+- 全量首轮 3026 过、3 跳过、53 失败（并行编辑和高负载；起初失败 25 个文件）。自动隔离复跑 24 个文件转绿，剩 doctor 文件中的旧显式远端状态夹具和超时。修正夹具按本机 Home 查 TLS 后，定向复跑 doctor 29/29；其余 final review 边界 3/3，CLI/daemon 夹具 8/8。不把首轮失败的全量命令写成全绿。稳定构建的精确全量结果以推送后的 CI 核对。
+- 最终 typecheck、Web 类型检查、authority drill 11/11、离线路由 74/74 通过。先一版两机打包跟随与回滚 13/13 通过，最终合并树由 CI 再跑；新增原生 CI 用例独立核对合法端口迁移不替换 job 定义。
+- 多机压力对比 1 轮，本分支 209/209、基线 202/202，无新增失败。写页门禁每单 182.800 → 182.817 页（+0.01%，上限 +1%）。`perf-read --quick` 2,000 Threads：200 行 snapshot p50 28.9ms，列表 44.0ms，50 行 full channel 10.5ms；共享机高负载，数字只作本次 smoke。
+- 本地新包从临时 prefix 安装，20/20 冒烟检查通过。真实 Pi 1.7.0、OMP 19.4.1 均以默认只读启动并完成注册；这不是原生服务停机/冷启动现场复现。未调用付费模型。`round-174` 保留以便审阅，不删分支。接手用 `git log`、`cafe daemon status`、`cafe doctor` 和 `gh run list --branch main` 核对当前提交、现场、CI。
 
-**给台账维护者的建议。**
+已发布版本升级走查需从 npm 下载并实际运行已发布的 Cafe。auto mode 阻止了这一步，本轮未改用其他方式执行；本地新包走查与该步骤分开。发布仍需补跑完整 `gate:release`，包括明确授权的旧包升级。
+
+**待办与给台账维护者的建议。**（台账由测试者修改；下列是新判据，不要求依旧评）。
+
 ```text
-#27｜建议改为「已修」P2（A1 + A2 都已完成）。判据按新做法：加密网络里，hub 升级后，子机不需要任何命令就会装上 hub 正在运行的版本：daemon 经已认证的连接取得发布，在同一个进程里原地换成新版本（PID 不变，launchd/systemd 的任务定义不改），先试运行，能服务才成为当前版本；起不来就自己退回上一个版本，并且不再自动尝试这个版本，直到 hub 换版本或有人执行 cafe update follow。协议变了立即更新；协议相同则等本机没有 agent 在工作时再更新。cafe update follow 立即执行，cafe update rollback 回到上一个版本（第一次更新后回到安装的 cafe），回滚在重启后仍有效（即使安装的 cafe 更新），cafe daemon status 说明进度，子机上 cafe update check 对比的是 hub 的版本。复测：两台机器都装当前 main（ssh1 先手动装一次协议 10）；在 hub 上 git pull 或安装新版本并执行任意 cafe 命令；在子机上什么都不做，1 分钟内 cafe --version 变成 hub 的版本，cat ~/.cafe/daemon.lock 的 PID 不变，cafe daemon status 显示已连接，hub 上 cafe ask --to <子机 agent> 能得到回答；再在子机上 cafe update rollback，hub 重启后子机不会自己跟回去，cafe update follow 能跟回去。canary/分批仍不做。
-#457｜维持「部分解决」P3。0.2.0 等 owner 执行 npm publish；发布提交会删掉全部 until-published 段（README、README_zh、network 指南中英、站点首页），然后按 README 从 npm 全新安装复测。
-#376｜维持「部分解决」P0。ssh1 仍需手动装一次协议 10 的当前 main；之后它会自己跟上 hub，不用再手动升级。升级后 cafe daemon status 应显示 schema v14；仍请贴回 sqlite3 ~/.cafe/cafe.db "PRAGMA user_version; SELECT key FROM kv WHERE key NOT LIKE '%:%'"（本轮新增的 kv 键 rootAnnouncedAddress 只在 hub 上出现，属正常）。
-#18、#39、#73、#328、#343｜维持「延后」，理由同上一轮（#39 本机仍无新的误投实例）。
-#33、#329、#330、#378｜维持「决定不改」。#299、#346、#349｜维持「不是缺陷」。
-新增（已修，请测试者按需记账）｜Round 172 走查与评审发现并修掉：P1 离线 cafe update rollback 之后 daemon 起在刚回滚掉的版本上（现在启动回滚到的版本）；P2 npm 安装后的第一次更新无法回滚（现在离线回滚回到安装的 cafe）；P2 子机上 cafe update apply 会被 hub 版本立即覆盖且允许降级（现在在跟随 hub 的子机上拒绝并指向 hub，任何机器上都拒绝降级）；P2 版本不一致警告和 cafe connect 文案与「自己跟上」矛盾（已改）；P2 cafe update apply 排空期间没有输出（已改）；P3 cafe update status、apply/rollback 的会话提示、回滚说明 hold、hub 上 follow 的下一步（已改）。Round 173 又修掉：回滚后若安装的 cafe 更新，重启会悄悄撤销回滚（现在回滚优先）；TLS 证书签发每 256 次约失败 1 次（ERR_OSSL_ASN1_ILLEGAL_PADDING，影响 cafe connect、注册和证书续期，现在不会再出现）；只读 agent 的探测在 daemon 里超时三次后就一直停着要人重启（现在每 5 分钟自己再试）；hub 每次重启都把子机 config 里的 root 地址从 TLS 端口改写成明文端口（现在只有 hub 地址真的变了才通知）；子机上 cafe update check 对比的是 npm 而不是 hub（已改）；机器忙时 pi --version 超时被误报成「主版本没测过」（现在按临时失败重试）。
-新行为（请测试者知悉，不是缺陷）｜协议仍是 10。daemon 原地更新：cafe update apply/follow/rollback 都经 daemon 执行（POST /api/update/follow|apply|rollback，需本机 operator key），旧的 /api/maintenance/v1|v2 删除；更新期间 daemon 进程号不变；cafe update apply 不再有 --timeout；cafe update rollback 新增 --restore；更新前的数据库副本在 <CAFE_HOME>/backups/<版本>-pre-update；update.json 新增 install、pinned 两个字段；被拒的终端 pi/omp 会话会被告知重启；/api/health 新增 update 字段（仅供展示）。
-台账文件｜issue-20261119.archive.md 仍不存在，#18、#27 等条目的正文 issuemd 读不到；恢复方法同上一轮（从台账 git 历史取回正文再用 issuemd 重建归档，不建议直接 sync --archive-lost）。
+#376｜部分解决。ssh1 已据测试者报告完成协议 10 / schema 14 手动引导。保留空 child 的 Root 历史重放和合成创建去重；复测 #474 的现场四笔。反向旧明文 child 的独有历史不承诺自动进入已认证 Root/peer，不放宽来源校验。
+#474｜请复测后关。Root → child 只在一页内有完整历史、精确创建和实际关闭/取消一致、路由在关闭前时补入；按事件 ID 幂等，原 close、目标终态、后续回合和复制游标不变。若原 origin_seq 已占用，新行存 NULL 且计入 originSeqReused。大或证据不完整的历史只报告无法核对；不要清空游标/旧标记。请复测 ssh1 原四笔（含先取消的那笔），核对原路由 ID、终态及 doctor。
+#457｜部分解决，等 owner 发布 0.2.0。发布前 gate:release；同一发布提交移除 README 中英、network 中英和站点首页 5 处 until-published，再按 README 用全新 npm 安装复测。
+#473｜部分解决。旧缓存不再影响启动；同一选定命令/参数在隔离环境现场检查，避免大文件内容读，超时可区分阶段并自动重试。持久复用待可证实发行形态，不要求给 .ts 直接放开缓存。待用原 launchd/systemd 环境复测冷启动并采集具体 `probe_timeout:` 原因。
+#475｜建议已修。子机用已确认的 hub 构建/协议比较，未知或上次已知时 npm 仅参考，JSON upToDate 为 null；回滚/hold 如实显示，不称从未更新。确认 hold 与 lastError 同时存在时仍可见 hold 和下一步。
+#476｜建议已修。根 --version/-V 仍单行；update apply --version 真正读版本参数，值缺失拒绝，不假成功；--json 支持命令前、中、后。
+#477｜建议已修。缺文件、损坏归档、错误包、校验和/协议不匹配返回稳定错误码和下一步，不暴露 tar 退出码。隔离实测坏归档后 daemon 仍健康。
+#478｜建议已修。CLI 在联网、上传或建单前拒绝 --broadcast 与 --to 同用，notice 也一样；未扩展为新协议限制。
+#479｜建议已修。status、daemon status、doctor、ask 区分手动排空与正在升级；手动状态提示重启，交接提示等待。doctor 仅 warning 仍成功退出；daemon status JSON 带 health 摘要。ask 保留 daemon_draining，并指向相应状态检查。
+#480｜建议已修。--host/--channel 是命名团队查询的筛选器，无 <team> 给 missing_team 和 --all 指引；不增加无名全局选择器。
+#481｜建议已修。--attach 的本地读取失败、服务拒绝分开；下载不存在的附件保留 not_found，不把错误码塞两次。正常传输不变。
+#482｜观察。旧统计随 7 天窗口消退；不猜历史跨队身份、不迁表。
+#483｜建议延后。父 done 不证明整个任务安全结束；先建立明确的任务准入/执行证据，不用扫描或不完整列表猜测。
+#484/#494｜建议已修代码路径，待真实 Pi/OMP stop/restart 复测。只有可归属的正常结束才能隐式 final；中止或证据不足只保留阶段内容，不生成假 done。Supervisor 日志可证对话框上限，Thread 不从通用 abort 猜。started 只按证据断言。
+#485/#487｜用隔离 Home 复测无效端口报错、坏配置可修复与原进程不被误判、合法改端口重启。config set port 拒绝 0/越界，TLS 0 是临时端口；保留内部和旧 fixture 读取 0。配置值按字段解析，负数报范围，不吐原始 Zod 数组。
+#486｜建议已修。Web 精确停 rosterDir/member，其他同目录成员保持在线；目标可从列表移除，不要求保留 running:false 行。零结果、刷新失败各自说明。复测窄屏同名名册和普通 barista。CLI 对 team roster 指向 team stop。
+#488｜建议已修。已有 #name 与 name 不误报；真新频道的提示只写一个 #。
+#489｜建议按修订判据复测。保留中文/带空格显示名；显式别名须符合地址语法，旧坏别名可删除，复制地址回退到可路由标识。同一网络的稳定 Host 优先，别名不得遮住另一个 Host。配置别名使用 host alias/unalias，不新增数组输入语法。
+#490｜建议已修。明确区分工作目录不存在、非目录、不可访问；仍保留真实 spawn 错误、缺 .cafe 和记忆目录的现有规则。
+#491｜建议已修。成功回执包含实际提交的 threadId/orderId/cancelled，保留原诊断，不二次查当前回合。错误行为不变。
+#493｜按新判据复测。daemon start/stop/restart/status 对继承 CAFE_DAEMON/CAFE_TOKEN 指向的另一个 Home 零请求；普通 cafe status 和 ask 仍可用显式连接目标。同 Home/PID 及旧监听已退出才确认 stop。旧版无端点记录又已改端口时可能需要按日志找回原配置，原生管理器排队取消没有重做。
+#492｜暂不改出口码约定。脚本可以读 daemon status --json 的 running；等有明确消费方再定两条状态命令是否统一。
+台账文件｜当前开放 24 项可读；历史归档 issue-20261119.archive.md 及 r198 关闭项导出缺失，测试者应从原副本恢复，不建议直接清除缺失指针。
 ```
 
-Earlier rounds (Round 172 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 173 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 

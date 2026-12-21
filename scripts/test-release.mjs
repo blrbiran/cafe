@@ -314,12 +314,18 @@ try {
       try {
         cafe("barista", "start", "--dir", dir, "--agent", runtime);
         const until = Date.now() + 90_000;
+        let lastPollError = "";
         while (Date.now() < until) {
-          const res = await fetch(`http://127.0.0.1:${port}/api/agents`, { signal: AbortSignal.timeout(5000) });
-          if (res.ok && (await res.json()).some((agent) => agent.name === name && agent.status !== "offline")) return version;
+          try {
+            const res = await fetch(`http://127.0.0.1:${port}/api/agents`, { signal: AbortSignal.timeout(5000) });
+            if (!res.ok) lastPollError = `HTTP ${res.status}`;
+            else if ((await res.json()).some((agent) => agent.name === name && agent.status !== "offline")) return version;
+          } catch (err) {
+            lastPollError = err.cause?.code ?? err.message;
+          }
           await sleep(250);
         }
-        throw new Error(`${name} did not register: ${cafe("barista", "list").slice(-1500)}`);
+        throw new Error(`${name} did not register${lastPollError ? ` (health polling: ${lastPollError})` : ""}: ${cafe("barista", "list").slice(-1500)}`);
       } catch (err) {
         throw new Error(String(err.stderr || err.message).trim().replace(/\s*\n\s*/g, " | ").slice(0, 1000));
       }
