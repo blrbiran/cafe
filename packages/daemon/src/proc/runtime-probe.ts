@@ -119,9 +119,14 @@ export function runAsync(command: string, args: string[], options: { cwd?: strin
   });
 }
 
-export async function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): Promise<string | undefined> {
+/**
+ * `major.minor` the runtime reports, undefined when it answers something else, or `null` when `--version`
+ * did not run to completion (a timeout on a busy machine, a crash): that is not a version verdict
+ * (Round 172: a daemon restart under load reported a tested pi as an "untested major").
+ */
+export async function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): Promise<string | undefined | null> {
   const version = await runAsync(binary, ["--version"], { env: sanitizedEnv(home), timeout: 5000 });
-  if (version.error || version.status !== 0) return undefined;
+  if (version.error || version.status !== 0) return null;
   const reported = `${version.stdout}${version.stderr}`.trim();
   const match = READONLY_RUNTIMES[agent].version.exec(reported);
   return match ? `${match[1]}.${match[2]}` : undefined;
@@ -240,7 +245,11 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   // #230: an untested MAJOR is fail-closed (a different major may ship a write tool the probe
   // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the
   // real test, so `tool_leak` is reported as such before any version verdict.
-  if (response.supported && !compatibleVersion(observedVersion, agent)) {
+  // The version could not be read this time: transient, retried like a probe timeout, never cached.
+  if (response.supported && observedVersion === null) {
+    return { supported: false, code: "probe_timeout", binaryHash, binary: realBinary, reason: `${agent} --version did not answer in time; trying again` };
+  }
+  if (response.supported && !compatibleVersion(observedVersion ?? undefined, agent)) {
     response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this major version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
   }
   if (response.supported && hashFile(realBinary) !== binaryHash) {

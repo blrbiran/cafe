@@ -35,12 +35,12 @@ function fakeRuntime(name: string, script: string): string {
 }
 
 /** Writes the probe document for the last `--tools` value; the marker file adds a leaked tool. */
-function runtime(name: string, version: string, options: { silent?: boolean; broken?: boolean } = {}): string {
+function runtime(name: string, version: string, options: { silent?: boolean; broken?: boolean; versionFails?: boolean } = {}): string {
   mkdirSync(join(root, name), { recursive: true });
   return fakeRuntime(join(name, "pi"), `
 const fs = require("node:fs");
 const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (a.includes("--version")) { ${options.versionFails ? "process.exit(1);" : ""} console.log(${JSON.stringify(version)}); process.exit(0); }
 if (!process.env.CAFE_PROBE_OUT) { setInterval(() => {}, 1000); }
 else if (${options.silent ? "true" : "false"}) { process.stdin.resume(); setInterval(() => {}, 1000); }
 else {
@@ -141,6 +141,10 @@ describe("read-only runtime probe", () => {
     expect(future).toMatchObject({ supported: false, code: "unsupported_runtime" });
     expect(future.binary).toContain("future-pi/pi");
     expect(future.reason).toContain("future-pi/pi");
+    // Round 172: a --version that did not answer (a timeout on a busy machine) is transient, retried
+    // like a probe timeout, never reported as an untested major.
+    expect(await probeReadonlyRuntime(runtime("slow-version-pi", "1.7.0", { versionFails: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
+      .toMatchObject({ supported: false, code: "probe_timeout" });
     // #230: a bump within the tested major (pi 1.6 → 1.7, omp 19.0 → 19.1) passes — the isolation
     // probe already proved the tool surface, so only a new major stays fail-closed.
     expect(await probeReadonlyRuntime(runtime("minor-pi", "1.6.9"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
