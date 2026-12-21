@@ -332,7 +332,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 **owner 本轮裁定（选项框）。**
 - 0.2.0 本轮先不发（npm publish 仍等 owner）。
 - 停掉以前轮次测试漏下的 daemon：已停 23 个（逐个核对 `CAFE_HOME` 是已删除的 `cafe-hub-invite-*` 临时目录，不是 `~/.cafe`；真实 daemon 未动）。
-- 分支：本地 `round-172` 和工作区 `../cafe-r172`、远端 `round-165`（已并入 main）都删。远端 `round-165` 已删；本地分支和工作区在本轮合并后删。
+- 分支：本地 `round-172`、`round-173`、工作区 `../cafe-r172`、远端 `round-165`（已并入 main）都已删除。
 - 回滚语义按「回滚优先」改（见下 1）。
 
 **做了什么（分支 round-173，已合并到 main）。**
@@ -346,7 +346,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **门禁与现场。**
 - 完整回归 2963 个通过、3 个跳过、0 个失败（无偶发重跑）；`check-hub-follow` 13 项全过；typecheck 通过；无残留测试进程。
-- 本机：合并推送后 `cafe daemon restart`，结果见本节最后一条。<<LOCAL173>>
+- 本机：合并推送后 `cafe daemon restart`，`cafe daemon backup`（`~/.cafe/backups/0.2.0-20261221-064357.db`）后重启：8 个 agent 全部在线（含 orch），`update.json` 已记下 `install: 0.2.0`，doctor 只剩终端会话那 1 个警告。CI 全绿（verify × 2、native-service × 4、hub-follow、claude-plugin）。
 
 **下一步 / 等人。**
 - **发布 0.2.0（owner）**：`npm whoami` 确认登录 → `npm run release:pack` → `npm publish release-out/blrbiran-cafe-0.2.0.tgz` → 同一提交里删掉 5 处 until-published 块：`README.md`、`README_zh.md`、`docs/guides/network.md`、`docs/guides/network_zh.md`、`docs/index.html`（第 68 行一行内的块）。然后按 README 从 npm 全新安装复测（#457）。发布前先跑一次 `npm run gate:release`（本轮改了启动器和 TLS 签发）。
