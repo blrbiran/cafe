@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import { MAX_TIMER_MS, orderDeliveryFailure, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, MAX_TIMER_MS, orderDeliveryFailure, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
@@ -42,6 +43,9 @@ program
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
+    if (o.broadcast && o.to !== undefined) {
+      throw new PlainCliError("conflicting_options", "choose either --broadcast to ask everyone or --to to name one target\nnext: cafe ask --help");
+    }
     const bodyFile = o.bodyFile as string | undefined;
     if (bodyFile !== undefined && words.length) {
       command.error("error: choose either --body-file or a positional body, not both", { exitCode: 2, code: "commander.conflictingArgument" });
@@ -93,11 +97,12 @@ program
     const warnings: string[] = [];
     // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a
     // junk channel behind. Say plainly that this creates it unless it already exists.
-    if (o.channel && !o.thread && !o.notice) {
+    const channel = o.channel ? channelWithoutHash(o.channel) : undefined;
+    if (channel && channel !== DEFAULT_CHANNEL && !o.thread && !o.notice) {
       // v4-23: `all=1` so a hidden channel (which exists) is not reported as new.
-      const existing = await api<Array<{ name: string }>>("/api/channels?all=1").catch(() => []);
-      if (existing.length && !existing.some((ch) => ch.name === o.channel)) {
-        warnings.push(`channel #${o.channel} does not exist yet; this Order creates it.`);
+      const existing = await api<Array<{ name: string }>>("/api/channels?all=1").catch(() => undefined);
+      if (Array.isArray(existing) && !existing.some((ch) => ch.name === channel)) {
+        warnings.push(`channel #${channel} does not exist yet; this Order creates it.`);
       }
     }
     if (o.delegate) {

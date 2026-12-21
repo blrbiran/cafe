@@ -93,7 +93,7 @@ describe("HTTP caller identity and idempotency", () => {
     expect(await retry.json()).toEqual(admitted);
     for (const key of [owner, other]) {
       const refused = await post(key, "two");
-      expect(await refused.json()).toMatchObject({ error: "daemon_draining" });
+      expect(await refused.json()).toMatchObject({ error: "daemon_draining", message: expect.stringContaining("next: cafe daemon status") });
     }
     const digest = createHash("sha256").update(other).digest("hex");
     expect(d.daemon.store.principals.get("human", digest)).toBeUndefined();

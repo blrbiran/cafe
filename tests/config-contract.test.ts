@@ -130,6 +130,15 @@ describe("effective startup role", () => {
     expect(readFileSync(join(d.home, "config.yml"), "utf8")).toBe("mode: invalid\n");
   });
 
+  it("keeps a saved port when the running daemon saves its display name", async () => {
+    const d = await startDaemon("saved-port");
+    cleanup.push(d.stop);
+    setConfigValue("port", "48111", d.home);
+    setConfigValue("security.tls.port", "48112", d.home);
+    d.daemon.setHostIdentity("new name");
+    expect(loadConfig(d.home)).toMatchObject({ port: 48111, displayName: "new name", security: { tls: { port: 48112 } } });
+  });
+
   it("keeps a completed persistent role edit when a running child saves other settings", async () => {
     const d = await startDaemon("persistent-role", { config: { mode: "daemon", discovery: false } });
     cleanup.push(d.stop);

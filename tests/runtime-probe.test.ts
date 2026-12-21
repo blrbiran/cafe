@@ -109,21 +109,105 @@ describe("read-only runtime probe", () => {
     }
   });
 
-  it("passes a compliant runtime and caches only an exact match", async () => {
+  it("tests version and tool isolation in the same private profile and cwd", async () => {
+    const observed = join(root, "version-profile.json");
+    const bin = fakeRuntime("profile-sensitive", `
+const fs = require("node:fs");
+const profile = JSON.stringify([process.cwd(), process.env.HOME, process.env.XDG_CONFIG_HOME, process.env.XDG_DATA_HOME]);
+if (process.argv.includes("--version")) {
+  fs.writeFileSync(${JSON.stringify(observed)}, profile);
+  console.log("1.7.0");
+  process.exit(0);
+}
+if (fs.readFileSync(${JSON.stringify(observed)}, "utf8") !== profile) process.exit(9);
+const tools = process.argv[process.argv.indexOf("--tools") + 1].split(",");
+const out = process.env.CAFE_PROBE_OUT;
+fs.writeFileSync(out + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools }));
+fs.renameSync(out + ".tmp", out);
+setInterval(() => {}, 1000);
+`);
+    const result = await probeReadonlyRuntime(bin, "pi", extension, { home: join(root, "parity-home"), probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS });
+    expect(result, JSON.stringify(result)).toMatchObject({ supported: true });
+  });
+
+  it("tests the current tool surface even when command and version have not changed", async () => {
     const home = join(root, "cache-home");
     const bin = runtime("cache-pi", "1.6.0");
     const options = { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS };
     const result = await probeReadonlyRuntime(bin, "pi", extension, options);
     expect(result).toMatchObject({ supported: true, protocol: 1 });
-    expect(await probeReadonlyRuntime(bin, "pi", extension, options)).toMatchObject({ supported: true, fromCache: true });
-    // A different argv is a different contract, even for the same binary.
+    const marker = join(root, "leak-marker");
+    writeFileSync(marker, "1");
+    try {
+      expect(await probeReadonlyRuntime(bin, "pi", extension, options)).toMatchObject({ supported: false, code: "tool_leak" });
+    } finally {
+      rmSync(marker);
+    }
+    // Extra arguments still cannot widen the tool surface.
     const changedArgs = await probeReadonlyRuntime(bin, "pi", extension, {
       ...options,
       args: ["--mode", "rpc", "--no-session", "--tools", "bash,write", "--no-extensions", "-e", extension],
     });
     expect(changedArgs.supported).toBe(false);
     expect(changedArgs.code).toBe("tool_leak");
-    expect(changedArgs.fromCache).toBeUndefined();
+  });
+
+  it("retries when the extension changes after the version command starts", async () => {
+    const changing = join(root, "changing-extension.js");
+    writeFileSync(changing, "export default () => {};");
+    const bin = fakeRuntime("changes-extension", `
+const fs = require("node:fs");
+if (process.argv.includes("--version")) {
+  fs.appendFileSync(${JSON.stringify(changing)}, "\\n// new content");
+  console.log("1.6.0");
+  process.exit(0);
+}
+const tools = process.argv[process.argv.indexOf("--tools") + 1].split(",");
+const out = process.env.CAFE_PROBE_OUT;
+fs.writeFileSync(out + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools }));
+fs.renameSync(out + ".tmp", out);
+setInterval(() => {}, 1000);
+`);
+    const result = await probeReadonlyRuntime(bin, "pi", changing, { home: join(root, "identity-home"), probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS });
+    expect(result).toMatchObject({ supported: false, code: "probe_unavailable", reason: expect.stringMatching(/extension.*changed/) });
+  });
+
+  it("stops an in-flight runtime when the caller cancels", async () => {
+    const pidFile = join(root, "cancelled-rpc-pid");
+    const bin = fakeRuntime("cancelled-runtime", `
+if (process.argv.includes("--version")) { console.log("1.7.0"); process.exit(0); }
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`);
+    const abort = new AbortController();
+    const result = probeReadonlyRuntime(bin, "pi", extension, { home: join(root, "abort-home"), probeScript: PROBE, signal: abort.signal, deadlineMs: 5000 });
+    try {
+      const until = performance.now() + 4000;
+      while (!existsSync(pidFile) && performance.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      abort.abort();
+      await expect(result).resolves.toMatchObject({ supported: false, code: "probe_unavailable", reason: expect.stringMatching(/cancel/i) });
+      const cleanupDeadline = performance.now() + 1500;
+      while (true) {
+        try { process.kill(pid, 0); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") break; throw error; }
+        if (performance.now() >= cleanupDeadline) throw new Error("isolated runtime still running after cancellation");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      abort.abort();
+      await result;
+    }
+  });
+
+  it("reports an extension's load-time problem without waiting for the full budget", async () => {
+    const bin = fakeRuntime("reported-problem", `
+if (process.argv.includes("--version")) { console.log("1.7.0"); process.exit(0); }
+require("node:fs").writeFileSync(process.env.CAFE_PROBE_OUT + ".error", "cannot inspect this tool surface");
+setInterval(() => {}, 1000);
+`);
+    const result = await probeReadonlyRuntime(bin, "pi", extension, { home: join(root, "reported-home"), probeScript: PROBE, deadlineMs: 650 });
+    expect(result).toMatchObject({ supported: false, code: "probe_protocol_error", reason: expect.stringMatching(/cannot inspect this tool surface/) });
   });
 
   it("classifies a leaked tool, a wrong version, a silent runtime and a broken document", async () => {
@@ -144,7 +228,7 @@ describe("read-only runtime probe", () => {
     // Round 172: a --version that did not answer (a timeout on a busy machine) is transient, retried
     // like a probe timeout, never reported as an untested major.
     expect(await probeReadonlyRuntime(runtime("slow-version-pi", "1.7.0", { versionFails: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
-      .toMatchObject({ supported: false, code: "probe_timeout" });
+      .toMatchObject({ supported: false, code: "probe_timeout", reason: expect.stringMatching(/--version.*elapsed .*ms.*exit 1/) });
     // #230: a bump within the tested major (pi 1.6 → 1.7, omp 19.0 → 19.1) passes — the isolation
     // probe already proved the tool surface, so only a new major stays fail-closed.
     expect(await probeReadonlyRuntime(runtime("minor-pi", "1.6.9"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
@@ -152,16 +236,30 @@ describe("read-only runtime probe", () => {
     expect(await probeReadonlyRuntime(runtime("minor-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: true, protocol: 1 });
     expect(await probeReadonlyRuntime(runtime("silent-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 }))
-      .toMatchObject({ supported: false, code: "probe_timeout" });
+      .toMatchObject({ supported: false, code: "probe_timeout", reason: expect.stringMatching(/awaiting extension.*elapsed .*ms.*budget 600 ms/) });
     expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: false, code: "probe_protocol_error" });
     expect(await probeReadonlyRuntime(runtime("missing-ext", "1.6.0"), "pi", join(root, "absent.js"), { home, probeScript: PROBE }))
       .toMatchObject({ supported: false, code: "extension_not_found" });
   });
 
-  // r48: the probe ran under spawnSync inside an async function, so a slow runtime blocked the whole
-  // daemon (HTTP, WebSocket, pings) for up to deadline+2 s per probe, plus the version checks. On a
-  // busy machine `cafe` itself timed out reaching the daemon while a read-only member was probed.
+  it("does not interpret the tail of oversized output as a version", async () => {
+    const bin = fakeRuntime("noisy-version", `
+const fs = require("node:fs");
+if (process.argv.includes("--version")) {
+  fs.writeSync(1, "unrecognized version\\n" + " ".repeat(100_000) + "1.7.0\\n");
+  process.exit(0);
+}
+const tools = process.argv[process.argv.indexOf("--tools") + 1].split(",");
+const out = process.env.CAFE_PROBE_OUT;
+fs.writeFileSync(out + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools }));
+fs.renameSync(out + ".tmp", out);
+setInterval(() => {}, 1000);
+`);
+    const result = await probeReadonlyRuntime(bin, "pi", extension, { home: join(root, "noisy-home"), probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS });
+    expect(result).toMatchObject({ supported: false, code: "probe_protocol_error", reason: expect.stringMatching(/--version.*exceeded/) });
+  });
+
   it("does not block the event loop while a runtime is probed", async () => {
     const home = join(root, "nonblocking-home");
     let ticks = 0;
@@ -206,7 +304,7 @@ describe("read-only runtime probe", () => {
       const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
         home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS, path: cleanPath,
       });
-      expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
+      expect(result, JSON.stringify(result)).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
       expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
       // #284: the cafe tools know their own parameters on the installed pi.
       expect(result.toolProblem).toBeUndefined();

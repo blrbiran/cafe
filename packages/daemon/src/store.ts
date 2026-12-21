@@ -10,7 +10,7 @@ import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
 import { PendingRelays } from "./store/pending-relays.ts";
 import { LogReceived, ThreadRepairs, type LinkMode } from "./store/log-links.ts";
-import { LogScan } from "./store/log-scan.ts";
+import { LogScan, THREAD_HISTORY_PREDICATE } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
@@ -769,8 +769,7 @@ export class Store {
    */
   private schemaV10(): void {
     this.db.exec(`CREATE INDEX IF NOT EXISTS events_thread_history ON events(thread_id, seq)
-      WHERE type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
-        OR (type = 'order.overridden' AND final = 1)`);
+      WHERE ${THREAD_HISTORY_PREDICATE}`);
   }
 
   /**
@@ -2922,8 +2921,7 @@ export class Store {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);
     const rows = (this.db.prepare(`SELECT seq, json FROM events WHERE thread_id = ?
-      AND (type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
-        OR (type = 'order.overridden' AND final = 1))
+      AND (${THREAD_HISTORY_PREDICATE})
       ORDER BY seq DESC LIMIT ?`).all(threadId, limit)) as { seq: number; json: string }[];
     const events: ThreadEnvelope[] = [];
     for (const row of rows.reverse()) {

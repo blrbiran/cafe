@@ -6,34 +6,14 @@
  * `cafe daemon start --root` asks for it outright. Both go through `becomeRoot`, so the role is
  * saved, and a running daemon is restarted into it, the same way everywhere.
  */
-import { cafeHome, loadConfig, setConfigValue, usesHub } from "../../daemon/src/config.ts";
+import { setConfigValue, usesHub } from "../../daemon/src/config.ts";
 import { CliError } from "./errors.ts";
-import { api, assertNotForeign, awaitManagedStart, base, ensureDaemon, healthy, ownDaemonRunning, stdoutLogMark, waitForMaintenance } from "./context.ts";
+import { api, base, ownDaemonRunning } from "./context.ts";
+import { captureHome, localStatusApi, type HomeManagement } from "./local-management.ts";
 
 /** Stop this Home's daemon and start it again: through the autostart job when there is one. */
-export async function restartDaemon(): Promise<void> {
-  const home = cafeHome();
-  // An update in progress owns the daemon: wait for it before stopping anything (code review I2).
-  if (await waitForMaintenance(home) && await healthy()) return;
-  const shutdown = async () => { await api("/api/shutdown", { method: "POST" }); };
-  const waitStopped = async () => {
-    for (let i = 0; i < 50; i++) {
-      if (!(await healthy())) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
-    await (await import("../../daemon/src/release/maintenance-lock.ts")).waitDaemonLeaseFree(home);
-  };
-  const mark = stdoutLogMark(home);
-  const managed = await (await import("./service.ts")).restartManagedService(home, {
-    verifyRunning: () => assertNotForeign(home), shutdown, waitStopped,
-  });
-  if (managed) return awaitManagedStart(home, mark, `the autostart job for ${home} was restarted`);
-  if (await ownDaemonRunning()) {
-    await shutdown();
-    await waitStopped();
-  }
-  await ensureDaemon({ root: loadConfig().mode === "root", explicit: true });
+export function restartDaemon(scope = captureHome()) {
+  return scope.restart();
 }
 
 /** `inProgress`: conversations working when the daemon was restarted (100 means 100 or more). */
@@ -45,26 +25,32 @@ export type BecameRoot = { becameRoot: boolean; restarted: boolean; inProgress?:
  * and `cafe doctor` use) is refused instead of being turned into a second hub. An explicit `--root`
  * is the person's choice and is not second-guessed.
  */
-export async function becomeRoot(opts: { implicit: boolean }): Promise<BecameRoot> {
-  const running = (await ownDaemonRunning()) ? await api<{ isRoot: boolean }>("/api/health") : undefined;
-  if (running?.isRoot) return { becameRoot: false, restarted: false };
-  // The role is this Home's config.yml; a CAFE_DAEMON target is some other daemon this CLI cannot restart.
-  if (process.env.CAFE_DAEMON) throw new CliError("not_root", `the daemon at ${base()} is not the hub; make a machine the hub on that machine itself`);
-  const config = loadConfig();
+export async function becomeRoot(opts: { implicit: boolean; scope?: HomeManagement }): Promise<BecameRoot> {
+  // Invitations can be ordinary remote API requests. An explicit daemon start --root is local management.
+  if (opts.implicit && process.env.CAFE_DAEMON) {
+    if (await ownDaemonRunning() && (await api<{ isRoot: boolean }>("/api/health")).isRoot) return { becameRoot: false, restarted: false };
+    throw new CliError("not_root", `the daemon at ${base()} is not the hub; make a machine the hub on that machine itself`);
+  }
+  const scope = opts.scope ?? captureHome();
+  const config = scope.config();
+  const observed = await scope.probe();
+  const running = observed.instance;
+  if (running?.health.isRoot) return { becameRoot: false, restarted: false };
+  if (!running && (observed.holder || (observed.code && observed.code !== "ECONNREFUSED"))) throw scope.uncertain(observed);
   if (opts.implicit && usesHub(config)) {
     const at = config.root ? `the hub at ${config.root}` : "the hub it joined";
     throw new CliError("not_root", `this machine is set to use ${at}; invitations come from the hub\nnext: run cafe host invite on ${config.root ? `the machine at ${config.root}` : "that hub"}`);
   }
   const already = config.mode === "root";
-  if (!already) setConfigValue("mode", "root");
+  if (!already) setConfigValue("mode", "root", scope.home);
   if (!running) {
-    await ensureDaemon({ root: true, explicit: true });
+    await scope.start();
     return { becameRoot: !already, restarted: false };
   }
   // A restart re-delivers what was in progress; say how much, so it is not a surprise.
-  const inProgress = (await api<unknown[]>("/api/threads?status=working&limit=100").catch(() => [])).length;
+  const inProgress = (await localStatusApi<unknown[]>(running, "/api/threads?status=working&limit=100").catch(() => [])).length;
   try {
-    await restartDaemon();
+    await restartDaemon(scope);
   } catch (err) {
     throw new Error(`${(err as Error).message}\nmode: root is saved in config.yml; the daemon becomes the hub when it starts (cafe daemon restart)`);
   }

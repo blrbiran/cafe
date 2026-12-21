@@ -52,18 +52,20 @@ if (existsSync(definition) || job().loaded) {
 const free = (): Promise<number> => new Promise((resolve, reject) => {
   const s = createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }).on("error", reject);
 });
-const port = await free();
+let port = await free();
 const work = mkdtempSync(join(tmpdir(), "cafe-native-"));
 const home = join(work, "home");
 const config = join(home, "config.yml");
 spawnSync("mkdir", ["-p", home]);
 writeFileSync(config, `port: ${port}\nhost: native-check\ndiscovery: false\nsecurity:\n  mode: plaintext\n`);
 const env: NodeJS.ProcessEnv = { ...process.env, CAFE_HOME: home, NO_COLOR: "1" };
+delete env.CAFE_DAEMON;
+delete env.CAFE_TOKEN;
 const cafe = (...args: string[]) => sh(process.execPath, [cli, ...args], env);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function health(): Promise<{ pid: number; isRoot: boolean } | undefined> {
+async function health(atPort = port): Promise<{ pid: number; isRoot: boolean } | undefined> {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1500) });
+    const r = await fetch(`http://127.0.0.1:${atPort}/api/health`, { signal: AbortSignal.timeout(1500) });
     return r.ok ? (await r.json()) as { pid: number; isRoot: boolean } : undefined;
   } catch { return undefined; }
 }
@@ -152,6 +154,26 @@ try {
     const after = (await managed()).pid;
     expect(after !== before, "same pid after restart");
     return `${before} -> ${after}`;
+  });
+
+  await check("daemon restart applies a pending port without replacing its job", async () => {
+    const before = (await managed()).pid;
+    const beforeDefinition = readFileSync(definition);
+    const previousPort = port;
+    const nextPort = await free();
+    const set = cafe("config", "set", "port", String(nextPort));
+    expect(set.code === 0 && set.out.includes("restart"), show(set));
+    expect((await health(previousPort))?.pid === before, "saving the port disturbed the running daemon");
+    const status = cafe("daemon", "status");
+    expect(status.code === 0 && status.out.includes(`127.0.0.1:${previousPort}`), show(status));
+    const restarted = cafe("daemon", "restart");
+    expect(restarted.code === 0, show(restarted));
+    port = nextPort;
+    const after = (await managed()).pid;
+    expect(after !== before && !(await health(previousPort)), "the old daemon still serves");
+    expect(readFileSync(definition).equals(beforeDefinition), "the restart rewrote the job definition");
+    if (platform === "linux") expect(job().enabled, "the restart disabled the service");
+    return `${before} -> ${after}, ${previousPort} -> ${nextPort}`;
   });
 
   await check("install again while running replaces the job and keeps the Root", async () => {

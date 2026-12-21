@@ -131,11 +131,13 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
+import { hostUsesLabel, resolveHostLabel } from "@cafe/protocol/names";
+import { editHostNames } from "./host-names.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
-import { ReplicationRefusals } from "./replication-refusals.ts";
+import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveRuntimeConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
@@ -157,7 +159,10 @@ import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
 import { LogSender } from "./links/sender.ts";
-import { LogReceiver, type ApplyContext } from "./links/receiver.ts";
+import { LogReceiver, RETRY_MS, type ApplyContext, type ClosedHistoryPage } from "./links/receiver.ts";
+import { closedOrderFacts, historicalRoute, indexClosedHistory, type ClosedHistoryStatus, type ClosedOrderFacts } from "./closed-history.ts";
+import type { HistoryKey } from "./store/log-scan.ts";
+import { pushBounded } from "./bounded.ts";
 
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
@@ -367,6 +372,18 @@ function revokedMessage(host: string): string {
 
 /** #376 §3.5: the kv mark of the one replay of the Root's log after the legacy-history fix. */
 const LEGACY_REPLAY_MARK = "legacyHistoryReplay376";
+const CLOSED_HISTORY_SCAN = "closedHistoryRepair474";
+const HISTORY_SCAN_PAGE = 64;
+
+interface ClosedHistoryScan {
+  rootId: string;
+  logId: string;
+  end?: HistoryKey;
+  after: HistoryKey;
+  done: boolean;
+  unverified: number;
+  recent: ClosedHistoryStatus["recent"];
+}
 
 /** #414: the answer to a children cursor that is not a linked task of that Thread here. */
 function unknownChildCursor(threadId: string, beforeId: string): RpcError {
@@ -682,6 +699,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Written in the current group (a savepoint inside a transaction): nothing outside the process
     // waits on these rows, so they ride the next group COMMIT; a closed store writes nothing.
     this.receivedRefusals = new ReplicationRefusals(this.store.state, (fn) => { if (!this.store.isClosed) this.store.group(fn); });
+    this.closedHistoryScan = this.store.getKv<ClosedHistoryScan>(CLOSED_HISTORY_SCAN);
     // #319 v18 §3.A: the operational numbers (COMMIT latency, memory, disk, backlog). The Store feeds
     // the commit histogram; the rest is sampled on read.
     this.ops = new OpsMetrics(opts.home);
@@ -783,6 +801,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         },
         wouldOrphan: (env, ctx) => this.wouldOrphan(env, ctx),
         unresolvedOrphan: () => { this.replicationStats.orphanUnresolved++; },
+        onLive: (peer) => this.scheduleClosedHistory(peer),
         log: (m) => this.log(m),
       });
       // §4.7: changed log positions ride the next transaction's BEGIN.
@@ -3199,7 +3218,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Remove a user-added alias of this Host. Legacy names (and the stable host id) stay routable. */
   removeHostAlias(alias: string): DaemonRecord {
-    return this.applyHostNames(undefined, [], [alias.trim()]);
+    return this.applyHostNames(undefined, [], [alias]);
   }
 
   /**
@@ -3208,18 +3227,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * copies of this sequence).
    */
   private applyHostNames(displayName: string | undefined, addAliases: string[], removeAliases: string[]): DaemonRecord {
-    if (displayName) this.assertHostNameFree(displayName);
-    for (const alias of addAliases.filter(Boolean)) this.assertHostNameFree(alias);
-    for (const alias of removeAliases.filter(Boolean)) this.assertHostAliasRemovable(alias);
-    if (displayName) {
-      const next = displayName.trim();
-      // The old display name stays routable but is not a display candidate any more.
-      if (this.displayName && this.displayName !== next) this.hostLegacyAliases = [...new Set([...this.hostLegacyAliases, this.displayName])];
-      this.displayName = next;
-      this.config.displayName = this.displayName;
-    }
-    this.hostAliases = this.hostAliases.filter((a) => !removeAliases.includes(a));
-    this.hostAliases = [...new Set([...this.hostAliases, ...addAliases.map((a) => a.trim()).filter(Boolean)])];
+    const next = editHostNames(
+      { host: this.host, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases },
+      { displayName, aliases: addAliases, removeAliases },
+      (label) => this.assertHostNameFree(label),
+    );
+    if (displayName !== undefined) this.config.displayName = this.displayName = next.displayName!;
+    this.hostAliases = next.aliases;
+    this.hostLegacyAliases = next.legacyAliases;
     this.config.aliases = this.hostAliases;
     this.config.legacyAliases = this.hostLegacyAliases;
     saveRuntimeConfig(this.config, this.store.home);
@@ -3228,33 +3243,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     rec.aliases = this.hostAliases;
     rec.legacyAliases = this.hostLegacyAliases;
     this.emitDaemons();
-    if (!this.isRoot && this.rootOnline) this.uplink!.notify(Methods.hostIdentity, { displayName: this.displayName, aliases: this.hostAliases, removeAliases, legacyAliases: this.hostLegacyAliases });
+    if (!this.isRoot && this.rootOnline) this.uplink!.notify(Methods.hostIdentity, { displayName: this.displayName, aliases: this.hostAliases, removeAliases: next.removedAliases, legacyAliases: this.hostLegacyAliases });
     return rec;
   }
 
   /** Root: rename another Daemon. Works while it is offline (the alias is applied on reconnect). */
-  renameHost(host: string, displayName: string, opts: { aliases?: string[]; removeAliases?: string[] } = {}): DaemonRecord {
+  renameHost(host: string, displayName?: string, opts: { aliases?: string[]; removeAliases?: string[] } = {}): DaemonRecord {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can rename another Host");
     const rec = this.daemonRecords.get(host);
     if (!rec) throw new RpcError("not_found", `no daemon '${host}'`);
-    const name = displayName.trim() || rec.displayName || host;
-    if (name !== (rec.displayName ?? rec.host)) this.assertHostNameFree(name, host);
-    const add = (opts.aliases ?? []).map((a) => a.trim()).filter(Boolean);
-    for (const a of add) this.assertHostNameFree(a, host);
-    const remove = new Set((opts.removeAliases ?? []).map((a) => a.trim()).filter(Boolean));
-    for (const a of remove) {
-      if (a === host || a === name || (rec.legacyAliases ?? []).includes(a))
-        throw new RpcError("bad_request", `'${a}' is kept for routing and cannot be removed (only user-added aliases can)`);
-    }
-    const prev = rec.displayName ?? rec.host;
-    const legacy = [...new Set([...(rec.legacyAliases ?? []), ...(prev !== name ? [prev] : []), host])];
-    const aliases = [...new Set([...(rec.aliases ?? []), ...add])].filter((a) => a !== name && !legacy.includes(a) && !remove.has(a));
-    rec.displayName = name;
-    rec.aliases = aliases;
-    rec.legacyAliases = legacy;
-    this.config.hostNames[host] = { displayName: name, aliases, legacyAliases: legacy };
+    const { removedAliases, ...next } = editHostNames(rec, { ...opts, displayName }, (label) => this.assertHostNameFree(label, host));
+    Object.assign(rec, next);
+    this.config.hostNames[host] = next;
     saveRuntimeConfig(this.config, this.store.home);
-    this.children.get(host)?.notify(Methods.hostIdentity, { displayName: name, aliases, removeAliases: [...remove], legacyAliases: legacy });
+    this.children.get(host)?.notify(Methods.hostIdentity, { ...next, removeAliases: removedAliases });
     this.emitDaemons();
     return rec;
   }
@@ -3318,13 +3320,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!rec.aliases.includes(a)) throw new RpcError("bad_request", `'${a}' is not a removable alias of ${rec.address}${rec.legacyAliases.includes(a) ? " (it is a legacy name kept for routing)" : ""}`);
       return { ...rec, aliases: rec.aliases.filter((x) => x !== a) };
     });
-  }
-
-  private assertHostAliasRemovable(alias: string): void {
-    const a = alias.trim();
-    if (a === this.host || a === this.displayName || this.hostLegacyAliases.includes(a))
-      throw new RpcError("bad_request", `'${a}' is kept for routing and cannot be removed (only user-added aliases can)`);
-    if (!this.hostAliases.includes(a)) throw new RpcError("bad_request", `'${a}' is not an alias of this Host`);
   }
 
   aliasAgentAny(address: string, alias: string): Promise<AgentRecord> {
@@ -3590,9 +3585,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private normalizeAddress(address: string): string {
     const a = parseAddress(address);
     if (!a?.host) return address;
-    const rec = this.daemons().find((d) => d.host === a.host || d.displayName === a.host || d.aliases.includes(a.host!) || (d.legacyAliases ?? []).includes(a.host!));
-    if (!rec || rec.host === a.host) return address;
-    return `${a.name}${a.n === undefined ? "" : `#${a.n}`}@${rec.host}`;
+    const host = resolveHostLabel(a.host, this.daemons());
+    if (!host || host === a.host) return address;
+    // A child can know a sibling's Agents without a local DaemonRecord for that sibling.
+    // Only a candidate alias rewrite needs to check the Registry; stable requests stay fast.
+    if (this.registry.hasHost(a.host)) return address;
+    return `${a.name}${a.n === undefined ? "" : `#${a.n}`}@${host}`;
   }
 
   /** Names appear in addresses, so `@` and `#` would make an Agent unreachable. */
@@ -3603,14 +3601,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return n;
   }
 
-  /** Display names and aliases are alternate Host ids, so they must be unique network-wide. */
+  /** Preserve network-wide uniqueness for Host name edits. */
   private assertHostNameFree(name: string, exceptHost = this.host): void {
-    const n = this.cleanName(name, "host name");
-    for (const d of this.daemons()) {
-      if (d.host === exceptHost) continue;
-      if (d.host === n || d.displayName === n || (d.aliases ?? []).includes(n) || (d.legacyAliases ?? []).includes(n))
-        throw new RpcError("conflict", `host name '${n}' is already used by ${d.host}`);
-    }
+    const conflict = this.daemons().find((d) => d.host !== exceptHost && hostUsesLabel(d, name))?.host
+      ?? (name !== exceptHost && this.registry.hasHost(name) ? name : undefined);
+    if (conflict) throw new RpcError("conflict", `host name '${name}' is already used by ${conflict}`);
   }
 
   /** Agent names resolve inside one Host's namespace, so only collisions on the same Host matter. */
@@ -3747,7 +3742,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private assertOrderAdmission(): void {
-    if (this.stopped || this.isDraining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+    if (this.stopped || this.isDraining) {
+      throw new RpcError("daemon_draining", this.handover?.status.state === "committing"
+        ? "Cafe is switching to another release and is not accepting new Orders.\nnext: cafe update status; retry after the handover"
+        : "Cafe is draining or stopping and is not accepting new Orders.\nnext: cafe daemon status; retry once it accepts Orders again");
+    }
   }
 
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
@@ -5635,6 +5634,130 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.logReceiver.attach(peer, rootId ?? rootHost, "fromRoot");
   }
 
+  private closedHistoryScan?: ClosedHistoryScan;
+  private closedHistoryPrefix?: { threadId: string; page: ClosedHistoryPage; orders?: ReturnType<typeof indexClosedHistory> };
+  private closedHistoryTimer?: ReturnType<typeof setTimeout>;
+  private closedHistoryRunning = false;
+
+  private scheduleClosedHistory(peer: Peer, delay = 0): void {
+    if (this.stopped || this.isRoot || this.uplink !== peer || peer.isClosed || !this.rootHostId ||
+        peer.hostIdentity?.hostId !== this.rootHostId || this.closedHistoryRunning || this.closedHistoryTimer) return;
+    const link = this.logReceiver.link(peer);
+    const record = link?.record;
+    if (link?.state !== "live" || !record?.logId) return;
+    if (this.closedHistoryScan?.rootId === this.rootHostId && this.closedHistoryScan.logId === record.logId && this.closedHistoryScan.done) return;
+    this.closedHistoryTimer = setTimeout(() => {
+      this.closedHistoryTimer = undefined;
+      if (this.stopped || this.uplink !== peer || peer.isClosed) {
+        if (this.uplink) this.scheduleClosedHistory(this.uplink);
+        return;
+      }
+      this.closedHistoryRunning = true;
+      let nextDelay = 0;
+      void this.repairClosedHistoryPage(peer).then((complete) => {
+        if (!complete) nextDelay = RETRY_MS;
+      }).catch((error) => {
+        this.log(`closed Order history repair will retry: ${String((error as Error).message ?? error).slice(0, 200)}`);
+        nextDelay = RETRY_MS;
+      }).finally(() => {
+        this.closedHistoryRunning = false;
+        if (this.uplink) this.scheduleClosedHistory(this.uplink, nextDelay);
+      });
+    }, delay);
+    this.closedHistoryTimer.unref?.();
+  }
+
+  private localClosedOrder(threadId: string, orderId: string): ClosedOrderFacts | undefined {
+    if (this.store.tombstoneAt(threadId) !== undefined || this.store.repairMarked(threadId) ||
+        this.tracking.get(orderId)?.state.status === "open") return;
+    const meta = this.store.threads.get(threadId);
+    if (!meta) return;
+    const facts = closedOrderFacts(this.store.logScan.closedOrderRows(threadId, orderId), threadId, orderId);
+    if (!facts || facts.close.event.type !== "order.closed" || this.store.threadHosts.isSelf(facts.creation.host) ||
+        this.store.threadHosts.isSelf(facts.creation.originHost ?? facts.creation.host) ||
+        (meta.orderId === orderId && (meta.status !== facts.close.event.status || meta.closedAt !== facts.close.at)) ||
+        this.store.logScan.hasReplacement(threadId, orderId)) return;
+    return facts;
+  }
+
+  private async repairClosedHistoryPage(peer: Peer): Promise<boolean> {
+    const rootId = peer.hostIdentity?.hostId;
+    const link = this.logReceiver.link(peer);
+    const logId = link?.record.logId;
+    if (!rootId || !link || !logId) return false;
+    const current = () => !this.stopped && this.uplink === peer && !peer.isClosed && this.rootHostId === rootId &&
+      this.logReceiver.link(peer) === link && link.record.logId === logId;
+    if (!current()) return false;
+    const saved = this.closedHistoryScan;
+    const scan: ClosedHistoryScan = saved?.rootId === rootId && saved.logId === logId ? { ...saved, recent: [...saved.recent] } : {
+      rootId, logId, end: this.store.logScan.historyEnd(), after: { threadId: "", seq: 0 }, done: false, unverified: 0, recent: [],
+    };
+    if (scan.done) return true;
+    const page = scan.end ? this.store.logScan.historyCandidates(scan.after, scan.end, HISTORY_SCAN_PAGE) : [];
+    const start = scan.after;
+    try {
+      for (const candidate of page) {
+        const { threadId, orderId, seq } = candidate;
+        if (!current()) return false;
+        if (candidate.legacyCreation && this.localClosedOrder(threadId, orderId)) {
+          let prefix = this.closedHistoryPrefix;
+          if (prefix?.threadId !== threadId || !prefix.page.current()) {
+            this.closedHistoryPrefix = undefined;
+            const history = await this.logReceiver.readClosedHistory(peer, threadId);
+            if (!current() || !history?.current()) return false;
+            prefix = { threadId, page: history, orders: history.entries && indexClosedHistory(history.entries) };
+            this.closedHistoryPrefix = prefix;
+          }
+          this.applyClosedHistory(peer, prefix, threadId, orderId, scan);
+        }
+        scan.after = { threadId, seq };
+      }
+      scan.done = page.length < HISTORY_SCAN_PAGE;
+      if (scan.done) this.closedHistoryPrefix = undefined;
+      return true;
+    } finally {
+      // Checkpoint the completed prefix even if a later Thread's request needs retrying.
+      if (!this.stopped && (scan.done || scan.after !== start)) {
+        this.store.setKv(CLOSED_HISTORY_SCAN, scan);
+        this.closedHistoryScan = scan;
+      }
+    }
+  }
+
+  private applyClosedHistory(peer: Peer, prefix: NonNullable<Daemon["closedHistoryPrefix"]>, threadId: string, orderId: string, scan: ClosedHistoryScan): void {
+    const { page, orders } = prefix;
+    const current = () => !this.stopped && this.uplink === peer && peer.hostIdentity?.hostId === this.rootHostId && page.current();
+    if (!current()) return;
+    const facts = this.localClosedOrder(threadId, orderId);
+    if (!facts) return;
+    const entries = orders?.get(orderId) ?? [];
+    const result = orders ? historicalRoute(entries, facts) : { problem: page.problem };
+    let problem = result.problem;
+    if (result.route) {
+      this.store.ensureLogOpen();
+      const appended = this.store.group(() => {
+        if (!current()) return false;
+        const held = this.localClosedOrder(threadId, orderId);
+        if (!held) return false;
+        const { route } = historicalRoute(entries, held);
+        if (!route || this.store.threadHosts.isSelf(route.originHost ?? route.host) || this.store.logScan.holds(route.eventId)) return false;
+        const meta = this.store.threads.get(threadId)!;
+        if (this.appendEvent(meta.file, route) === undefined) return false;
+        this.receivedRefusals.resolve(route.eventId);
+        return true;
+      });
+      if (appended) return;
+      problem = "local event ID or closed Order changed during repair";
+    }
+    if (!problem || !current() || !this.localClosedOrder(threadId, orderId)) return;
+    const witness = result.refused;
+    if (witness && !this.store.logScan.holds(witness.eventId) &&
+        this.receivedRefusals.note(witness, CLOSED_HISTORY, problem, peer.meta.host as string | undefined, "fromRoot")) return;
+    scan.unverified++;
+    pushBounded(scan.recent, { threadId, orderId, closeEventId: facts.close.eventId, reason: problem }, 5);
+    this.log(`closed history for Thread ${threadId}, Order ${orderId}: ${problem}`);
+  }
+
   private detachLog(peer: Peer): void {
     this.logSender?.detach(peer);
     this.logReceiver?.detach(peer);
@@ -7201,13 +7324,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const outcome = this.recordEvent(env, { ...opts, received: true });
       if (outcome.kind === "rejected" && outcome.code !== "tombstoned") {
         this.countSkipped(outcome.code);
-        this.receivedRefusals.note(env, outcome.code, outcome.code, peerName, opts.log?.mode);
+        const message = outcome.code === CLOSED_HISTORY ? "Root route omitted from a closed Order; exact history evidence is required" : outcome.code;
+        this.receivedRefusals.note(env, outcome.code, message, peerName, opts.log?.mode);
       } else if (outcome.kind === "rejected") {
         // A deleted Thread's event is not missing history.
         this.countSkipped(outcome.code);
         this.receivedRefusals.resolve(env.eventId);
       } else if (outcome.kind === "stored" || outcome.kind === "consumed") {
-        this.receivedRefusals.resolve(env.eventId);
+        this.receivedRefusals.resolve(env.eventId, outcome.kind === "consumed");
       }
       return outcome;
     } catch (error) {
@@ -7296,6 +7420,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
       refusals: this.receivedRefusals.summary(),
+      ...(this.closedHistoryScan?.unverified ? { closedHistory: { count: this.closedHistoryScan.unverified, recent: this.closedHistoryScan.recent } } : {}),
     };
   }
 
@@ -7353,11 +7478,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       event = { ...event, awaitingOwner: true };
       env = { ...env, event };
     }
+    // #376 §3.1: the authenticated Root's log attests its legacy history.
+    const attested = !this.isRoot && opts.log?.mode === "fromRoot" && !env.eventHostId &&
+      !!this.rootHostId && opts.from?.hostIdentity?.hostId === this.rootHostId;
     if (opts.from?.hostIdentity) {
-      // #376 §3.1: history the authenticated Root relays in its log, written without `eventHostId`
-      // (older releases, plaintext operation, the one-time import), is the Root's own history.
-      const attested = !this.isRoot && opts.log?.mode === "fromRoot" && !env.eventHostId &&
-        !!this.rootHostId && opts.from.hostIdentity.hostId === this.rootHostId;
       if (attested && (event.type === "order.created" || event.type === "order.replaced")) {
         const meta = this.metaOf(env.threadId);
         const held = meta && this.facts.creation(meta.file, env.orderId);
@@ -7379,7 +7503,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
-    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "consumed" };
+    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) {
+      if (opts.received && attested && event.type === "order.routed" && !eventAssignments(event).length) {
+        return { kind: "rejected", code: CLOSED_HISTORY };
+      }
+      return { kind: "consumed" };
+    }
     const tracking = this.tracking.get(env.orderId);
     const targetAlreadyFailed = !opts.skipTrack && tracking?.state.status === "open" && "agentId" in event &&
       typeof event.agentId === "string" && tracking.state.targets.get(event.agentId) === "failed";
@@ -9415,6 +9544,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.linkTable?.stop();
     this.retention?.stop();
     clearInterval(this.stagingTimer);
+    clearTimeout(this.closedHistoryTimer);
     this.digests?.stop();
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);

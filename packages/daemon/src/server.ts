@@ -15,6 +15,7 @@ import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Meth
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
+import { channelWithoutHash } from "@cafe/protocol/names";
 import { joinCommandsFor } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
@@ -601,6 +602,18 @@ function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise
   } };
 }
 
+function hostNameEdit({ displayName, aliases, removeAliases }: Record<string, unknown>) {
+  if (displayName !== undefined && typeof displayName !== "string") throw new RpcError("bad_request", "displayName must be a string");
+  const list = (value: unknown, field: string): string[] | undefined => {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value) || !value.every((item): item is string => typeof item === "string")) {
+      throw new RpcError("bad_request", `${field} must be a string array`);
+    }
+    return value;
+  };
+  return { displayName, aliases: list(aliases, "aliases"), removeAliases: list(removeAliases, "removeAliases") };
+}
+
 /** Use only after the HTTP read gate; Agent and Observer have separate, narrower scopes. */
 function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
   const latestOrderId = daemon.currentOrderId(threadId);
@@ -618,9 +631,6 @@ function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found";
   return { error: "not_found", message: deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)` };
 }
 
-/** #415: a channel as lists print it (`#name`) names the channel `name`. */
-const withoutHash = (raw: string): string => (raw.startsWith("#") ? raw.slice(1) : raw);
-
 /**
  * #415: the one reading of a channel a caller names (query or path), for every client: an optional
  * leading `#` (as lists print it), then a valid channel name. A malformed name is an error, never
@@ -628,7 +638,7 @@ const withoutHash = (raw: string): string => (raw.startsWith("#") ? raw.slice(1)
  */
 export function channelArg(raw: string | null | undefined): string | undefined {
   if (raw === null || raw === undefined || raw === "") return undefined;
-  const name = withoutHash(raw);
+  const name = channelWithoutHash(raw);
   if (!ChannelName.safeParse(name).success) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
   return name;
 }
@@ -791,24 +801,14 @@ const ROUTES: Route[] = [
     return send(res, 200, daemon.agentsView());
   } },
   { method: "POST", path: "/api/host", handler: async ({ daemon, req, res }) => {
-    const { displayName, aliases, removeAliases } = await readJsonObject(req);
-    if (displayName !== undefined && (typeof displayName !== "string" || !displayName.trim())) throw new RpcError("bad_request", "displayName must be a non-empty string");
-    return send(
-      res,
-      200,
-      daemon.setHostIdentity(
-        typeof displayName === "string" ? displayName.trim() : undefined,
-        Array.isArray(aliases) ? aliases.filter((a: unknown): a is string => typeof a === "string" && !!a) : [],
-        Array.isArray(removeAliases) ? removeAliases.filter((a: unknown): a is string => typeof a === "string" && !!a) : [],
-      ),
-    );
+    const { displayName, aliases, removeAliases } = hostNameEdit(await readJsonObject(req));
+    return send(res, 200, daemon.setHostIdentity(displayName, aliases, removeAliases));
   } },
   { method: "POST", path: "/api/hosts/rename", handler: async ({ daemon, req, res }) => {
-    const { host, displayName, aliases, removeAliases } = await readJsonObject(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host is required");
-    if (displayName !== undefined && typeof displayName !== "string") throw new RpcError("bad_request", "displayName must be a string");
-    const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x) : []);
-    return send(res, 200, daemon.renameHost(host, typeof displayName === "string" ? displayName : "", { aliases: list(aliases), removeAliases: list(removeAliases) }));
+    const body = await readJsonObject(req);
+    if (typeof body.host !== "string" || !body.host) throw new RpcError("bad_request", "host is required");
+    const { displayName, ...edit } = hostNameEdit(body);
+    return send(res, 200, daemon.renameHost(body.host, displayName, edit));
   } },
   { method: "POST", path: "/api/hosts/address", handler: async ({ daemon, req, res }) => {
     const { host, url } = await readJsonObject(req);
@@ -1131,7 +1131,7 @@ const ROUTES: Route[] = [
     const raw = await readJson(req) as Record<string, unknown> | undefined;
     // #415: `channel` reads as every other channel argument does (`#name` or `name`).
     // The Order schema validates it, so a bad name is reported with the other field issues (#383).
-    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = withoutHash(raw.channel);
+    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = channelWithoutHash(raw.channel);
     const parsed = CreateOrderParams.safeParse(raw);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     const ownerKey = req.headers["x-cafe-order-owner"];
@@ -1458,12 +1458,6 @@ const ROUTES: Route[] = [
       // cannot interleave with the lookup.
       const remembered = sup?.remembered(dir);
       const { dir: runDir, agent, access, model, tui } = resumeOptions({ dir, agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, remembered);
-      // Never fall back to the requested directory (that could widen a remembered write scope), and
-      // never start another agent: the remembered directory must still belong to this one (review I1).
-      if (runDir !== dir && (!existsSync(runDir) || sup!.agentKey(runDir) !== sup!.agentKey(dir))) {
-        const why = existsSync(runDir) ? "which now belongs to another agent" : "which no longer exists";
-        throw new RpcError("bad_request", `this agent last ran in ${runDir}, ${why}; pass an option to start it here (e.g. --agent ${agent}${access === "workspace-write" ? " --write" : ""})`);
-      }
       if (agent !== undefined && !AGENT_NAMES.some((name) => name === agent)) throw new RpcError("bad_request", `agent must be one of ${AGENT_NAMES.join(", ")}`);
       if (access !== undefined && access !== "read-only" && access !== "workspace-write") throw new RpcError("bad_request", "access must be read-only or workspace-write");
       if (access === "workspace-write" && !isLoopback(req)) {
@@ -1478,6 +1472,27 @@ const ROUTES: Route[] = [
       // pi and omp are the local extension binaries the supervisor already knows how to run.
       const native = agent === "codex" || agent === "claude" ? { agent } as const : agent === "omp" ? { bin: "omp" } : {};
       if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+      // Validate the directory the daemon will actually give to spawn, including a remembered one.
+      let cwdProblem: "does not exist" | "is not a directory" | "cannot be accessed" | undefined;
+      try {
+        if (!statSync(resolve(runDir)).isDirectory()) cwdProblem = "is not a directory";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") cwdProblem = "does not exist";
+        else if (code === "ENOTDIR") cwdProblem = "is not a directory";
+        else if (code === "EACCES" || code === "EPERM" || code === "ELOOP") cwdProblem = "cannot be accessed";
+        else throw error;
+      }
+      // A remembered write scope cannot move or widen. The remembered directory must still
+      // belong to the same agent, even when the requested and remembered paths both exist (#469).
+      if (runDir !== dir && (cwdProblem || sup.agentKey(runDir) !== sup.agentKey(dir))) {
+        const why = cwdProblem === "does not exist" ? "no longer exists" : cwdProblem ?? "now belongs to another agent";
+        const next = `pass an option to start it here (e.g. --agent ${agent}${access === "workspace-write" ? " --write" : ""})`;
+        throw new RpcError("bad_request", `this agent last ran in ${runDir}, which ${why}${cwdProblem ? "\nnext: " : "; "}${next}`);
+      }
+      if (cwdProblem) {
+        throw new RpcError("bad_request", `working directory ${cwdProblem}: ${runDir}\nnext: check that --dir points to a directory accessible on the daemon's Host`);
+      }
       return send(res, 200, sup.start({ dir: runDir, ...native, ...(access ? { access } : {}), ...(model ? { model } : {}), ...(tui ? { tui } : {}), ...(thread ? { thread } : {}) }));
     }
     if (m === "DELETE") {
@@ -1490,7 +1505,17 @@ const ROUTES: Route[] = [
         }
         return send(res, 200, { stopped: sup!.personStop(dir, member) });
       });
-      return send(res, 200, { stopped: sup!.stop(dir) });
+      const stopped = sup!.stop(dir);
+      if (stopped === 0 && dir) {
+        const rosterDir = canonicalPathOrMissing(dir);
+        const hasRosterFile = () => {
+          try { return !!readCafeFile(join(rosterDir, ".cafe")).team; } catch { return false; }
+        };
+        if (sup!.syncedSpec(rosterDir) || sup!.list().some((worker) => worker.rosterDir === rosterDir) || hasRosterFile()) {
+          throw new RpcError("bad_request", `${rosterDir} is a team roster\nnext: use cafe team stop with --dir pointing to the roster; add a member name to stop just that member`);
+        }
+      }
+      return send(res, 200, { stopped });
     }
   } },
   // #461: agents a person stopped, with how they last ran (an older daemon answers 404: none).

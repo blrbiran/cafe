@@ -1,6 +1,8 @@
 import { Command } from "commander";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
+import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { tlsLine } from "../tls-line.ts";
+import { drainAdvice } from "../update-line.ts";
 
 import { api, base, ownDaemonRunning, out, rootLine, threadCount } from "../context.ts";
 
@@ -37,10 +39,25 @@ program
       process.exitCode = 1;
       return;
     }
-    const [h, snap, cfg] = await Promise.all([api<any>("/api/health"), api<any>("/api/snapshot"), api<any>("/api/config").catch(() => undefined)]);
+    // Health crosses protocol versions. See an active handover before requesting anything that could
+    // reject the old protocol or auto-restart this daemon; keep the usual protocol gate otherwise.
+    const probe = await api<any>("/api/health", {}, { probe: true });
+    const mismatch = protocolAdvice(probe, false);
+    const describeDaemon = (h: typeof probe, drain: ReturnType<typeof drainAdvice>) =>
+      `daemon:  ${h.host}${h.isRoot ? " (root)" : ""} at ${base()}, cafe ${h.version}${drain ? ` — ${drain.detail}` : ""}`;
+    const probeDrain = drainAdvice(probe);
+    if (probeDrain?.handover && mismatch) {
+      return out(`${describeDaemon(probe, probeDrain)}\nprotocol: ${mismatch.message}\nnext:    ${probeDrain.next}`, { running: true, health: probe, mismatch: mismatch.message, next: probeDrain.next });
+    }
+    const [h, snap, cfg] = await Promise.all([
+      mismatch ? api<any>("/api/health") : probe,
+      api<any>("/api/snapshot"),
+      api<any>("/api/config").catch(() => undefined),
+    ]);
     const pending: Array<{ key: string; mode: string }> = cfg?.pending ?? [];
+    const drain = drainAdvice(h);
     const lines = [
-      `daemon:  ${h.host}${h.isRoot ? " (root)" : ""} at ${base()}, cafe ${h.version}`,
+      describeDaemon(h, drain),
       `router:  ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}${h.error ? ` — ${h.error}` : ""}`,
       `root:    ${h.isRoot ? "this machine is the hub" : rootLine(h)}`,
       `tls:     ${tlsLine(h.tls)}`,
@@ -48,11 +65,12 @@ program
     ];
     if (pending.length) {
       lines.push(`pending: ${pending.map((p) => `${p.key} (${p.mode})`).join(", ")}`);
-      lines.push("next:    cafe config apply (hot keys) or cafe daemon restart");
+      if (!drain) lines.push("next:    cafe config apply (hot keys) or cafe daemon restart");
     } else {
       lines.push("pending: none; config.yml and the running daemon agree");
     }
-    if (snap.webStale) lines.push("web:     the built UI on disk is newer; cafe daemon restart");
+    if (snap.webStale) lines.push(`web:     the built UI on disk is newer${drain ? "" : "; cafe daemon restart"}`);
+    if (drain) lines.push(`next:    ${drain.next}`);
     out(lines.join("\n"), { running: true, health: h, threads: snap.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), agents: snap.agents.length, machines: snap.daemons.length, pending, webStale: !!snap.webStale });
   });
 }

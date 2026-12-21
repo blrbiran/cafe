@@ -9,8 +9,7 @@
  * write-capable tool is registered. It never sends a prompt and never talks to a daemon.
  */
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,8 +22,15 @@ const expected = (process.env.CAFE_PROBE_EXPECTED ?? "").split(",").map((name) =
 const deadlineMs = Math.max(500, Math.min(30_000, Number(process.env.CAFE_PROBE_DEADLINE_MS) || 4000));
 const WRITE_TOOLS = new Set(["bash", "write", "edit", "apply_patch"]);
 
-const work = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
-const startHash = hashFile(binary);
+const startedAt = performance.now();
+let stage;
+function reportStage(name) {
+  stage = name;
+  process.stderr.write(`cafe-probe-phase: ${name}\n`);
+}
+reportStage("preparing profile");
+const managed = process.env.CAFE_PROBE_MANAGED === "1";
+const work = managed ? process.cwd() : mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 // #230: a fresh HOME makes OMP pay a ~11s cold initialization on every probe. Reuse a
 // Cafe-owned probe home when the supervisor supplies one; it never contains user credentials
 // (only PATH is passed through), so isolation is unchanged while later probes stay warm.
@@ -34,7 +40,7 @@ const home = process.env.CAFE_PROBE_HOME || join(work, "home");
 // isolated). Refuse rather than launch in an unverified HOME.
 try {
   if (existsSync(home) && lstatSync(home).isSymbolicLink()) {
-    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", binaryHash: "", reason: "the probe HOME is a symlink; refusing to launch in an unverified profile" })}\n`);
+    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", reason: "the probe HOME is a symlink; refusing to launch in an unverified profile" })}\n`);
     process.exit(1);
   }
 } catch { /* stat failures fall through to mkdir */ }
@@ -43,7 +49,7 @@ chmodSync(home, 0o700);
 for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
   const dir = join(home, name.toLowerCase());
   if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
-    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", binaryHash: "", reason: `the probe ${name} is a symlink; refusing to launch in an unverified profile` })}\n`);
+    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", reason: `the probe ${name} is a symlink; refusing to launch in an unverified profile` })}\n`);
     process.exit(1);
   }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -68,35 +74,38 @@ const env = {
 };
 
 let child;
-try {
-  child = spawn(binary, args, { cwd: work, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
-} catch (error) {
-  finish({ supported: false, code: "probe_unavailable", reason: error.message });
-}
 let stdout = "";
 let stderr = "";
 let done = false;
 const extras = {};
 let timer;
 let poll;
-// Round 90 (#319 v7 B1): if the supervisor times out it SIGTERMs this probe; finish() kills the
-// detached runtime group before exiting. Without this a wedged probe's runtime group outlived the
-// probe (its own SIGKILL never ran finish), and reapStale never knew the group's pid.
+reportStage("starting runtime");
+try {
+  child = spawn(binary, args, { cwd: work, env, detached: !managed, stdio: ["pipe", "pipe", "pipe"] });
+} catch (error) {
+  finish({ supported: false, code: "probe_unavailable", reason: error.message });
+}
+if (!child) process.exit(1);
+
+// A managed runtime stays in the runner group, so the daemon can clean up even after a hard kill.
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => finish({ supported: false, code: "probe_timeout", reason: "the probe was stopped before it finished" }));
 }
-child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).toString("utf8").slice(-65_536); });
-child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).toString("utf8").slice(-4096); });
+child.once("spawn", () => reportStage("awaiting extension"));
+child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout = (stdout + chunk).slice(-65_536); });
+child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-4096); });
+child.stdin.on("error", () => { /* a child that exits early is reported by the exit handler */ });
 child.on("error", (error) => finish({ supported: false, code: "probe_unavailable", reason: error.message }));
 child.on("exit", (code, signal) => {
-  if (done) return;
+  if (done || reportExtensionError()) return;
   if (!existsSync(probeOut)) {
-    finish({ supported: false, code: "probe_protocol_error", reason: `runtime exited before writing its tool set (code ${code ?? "null"}${signal ? `, ${signal}` : ""})${stderr ? `: ${stderr.trim()}` : ""}` });
+    finish({ supported: false, code: "probe_protocol_error", reason: `runtime exited before writing its tool set (code ${code ?? "null"}${signal ? `, ${signal}` : ""})${stderr ? `: ${stderr.trim().slice(-300)}` : ""}` });
   }
 });
 try { child.stdin.write(`${JSON.stringify({ id: 1, type: "get_state" })}\n`); } catch { /* the exit path reports it */ }
 
-timer = setTimeout(() => finish({ supported: false, code: "probe_timeout", reason: `no probe result within ${deadlineMs} ms` }), deadlineMs);
+timer = setTimeout(() => finish({ supported: false, code: "probe_timeout", reason: `RPC probe ${stage} (elapsed ${Math.round(performance.now() - startedAt)} ms, budget ${deadlineMs} ms)` }), deadlineMs);
 poll = setInterval(() => {
   // A runtime that fails to load the extension reports it on stdout; fail closed with the reason.
   const loadError = stdout.split(/\r?\n/).filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return undefined; } })
@@ -105,12 +114,15 @@ poll = setInterval(() => {
     const message = loadError.error?.message ?? loadError.error ?? "unknown extension error";
     return finish({ supported: false, code: "probe_protocol_error", reason: `extension failed to load: ${message}` });
   }
-  if (!existsSync(probeOut)) return;
+  if (reportExtensionError()) return;
   let raw;
-  try { raw = readFileSync(probeOut, "utf8"); } catch { return; }
-  if (raw.length > 1_048_576) return finish({ supported: false, code: "probe_protocol_error", reason: "probe document is too large" });
+  try { raw = readProbeOutput(probeOut); }
+  catch (error) {
+    if (error.code === "ENOENT") return;
+    return finish({ supported: false, code: "probe_protocol_error", reason: `cannot read probe document: ${error.message}` });
+  }
   let payload;
-  try { payload = JSON.parse(raw); } catch (error) { return finish({ supported: false, code: "probe_protocol_error", reason: `probe document is not JSON: ${error.message}` }); }
+  try { payload = JSON.parse(raw); } catch { return finish({ supported: false, code: "probe_protocol_error", reason: "probe document is not JSON" }); }
   // #284: what the cafe tools know about their own parameters rides along on every result.
   if (payload && typeof payload === "object") {
     if (typeof payload.toolProblem === "string") extras.toolProblem = payload.toolProblem.slice(0, 500);
@@ -127,9 +139,9 @@ poll = setInterval(() => {
   const tools = [...new Set(payload.tools)].sort();
   const all = [...new Set(payload.all)].sort();
   const leaked = [...new Set([...tools, ...all])].filter((name) => name.startsWith("mcp__") || WRITE_TOOLS.has(name));
-  if (leaked.length) return finish({ supported: false, code: "tool_leak", reason: `runtime exposes write-capable tools: ${leaked.join(", ")}` });
+  if (leaked.length) return finish({ supported: false, code: "tool_leak", reason: `runtime exposes write-capable tools: ${leaked.join(", ").slice(0, 400)}` });
   if (tools.length !== expected.length || !expected.every((name) => tools.includes(name))) {
-    return finish({ supported: false, code: "tool_leak", reason: `tool set ${tools.join(",") || "(empty)"} does not match the allowlist ${expected.join(",")}` });
+    return finish({ supported: false, code: "tool_leak", reason: `tool set ${tools.join(",").slice(0, 300) || "(empty)"} does not match the allowlist ${expected.join(",")}` });
   }
   finish({ supported: true, code: undefined, protocol: 1, tools });
 }, 25);
@@ -140,28 +152,47 @@ function finish(payload) {
   if (timer) clearTimeout(timer);
   if (poll) clearInterval(poll);
   killGroup();
-  const binaryHash = hashFile(binary);
-  // A binary swapped mid-probe must not cache a result for the old bytes.
-  if (payload.supported && binaryHash !== startHash) {
-    payload = { supported: false, code: "probe_protocol_error", reason: "runtime binary changed during the probe" };
-  }
-  const result = { ...payload, ...extras, binaryHash };
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  try { rmSync(work, { recursive: true, force: true }); } catch { /* best effort */ }
-  // A reusable CAFE_PROBE_HOME is intentionally kept: it is Cafe-owned and credential-free, and
-  // keeping it is what makes later OMP probes warm (#230).
-  process.exit(result.supported ? 0 : 1);
+  reportStage("cleaning up");
+  const result = { ...payload, ...extras };
+  if (result.reason) result.reason = String(result.reason).replace(/[\r\n\t]+/g, " ").slice(0, 500);
+  if (!managed) try { rmSync(work, { recursive: true, force: true }); } catch { /* best effort */ }
+  // Keep the Cafe-owned credential-free warm profile for later probes (#230).
+  process.stdout.write(`${JSON.stringify(result)}\n`, () => process.exit(result.supported ? 0 : 1));
 }
 
 function killGroup() {
   if (!child?.pid) return;
   try {
-    if (process.platform === "win32") child.kill("SIGKILL");
+    if (managed || process.platform === "win32") child.kill("SIGKILL");
     else process.kill(-child.pid, "SIGKILL");
   } catch { /* already gone */ }
 }
 
-function hashFile(path) {
-  try { return createHash("sha256").update(readFileSync(realpathSync(path))).digest("hex"); }
-  catch { return ""; }
+function reportExtensionError() {
+  let reason;
+  try { reason = readProbeOutput(`${probeOut}.error`, 4096).trim(); }
+  catch (error) {
+    if (error.code === "ENOENT") return false;
+    reason = "the extension error report was invalid";
+  }
+  finish({ supported: false, code: "probe_protocol_error", reason: reason || "the extension could not inspect its tool surface" });
+  return true;
+}
+
+function readProbeOutput(path, limit = 1_048_576) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("probe document is not a regular file");
+    if (stat.size > limit) throw new Error("probe document is too large");
+    const buffer = Buffer.allocUnsafe(stat.size);
+    for (let offset = 0; offset < buffer.length;) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (!count) throw new Error("probe document changed during reading");
+      offset += count;
+    }
+    return buffer.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }

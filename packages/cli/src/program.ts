@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, Help, Option } from "commander";
 // Round 92 (#319 v9 E2): the `cafe` command tree. Shared helpers live in ./context.ts and each command
 // group in ./groups/*.ts. The groups are registered in their original order (help and the
 // unknown-command suggestions follow registration order; tests/cli-command-tree.test.ts pins it).
@@ -24,10 +24,17 @@ import { registerMaintenance } from "./groups/maintenance.ts";
 export function buildProgram(): Command {
   const program = new Command("cafe")
     .description("cafe: route a message to the agent(s) on the network that can answer it")
+    .enablePositionalOptions()
     .version(cafeVersion(), "-V, --version")
     .option("--json", "machine-readable output")
-    .hook("preAction", (cmd) => {
-      setJsonOut(!!cmd.opts().json);
+    .configureHelp({ subcommandTerm: (cmd) => {
+      const term = Help.prototype.subcommandTerm(cmd);
+      // Commander counts hidden flags in the command index. The shared JSON flag is not a local option.
+      return cmd.options.length === 1 && cmd.options[0]?.hidden && cmd.options[0].long === "--json"
+        ? term.replace(" [options]", "") : term;
+    } })
+    .hook("preAction", (_root, action) => {
+      setJsonOut(!!action.optsWithGlobals().json);
     });
 
   program.addHelpText(
@@ -64,5 +71,13 @@ Quick start:
   // Out-of-process Customer connectors live in their own namespace, separate from
   // the pi/omp Barista extensions (`cafe extension`).
   addConnectorCommands(program, out, base);
+  // Scope version and other flags to their command. JSON deliberately works at every level.
+  function shareJsonFlag(parent: Command): void {
+    for (const child of parent.commands) {
+      child.addOption(new Option("--json").hideHelp());
+      shareJsonFlag(child);
+    }
+  }
+  shareJsonFlag(program);
   return program;
 }

@@ -107,7 +107,7 @@ Options:
 Commands:
   status              this machine's releases, the running one and any update in
                       progress
-  check               running version vs the latest published version
+  check               compare the running release with its hub (or npm)
   apply [options]     update this machine in place to a release of the same
                       protocol; falls back by itself on failure
   follow              install the release this machine's hub runs now (it also
@@ -127,7 +127,7 @@ Options:
 === cafe update check
 Usage: cafe update check [options]
 
-running version vs the latest published version
+compare the running release with its hub (or npm)
 
 Options:
   -h, --help  display help for command
@@ -1111,8 +1111,8 @@ show team status by published name or local roster
 
 Options:
   --all                list all published teams
-  --host <host>        select a published team on this Host
-  --channel <channel>  select a published team in this channel
+  --host <host>        narrow the lookup to this Host (requires <team>)
+  --channel <channel>  narrow the lookup to this channel (requires <team>)
   --dir <dir>          directory holding the roster .cafe
   --team-dir <dir>     same as --dir (explicit roster)
   -h, --help           display help for command

@@ -1,9 +1,11 @@
-import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
+import { TeamSpec } from "@cafe/protocol";
 import { resumeOptions } from "../packages/daemon/src/supervisor.ts";
+import { runCafe } from "./cli-runner.ts";
 import { startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 /**
@@ -106,8 +108,73 @@ describe("resume includes the directory (§2.2)", () => {
       }, 8000);
       return res;
     };
-    return { sup, call, startWhenFree };
+    const run = (...args: string[]) => runCafe(args, { addr: d.addr, home: d.home });
+    return { sup, call, run, startWhenFree };
   }
+
+  it.each([["missing", /working directory does not exist/i], ["plain-file", /working directory is not a directory/i], ["plain-file/subdir", /working directory is not a directory/i]])(
+    "reports an invalid working directory (%s) before spawning (#490)", async (name, message) => {
+      const { sup, run } = await daemonWithSupervisor();
+      const dir = tempDir(cleanup, "cafe-barista-cwd-");
+      writeFileSync(join(dir, "plain-file"), "not a directory");
+      const target = join(dir, name);
+      const result = await run("--json", "barista", "start", "--dir", target);
+      expect(result.status, result.stdout).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ message: expect.stringMatching(message), next: expect.stringContaining("--dir") });
+      expect(result.stdout).toContain(target);
+      expect(result.stdout).not.toMatch(/spawn|ENOENT/);
+      expect(sup.list()).toEqual([]);
+    },
+  );
+
+  it("still starts and stops a plain directory without a .cafe (#490)", async () => {
+    const { call } = await daemonWithSupervisor();
+    const dir = tempDir(cleanup, "cafe-barista-no-identity-");
+    const start = await call("POST", "/api/baristas", { dir });
+    expect(start.status, JSON.stringify(start.body)).toBe(200);
+    expect(start.body).toEqual([expect.objectContaining({ dir })]);
+    const stop = await call("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`);
+    expect(stop.body).toEqual({ stopped: 1 });
+  });
+
+  it("lists team members distinctly and directs a plain stop to team stop (#486)", async () => {
+    const { sup, call, run } = await daemonWithSupervisor();
+    const root = realpathSync(tempDir(cleanup, "cafe-barista-targets-"));
+    const red = join(root, "red team");
+    const green = join(root, "green");
+    const plain = join(root, "plain");
+    for (const dir of [red, green, plain]) mkdirSync(dir);
+    const mon = { name: "mon", dir: "." };
+    sup.startTeam(red, TeamSpec.parse({ name: "red", channel: "red", members: [mon, { name: "dev", dir: "." }] }));
+    mkdirSync(join(green, "work"));
+    sup.startTeam(green, TeamSpec.parse({ name: "green", channel: "green", members: [mon, { name: "..", dir: "work" }] }));
+    sup.start({ dir: plain });
+
+    const list = await run("barista", "list");
+    const refused = await run("barista", "stop", "--dir", red);
+    const stop = await call("DELETE", `/api/baristas?${new URLSearchParams({ dir: red, team: "1", member: "mon" })}`);
+    const remaining = await call("GET", "/api/baristas");
+    expect(list.status, list.stderr).toBe(0);
+    for (const label of ["red team/mon", "red team/dev", "green/mon", `green/.. (roster: ${green}; cwd: ${join(green, "work")})`, `${plain}#1`]) expect.soft(list.stdout).toContain(label);
+    expect.soft(refused.status, refused.stdout).toBe(1);
+    expect(refused.stderr).toMatch(/team roster[\s\S]*cafe team stop/);
+    expect(stop.body).toEqual({ stopped: 1 });
+    expect(remaining.body).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rosterDir: red, member: "dev", running: true }),
+      expect.objectContaining({ rosterDir: green, member: "mon", running: true }),
+      expect.objectContaining({ dir: plain, running: true }),
+    ]));
+    expect(remaining.body).not.toEqual(expect.arrayContaining([expect.objectContaining({ rosterDir: red, member: "mon", running: true })]));
+  });
+
+  it("directs a plain stop at a roster file to team stop even with no worker running (#486)", async () => {
+    const { run } = await daemonWithSupervisor();
+    const dir = tempDir(cleanup, "cafe-idle-roster-");
+    writeFileSync(join(dir, ".cafe"), "name: idle\nteam:\n  channel: idle\n  members:\n    - name: orch\n      duty: orchestrator\n      dir: .\n");
+    const result = await run("--json", "barista", "stop", "--dir", dir);
+    expect(result.status, result.stdout).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ message: expect.stringContaining("team roster"), next: expect.stringContaining("cafe team stop") });
+  });
 
   it("a write agent started in a subdirectory comes back there, never widened to the .cafe root", async () => {
     const { sup, call, startWhenFree } = await daemonWithSupervisor();
@@ -149,6 +216,33 @@ describe("resume includes the directory (§2.2)", () => {
     const res = await startWhenFree({ dir });
     expect(res.status).toBe(400);
     expect(res.body.message).toMatch(/last ran in .*src, which no longer exists/);
+  });
+
+  it("refuses when a file replaced the remembered working directory (#490)", async () => {
+    const { sup, call, run } = await daemonWithSupervisor();
+    const { dir, src } = project();
+    expect((await call("POST", "/api/baristas", { dir: src })).status).toBe(200);
+    await call("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`);
+    rmSync(src, { recursive: true, force: true });
+    writeFileSync(src, "a file replaced the directory");
+    const result = await run("--json", "barista", "start", "--dir", dir);
+    expect(result.status, result.stdout).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ message: expect.stringContaining(`last ran in ${src}, which is not a directory`), next: expect.stringContaining("--agent") });
+    expect(sup.list()).toEqual([]);
+  });
+
+  it("keeps the start-here guidance when the remembered path cannot be accessed (#490)", async () => {
+    const { sup, call } = await daemonWithSupervisor();
+    const { dir, src } = project();
+    expect((await call("POST", "/api/baristas", { dir: src })).status).toBe(200);
+    await call("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`);
+    rmSync(src, { recursive: true, force: true });
+    symlinkSync("src", src);
+    const result = await call("POST", "/api/baristas", { dir });
+    expect(result.status, JSON.stringify(result.body)).toBe(400);
+    expect(result.body.message).toContain(`last ran in ${src}`);
+    expect(result.body.message).toContain("next: pass an option to start it here");
+    expect(sup.list()).toEqual([]);
   });
 
   it("refuses when the remembered directory now belongs to another agent (review I1)", async () => {

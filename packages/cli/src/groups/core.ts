@@ -1,7 +1,7 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { agentAddress } from "@cafe/protocol/names";
+import { agentAddressFormatter } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +19,7 @@ import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
-import { CliError, cancelLinkedWorkLines, formatApiError } from "../errors.ts";
+import { apiErrorFields, CliError, PlainCliError, cancelLinkedWorkLines } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
@@ -159,12 +159,13 @@ program
     const [list, snap, health] = await Promise.all([
       api<Array<AgentRecord & { currentThread?: string }>>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot"), api<HubLinkInput>("/api/health"),
     ]);
+    const addressOf = agentAddressFormatter(snap.daemons, list);
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
       .map((a) => {
         const waiting = reportedTerminalWait(a);
-        return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${agentAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
+        return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${addressOf(a).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
       });
     // Round 164: other machines' agents come through the Root; without it, an empty list is not "no agents".
     const link = hubLink(health);
@@ -388,8 +389,9 @@ program
       if (process.env.CAFE_TOKEN) headers.authorization = `Bearer ${process.env.CAFE_TOKEN}`;
       const res = await daemonRequest(`/api/artifacts/${encodeURIComponent(o.download)}`, { headers });
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(`download failed: ${formatApiError(body, res.status)}`);
+        const body = await res.json().catch(() => undefined);
+        const { code, message } = apiErrorFields(body, "download_failed");
+        throw new PlainCliError(code, `download failed: ${message || `HTTP ${res.status}`}`);
       }
       const bytes = Buffer.from(await res.arrayBuffer());
       const sha = res.headers.get("x-cafe-sha256");

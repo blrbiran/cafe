@@ -51,6 +51,13 @@ export class AskSubmittedError extends Error {
   }
 }
 
+/** Separate a daemon's code from the message for both JSON and binary HTTP routes. */
+export function apiErrorFields(body: { error?: unknown; message?: unknown } | null | undefined, fallbackCode: string): { code: string; message: string } {
+  const code = typeof body?.error === "string" && body.error ? body.error : fallbackCode;
+  const message = typeof body?.message === "string" ? body.message : "";
+  return { code, message: message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message };
+}
+
 /** Turn a daemon HTTP error body into one human line, without repeating its code. */
 export function formatApiError(body: { error?: unknown; message?: unknown }, status: number): string {
   const code = String(body.error ?? status);

@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { Command } from "commander";
 import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
@@ -75,6 +75,10 @@ barista
       const said = lastError.split("\n").filter((line) => !line.startsWith("next: ")).join("\n");
       throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${outcome.failed.log}\nnext: ${step.next}`);
     }
+    const retrying = outcome.retrying;
+    if (retrying) {
+      return out(`the read-only ${runtime} check has not passed yet; Cafe will try again automatically\nnext: cafe barista list`, ws.map((worker) => worker.slot === retrying.slot ? retrying : worker));
+    }
     const ready = outcome.agent ? `; registered as ${outcome.agent}` : "; not registered yet (check `cafe barista list` and `cafe agents`)";
     const warnings = Array.isArray(ws) ? ws.map((worker: { warning?: string }) => worker.warning).filter(Boolean) as string[] : [];
     out(`started ${ws.length} ${runtime} worker(s) in ${ranIn}${how}${ready}${warnings.length ? `\nwarning: ${warnings.join("; ")}` : ""}${moved}`, ws);
@@ -107,7 +111,10 @@ barista
       const line = (w: WorkerInfo) => {
         // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".
         const state = `${w.state ?? (w.running ? "running" : "waiting")}${w.probeRetries ? ` (probe retry ${w.probeRetries}/${w.probeRetryLimit ?? "?"})` : ""}`;
-        const head = `${state} ${String(w.agent ?? "pi").padEnd(6)} pid=${w.pid ?? "-"} restarts=${w.restarts} ${w.dir}#${w.slot}${w.joinedThread ? ` (joined from Codex session ${w.joinedThread})` : ""}`;
+        const target = w.rosterDir && w.member
+          ? `${basename(w.rosterDir) || w.rosterDir}/${w.member} (roster: ${w.rosterDir}${w.cwd && w.cwd !== w.rosterDir ? `; cwd: ${w.cwd}` : ""})`
+          : `${w.dir}#${w.slot}`;
+        const head = `${state} ${String(w.agent ?? "pi").padEnd(6)} pid=${w.pid ?? "-"} restarts=${w.restarts} ${target}${w.joinedThread ? ` (joined from Codex session ${w.joinedThread})` : ""}`;
         // A failed or restarting worker says why, in its own words, and where the full log is (#82).
         const why = !w.running && w.lastError ? `\n    ${String(w.lastError).split("\n").join("\n    ")}\n    log: ${w.log}` : "";
         const observation = w.dialogCancellations;

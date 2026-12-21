@@ -81,6 +81,37 @@ describe("receiver (#319 v16 §4.4, §4.6, N10)", () => {
     expect(recv.record.pos).toBe(s.link(link.a)!.sentUpTo);
   });
 
+  it("discards an outstanding history reply when the live cursor has to page again", async () => {
+    const root = openStore(tempDir(stores, "cafe-closed-prior-root-"), { host: "root" });
+    const child = openStore(tempDir(stores, "cafe-closed-prior-child-"), { host: "c1" });
+    stores.push(() => root.close(), () => child.close());
+    root.prepareThreadHosts(true);
+    commit(root, created("T", "c1"), replied("T", "root"));
+    const link = memoryLink();
+    link.b.bindHostIdentity({ hostId: "root-id", keyFingerprint: "fixture" });
+    const s = sender(root, ["root", "root-id"]);
+    s.attach(link.a, "fromRoot", ["c1", "c1"]);
+    link.a.handleSync("log/page", (params, _peer, reply) => s.handlePage(link.a, params, reply));
+    link.a.handleSync("log/prior", (params, _peer, reply) => s.handlePrior(link.a, params, reply));
+    const receiver = new LogReceiver({ store: child, apply: storeApply(child), classify: () => ({ kind: "retry", reason: "x", poison: false }) });
+    stores.push(() => receiver.stop(), () => link.b.close());
+    const inbound = receiver.attach(link.b, "root-id", "fromRoot");
+    await waitFor(() => inbound.state === "live");
+    const pos = inbound.record.pos;
+    link.hold();
+    const prior = receiver.readClosedHistory(link.b, "T");
+    await waitFor(() => link.toB().length === 2);
+    receiver.handleAppend(link.b, { catchup: true });
+    expect(inbound.state).toBe("paging");
+    // The newer regular page reaches the wire without waiting for the prior reply.
+    await waitFor(() => link.toB().length === 3, 500);
+    link.release();
+
+    expect(await prior).toBeUndefined();
+    await waitFor(() => inbound.state === "live");
+    expect(inbound.record.pos).toBe(pos);
+  });
+
   it("a retryable failure stops at the entry before it and pages from there later; a held event is skipped without apply", async () => {
     const root = openStore(tempDir(stores, "cafe-log-retry-root-"), { host: "root" });
     root.prepareThreadHosts(true);

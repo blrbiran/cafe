@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdt
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { PROTOCOL_UPGRADE_GUIDE, compareVersions } from "@cafe/protocol/version";
+import { RpcError } from "@cafe/protocol/peer";
 import { releaseTreeIdentity } from "./artifact.ts";
 import { createMaintenanceScratch } from "./maintenance-lock.ts";
 import { diskSchema, releasesDir, type UpdateState } from "./state.ts";
@@ -49,17 +50,35 @@ export async function describeInstall(bin: string, scratchHome: string): Promise
 
 type Pkg = { name?: unknown; version?: unknown; engines?: { node?: unknown }; cafe?: { protocol?: unknown; handover?: unknown } };
 
+const badPackage = (why: string) => new RpcError("bad_package", `${why}\nnext: use a complete Cafe release archive`);
+
+function readManifest(dir: string): Pkg {
+  let pkg: unknown;
+  try { pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); }
+  catch { throw badPackage("the release has no readable package.json"); }
+  if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) throw badPackage("the release package.json must be an object");
+  return pkg as Pkg;
+}
+
 /** What a staged directory says about itself, probed (its CLI) and declared (its package.json). */
 export async function describeRelease(dir: string, scratchHome: string): Promise<StagedRelease> {
-  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Pkg;
+  return describeManifest(dir, scratchHome, readManifest(dir));
+}
+
+async function describeManifest(dir: string, scratchHome: string, pkg: Pkg): Promise<StagedRelease> {
+  const engines = typeof pkg.engines?.node === "string" ? pkg.engines.node : undefined;
+  checkEngine(String(pkg.version ?? "(unknown version)"), engines);
   const scratch = createMaintenanceScratch(scratchHome, "cafe-probe-");
   try {
-    const version = await probe(dir, ["--version"], scratch);
-    const protocol = Number(await probe(dir, ["protocol-version"], scratch));
-    const schema = Number(await probe(dir, ["schema-version"], scratch));
-    if (version !== pkg.version) throw new Error(`bad_package: package.json says ${String(pkg.version)}, its CLI says ${version}`);
-    if (!Number.isInteger(protocol) || !Number.isInteger(schema) || schema < 1) throw new Error("bad_package: the release did not report its protocol and schema");
-    return { version, protocol, schema, dir, handover: pkg.cafe?.handover === 1, ...(typeof pkg.engines?.node === "string" ? { engines: pkg.engines.node } : {}) };
+    const read = (flag: string) => probe(dir, [flag], scratch).catch(() => {
+      throw badPackage("the release CLI could not report its version, protocol and schema");
+    });
+    const version = await read("--version");
+    const protocol = Number(await read("protocol-version"));
+    const schema = Number(await read("schema-version"));
+    if (version !== pkg.version) throw badPackage("the release CLI version differs from package.json");
+    if (!Number.isInteger(protocol) || protocol < 1 || !Number.isInteger(schema) || schema < 1) throw badPackage("the release did not report its protocol and schema");
+    return { version, protocol, schema, dir, handover: pkg.cafe?.handover === 1, ...(engines ? { engines } : {}) };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -75,37 +94,48 @@ export async function stageRelease(home: string, opts: { file: string; sha256?: 
   try {
     const archive = join(scratch, "release.tgz");
     // Only a regular file of a release's size: never a device or a pipe that would block the daemon (review M6).
-    const st = statSync(opts.file, { throwIfNoEntry: false });
-    if (!st) throw new Error(`no such release file: ${opts.file}`);
-    if (!st.isFile() || st.size > MAX_RELEASE_BYTES) throw new Error(`bad_package: ${opts.file} is not a release file (a regular file of at most 64 MB)`);
-    copyFileSync(opts.file, archive);
+    try {
+      const st = statSync(opts.file);
+      if (!st.isFile() || st.size > MAX_RELEASE_BYTES) throw badPackage("--file must name a regular release file of at most 64 MB");
+      copyFileSync(opts.file, archive);
+    } catch (error) {
+      if (error instanceof RpcError) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") throw new RpcError("release_file_not_found", `no such release file: ${opts.file}\nnext: check the --file path`);
+      if (code === "EACCES" || code === "EPERM") throw new RpcError("release_file_unreadable", `cannot read the release file: ${opts.file}\nnext: check the file and directory permissions`);
+      throw error;
+    }
     chmodSync(archive, 0o400);
     let warning: string | undefined;
     if (opts.sha256) {
       const actual = createHash("sha256").update(readFileSync(archive)).digest("hex");
-      if (actual !== opts.sha256.toLowerCase()) throw new Error("checksum_mismatch: the release file does not match its checksum");
+      if (actual !== opts.sha256.toLowerCase()) throw new RpcError("checksum_mismatch", "the release file does not match its checksum\nnext: check the expected checksum and get a fresh archive");
     } else {
       warning = "no --sha256 given; the release was not checksum-verified";
     }
     const unpacked = join(scratch, "package");
     mkdirSync(unpacked);
-    await run("tar", ["-xzf", archive, "-C", unpacked, "--strip-components=1"]);
+    try { await run("tar", ["-xzf", archive, "-C", unpacked, "--strip-components=1"]); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RpcError("release_unpack_unavailable", "tar is not available to the daemon\nnext: install tar and try again");
+      throw badPackage("could not unpack the release archive");
+    }
     chmodSync(unpacked, 0o700);
-    const pkg = JSON.parse(readFileSync(join(unpacked, "package.json"), "utf8")) as Pkg;
-    if (pkg.name !== "@blrbiran/cafe") throw new Error(`bad_package: expected @blrbiran/cafe, got ${String(pkg.name ?? "(none)")}`);
-    if (typeof pkg.version !== "string" || !/^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pkg.version)) throw new Error(`bad_version: ${String(pkg.version ?? "(none)")}`);
-    for (const f of ["package.json", "bin/cafe.js", "dist/cli.js", "web/index.html"]) {
-      if (!statSync(join(unpacked, f), { throwIfNoEntry: false })?.isFile()) throw new Error(`bad_package: missing file ${f}`);
+    const pkg = readManifest(unpacked);
+    if (pkg.name !== "@blrbiran/cafe") throw badPackage("the archive is not a @blrbiran/cafe release");
+    if (typeof pkg.version !== "string" || !/^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pkg.version)) throw badPackage("the release package has an invalid version");
+    for (const f of ["bin/cafe.js", "dist/cli.js", "web/index.html"]) {
+      if (!statSync(join(unpacked, f), { throwIfNoEntry: false })?.isFile()) throw badPackage(`the release is missing ${f}`);
     }
     // One hash of the tree (code review I5: the daemon keeps serving meanwhile, so no repeated full-tree work).
     const identity = releaseTreeIdentity(unpacked);
-    const described = await describeRelease(unpacked, home);
+    const described = await describeManifest(unpacked, home, pkg);
     // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
     // every peer still on the old one (#319 v10, review I6). A follow brings the hub's protocol.
     if (described.protocol !== opts.protocol) {
-      throw new Error(opts.protocol === opts.ownProtocol
-        ? `protocol_mismatch: the release speaks protocol ${described.protocol}, this cafe speaks ${opts.ownProtocol}, so \`cafe update apply\` will not install it. On a machine that uses a hub, cafe update follow installs the hub's release; see ${PROTOCOL_UPGRADE_GUIDE}.`
-        : `protocol_mismatch: the release speaks protocol ${described.protocol}, but its hub said ${opts.protocol}; it was not installed`);
+      throw new RpcError("protocol_mismatch", opts.protocol === opts.ownProtocol
+        ? `the release speaks protocol ${described.protocol}, this cafe speaks ${opts.ownProtocol}, so \`cafe update apply\` will not install it.\nnext: see ${PROTOCOL_UPGRADE_GUIDE}; a child can run cafe update follow to install its hub's release`
+        : `the release speaks protocol ${described.protocol}, but its hub said ${opts.protocol}; it was not installed`);
     }
     const dir = join(releasesDir(home), pkg.version);
     publishRelease(unpacked, dir, identity);
@@ -151,7 +181,11 @@ export function preflight(home: string, release: StagedRelease): void {
   if (!release.handover) throw new Error(`preflight_failed: cafe ${release.version} predates in-place updates; install it by hand (npm install -g @blrbiran/cafe@${release.version}) or roll back offline (cafe daemon stop, then cafe update rollback)`);
   const schema = diskSchema(join(home, "cafe.db"));
   if (schema !== undefined && release.schema < schema) throw new Error(`preflight_failed: this database is at schema ${schema} and cafe ${release.version} opens at most ${release.schema}`);
-  if (!satisfiesEngine(release.engines)) throw new Error(`preflight_failed: cafe ${release.version} needs Node ${release.engines}, this daemon runs ${process.versions.node}`);
+  checkEngine(release.version, release.engines);
+}
+
+function checkEngine(version: string, engines: string | undefined): void {
+  if (!satisfiesEngine(engines)) throw new RpcError("preflight_failed", `cafe ${version} needs Node ${engines}, this process runs ${process.versions.node}\nnext: run Cafe with a supported version of Node`);
 }
 
 /**

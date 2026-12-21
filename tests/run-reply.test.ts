@@ -123,6 +123,6 @@ describe("run failure evidence (#347)", () => {
     expect(modelFailureReason({ errorMessage: "read ECONNRESET", partial: { chars: 42, interimStored: true } }))
       .toBe("model_error (network failure reaching the provider) after a partial answer (42 characters, posted as an interim reply); the raw error is in the runtime log");
     expect(modelFailureReason({ errorMessage: "read ECONNRESET", partial: { chars: 42, interimStored: false } }))
-      .toContain("not posted as an interim reply");
+      .toContain("could not confirm the interim reply");
   });
 });

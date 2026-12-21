@@ -2,11 +2,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
 import { out } from "../context.ts";
+import { PlainCliError } from "../errors.ts";
 
 /** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
 export function registerUpdate(program: Command): void {
@@ -19,45 +20,53 @@ update
     const s = await (await import("../update.ts")).updateStatus(cafeHome());
     const { updateLines } = await import("../update-line.ts");
     const last = s.log.at(-1);
+    const hold = s.update?.hold ?? s.hold;
+    const attempted = last || s.trial || hold || s.update?.updating;
     const lines = [
-      // Round 172 (walkthrough P3-8): a machine that never updated runs the installed cafe, said plainly.
-      `current:  ${s.current ? `${s.current}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}` : "the installed cafe (no update has run on this machine)"}`,
+      // A preflight failure can leave a hold without ever writing an update log entry.
+      `current:  ${s.current ? `${s.current}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}` : `the installed cafe${attempted ? "" : " (no update has run on this machine)"}`}`,
       ...(s.current ? [`lastGood: ${s.lastGood ?? "(none)"}`, `previous: ${s.previousGood ?? (s.current ? "the installed cafe" : "(none)")} (cafe update rollback goes back to it)`] : []),
       `running:  ${s.running ? `${s.running.version} (pid ${s.running.pid})${s.running.draining ? " [draining]" : ""}` : `unconfirmed (${s.runningUnconfirmed})`}`,
       ...(s.trial ? [`updating: to ${s.trial.to} (${s.trial.phase}) since ${new Date(s.trial.at).toISOString()}`] : []),
       ...(last ? [`last:     ${last.action} ${last.from ?? "?"} → ${last.to ?? "?"} ${last.ok ? "ok" : `failed: ${last.error ?? ""}`}`] : []),
-      ...updateLines(s.update ?? (s.hold ? { hold: s.hold } : undefined)).map((line) => `update:   ${line}`),
+      ...updateLines(hold ? { ...s.update, hold } : s.update).map((line) => `update:   ${line}`),
     ];
     out(lines.join("\n"), s);
   });
 update
   .command("check")
-  .description("running version vs the latest published version")
+  .description("compare the running release with its hub (or npm)")
   .action(async () => {
     const { checkUpdate, describeUpdateCheck } = await import("../update.ts");
-    const c = await checkUpdate();
+    const c = await checkUpdate(usesHub(loadConfig()));
     const { installRoot } = await import("../../../daemon/src/paths.ts");
-    out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()), checkout: installRoot()?.kind === "checkout" }), c);
+    out(describeUpdateCheck(c, { checkout: installRoot()?.kind === "checkout" }), c);
   });
 update
   .command("apply")
   .description("update this machine in place to a release of the same protocol; falls back by itself on failure")
   .option("--file <tgz>", "local release tarball (offline)")
-  .option("--version <version>", "download this version from npm, then apply it")
+  .option("--version <version>", "download this version from npm, then apply it", (value: string) => {
+    if (!value || value.startsWith("-")) throw new InvalidArgumentError("give a release version after --version");
+    return value;
+  })
   .option("--sha256 <hex>", "expected sha256 of the tarball (optional; warns when absent)")
   .action(async (o) => {
     const updater = await import("../update.ts");
     let file: string | undefined = o.file && resolve(o.file);
     let tmp: string | undefined;
-    if (!file && o.version) {
-      tmp = mkdtempSync(join(tmpdir(), "cafe-update-"));
-      execFileSync("npm", ["pack", `@blrbiran/cafe@${o.version}`, "--pack-destination", tmp], { stdio: "pipe" });
-      const tgz = readdirSync(tmp).find((f) => f.endsWith(".tgz"));
-      if (!tgz) throw new Error(`npm pack produced no tarball for ${o.version}`);
-      file = join(tmp, tgz);
-    }
-    if (!file) throw new Error("give --file <tgz> or --version <x>");
     try {
+      if (!file && o.version) {
+        tmp = mkdtempSync(join(tmpdir(), "cafe-update-"));
+        const release = `@blrbiran/cafe@${o.version}`;
+        const failed = () => new PlainCliError("release_download_failed", `could not download ${release} from npm\nnext: check that npm can fetch ${release}, or use cafe update apply --file`);
+        try { execFileSync("npm", ["pack", release, "--pack-destination", tmp], { stdio: "pipe" }); }
+        catch { throw failed(); }
+        const tgz = readdirSync(tmp).find((f) => f.endsWith(".tgz"));
+        if (!tgz) throw failed();
+        file = join(tmp, tgz);
+      }
+      if (!file) throw new PlainCliError("missing_release", "give --file <tgz> or --version <x>\nnext: cafe update apply --help");
       const r = await updater.requestUpdate(cafeHome(), "apply", { file, ...(o.sha256 ? { sha256: o.sha256 } : {}) });
       const outcome = r as import("../update.ts").UpdateOutcome;
       printOutcome(outcome, outcome.ok ? await sessionsLine(cafeHome()) : undefined);

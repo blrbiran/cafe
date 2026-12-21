@@ -1,11 +1,28 @@
 import { Command } from "commander";
 import { type AgentRecord, type DaemonRecord } from "@cafe/protocol";
-import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { cafeHome, loadConfig, saveConfig } from "../../../daemon/src/config.ts";
+import { editHostNames, type HostNameEdit } from "../../../daemon/src/host-names.ts";
 import { joinCommandsFor } from "../../../daemon/src/net/addresses.ts";
 import { CliError } from "../errors.ts";
 import { inviteText } from "../join-text.ts";
 
-import { api, healthy, localOperatorKey, out } from "../context.ts";
+import { api, healthy, localOperatorKey, lockHolder, out } from "../context.ts";
+
+async function editCurrentHost(edit: HostNameEdit) {
+  if (await healthy()) {
+    return { record: await api<DaemonRecord>("/api/host", { method: "POST", body: JSON.stringify(edit) }) };
+  }
+  const target = process.env.CAFE_DAEMON;
+  const home = cafeHome();
+  if (target || lockHolder(home)) {
+    throw new CliError("daemon_unreachable", `Cannot reach ${target || "this Home's running daemon"}; no names were saved.\nnext: cafe daemon status`);
+  }
+  // Offline validation has only this Home's data; on reconnect route selection still handles collisions.
+  const config = loadConfig(home);
+  const { removedAliases, ...saved } = editHostNames(config, edit);
+  saveConfig({ ...config, ...saved }, home);
+  return { saved };
+}
 
 /** Round 92 (#319 v9 E2): the `names` commands, registered by main.ts in their original order. */
 export function registerNames(program: Command): void {
@@ -16,13 +33,9 @@ host
   .argument("<name>")
   .description("change the name shown in the UI and CLI (hot; no restart)")
   .action(async (name: string) => {
-    if (await healthy()) {
-      const rec = await api<DaemonRecord>("/api/host", { method: "POST", body: JSON.stringify({ displayName: name }) });
-      out(`renamed ${rec.host} to ${rec.displayName}`, rec);
-    } else {
-      setConfigValue("displayName", name);
-      out(`${name} (saved; takes effect when the daemon starts)`, { displayName: name });
-    }
+    const { record, saved } = await editCurrentHost({ displayName: name });
+    if (record) out(`renamed ${record.host} to ${record.displayName}`, record);
+    else out(`${saved.displayName} (saved; takes effect when the daemon starts)`, { displayName: saved.displayName });
   });
 host
   .command("invite")
@@ -69,14 +82,9 @@ host
   .argument("<alias>")
   .description("add a name that still identifies this Host in addresses")
   .action(async (alias: string) => {
-    if (await healthy()) {
-      const rec = await api<DaemonRecord>("/api/host", { method: "POST", body: JSON.stringify({ aliases: [alias] }) });
-      out(`aliases: ${rec.aliases.join(", ") || "(none)"}`, rec);
-    } else {
-      const c = loadConfig();
-      saveConfig({ ...c, aliases: [...new Set([...c.aliases, alias])] }, cafeHome());
-      out(`${alias} (saved; takes effect when the daemon starts)`, { alias });
-    }
+    const { record } = await editCurrentHost({ aliases: [alias] });
+    if (record) out(`aliases: ${record.aliases.join(", ") || "(none)"}`, record);
+    else out(`${alias.trim()} (saved; takes effect when the daemon starts)`, { alias: alias.trim() });
   });
 
 host
@@ -84,9 +92,9 @@ host
   .argument("<alias>")
   .description("remove a user-added Host alias (legacy names stay routable)")
   .action(async (alias: string) => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
-    const rec = await api<DaemonRecord>("/api/host", { method: "POST", body: JSON.stringify({ removeAliases: [alias] }) });
-    out(`aliases: ${rec.aliases.join(", ") || "(none)"}`, rec);
+    const { record, saved } = await editCurrentHost({ removeAliases: [alias] });
+    if (record) out(`aliases: ${record.aliases.join(", ") || "(none)"}`, record);
+    else out(`aliases: ${saved.aliases.join(", ") || "(none)"} (saved; takes effect when the daemon starts)`, { aliases: saved.aliases });
   });
 
 host

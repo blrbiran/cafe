@@ -5,7 +5,7 @@ import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
 import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
-import { agentAddress, agentLabel, memberLabel } from "../display.ts";
+import { agentAddressFormatter, agentLabel, memberLabel } from "../display.ts";
 import { hashFor, navigate, type Filter } from "../route.ts";
 import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
@@ -452,6 +452,7 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
     setTo((prev) => prev || defaultTo);
   }, [defaultTo]);
 
+  const addressOf = useMemo(() => agentAddressFormatter(daemons, Object.values(agents)), [daemons, agents]);
   const choices = Object.values(agents)
     .filter((a) => a.role === "barista" && a.status !== "offline")
     .sort((a, b) => a.address.localeCompare(b.address));
@@ -572,7 +573,7 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
               <optgroup label={t.toOthers}>
                 {others.map((a) => (
                   <option key={a.agentId} value={a.address}>
-                    {agentLabel(a, daemons)} · {agentAddress(a, daemons)}
+                    {agentLabel(a, daemons)} · {addressOf(a)}
                   </option>
                 ))}
               </optgroup>

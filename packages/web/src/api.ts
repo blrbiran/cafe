@@ -95,6 +95,8 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
 
 export interface BaristaInfo {
   dir: string;
+  rosterDir?: string;
+  member?: string;
   agent: string;
   slot: number;
   pid?: number;
@@ -231,9 +233,9 @@ export const api = {
   /** Apply a model, or clear to rules with null. A bad model is rolled back by the daemon. */
   setRouterModel: (model: string | null) => call<RouterState>("POST", "/api/router", { model }),
   /** Local Host display name and its aliases; internal ids never change. */
-  setHostIdentity: (displayName: string, aliases: string[], removeAliases: string[] = []) =>
+  setHostIdentity: (displayName: string | undefined, aliases: string[], removeAliases: string[] = []) =>
     call<{ host: string; displayName?: string; aliases: string[]; legacyAliases?: string[] }>("POST", "/api/host", { displayName, aliases, removeAliases }),
-  renameHost: (host: string, displayName: string, aliases: string[] = [], removeAliases: string[] = []) =>
+  renameHost: (host: string, displayName: string | undefined, aliases: string[] = [], removeAliases: string[] = []) =>
     call<unknown>("POST", "/api/hosts/rename", { host, displayName, aliases, removeAliases }),
   testHost: (host: string) => call<{ host: string; online: boolean; via?: "direct" | "uplink"; address?: string; latencyMs?: number; version?: string; error?: string; code?: string }>("POST", "/api/hosts/test", { host }),
   forgetHost: (host: string) => call<{ host: string; agents: number; config: string[]; revoked?: boolean }>("POST", "/api/hosts/forget", { host }),
@@ -249,7 +251,14 @@ export const api = {
   /** Start a supervised Barista. `bin` picks pi (default) or omp; `agent` picks codex or claude. */
   startBarista: (p: { dir: string; agent: "pi" | "omp" | "codex" | "claude"; access?: "read-only" | "workspace-write" }) =>
     call<BaristaInfo[]>("POST", "/api/baristas", p),
-  stopBarista: (dir: string) => call<{ stopped: number }>("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`),
+  stopBarista: (dir: string, member?: string) => {
+    const query = new URLSearchParams({ dir });
+    if (member) {
+      query.set("team", "1");
+      query.set("member", member);
+    }
+    return call<{ stopped: number }>("DELETE", `/api/baristas?${query}`);
+  },
   /** Root and a masked token for the Settings panel; never the full secret. */
   // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
   settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),

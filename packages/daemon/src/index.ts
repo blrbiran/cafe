@@ -4,7 +4,9 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join, sep } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
-import { cafeHome, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
+import { cafeHome, homeId, loadConfig, saveRuntimeConfig, stoppedMarker } from "./config.ts";
+import { publishDaemonEndpoint } from "./daemon-endpoint.ts";
+import { assertFileImage, readFileImage, type FileImage } from "./proc/file-image.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
 import { defaultProbeScript } from "./paths.ts";
@@ -184,10 +186,10 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     }
     if (recovery.note) notes.push(recovery.note);
   }
-  // A running daemon is not stopped, whoever started it (see stoppedMarker).
-  rmSync(stoppedMarker(home), { force: true });
+  const marker = stoppedMarker(home);
   const opened: StartupResources = {};
   let releasePid: (() => void) | undefined;
+  let unpublishEndpoint: (() => void) | undefined;
   let stopping: Promise<void> | undefined;
   const stop = () => {
     opened.stopRequested = true;
@@ -204,7 +206,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
     // Round 95: no JSONL drain here. Rows the mirror has not written yet are written by the next
     // start (`Store.startJournal`: persisted cursor + file tail check, no duplicate).
-    for (const close of [opened.stopDiscovery, () => opened.daemon?.follow?.stop(), () => opened.daemon?.supervisor?.shutdown(),
+    for (const close of [unpublishEndpoint, opened.stopDiscovery, () => opened.daemon?.follow?.stop(), () => opened.daemon?.supervisor?.shutdown(),
       () => opened.daemon?.stop(), forHandover?.whileLeaseHeld, () => opened.server?.close(), () => opened.log?.close(),
       forHandover ? undefined : releasePid, releaseLease]) {
       try { await close?.(); } catch (error) { errors.push(error); }
@@ -218,6 +220,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     // Its existence is not evidence of the managed writer lock.
     releasePid = acquireLock(home);
     if (!releasePid) throw busy();
+    let stopped: FileImage | undefined;
+    try { stopped = readFileImage(marker); } catch { /* leave an unreadable marker alone */ }
     const running = await startOwnedDaemon(home, opts, opened, stop);
     for (const note of notes) running.daemon.log(note);
     if (opts.handover) {
@@ -235,6 +239,15 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       running.daemon.follow = followHub(home, running.daemon, opts.version ?? "dev");
     }
     if (trial) await trial.promoted;
+    if (!opened.stopping) {
+      unpublishEndpoint = publishDaemonEndpoint(home, {
+        port: running.server.port, pid: process.pid, homeId: homeId(home), startedAt: running.daemon.startedAt,
+      });
+      // Failed startup must not undo a stop, nor may startup clear a newer stop request.
+      if (stopped) {
+        try { assertFileImage(marker, stopped); rmSync(marker); } catch { /* a changed marker stays */ }
+      }
+    }
     // The uplink may have completed before the follow existed, or during the trial (when checks wait).
     if (running.daemon.rootOnline) void running.daemon.follow?.check("handshake");
     return running;

@@ -2,10 +2,14 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import type { DaemonState } from "./store/daemon-state.ts";
 import type { LinkMode } from "./store/log-links.ts";
 
+/** A closed Order's skipped route needs exact history evidence, even if the same page comes again. */
+export const CLOSED_HISTORY = "closed_history";
+
 /** One event another Host sent that this Host refused: history this Home does not have. */
 export interface Refusal {
   eventId: string;
   threadId?: string;
+  orderId?: string;
   type?: string;
   code: string;
   message: string;
@@ -54,11 +58,15 @@ export class ReplicationRefusals {
     for (const refusal of Object.values(state.map<Refusal>("replication_refusals"))) this.add(refusal);
   }
 
-  note(env: ThreadEnvelope | undefined, code: string, message: string, from?: string, mode?: LinkMode): void {
-    if (EXPECTED.has(code) || typeof env?.eventId !== "string") return;
+  note(env: ThreadEnvelope | undefined, code: string, message: string, from?: string, mode?: LinkMode): boolean {
+    if (EXPECTED.has(code) || typeof env?.eventId !== "string") return false;
+    const held = this.rows.get(env.eventId);
+    // A historical comparison must not replace a validation refusal or disable its normal retry.
+    if (code === CLOSED_HISTORY && held && held.code !== CLOSED_HISTORY) return false;
     const refusal: Refusal = {
       eventId: env.eventId,
       ...(typeof env.threadId === "string" ? { threadId: env.threadId } : {}),
+      ...(code === CLOSED_HISTORY && typeof env.orderId === "string" ? { orderId: env.orderId } : {}),
       ...(typeof env.event?.type === "string" ? { type: env.event.type } : {}),
       code, message: message.slice(0, 300), ...(from ? { from } : {}), ...(mode ? { mode } : {}), at: Date.now(),
     };
@@ -72,11 +80,13 @@ export class ReplicationRefusals {
     this.remove(refusal.eventId);
     this.add(refusal);
     for (const eventId of gone) this.remove(eventId);
+    return true;
   }
 
-  /** The event is stored here now: it is no longer missing. */
-  resolve(eventId: string): void {
-    if (!this.rows.has(eventId)) return;
+  /** A consumed delivery can mean the close gate skipped it again. */
+  resolve(eventId: string, consumed = false): void {
+    const row = this.rows.get(eventId);
+    if (!row || (consumed && row.code === CLOSED_HISTORY)) return;
     this.write(() => this.state.delete("replication_refusals", eventId));
     this.remove(eventId);
   }
@@ -98,7 +108,7 @@ export class ReplicationRefusals {
 
   /** The log links that refused something still missing: read again from their start. */
   modes(): Set<LinkMode> {
-    return new Set([...this.rows.values()].flatMap((r) => (r.mode ? [r.mode] : [])));
+    return new Set([...this.rows.values()].flatMap((r) => (r.mode && r.code !== CLOSED_HISTORY ? [r.mode] : [])));
   }
 
   summary(): RefusalSummary {

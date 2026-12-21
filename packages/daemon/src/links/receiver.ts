@@ -2,6 +2,7 @@ import type { LogEntry, LogEpoch, LogMode, LogPriorBlock, ThreadEnvelope } from 
 import type { Peer, RpcError } from "@cafe/protocol/peer";
 import type { FailureClass, RecordOutcome } from "../record-outcome.ts";
 import type { Store } from "../store.ts";
+import { LOG_BYTES, PAGE_ENTRIES } from "./sender.ts";
 
 /** §4.4, §4.9: a link with work to retry (a failed or refused request) asks again after this long. */
 export const RETRY_MS = 2_000;
@@ -62,8 +63,12 @@ export interface ReceiveLink {
   readonly peer: Peer;
   readonly record: LogRecord;
   state: "idle" | "paging" | "live";
-  /** A `log/page` or `log/prior` is in flight (at most one per link, I9). */
+  /** A regular `log/page` or orphan `log/prior` is in flight (at most one per link, I9). */
   inflight: boolean;
+  /** A background prior may remain on the wire while normal log shipping supersedes it. */
+  closedPriorPending?: true;
+  /** Changing out of live invalidates closed-history evidence even if the same prefix becomes live again. */
+  liveGeneration: number;
   retry?: ReturnType<typeof setTimeout>;
   /** §4.5: an orphan repair round under way (the position waits before the first orphan). */
   repair?: RepairRound;
@@ -117,8 +122,15 @@ const REPAIR_STALLED_MS = 60_000;
 /** §4.5 (rev.9 CRIT-B): at most this many repair marks; no new repair starts past it. */
 export const REPAIR_MAX = 1024;
 
+export interface ClosedHistoryPage {
+  current(): boolean;
+  entries?: LogEntry[];
+  problem?: string;
+}
+
 export interface LogReceiverDeps {
   store: Store;
+  onLive?(peer: Peer): void;
   /** Apply one received event (`Daemon.applyReceived`): an outcome, or a throw to retry. */
   apply(env: ThreadEnvelope, peer: Peer, ctx: ApplyContext): RecordOutcome;
   /** Which class a throw from `apply` is (§3.4's table). */
@@ -207,7 +219,7 @@ export class LogReceiver {
     const record = this.record(peerKey, mode);
     record.lastOnlineAt = this.now();
     const link: ReceiveLink = {
-      peer, record, state: "idle", inflight: false, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map(),
+      peer, record, state: "idle", inflight: false, liveGeneration: 0, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map(),
       wroteHistory: new Set(), recentlyRepaired: new Set(),
     };
     this.links.set(peer, link);
@@ -421,7 +433,9 @@ export class LogReceiver {
     if (applied !== "ok") return this.startRepair(link, applied.orphans);
     link.recentlyRepaired.clear();
     if (page.done) {
+      link.liveGeneration++;
       link.state = "live";
+      this.deps.onLive?.(link.peer);
       return;
     }
     // §4.4 (rev.7 I6): the next page after this one is applied, yielding the main thread in between.
@@ -451,6 +465,42 @@ export class LogReceiver {
     link.state = "paging";
     if (applied === "retry") this.retryLater(link);
     else this.startRepair(link, applied.orphans);
+  }
+
+  /** Read one fixed prefix below a live uplink's position without applying it or changing the cursor. */
+  readClosedHistory(peer: Peer, threadId: string): Promise<ClosedHistoryPage | undefined> {
+    const link = this.links.get(peer);
+    if (!link || !this.current(link) || link.state !== "live" || link.closedPriorPending || !peer.hostIdentity) return Promise.resolve(undefined);
+    const record = link.record;
+    const { logId, gen, epoch, pos } = record;
+    const liveGeneration = link.liveGeneration;
+    if (!logId || record.mode !== "fromRoot" || !Number.isSafeInteger(pos + 1) || pos < 0) return Promise.resolve(undefined);
+    const current = () => this.current(link) && link.state === "live" && link.liveGeneration === liveGeneration &&
+      record.logId === logId && record.gen === gen && sameEpoch(record.epoch, epoch);
+    if (pos === 0) return Promise.resolve({ current, problem: "Root has no available history for the Thread" });
+    link.closedPriorPending = true;
+    return new Promise((resolve) => {
+      peer.requestSync("log/prior", { mode: record.mode, gen, id: logId, ...(epoch ? { epoch } : {}), threadId, before: pos + 1 }, (error, res) => {
+        link.closedPriorPending = undefined;
+        if (!current() || error || res?.mismatch) return resolve(undefined);
+        if (res?.gen !== gen || res.threadId !== threadId || !Array.isArray(res.entries)) {
+          return resolve({ current, problem: "Root returned invalid history evidence" });
+        }
+        if (res.done !== true || res.entries.length > PAGE_ENTRIES || Buffer.byteLength(JSON.stringify(res.entries)) > LOG_BYTES) {
+          return resolve({ current, problem: "Root history exceeds one repair page" });
+        }
+        if (res.none || !res.entries.length) return resolve({ current, problem: "Root has no available history for the Thread" });
+        let last = 0;
+        for (const entry of res.entries as LogEntry[]) {
+          if (!entry?.env || entry.env.threadId !== threadId || !Number.isSafeInteger(entry.pos) || entry.pos <= last || entry.pos > pos ||
+              typeof entry.originHost !== "string" || (entry.originSeq !== null && (!Number.isSafeInteger(entry.originSeq) || entry.originSeq <= 0))) {
+            return resolve({ current, problem: "Root returned invalid history positions" });
+          }
+          last = entry.pos;
+        }
+        resolve({ current, entries: res.entries as LogEntry[] });
+      }, this.deps.requestTimeoutMs ?? 30_000);
+    });
   }
 
   /**

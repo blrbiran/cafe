@@ -27,12 +27,28 @@ describe("stageRelease", () => {
     await expect(stageRelease(home, { file, ...own })).resolves.toMatchObject({ version: "0.2.1", warning: expect.stringContaining("sha256") });
   });
 
+  it("reports missing and unreadable release archives without a process exit code", async () => {
+    const home = temp("cafe-stage-");
+    const file = join(temp("cafe-stage-work-"), "broken.tgz");
+    await expect(stageRelease(home, { file, ...own })).rejects.toMatchObject({ code: "release_file_not_found" });
+    writeFileSync(file, "not a tarball");
+    await expect(stageRelease(home, { file, ...own })).rejects.toMatchObject({ code: "bad_package", message: expect.stringContaining("archive") });
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
+
+  it("names the Node requirement before trying the release CLI", async () => {
+    const home = temp("cafe-stage-");
+    const file = fakeRelease(temp("cafe-stage-work-"), "0.2.1", { engines: ">=99.0" });
+    await expect(stageRelease(home, { file, ...own })).rejects.toMatchObject({ code: "preflight_failed", message: expect.stringContaining("needs Node >=99.0") });
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
+
   it("refuses a wrong checksum, another package, or another protocol than asked", async () => {
     const home = temp("cafe-stage-");
     const work = temp("cafe-stage-work-");
-    await expect(stageRelease(home, { file: fakeRelease(work, "0.2.1"), sha256: "0".repeat(64), ...own })).rejects.toThrow(/checksum_mismatch/);
-    await expect(stageRelease(home, { file: fakeRelease(work, "0.2.2", { name: "evil" }), ...own })).rejects.toThrow(/bad_package/);
-    await expect(stageRelease(home, { file: fakeRelease(work, "0.3.0", { protocol: PROTOCOL_VERSION + 1 }), ...own })).rejects.toThrow(/cafe update apply/);
+    await expect(stageRelease(home, { file: fakeRelease(work, "0.2.1"), sha256: "0".repeat(64), ...own })).rejects.toMatchObject({ code: "checksum_mismatch" });
+    await expect(stageRelease(home, { file: fakeRelease(work, "0.2.2", { name: "other-package" }), ...own })).rejects.toMatchObject({ code: "bad_package" });
+    await expect(stageRelease(home, { file: fakeRelease(work, "0.3.0", { protocol: PROTOCOL_VERSION + 1 }), ...own })).rejects.toMatchObject({ code: "protocol_mismatch", message: expect.stringContaining("cafe update apply") });
     // A follow asks for the hub's protocol instead.
     await expect(stageRelease(home, { file: fakeRelease(work, "0.3.1", { protocol: PROTOCOL_VERSION + 1 }), protocol: PROTOCOL_VERSION + 1, ownProtocol: PROTOCOL_VERSION })).resolves.toMatchObject({ version: "0.3.1" });
     expect(existsSync(join(home, "releases", "0.2.1"))).toBe(false);

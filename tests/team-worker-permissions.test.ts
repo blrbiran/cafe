@@ -99,10 +99,10 @@ describe("read-only worker launch", () => {
     writeFileSync(extension, "export default () => {};");
     const options = { home: join(root, "path-home"), path: join(root, "runtime-path") };
     await expect(probeReadonlyRuntime("omp", "omp", extension, options)).resolves.toMatchObject({
-      supported: false, binaryHash: expect.stringMatching(/^[a-f0-9]{64}$/), reason: expect.stringMatching(/found.*cannot verify/i),
+      supported: false, binary: expect.stringMatching(/omp$/), reason: expect.stringMatching(/found.*cannot verify/i),
     });
     await expect(probeReadonlyRuntime("absent", "omp", extension, options)).resolves.toMatchObject({
-      supported: false, binaryHash: "", reason: expect.stringMatching(/daemon.*PATH/i),
+      supported: false, reason: expect.stringMatching(/daemon.*PATH/i),
     });
   });
 
@@ -159,6 +159,36 @@ describe("read-only worker launch", () => {
     expect(writes.filter((a) => a.includes("--no-mcp"))).toHaveLength(1);
   });
 
+  it("uses the selected launcher path in both the probe and the worker", async () => {
+    const dir = join(root, "alias-worker");
+    mkdirSync(dir);
+    writeFileSync(join(dir, ".cafe"), "name: alias-worker\n");
+    const ext = join(root, "alias-ext.js");
+    writeFileSync(ext, "export default () => {};");
+    const launcher = join(root, "launcher");
+    const selected = join(root, "pi");
+    const target = compliantRuntime("alias-target", "pi");
+    writeFileSync(launcher, `#!/bin/sh\n[ "$0" = '${selected}' ] || exit 9\nexec '${target}' "$@"\n`, { mode: 0o755 });
+    symlinkSync(launcher, selected);
+    const saved = process.env.FAKE_ARGS_FILE;
+    const argsFile = join(root, "alias-args.jsonl");
+    process.env.FAKE_ARGS_FILE = argsFile;
+    const sup = new Supervisor({ home: join(root, "alias-home"), daemonAddr: "127.0.0.1:1", piBin: selected, extension: ext, graceMs: 100, probeScript: PROBE });
+    if (saved === undefined) delete process.env.FAKE_ARGS_FILE;
+    else process.env.FAKE_ARGS_FILE = saved;
+    try {
+      sup.start({ dir, args: ["--model", "fixture"] });
+      await waitForWorker(sup, dir, "running", 4000);
+      await waitForArgv(argsFile, 1);
+      expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
+        "--mode", "rpc", "--no-session", "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
+        "--no-mcp", "--no-extensions", "-e", ext, "--model", "fixture",
+      ]);
+    } finally {
+      await sup.shutdown();
+    }
+  });
+
   it("isolates a write worker whose Pi executable is renamed, identified by its package (#344)", async () => {
     mkdirSync(join(root, "pkg-pi"));
     const real = compliantRuntime("pkg-pi/dist", "pi");
@@ -183,23 +213,23 @@ describe("read-only worker launch", () => {
     expect(argvs.some((a) => a.includes("--no-extensions") && a.includes("--no-mcp") && a.includes(extension))).toBe(true);
   });
 
-  it("runs an isolated no-model probe, blocks a fake namespaced write tool, and caches only by binary hash", async () => {
+  it("keeps the retired cache untouched and checks the current runtime", async () => {
     const home = join(root, "probe-cache");
+    mkdirSync(home);
+    const oldCache = join(home, "runtime-probes.json");
+    writeFileSync(oldCache, '{"legacy":{"supported":true}}');
     const extension = join(root, "ext.js");
     writeFileSync(extension, "export default () => {};");
     const safe = compliantRuntime("probe-safe", "pi");
     const result = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
     expect(result.supported).toBe(true);
-    expect(result.binaryHash).toMatch(/^[0-9a-f]{64}$/);
-    const cached = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
-    expect(cached.fromCache).toBe(true);
+    expect(result.binary).toBeDefined();
+    expect(readFileSync(oldCache, "utf8")).toBe('{"legacy":{"supported":true}}');
     writeFileSync(safe, `${readFileSync(safe, "utf8")}\n// changed ${Date.now()}\n`);
     chmodSync(safe, 0o755);
     writeFileSync(join(root, "probe-leak-marker"), "1");
-    chmodSync(safe, 0o755);
     const changed = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
     expect(changed.supported).toBe(false);
-    expect(changed.binaryHash).not.toBe(result.binaryHash);
     const marker = join(root, "side-effect");
     const bad = await probeReadonlyRuntime(leakingRuntime("probe-leak", marker), "pi", extension, { home, probeScript: PROBE });
     expect(bad.supported).toBe(false);
@@ -367,7 +397,7 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     expect(defaultProbeScript()).toMatch(/readonly-runtime-probe\.mjs$/);
   });
 
-  it("refuses to spawn a worker when the exact executable hash has no passing probe", async () => {
+  it("refuses to spawn a worker when its runtime never passed the probe", async () => {
     const home = join(root, "failing-home");
     const dir = join(root, "failing-work");
     mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: failing\n");

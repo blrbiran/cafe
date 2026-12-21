@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { compareVersions } from "@cafe/protocol/version";
+import { compareVersions, preferRelease } from "@cafe/protocol/version";
 import type { FollowOutcome } from "../../daemon/src/release/follow.ts";
 import type { UpdateHealth } from "../../daemon/src/release/health.ts";
 import { rollbackTarget } from "../../daemon/src/release/commands.ts";
@@ -12,6 +12,7 @@ import { promote } from "../../daemon/src/release/trial.ts";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { api, ensureDaemon, localOperatorKey, ownDaemonRunning } from "./context.ts";
 import { CliError } from "./errors.ts";
+import { holdLine, hubCheckFailure, updateProgressLine } from "./update-line.ts";
 
 /**
  * Controlled update / rollback (#27). Round 172 (A2): the daemon updates itself in place (spec
@@ -19,7 +20,7 @@ import { CliError } from "./errors.ts";
  * offline path is a rollback while no daemon runs (the repair path for one that cannot start).
  */
 
-type Health = { version?: string; pid?: number; draining?: boolean; update?: UpdateHealth };
+type Health = { version?: string; protocolVersion?: number; pid?: number; isRoot?: boolean; rootExpected?: boolean; draining?: boolean; update?: UpdateHealth };
 
 /** What an update ended as, read from update.json (the log entry or hold it wrote) and /api/health. */
 export interface UpdateOutcome {
@@ -41,40 +42,87 @@ export async function updateStatus(home: string): Promise<ReturnType<typeof read
   return { ...state, running: { version: h.version, pid: h.pid, draining: !!h.draining }, update: h.update, runningUnconfirmed: undefined };
 }
 
-export async function checkUpdate() {
-  const h = (await ownDaemonRunning()) ? await api<Health>("/api/health").catch(() => undefined) : undefined;
+type HubRelation = "current" | "follow" | "held" | "updating" | "local_preferred" | "older_hub_protocol" | "protocol_mismatch";
+
+type UpdateCheck = {
+  running?: string;
+  latest?: string;
+} & (
+  | { source: "npm"; upToDate: boolean }
+  | { source: "hub"; upToDate: boolean | null; hub?: string; protocolVersion?: number; update?: UpdateHealth; hubRelation?: HubRelation }
+);
+
+export async function checkUpdate(configuredUsesHub: boolean): Promise<UpdateCheck> {
+  const h = (await ownDaemonRunning()) ? await api<Health>("/api/health", {}, { probe: true }).catch(() => undefined) : undefined;
   let latest: string | undefined;
   try {
-    latest = execFileSync("npm", ["view", "@blrbiran/cafe", "version"], { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+    latest = execFileSync("npm", ["view", "@blrbiran/cafe", "version"], { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).trim() || undefined;
   } catch {
     latest = undefined;
   }
-  const hub = (h as { update?: { hub?: { version?: string } } } | undefined)?.update?.hub?.version;
-  return { running: h?.version, latest, ...(hub ? { hub } : {}), upToDate: !!latest && !!h?.version && compareVersions(h.version, latest) >= 0 };
+  const running = h?.version;
+  const update = h?.update;
+  const hub = update?.hub;
+  // A live daemon knows if it uses a hub (including a previously discovered one). Use config when it cannot say.
+  const usesHub = !h?.isRoot && (h?.rootExpected ?? (hub !== undefined || configuredUsesHub));
+  if (!usesHub) return { source: "npm", running, latest, upToDate: !!latest && !!running && compareVersions(running, latest) >= 0 };
+
+  const protocolVersion = h?.protocolVersion;
+  const hubUnconfirmed = !!(update?.lastError || update?.blocked);
+  let hubRelation: HubRelation | undefined;
+  if (hub && running && protocolVersion !== undefined) {
+    const own = { version: running, protocol: protocolVersion };
+    const target = { version: hub.version, protocol: hub.protocolVersion };
+    const shouldFollow = preferRelease(target, own, { builds: true });
+    if (update?.updating?.to === target.version) hubRelation = "updating";
+    // A known failed attempt still explains what to do, even when the hub cannot be confirmed now.
+    else if (update?.hold?.version === target.version && (shouldFollow || hubUnconfirmed)) hubRelation = "held";
+    else if (!hubUnconfirmed) {
+      if (shouldFollow) hubRelation = "follow";
+      else if (target.protocol < own.protocol) hubRelation = "older_hub_protocol";
+      else if (target.protocol !== own.protocol) hubRelation = "protocol_mismatch";
+      else hubRelation = target.version === own.version ? "current" : "local_preferred";
+    }
+  }
+  return { source: "hub", running, latest, hub: hub?.version, protocolVersion, update, hubRelation, upToDate: hubRelation && !hubUnconfirmed ? hubRelation === "current" : null };
 }
 
-/**
- * The text of `cafe update check` (Round 171, walkthrough P1-1). Never offers an older release, and
- * never `cafe update apply`: almost every release changes the protocol, which `apply` cannot cross.
- * A machine that uses a hub runs the hub's release, so its step is upgrading the hub.
- */
-export function describeUpdateCheck(c: { running?: string; latest?: string; hub?: string }, opts: { usesHub: boolean; checkout?: boolean }): string {
-  // Walkthrough P3-9 (Round 173): on a child the release that matters is the hub's.
-  if (opts.usesHub && c.running && c.hub) {
-    const lines = [`running: ${c.running}`, `hub:     ${c.hub}`, `npm:     ${c.latest ?? "(unreachable)"}`];
-    const vsHub = compareVersions(c.running, c.hub);
-    if (vsHub === 0) lines.push("runs its hub's release");
-    else if (vsHub < 0) lines.push(`will follow the hub to ${c.hub} by itself once no agent here is working (cafe update follow does it now)`);
-    else lines.push(`runs a release newer than its hub's (cafe update status says why); cafe update follow returns to the hub's release`);
-    if (c.latest && compareVersions(c.latest, c.hub) > 0) lines.push(`${c.latest} is on npm: upgrade the hub, and this machine follows it by itself`);
+/** Text and JSON use the same reference and comparison. npm is never the child's reference. */
+export function describeUpdateCheck(c: UpdateCheck, opts: { checkout?: boolean } = {}): string {
+  if (c.source === "hub") {
+    const u = c.update;
+    const lastKnown = c.hub && (u?.lastError || u?.blocked);
+    const lines = [`running: ${c.running ?? "not running"}`, `hub:     ${c.hub ? `${c.hub}${lastKnown ? " (last known)" : ""}` : "(unknown)"}`, `npm:     ${c.latest ?? "(unreachable)"}`];
+    if (u?.lastError && !(c.hubRelation === "held" && u.hold?.error === u.lastError.error)) lines.push(hubCheckFailure(u.lastError));
+    if (u?.blocked) lines.push(`cannot follow the hub automatically: ${u.blocked.replace(/\n/g, "; ")}`);
+    const hubProtocol = u?.hub?.protocolVersion;
+    if (c.hubRelation === "current") lines.push("runs its hub's release");
+    else if (c.hubRelation === "held" && u?.hold) lines.push(holdLine(u.hold));
+    else if (c.hubRelation === "updating") lines.push(updateProgressLine(u?.updating) ?? "update in progress (cafe update status)");
+    else if (c.hubRelation === "follow") {
+      lines.push(c.protocolVersion === hubProtocol
+        ? `will follow the hub to ${c.hub} by itself once no agent here is working (cafe update follow does it now)`
+        : `will follow the hub to ${c.hub} (protocol ${hubProtocol}) by itself`);
+    } else if (c.hubRelation === "local_preferred") {
+      lines.push("runs a release newer than its hub's; upgrade the hub (this machine does not downgrade)");
+    } else if (c.hubRelation === "older_hub_protocol" || c.hubRelation === "protocol_mismatch") {
+      const next = c.hubRelation === "older_hub_protocol"
+        ? "upgrade the hub (this machine does not downgrade)" : "install the build that speaks the hub's protocol";
+      lines.push(`this machine speaks protocol ${c.protocolVersion}, but the hub speaks protocol ${hubProtocol}; ${next}`);
+    } else if (!u?.blocked) {
+      lines.push(!c.hub
+        ? `could not confirm the hub's release; ${c.running ? "check the connection (cafe doctor) or upgrade the hub" : "start the daemon (cafe daemon start) to check it"}`
+        : lastKnown ? "check the hub connection or upgrade the hub before comparing releases (cafe doctor)"
+          : "cannot compare releases without both running versions and protocols (cafe daemon status)");
+    }
+    if (c.hubRelation && c.hubRelation !== "updating" && !lastKnown && c.latest && c.hub && compareVersions(c.latest, c.hub) > 0) {
+      lines.push(`${c.latest} is on npm: upgrade the hub first to use it on this network`);
+    }
     return lines.join("\n");
   }
   const lines = [`running: ${c.running ?? "not running"}`, `latest:  ${c.latest ?? "(npm unreachable)"}`];
   if (!c.running || !c.latest) return lines.join("\n");
-  const order = compareVersions(c.running, c.latest);
-  if (order > 0) lines.push(`this machine runs a release newer than the latest on npm (${c.latest})`);
-  else if (order === 0) lines.push("up to date");
-  else if (opts.usesHub) lines.push(`${c.latest} is on npm; this machine runs its hub's release: upgrade the hub, and this machine follows it by itself`);
+  if (c.upToDate) lines.push(compareVersions(c.running, c.latest) > 0 ? `this machine runs a release newer than the latest on npm (${c.latest})` : "up to date");
   else if (opts.checkout) lines.push(`${c.latest} is on npm; this cafe runs from a Git checkout: git pull && npm ci there, then run any cafe command (it restarts the daemon on the new build)`);
   else lines.push(`a newer release is on npm: npm install -g @blrbiran/cafe@${c.latest}, then run any cafe command (it restarts the daemon on the new release)`);
   return lines.join("\n");

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { clock } from "../packages/cli/src/clock.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse, stringify } from "yaml";
 import { formatApiError } from "../packages/cli/src/errors.ts";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
+import { homeId } from "../packages/daemon/src/config.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
@@ -65,6 +66,73 @@ function cafeAsyncIn(cwd: string, h: string, addr: string, ...args: string[]): P
     p.on("close", (status) => resolve({ status, stdout, stderr }));
   });
 }
+
+it.each([false, true])("rejects a broadcast with an explicit target before connecting (notice=%s)", (notice) => {
+  const h = home();
+  const result = cafe(h, "ask", "--broadcast", "--to", "someone", ...(notice ? ["--notice"] : []), "hello", "--json");
+  expect(result.status).not.toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ error: "conflicting_options", message: expect.stringMatching(/--broadcast.*--to/) });
+  expect(existsSync(join(h, "config.yml"))).toBe(false);
+});
+
+it("reports an npm download failure and removes its scratch directory", () => {
+  const h = home();
+  writeFileSync(join(h, "npm"), "#!/bin/sh\nexit 3\n", { mode: 0o700 });
+  const result = spawnSync(process.execPath, [BIN, "update", "apply", "--version", "0.2.1", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "", PATH: `${h}:${process.env.PATH}`, TMPDIR: h },
+  });
+  expect(result.status).not.toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ error: "release_download_failed", next: expect.stringContaining("0.2.1") });
+  expect(readdirSync(h)).toEqual(["npm"]);
+});
+
+it("keeps serving after update apply reports a bad archive through the CLI", async () => {
+  const neverSwitch = (): never => { throw new Error("bad archive must not reach handover"); };
+  const d = await startDaemon("bad-update", { version: "0.2.0", handover: { fromBin: BIN, options: [], execve: neverSwitch, exit: neverSwitch } });
+  cleanup.push(d.stop);
+  const archive = join(d.home, "broken.tgz");
+  writeFileSync(archive, "not a tarball");
+  const response = await cafeAsync(d.home, d.addr, "update", "apply", "--file", archive, "--json");
+  expect(response.status, response.stderr).toBe(1);
+  expect(response.stdout, response.stderr).toMatch(/^\{/);
+  const error = JSON.parse(response.stdout);
+  expect(error).toMatchObject({ error: "bad_package", message: expect.stringContaining("archive"), next: expect.stringContaining("release archive") });
+  expect(error.message).not.toContain(d.home);
+  const health = await fetch(`http://${d.addr}/api/health`);
+  expect(health.status).toBe(200);
+  expect(await health.json()).toMatchObject({ version: "0.2.0", draining: false });
+});
+
+it.each([false, true])("does not remove a Barista after a retryable read-only probe (slow retry=%s)", async (slow) => {
+  const { createServer } = await import("node:http");
+  const dir = home();
+  let polls = 0;
+  let removed = 0;
+  const starting = { dir, agent: "pi", running: false, state: "waiting", slot: 1 };
+  const retrying = slow
+    ? { ...starting, state: "failed", probeCode: "probe_timeout", lastError: "the check was slow; Cafe will try again" }
+    : { ...starting, probeRetries: 1, lastError: "the isolation check timed out; retrying" };
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health") return res.end(JSON.stringify({ protocolVersion: PROTOCOL_VERSION }));
+    if (req.url?.startsWith("/api/baristas")) {
+      if (req.method === "DELETE") { removed++; return res.end('{"stopped":1}'); }
+      if (req.method === "POST") return res.end(JSON.stringify([starting]));
+      polls++;
+      return res.end(JSON.stringify(polls === 1 ? [retrying] : [{ ...starting, running: true, state: "running" }]));
+    }
+    if (req.url === "/api/agents") return res.end(JSON.stringify(polls > 1 ? [{ cwd: dir, status: "idle", address: "tester#1@local" }] : []));
+    res.writeHead(404).end("{}");
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  cleanup.push(() => new Promise<void>((done) => server.close(() => done())));
+  const { port } = server.address() as { port: number };
+  const result = await cafeAsync(dir, `127.0.0.1:${port}`, "barista", "start", "--dir", dir, "--agent", "pi");
+  expect(result.status, result.stderr).toBe(0);
+  expect(removed).toBe(0);
+  expect(result.stdout).toContain(slow ? "will try again" : "registered as tester#1@local");
+});
 
 describe("team setup guidance", () => {
   it("looks up an offline published team by name and lists published teams without a local roster", async () => {
@@ -1034,7 +1102,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
     const json = await cafeAsync(dir, addr, "--json", ...args);
     expect(json.status).toBe(text.status);
     expect(json.stderr).toBe("");
-    expect(JSON.parse(json.stdout)).toEqual(payload);
+    expect(JSON.parse(json.stdout)).toEqual(stale ? payload : { ...payload, threadId: "t1", orderId: "o1", cancelled: true });
   });
 
   it("warns in text when there is not enough evidence to list open linked work", async () => {
@@ -1050,7 +1118,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
     const { addr } = await stubDaemon(false, payload);
     const result = await cafeAsync(home(), addr, "--json", "cancel", "t1", "--order", "o1");
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual(payload);
+    expect(JSON.parse(result.stdout)).toEqual({ ...payload, threadId: "t1", orderId: "o1", cancelled: true });
   });
 
   it("does not claim the question was cancelled when the cancel request failed", async () => {
@@ -1112,14 +1180,14 @@ describe("cafe wait cancellation is honest (#60)", () => {
 
 describe("protocol preflight (#319 v10 B1)", () => {
   /** A protocol-1 Daemon: no protocolVersion in /api/health, no /api/teams. Records every request. */
-  async function oldDaemon() {
+  async function oldDaemon(localHome?: string) {
     const http = await import("node:http");
     const calls: string[] = [];
     const server = http.createServer((req, res) => {
       calls.push(`${req.method} ${req.url}`);
       const url = req.url ?? "/";
       res.setHeader("content-type", "application/json");
-      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "oldbox", version: "0.1.5", isRoot: true }));
+      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "oldbox", version: "0.1.5", isRoot: true, ...(localHome ? { pid: process.pid, homeId: homeId(localHome) } : {}) }));
       if (url.startsWith("/api/teams")) {
         res.statusCode = 404;
         return res.end(JSON.stringify({ error: "not_found", message: "no such endpoint" }));
@@ -1190,8 +1258,10 @@ describe("protocol preflight (#319 v10 B1)", () => {
   });
 
   it("daemon status still answers a daemon on another protocol and says how to fix it (Round 169)", async () => {
-    const { addr, calls } = await oldDaemon();
-    const r = await cafeAsync(home(), addr, "daemon", "status");
+    const dir = home();
+    const { addr, calls } = await oldDaemon(dir);
+    writeFileSync(join(dir, "config.yml"), stringify({ port: Number(addr.split(":").at(-1)) }));
+    const r = await cafeAsync(dir, "", "daemon", "status");
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("protocol:  1 (this cafe speaks");
     expect(r.stdout).toContain("next:      this machine's daemon still runs an older build: cafe daemon restart");

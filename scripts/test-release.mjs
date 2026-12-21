@@ -12,7 +12,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -128,7 +128,10 @@ try {
   // The fake `codex app-server` from the tests: exercises the native Codex Barista without a model.
   // Keep pi's own config out of the real home: a developer machine may already
   // have the repo extension installed, which would load twice (tool conflicts).
-  const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "0", CAFE_CODEX_BIN: join(root, "tests/fixtures/fake-codex.mjs"), FAKE_CODEX_STATE: codexState };
+  const runtimePath = (process.env.PATH ?? "").split(delimiter).filter((dir) => dir && !dir.includes(`${sep}node_modules${sep}`)).join(delimiter);
+  const env = { ...process.env, PATH: runtimePath, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "0", CAFE_CODEX_BIN: join(root, "tests/fixtures/fake-codex.mjs"), FAKE_CODEX_STATE: codexState };
+  delete env.CAFE_DAEMON;
+  delete env.CAFE_TOKEN;
   const cafeIn = (cwd, ...a) => execFileSync(cafeBin, a, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const cafe = (...a) => cafeIn(root, ...a);
 
@@ -295,26 +298,32 @@ try {
     assert(outText.includes(`turn=1 kind=fresh q=${question}`), outText.slice(-200));
   });
 
-  let piAvailable = false;
-  try {
-    execFileSync("pi", ["--version"], { stdio: "pipe" });
-    piAvailable = true;
-  } catch {}
-  if (piAvailable) {
-    const piDir = join(work, "pidir");
-    mkdirSync(piDir);
-    writeFileSync(join(piDir, ".cafe"), "name: pib\ndescription: headless pi for the release test\nrole: barista\n");
-    // This smoke exercises packaged extension loading in an isolated directory. Runtime
-    // tool isolation has a separate release gate. Keep the default read-only policy intact.
-    cafe("barista", "start", "--dir", piDir, "--write");
-    let ok = false;
-    for (let i = 0; i < 100 && !ok; i++) {
-      await sleep(200);
-      ok = cafe("agents").includes("pib#");
+  for (const runtime of ["pi", "omp"]) {
+    let version;
+    try { version = execFileSync(runtime, ["--version"], { env: { ...process.env, PATH: runtimePath }, encoding: "utf8", timeout: 10_000, stdio: "pipe" }).trim(); }
+    catch {
+      if (process.env.CAFE_RELEASE_SKIP_RUNTIMES === "1") results.push(`skip  packaged read-only ${runtime} (runtime unavailable)`);
+      else check(`packaged read-only ${runtime}`, () => { throw new Error(`${runtime} --version did not run`); });
+      continue;
     }
-    check("headless pi loads the bundled extension and registers", () => assert(ok, "pib did not register"));
-  } else {
-    results.push("skip  headless pi (pi not installed)");
+    await checkAsync(`packaged read-only ${runtime} passes the probe and registers`, async () => {
+      const name = `${runtime}-smoke`;
+      const dir = join(work, name);
+      mkdirSync(dir);
+      writeFileSync(join(dir, ".cafe"), `name: ${name}\ndescription: packaged read-only runtime smoke\nrole: barista\n`);
+      try {
+        cafe("barista", "start", "--dir", dir, "--agent", runtime);
+        const until = Date.now() + 90_000;
+        while (Date.now() < until) {
+          const res = await fetch(`http://127.0.0.1:${port}/api/agents`, { signal: AbortSignal.timeout(5000) });
+          if (res.ok && (await res.json()).some((agent) => agent.name === name && agent.status !== "offline")) return version;
+          await sleep(250);
+        }
+        throw new Error(`${name} did not register: ${cafe("barista", "list").slice(-1500)}`);
+      } catch (err) {
+        throw new Error(String(err.stderr || err.message).trim().replace(/\s*\n\s*/g, " | ").slice(0, 1000));
+      }
+    });
   }
 
   if (withOptional) {

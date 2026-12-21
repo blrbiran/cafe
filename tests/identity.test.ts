@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { agentAddressFormatter, hostLabel } from "@cafe/protocol/names";
+import { loadConfig } from "../packages/daemon/src/config.ts";
+import { barista, customer, identity, startDaemon, tempDir, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
+import { startEnrolledChild } from "./tls-helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -28,6 +33,118 @@ describe("host display names", () => {
     const res = await c.ask({ body: "hello", to: "widgets@root-alias" });
     const events = await untilClosed(c, res.threadId, res.orderId);
     expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "widgets says: hello" });
+  });
+});
+
+describe("routable Host labels", () => {
+  it("routes the shown address despite a presentation name and malformed saved aliases", async () => {
+    const root = await startDaemon("desk", { mode: "root", config: { displayName: "研发 电脑", aliases: ["lab_1.local", "bad@name", "has space"] } });
+    cleanup.push(root.stop);
+    const b = await barista(root.addr, identity("widgets"));
+    cleanup.push(() => b.client.close());
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+
+    const address = () => agentAddressFormatter(root.daemon.daemons(), [b.rec])(b.rec);
+    expect(address()).toBe("widgets#1@lab_1.local");
+    const first = await c.ask({ body: "alias", to: address() });
+    expect((await untilClosed(c, first.threadId, first.orderId)).some((e) => e.event.type === "order.replied")).toBe(true);
+
+    root.daemon.setHostIdentity(undefined, [], ["lab_1.local", "bad@name"]);
+    expect(hostLabel("desk", root.daemon.daemons())).toBe("研发 电脑");
+    expect(address()).toBe("widgets#1@desk");
+    const second = await c.ask({ body: "stable", to: address() });
+    expect((await untilClosed(c, second.threadId, second.orderId)).some((e) => e.event.type === "order.replied")).toBe(true);
+
+    const renamed = root.daemon.setHostIdentity("  lab-two  ");
+    expect(renamed.legacyAliases).not.toContain("研发 电脑");
+    expect(address()).toBe("widgets#1@lab-two");
+  });
+
+  it("does not print an alias that shadows a stable Host or is shared by multiple Hosts", async () => {
+    const { root, child, close } = await rootChild({
+      rootConfig: { aliases: ["pc1", "shared"] },
+      childHost: "pc1", childConfig: { displayName: "开发机", aliases: ["shared"] },
+    });
+    cleanup.push(close);
+    const b = await barista(child.addr, identity("widgets"));
+    cleanup.push(() => b.client.close());
+    await waitFor(() => root.daemon.registry.all().some((r) => r.agentId === b.rec.agentId));
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+
+    const addressOf = agentAddressFormatter(root.daemon.daemons(), root.daemon.registry.all());
+    expect(addressOf({ ...b.rec, host: "root", address: "widgets#1@root" })).toBe("widgets#1@root");
+    const address = addressOf(b.rec);
+    expect(address).toBe("widgets#1@pc1");
+    const order = await c.ask({ body: "child", to: address });
+    expect((await untilClosed(c, order.threadId, order.orderId)).some((e) => e.event.type === "order.replied")).toBe(true);
+  });
+
+  it("routes to a TLS sibling's stable address even when its machine record is missing", async () => {
+    const root = await startDaemon("hub", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(root.stop);
+    const source = await startEnrolledChild(root, "source", { home: tempDir(cleanup), config: { aliases: ["target"] } });
+    cleanup.push(source.stop);
+    const target = await startEnrolledChild(root, "target", { home: tempDir(cleanup) });
+    cleanup.push(target.stop);
+    await waitFor(() => source.daemon.rootOnline && target.daemon.rootOnline);
+    const [local, sibling] = await Promise.all([
+      barista(source.addr, identity("local-widget")),
+      barista(target.addr, identity("widgets")),
+    ]);
+    cleanup.push(() => local.client.close(), () => sibling.client.close());
+    await waitFor(() => !!source.daemon.registry.get(sibling.rec.agentId));
+    const daemons = source.daemon.daemons();
+    expect(daemons.some((d) => d.host === "target")).toBe(false);
+    const addressOf = agentAddressFormatter(daemons, source.daemon.registry.all());
+    expect(addressOf(local.rec)).toBe("local-widget#1@source");
+    expect(addressOf(sibling.rec)).toBe("widgets#1@target");
+    expect(() => source.daemon.setHostIdentity("target")).toThrow(/already used/);
+    expect(() => source.daemon.setHostIdentity(undefined, ["target"])).toThrow(/already used/);
+
+    const c = await customer(source.addr);
+    cleanup.push(() => c.close());
+    const order = await c.ask({ body: "sibling", to: addressOf(sibling.rec) });
+    expect((await untilClosed(c, order.threadId, order.orderId)).some((e) => e.event.type === "order.replied")).toBe(true);
+  });
+
+  it("keeps an old routable display name as legacy, not as the latest explicit alias", async () => {
+    const d = await startDaemon("base", { mode: "root" });
+    cleanup.push(d.stop);
+    const b = await barista(d.addr, identity("widgets"));
+    cleanup.push(() => b.client.close());
+    d.daemon.setHostIdentity(undefined, ["desk"]);
+    d.daemon.setHostIdentity("desk");
+    const renamed = d.daemon.setHostIdentity("studio");
+    expect(renamed.aliases).not.toContain("desk");
+    expect(renamed.legacyAliases).toContain("desk");
+    expect(agentAddressFormatter(d.daemon.daemons(), [b.rec])(b.rec)).toBe("widgets#1@studio");
+  });
+
+  it("rejects invalid additions without saving names through either HTTP endpoint", async () => {
+    const { root, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
+    await waitFor(() => !!loadConfig(root.home).knownDaemons.pc1);
+    const config = join(root.home, "config.yml");
+    const before = readFileSync(config, "utf8");
+    const post = (path: string, body: object) => fetch(`http://${root.addr}${path}`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer t0k" }, body: JSON.stringify(body),
+    });
+    for (const [path, extra] of [["/api/host", {}], ["/api/hosts/rename", { host: "pc1" }]] as const) {
+      for (const aliases of [["good-alias", ""], ["has space"], ["a#b"], ["别名"], [42]]) {
+        const res = await post(path, { ...extra, displayName: "新 名称", aliases });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: "bad_request", message: expect.stringMatching(/alias/i) });
+        expect(readFileSync(config, "utf8")).toBe(before);
+      }
+      const invalidName = await post(path, { ...extra, displayName: " " });
+      expect(invalidName.status).toBe(400);
+      expect(readFileSync(config, "utf8")).toBe(before);
+    }
+    const valid = await post("/api/hosts/rename", { host: "pc1", displayName: "  新 名称 ", aliases: [" lab_2.local "] });
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toMatchObject({ host: "pc1", displayName: "新 名称", aliases: ["lab_2.local"] });
   });
 });
 

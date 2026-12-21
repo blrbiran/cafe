@@ -193,11 +193,17 @@ describe("pi extension under oh-my-pi", () => {
     const res = await c.ask({ body: "how many widgets?" });
     await waitFor(() => orders(pi).length === 1);
     const closed = untilClosed(c, res.threadId, res.orderId);
-    const messages = [asCustom(orders(pi)[0]!), assistant("12 widgets")];
+    const prompt = asCustom(orders(pi)[0]!);
+    const first = { role: "assistant", content: [], timestamp: Date.now(), stopReason: "length" };
     await pi.fire("agent_start", { type: "agent_start" }, dir);
-    for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
-    await pi.fire("agent_end", { type: "agent_end", messages, willContinue: true }, dir);
-    await pi.fire("agent_end", { type: "agent_end", messages }, dir);
+    await pi.fire("message_end", { type: "message_end", message: prompt }, dir);
+    await pi.fire("message_end", { type: "message_end", message: first }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: [prompt, first], willContinue: true }, dir);
+    expect(root.daemon.thread(res.threadId)?.events.some(({ event }) => event.type === "order.replied")).toBe(false);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    const final = { ...assistant("12 widgets"), timestamp: Date.now() };
+    await pi.fire("message_end", { type: "message_end", message: final }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: structuredClone([prompt, first, final]) }, dir);
     const events = await closed;
     expect(events.filter((e) => e.event.type === "order.replied")).toHaveLength(1);
     expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "12 widgets", final: true });
@@ -214,8 +220,7 @@ describe("pi extension under oh-my-pi", () => {
     for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
-    // r55 (#293): headless, nobody is at the session; only cafe's dialog cap aborts a run there.
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/^the run was stopped before an answer was produced \(headless session/), unavailable: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/^the run was interrupted/), unavailable: true });
   });
 
   it("names the terminal when a TUI run was aborted before any answer (r55)", async () => {
@@ -230,7 +235,9 @@ describe("pi extension under oh-my-pi", () => {
     for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true, started: true });
+    const decline = events.find((e) => e.event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true });
+    expect(decline).not.toHaveProperty("started");
   });
 });
 

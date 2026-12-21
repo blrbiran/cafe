@@ -1,4 +1,5 @@
-import type { StoppedAgent } from "../../daemon/src/supervisor.ts";
+import type { StoppedAgent, WorkerInfo } from "../../daemon/src/supervisor.ts";
+import { retryableProbe } from "../../daemon/src/proc/runtime-probe.ts";
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
@@ -8,7 +9,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configKeyPath, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -17,10 +18,11 @@ import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { protocolAdvice, protocolRefusal } from "@cafe/protocol/protocol-advice";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun, type FollowOptions } from "./follow.ts";
-import { CliError, parseCancelLinkedWork, PlainCliError } from "./errors.ts";
-import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
+import { apiErrorFields, CliError, parseCancelLinkedWork, PlainCliError } from "./errors.ts";
+import { AttachmentReadError, AttachmentUploadError, uploadAttachment as uploadArtifact } from "@cafe/protocol/artifacts";
 import { orderCloseNote } from "./order-close-note.ts";
 import { callerDefaults, daemonSpawnEnv } from "./caller.ts";
+import type { HomeManagement, LocalInstance } from "./local-management.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command
@@ -109,14 +111,12 @@ export async function api<T = any>(path: string, init: RequestInit = {}, opts: {
   const body = await res.json().catch(() => ({} as { error?: unknown; message?: unknown }));
   if (!res.ok) {
     // #383: keep the daemon's code in its own field so `--json` consumers can branch on it.
-    const code = String((body as any)?.error ?? res.status);
-    const message = String((body as any)?.message ?? "");
-    const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
+    const { code, message } = apiErrorFields(body, String(res.status));
     const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
     const linkedWork = code === "stale_order" && path.endsWith("/cancel") ? parseCancelLinkedWork(body?.linkedWork) : undefined;
     // A refused delivery (nobody, or more than one, to give it to) reads as a sentence, without its code.
-    const Failure = SubOrderFailure.safeParse(code).success && withoutPrefix ? PlainCliError : CliError;
-    throw new Failure(code, withoutPrefix || code, issues, linkedWork);
+    const Failure = SubOrderFailure.safeParse(code).success && message ? PlainCliError : CliError;
+    throw new Failure(code, message || code, issues, linkedWork);
   }
   return body as T;
 }
@@ -140,13 +140,14 @@ export function isLocalDaemon(): boolean {
   return isLoopbackHost(new URL(base()).hostname);
 }
 
-export async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult> {
+export async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult & { threadId: string; orderId: string; cancelled: true }> {
   if (!isLocalDaemon()) throw new Error("run cafe cancel on the Host that owns this Order");
   const thread = encodeURIComponent(threadId);
   const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
   if (!target) throw new Error("an exact Order ID is required");
   const headers: Record<string, string> = operator ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
-  return api(`/api/threads/${thread}/orders/${encodeURIComponent(target)}/cancel`, { method: "POST", headers, redirect: "error" });
+  const result = await api<CancelResult>(`/api/threads/${thread}/orders/${encodeURIComponent(target)}/cancel`, { method: "POST", headers, redirect: "error" });
+  return { ...result, threadId, orderId: target, cancelled: true };
 }
 
 /** #410: stop the whole task an Order belongs to, then wait briefly for the stop to be confirmed. */
@@ -353,23 +354,43 @@ export function localDaemon(): boolean {
  * After `barista start`: wait until an Agent from `dir` registers, or a worker for it exits with an
  * error. A worker that fails at once is reported instead of being called "started" (#82).
  */
-export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: { lastError?: string; log?: string; probeCode?: string } }> {
+export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: WorkerInfo; retrying?: WorkerInfo }> {
   const deadline = Date.now() + timeoutMs;
+  let retrying: WorkerInfo | undefined;
   while (Date.now() < deadline) {
-    const ws = await api<any[]>("/api/baristas").catch(() => []);
+    const ws = await api<WorkerInfo[]>("/api/baristas").catch(() => []);
     const worker = ws.find((w) => w.dir === dir && !w.member);
-    if (worker && !worker.running && (worker.state === "failed" || worker.lastError)) return { failed: worker };
+    retrying = undefined;
+    if (worker && !worker.running) {
+      // A probe's last error describes the attempt, not the requested worker's terminal state.
+      if (worker.probeRetries || retryableProbe(worker.probeCode)) {
+        retrying = worker;
+        if (worker.state === "failed") return { retrying }; // the next attempt is delayed
+      } else if (worker.state === "failed" || worker.lastError) return { failed: worker };
+    }
     const agents = await api<any[]>("/api/agents").catch(() => []);
     const mine = agents.find((a) => !a.team && a.cwd === (worker?.cwd ?? dir) && a.status !== "offline");
     if (mine) return { agent: mine.address ?? mine.name };
     await new Promise((r) => setTimeout(r, 250));
   }
-  return {};
+  return { retrying };
 }
 
 /** Upload one file to the local daemon; the returned metadata goes on the Order. */
 export async function uploadAttachment(file: string) {
-  return uploadArtifact(base(), file, process.env.CAFE_TOKEN, daemonRequest);
+  try {
+    return await uploadArtifact(daemonRequest, file, { token: process.env.CAFE_TOKEN });
+  } catch (error) {
+    if (error instanceof AttachmentReadError) {
+      throw new PlainCliError("attachment_read_failed", `cannot read --attach ${JSON.stringify(file)}\nnext: check the file path and read permissions, then retry`);
+    }
+    if (error instanceof AttachmentUploadError) {
+      const { code, message } = apiErrorFields(error.body, "attachment_upload_failed");
+      const detail = error.status >= 200 && error.status < 300 ? "the daemon returned no attachment metadata" : `HTTP ${error.status}`;
+      throw new PlainCliError(code, `cannot upload --attach ${JSON.stringify(file)}: ${message || detail}`);
+    }
+    throw error;
+  }
 }
 
 /** `config get` and `config set` accept the same keys; a misspelt one fails with suggestions (#94). */
@@ -381,17 +402,21 @@ export function assertConfigKey(key: string): void {
 
 export async function setAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
   assertConfigKey(key);
-  // A port change is strictly local and is how the operator recovers from a port collision.
-  // Other settings must not write to a Home already shown to be pointing at a foreign daemon.
-  if (key !== "port" && !process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
-  const before = loadConfig() as Record<string, any>;
-  const old = configKeyPath(key).reduce((o, k) => o?.[k], before);
-  // Asked before the save: a new `port` would otherwise point the probe away from the running daemon.
+  const home = cafeHome();
+  const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";
-  // Only this Home's own daemon needs a restart. Locally its lock says so without contacting the port
-  // (#382: a port change never talks to whatever answers on the old one); a CAFE_DAEMON target is asked.
-  const runningBefore = restartKey && (process.env.CAFE_DAEMON ? await healthy().catch(() => false) : !!lockHolder(cafeHome()));
-  setConfigValue(key, value);
+  let old: unknown;
+  let runningBefore: boolean;
+  try {
+    // Port edits are offline, including when repairing an invalid existing listener config.
+    if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
+    if (!restartKey) old = configKeyPath(key).reduce<any>((o, k) => o?.[k], loadConfig(home));
+    runningBefore = restartKey && !!lockHolder(home);
+    setConfigValue(key, value, home);
+  } catch (error) {
+    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
+    throw error;
+  }
   // Only hot keys can be applied to a running daemon; say which mode a key has instead of pretending.
   if (restartKey) {
     return runningBefore
@@ -418,7 +443,11 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
   if (!opts.explicit && !process.env.CAFE_DAEMON && lastHealthCode === "ECONNREFUSED" && existsSync(stoppedMarker(cafeHome()))) {
     throw new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
   }
-  await startLocalDaemon(opts);
+  if (!process.env.CAFE_DAEMON && lastHealthCode === "ECONNREFUSED") {
+    await (await import("./local-management.ts")).captureHome().start({ auto: !opts.explicit });
+  } else {
+    await startLocalDaemon(opts);
+  }
   if (!opts.explicit) process.stderr.write(`cafe: the daemon was not running, so it was started (${base()})\n`);
 }
 
@@ -439,29 +468,37 @@ export async function waitForMaintenance(home: string): Promise<boolean> {
   return true;
 }
 
-async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
-  if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
+export function startLocalDaemon(opts: { root?: boolean; local: HomeManagement }): Promise<LocalInstance>;
+export function startLocalDaemon(opts: { root?: boolean }): Promise<void>;
+export async function startLocalDaemon(opts: { root?: boolean; local?: HomeManagement }): Promise<LocalInstance | void> {
+  const local = opts.local;
+  const home = local?.home ?? cafeHome();
+  const target = () => local ? `http://127.0.0.1:${local.config().port}` : base();
+  let instance: LocalInstance | undefined;
+  const probe = (pid?: number, managed = false) => local
+    ? async () => !!(instance = await (managed ? local.managedReady() : local.ready(pid)))
+    : healthy;
+  if (!local && process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
   // blocks loopback, a reset, a timeout) means one may well be running: starting a second one would
   // fail confusingly (EPERM on its log inside a read-only sandbox) or fight over the port.
-  if (lastHealthCode !== "ECONNREFUSED") {
+  if (!local && lastHealthCode !== "ECONNREFUSED") {
     throw new Error(
       `cannot reach the cafe daemon at ${base()} (${lastHealthCode}), and it is not simply stopped, so a new one was not started.\n` +
         "next: if this runs inside a sandbox (e.g. Codex read-only), allow network access to localhost or run the command outside it; otherwise check `cafe daemon status` from a normal shell",
     );
   }
-  const home = cafeHome();
   mkdirSync(home, { recursive: true });
-  if (await waitForMaintenance(home) && await healthy()) return;
+  if (await waitForMaintenance(home) && await probe()()) return instance;
   const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
   // A daemon for this home holds the lock but does not answer yet: it is still starting (the LLM router
   // can take tens of seconds to load). Wait for it; a second daemon would only die with "already running".
   const starting = lockHolder(home);
   if (starting) {
-    if (await untilHealthy(waitMs, () => alivePid(starting))) return;
+    if (await untilHealthy(waitMs, () => alivePid(starting), starting, probe(starting))) return instance;
     // It exited while we waited (it was stopping, not starting): start a new one below.
     if (alivePid(starting)) throw new Error(
-      `a cafe daemon (pid ${starting}) holds ${join(home, "daemon.lock")} but is not answering on ${base()}; it may still be starting.\n` +
+      `a cafe daemon (pid ${starting}) holds ${join(home, "daemon.lock")} but is not answering on ${target()}; it may still be starting.\n` +
         `next: wait a moment and run \`cafe daemon status\`; see ${join(home, "daemon.log")}`,
     );
   }
@@ -475,7 +512,13 @@ async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
     try {
       const from = fstatSync(out).size;
       const args = ["--no-warnings", entryOf().main, "daemon", "run", ...(opts.root ? ["--root"] : [])];
-      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: daemonSpawnEnv(process.env) });
+      const env = daemonSpawnEnv(process.env);
+      if (local) {
+        env.CAFE_HOME = home;
+        delete env.CAFE_DAEMON;
+        delete env.CAFE_TOKEN;
+      }
+      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env });
       let exited = false;
       child.once("exit", () => (exited = true));
       child.unref();
@@ -484,13 +527,16 @@ async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
       closeSync(out);
     }
   });
-  if (decision.kind === "managed") return awaitManagedStart(home, mark, `the autostart job for ${home} was started (no second daemon was started)`);
+  if (decision.kind === "managed") {
+    await awaitManagedStart(home, mark, `the autostart job for ${home} was started (no second daemon was started)`, probe(undefined, true), target);
+    return instance;
+  }
   const { child, stdoutLog, from, exited } = decision.started;
   // Wait while the daemon is alive: a slow start is not a failed one.
-  if (await untilHealthy(waitMs, () => !exited(), child.pid)) return;
+  if (await untilHealthy(waitMs, () => !exited(), child.pid, probe(child.pid))) return instance;
   if (!exited()) {
     throw new Error(
-      `the cafe daemon (pid ${child.pid}) is still starting after ${Math.round(waitMs / 1000)} s and not answering on ${base()}.\n` +
+      `the cafe daemon (pid ${child.pid}) is still starting after ${Math.round(waitMs / 1000)} s and not answering on ${target()}.\n` +
         `next: run \`cafe daemon status\` in a moment; see ${join(home, "daemon.log")}`,
     );
   }
@@ -498,7 +544,7 @@ async function startLocalDaemon(opts: { root?: boolean }): Promise<void> {
   // first, so ours exited with "already running". Wait for the winner instead of failing.
   const winner = lockHolder(home);
   if (winner && winner !== child.pid) {
-    if (await untilHealthy(waitMs, () => alivePid(winner), winner)) return;
+    if (await untilHealthy(waitMs, () => alivePid(winner), winner, probe(winner))) return instance;
   }
   // A daemon that exits at once (port in use, bad config) printed its reason; show it here instead of
   // only pointing at the log.
@@ -571,7 +617,7 @@ export function stdoutLogMark(home: string): { file: string; from: number } {
  * the daemon has said why it cannot start (port in use, bad config), because the job only retries the same
  * thing. `done` says what already happened ("installed …"), so the error never reads as if nothing did.
  */
-export async function awaitManagedStart(home: string, mark: { file: string; from: number }, done: string, probe: () => Promise<boolean> = healthy): Promise<void> {
+export async function awaitManagedStart(home: string, mark: { file: string; from: number }, done: string, probe: () => Promise<boolean> = healthy, target: () => string = base): Promise<void> {
   const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
   let reason: string | undefined;
   // A reason is final only while no daemon holds this Home: one that exited because another starter won
@@ -582,7 +628,7 @@ export async function awaitManagedStart(home: string, mark: { file: string; from
   if (lockHolder(home) !== undefined) reason = undefined;
   const logs = `see ${join(home, "daemon.log")} and ${mark.file}`;
   if (!reason) {
-    throw new CliError("daemon_not_started", `${done}, but the daemon is not answering on ${base()} after ${Math.round(waitMs / 1000)} s.\nnext: run cafe daemon status in a moment; ${logs}`);
+    throw new CliError("daemon_not_started", `${done}, but the daemon is not answering on ${target()} after ${Math.round(waitMs / 1000)} s.\nnext: run cafe daemon status in a moment; ${logs}`);
   }
   const { SERVICE_RESTART_SECONDS } = await import("./service-job.ts");
   throw new CliError(

@@ -8,10 +8,13 @@ import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
 
+const ListenerPort = z.number().int().min(0).max(65535);
+const SetPlaintextPort = ListenerPort.min(1);
+
 export const CafeConfig = z.object({
   mode: z.enum(["daemon", "root"]).default("daemon"),
   host: z.string().default(() => hostname().replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-")),
-  port: z.number().int().default(DEFAULT_PORT),
+  port: ListenerPort.default(DEFAULT_PORT),
   /** User-visible name for this Host (defaults to `host`). Renaming does not change Addresses. */
   displayName: z.string().optional(),
   /** Previous display names that still identify this Host. */
@@ -68,7 +71,7 @@ export const CafeConfig = z.object({
       tls: z
         .object({
           /** Plaintext stays on `port`; this is the TLS listener's port (0 = pick a free one). */
-          port: z.number().int().min(0).default(4778),
+          port: ListenerPort.default(4778),
           /** CA certificate path; defaults to `CAFE_HOME/tls/ca.crt`. */
           ca: z.string().optional(),
           /** TOFU pin for the CA (`cafe connect --ca-fingerprint`). */
@@ -284,10 +287,50 @@ export function configInitialized(home = cafeHome()): boolean {
  * `cafe config set`) persist a generated config: a read-only command on an empty CAFE_HOME must
  * not create one, or "is this home initialized?" stops being answerable (#88).
  */
+export class ConfigValidationError extends Error {
+  readonly code: "bad_config" | "bad_config_value";
+  constructor(code: ConfigValidationError["code"], message: string, next: string) {
+    super(`${message}\nnext: ${next}`);
+    this.code = code;
+  }
+}
+
+function rawConfig(home: string): any {
+  const text = readConfigText(home);
+  try { return text === undefined ? {} : parse(text) ?? {}; }
+  catch (error) {
+    const line = (error as { linePos?: { line: number; col: number }[] }).linePos?.[0];
+    throw new ConfigValidationError("bad_config", `${configPath(home)}: invalid YAML${line ? ` (line ${line.line}, column ${line.col})` : ""}`, `fix the YAML in ${configPath(home)}, then retry`);
+  }
+}
+
+/** Older daemons did not publish an endpoint. Validate their configured candidate on its own. */
+export function configuredListenerPort(home: string): number | undefined {
+  try {
+    const raw = rawConfig(home);
+    const value = ListenerPort.default(DEFAULT_PORT).safeParse(raw?.port);
+    return value.success && value.data > 0 ? value.data : undefined;
+  } catch { return undefined; }
+}
+
+function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
+  const key = issue.path.join(".") || editing || "config";
+  const port = key === "port" || key === "security.tls.port";
+  const value = port ? leaf(raw, key) : undefined;
+  const shown = typeof value === "number" || typeof value === "string" ? ` ${JSON.stringify(value).slice(0, 100)}` : "";
+  const part = port && (issue.code === "too_small" || issue.code === "too_big")
+    ? `expected a port from ${key === "port" && editing ? 1 : 0} to 65535`
+    : issue.message.replace(/\s+/g, " ");
+  return new ConfigValidationError(editing ? "bad_config_value" : "bad_config", `${configPath(home)}: ${key}${shown}: ${part}`,
+    port ? `cafe config set ${key} ${key === "port" ? DEFAULT_PORT : 0}` : editing ? `cafe config set ${key} <valid-value>` : `fix ${key} in ${configPath(home)}, then retry`);
+}
+
 export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}): CafeConfig {
   const path = configPath(home);
-  const raw = existsSync(path) ? (parse(readFileSync(path, "utf8")) ?? {}) : {};
-  const cfg = CafeConfig.parse(raw);
+  const raw = rawConfig(home);
+  const parsed = CafeConfig.safeParse(raw);
+  if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
+  const cfg = parsed.data;
   // Persist generated defaults (token, host) so they stay stable across runs.
   if (opts.persist && !existsSync(path)) saveConfig(cfg, home);
   return cfg;
@@ -320,20 +363,45 @@ export function saveConfig(cfg: CafeConfig, home = cafeHome(), beforeReplace?: (
 /** A long-lived daemon can save a runtime-owned change, not undo an explicit disk role edit. */
 export function saveRuntimeConfig(cfg: CafeConfig, home: string): void {
   const text = readConfigText(home);
-  const mode = text === undefined ? cfg.mode : PersistedRole.parse(parse(text) ?? {}).mode;
-  saveConfig(mode === cfg.mode ? cfg : { ...cfg, mode }, home);
+  if (text === undefined) { saveConfig(cfg, home); return; }
+  const saved = parse(text) ?? {};
+  const { mode } = PersistedRole.parse(saved);
+  // Listener settings belong to the next start. Do not replace them with this process's bound ports,
+  // even when the saved value is absent or needs repair.
+  saveConfig({ ...cfg, mode, port: saved.port, security: {
+    ...cfg.security, tls: { ...cfg.security.tls, port: saved.security?.tls?.port },
+  } }, home);
 }
 
 /** Set a dotted key (e.g. `router.model`) and persist. Returns the new config. */
 export function setConfigValue(key: string, value: string, home = cafeHome()): CafeConfig {
-  const cfg = loadConfig(home) as Record<string, any>;
   if (!isConfigKey(key)) throw new Error(`unknown config key '${key}'`);
+  const raw = rawConfig(home);
   const parts = configKeyPath(key);
-  let obj = cfg;
-  for (const p of parts.slice(0, -1)) obj = obj[p] ??= {};
+  let obj = raw;
+  let schema: z.ZodTypeAny = CafeConfig;
+  for (const p of parts.slice(0, -1)) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new ConfigValidationError("bad_config", `${configPath(home)}: ${key} needs a mapping`, `fix ${configPath(home)}, then retry`);
+    // A map entry is data, not an object prototype property.
+    if (!Object.hasOwn(obj, p) || obj[p] == null) Object.defineProperty(obj, p, { value: {}, enumerable: true, configurable: true, writable: true });
+    obj = obj[p];
+    schema = (shapeOf(schema)?.[p] as z.ZodTypeAny | undefined) ?? schema;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new ConfigValidationError("bad_config", `${configPath(home)}: ${key} needs a mapping`, `fix ${configPath(home)}, then retry`);
   const last = parts.at(-1)!;
-  obj[last] = /^\d+$/.test(value) ? Number(value) : value === "true" ? true : value === "false" ? false : value === "" ? undefined : value;
-  const next = CafeConfig.parse(cfg);
-  saveConfig(next, home);
-  return next;
+  let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
+  while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
+  const port = key === "port" || key === "security.tls.port";
+  let input: unknown = value === "" && !port ? undefined : value;
+  if (field instanceof z.ZodNumber && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) input = Number(value);
+  if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
+  Object.defineProperty(obj, last, { value: input, enumerable: true, configurable: true, writable: true });
+  if (key === "port") {
+    const direct = SetPlaintextPort.safeParse(input);
+    if (!direct.success) throw configIssue(home, { ...direct.error.issues[0]!, path: parts }, raw, key);
+  }
+  const next = CafeConfig.safeParse(raw);
+  if (!next.success) throw configIssue(home, next.error.issues[0]!, raw, key);
+  saveConfig(next.data, home);
+  return next.data;
 }

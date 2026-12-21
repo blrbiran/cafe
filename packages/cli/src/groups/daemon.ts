@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
 import { secondsOption } from "../numeric-options.ts";
 import { installVersion } from "../launch.ts";
-import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue, stoppedMarker } from "../../../daemon/src/config.ts";
+import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
@@ -12,9 +12,10 @@ import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
 import { protocolAdvice } from "@cafe/protocol/protocol-advice";
-import { api, assertNotForeign, awaitManagedStart, base, cafeVersion, ensureDaemon, healthy, isLocalDaemon, out, ownDaemonRunning, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
+import { api, assertNotForeign, awaitManagedStart, cafeVersion, ensureDaemon, healthy, out, rootLine, stdoutLogMark, threadCount, versionLines } from "../context.ts";
+import { captureHome, localStatusApi } from "../local-management.ts";
 import { entryHere } from "../context.ts";
-import { updateLines } from "../update-line.ts";
+import { drainAdvice, updateLines } from "../update-line.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
 export function registerDaemon(program: Command): void {
@@ -51,6 +52,12 @@ daemon
       if (err instanceof TrialSuperseded) { console.error(`cafe: ${err.message}`); process.exit(0); }
       throw err;
     }
+    const stop = async () => {
+      await running.stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
     // Round 161: an upgraded cafe reaches the next Claude Code session (spec 2026-12-19 member failure truth
     // §2.3). After start, so this Home's daemon lease is held; a failure never stops the daemon.
     try {
@@ -79,27 +86,20 @@ daemon
     } catch (err) {
       running.daemon.log(`could not update this Home's extension and skill links: ${(err as Error).message}`);
     }
-    const stop = async () => {
-      await running.stop();
-      process.exit(0);
-    };
-    process.on("SIGINT", stop);
-    process.on("SIGTERM", stop);
   });
 daemon
   .command("start")
   .description("start the daemon in the background if not running")
   .option("--root", "run as the Root Daemon (also persisted to config)")
   // An editor extension starting cafe on the way: it does not override a person's `cafe daemon stop`.
-  .addOption(new Option("--auto").hideHelp())
+  .addOption(new Option("--auto").hideHelp().conflicts("root"))
   .action(async (o) => {
-    // Never report another CAFE_HOME's daemon on this port as "running" (#88).
-    if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
-    // Round 165: a running plain daemon is restarted into the role, not left as it was.
+    const scope = captureHome();
+    // A running plain daemon is restarted into the role, not left as it was.
     const hub = o.root ? await import("../hub.ts") : undefined;
-    const role = hub ? await hub.becomeRoot({ implicit: false }) : (await ensureDaemon({ explicit: !o.auto }), undefined);
-    const h = await api("/api/health");
-    const line = `cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`;
+    const role = hub ? await hub.becomeRoot({ implicit: false, scope }) : undefined;
+    const { url, health: h } = await scope.start({ auto: o.auto });
+    const line = `cafe daemon running on ${url} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`;
     const roleLine = role && hub?.becameRootLine(role);
     out(roleLine ? `${roleLine}\n${line}` : line, { ...h, ...role });
   });
@@ -107,29 +107,19 @@ daemon
   .command("stop")
   .description("stop the background daemon")
   .action(async () => {
-    // Round 165: stopped means stopped until a person starts it (or logs in again with autostart).
-    // Written before the shutdown: a daemon started on the way afterwards deletes it, never the reverse.
-    const marker = process.env.CAFE_DAEMON ? undefined : stoppedMarker();
-    if (!(await ownDaemonRunning())) {
-      if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
-      return out("cafe daemon is not running", { running: false });
-    }
-    if (marker) writeFileSync(marker, `${new Date().toISOString()}\n`);
-    try {
-      await api("/api/shutdown", { method: "POST" });
-    } catch (err) {
-      if (marker) rmSync(marker, { force: true });
-      throw err;
-    }
-    out("cafe daemon stopping", { stopping: true });
+    const scope = captureHome();
+    const stopped = await scope.stop();
+    const issue = scope.configIssue();
+    out(`${stopped ? "cafe daemon stopped" : "cafe daemon is not running"}${issue ? `\n${issue.message}` : ""}`, {
+      running: false, ...(stopped ? { stopped: true } : {}), ...(issue ? { configError: issue.message } : {}),
+    });
   });
 daemon
   .command("restart")
   .description("stop and start the daemon (config changes marked restart required)")
   .action(async () => {
-    await (await import("../hub.ts")).restartDaemon();
-    const h = await api("/api/health");
-    out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
+    const { url, health: h } = await (await import("../hub.ts")).restartDaemon();
+    out(`cafe daemon restarted on ${url} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });
 daemon
   .command("backup")
@@ -281,41 +271,57 @@ daemon
   .command("status")
   .description("show daemon status")
   .action(async () => {
-    if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
-    const h = await api("/api/health");
+    const scope = captureHome();
+    const issue = scope.configIssue();
+    let instance;
+    try { ({ instance } = await scope.status()); }
+    catch (error) {
+      if (!issue) throw error;
+      return out(`${(error as Error).message}\n${issue.message}`, { running: null, configError: issue.message });
+    }
+    if (!instance) return out(`cafe daemon is not running${issue ? `\n${issue.message}` : ""}`, { running: false, ...(issue ? { configError: issue.message } : {}) });
+    const { url, health: h } = instance;
+    if (issue) return out(`cafe daemon running on ${url} (pid ${h.pid})\n${issue.message}`, { running: true, url, pid: h.pid, configError: issue.message });
+    const { version, protocolVersion, schema, tls, update } = h;
+    const health = { version, protocolVersion, schema, draining: !!h.draining, tls, update };
+    const drain = drainAdvice(h);
     // Round 169: right after a rebuild the running daemon may still speak the previous protocol;
     // status says so (and how to fix it) instead of failing on the requests below.
-    const mismatch = protocolAdvice(h, isLocalDaemon());
+    const mismatch = protocolAdvice(h, true);
     if (mismatch) {
-      return out(`host:      ${h.host}\nversion:   ${h.version ?? "unknown"}\nprotocol:  ${h.protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})\nnext:      ${mismatch.next}`, { running: true, host: h.host, version: h.version, protocolVersion: h.protocolVersion, mismatch: mismatch.message, next: mismatch.next });
+      const next = drain?.handover ? drain.next : mismatch.next;
+      const drainLine = drain ? `\ndrain:     ${drain.detail}` : "";
+      return out(`host:      ${h.host}\nversion:   ${version ?? "unknown"}\nprotocol:  ${protocolVersion ?? 1} (this cafe speaks ${PROTOCOL_VERSION})${drainLine}\nnext:      ${next}`, { running: true, host: h.host, ...health, mismatch: mismatch.message, next });
     }
-    const s = await api("/api/snapshot");
-    const cfg = await api<{ pending?: ConfigDiff[] }>("/api/config");
+    const s = await localStatusApi(instance, "/api/snapshot");
+    const cfg = await localStatusApi<{ pending?: ConfigDiff[] }>(instance, "/api/config");
     const pending = cfg.pending ?? [];
-    const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });
+    const settings = await localStatusApi<{ web?: { https: string[] } }>(instance, "/api/settings").catch(() => ({}) as { web?: { https: string[] } });
     out(
       [
         `host:      ${s.host}${s.isRoot ? " (root)" : ""}`,
         `mode:      ${s.isRoot ? "root" : "daemon"}`,
-        `version:   ${h.version ?? "unknown"}`,
+        `version:   ${version ?? "unknown"}`,
         // #319 v17 §3.E: the schema a person's home is on, and whether this start migrated it.
-        ...(h.schema ? [`schema:    v${h.schema.version}${h.schema.migrated ? ` (migrated from v${h.schema.from} on this start)` : ""}`] : []),
-        `url:       ${base()}`,
-        `web:       ${webLine(base(), settings.web?.https)}`,
-        `advertise: ${loadConfig().advertise ?? "(not set; other machines use any local address)"}`,
+        ...(schema ? [`schema:    v${schema.version}${schema.migrated ? ` (migrated from v${schema.from} on this start)` : ""}`] : []),
+        ...(drain ? [`drain:     ${drain.detail}`] : []),
+        `url:       ${url}`,
+        `web:       ${webLine(url, settings.web?.https)}`,
+        `advertise: ${scope.config().advertise ?? "(not set; other machines use any local address)"}`,
         `root:      ${s.isRoot ? "this machine is the hub" : rootLine(h)}`,
-        `tls:       ${tlsLine(h.tls)}`,
+        `tls:       ${tlsLine(tls)}`,
         `router:    ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}`,
         `agents:    ${s.agents.length}`,
         // #416: the snapshot is a recent window (200); the total is what the daemon's database holds.
         `threads:   ${threadCount(h, s.threads.length)}`,
         ...(pending.length
-          ? [`pending:   ${pending.map(describeConfigChange).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
+          ? [`pending:   ${pending.map(describeConfigChange).join(", ")}${drain ? "" : pending.some((p) => p.mode === "hot") ? "; run `cafe config apply` and/or `cafe daemon restart`" : "; run `cafe daemon restart`"}`]
           : []),
         ...versionLines(s.daemons),
-        ...updateLines(h.update).map((line) => `update:    ${line}`),
+        ...updateLines(update).map((line) => `update:    ${line}`),
+        ...(drain ? [`next:      ${drain.next}`] : []),
       ].join("\n"),
-      { running: true, ...s, threads: s.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), routerModel: h.model, routerError: h.error, pendingConfig: pending },
+      { running: true, ...s, ...health, threads: s.threads.length, ...(typeof h.metrics?.threadsTotal === "number" ? { threadsTotal: h.metrics.threadsTotal } : {}), routerModel: h.model, routerError: h.error, pendingConfig: pending },
     );
   });
 }

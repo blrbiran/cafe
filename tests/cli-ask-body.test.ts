@@ -13,7 +13,7 @@ afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
 function run(home: string, addr: string, args: string[], input?: Buffer, keepPipeOpen = false, backpressure = false) {
   return new Promise<{ status: number | null; json: Record<string, any> }>((resolve, reject) => {
-    const child = spawn(process.execPath, [bin, ...args, "--json"], {
+    const child = spawn(process.execPath, [bin, "--json", ...args], {
       env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: addr, CAFE_TOKEN: addr ? "t0k" : "" },
       timeout: 7000,
     });

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
 import type { RoutingHint } from "@cafe/protocol";
 import { api, type AgentView } from "../api.ts";
-import { agentAddress, agentLabel, hostLabel, removableAgentAliases } from "../display.ts";
+import { agentAddressFormatter, agentLabel, hostLabel, removableAgentAliases } from "../display.ts";
 import { useT, type Dict } from "../i18n.ts";
 import { hashFor, navigate, withChannel } from "../route.ts";
 import { openComposer, refreshStore, routeChannel, useStore } from "../store.ts";
@@ -25,6 +25,7 @@ export function AgentsPage() {
   const connected = useStore((s) => s.connected);
 
   const all = Object.values(agents);
+  const addressOf = agentAddressFormatter(daemons, all);
   const baristas = all.filter((a) => a.role === "barista");
   const customers = all.filter((a) => a.role !== "barista" && a.status !== "offline").length;
   const byHost = new Map<string, AgentRecord[]>();
@@ -76,7 +77,7 @@ export function AgentsPage() {
               {/* #126: a team's members are one card, not one card each. */}
               {groupAgents(list).map((g) => g.kind === "team"
                 ? <TeamMemberCard key={g.key} group={g} t={t} daemons={daemons} />
-                : <AgentCard key={g.key} a={g.members[0]} daemons={daemons} threads={threads} recent={recent} stats={hints?.[`${g.members[0].name}@${g.members[0].host}`] ?? (hints ? { identity: "", answered: 0, declined: 0, failed: 0, declinedTopics: {} } : undefined)} t={t} />
+                : <AgentCard key={g.key} a={g.members[0]} address={addressOf(g.members[0])} daemons={daemons} threads={threads} recent={recent} stats={hints?.[`${g.members[0].name}@${g.members[0].host}`] ?? (hints ? { identity: "", answered: 0, declined: 0, failed: 0, declinedTopics: {} } : undefined)} t={t} />
               )}
             </div>
           </section>
@@ -120,7 +121,7 @@ function TeamMemberCard({ group, t, daemons }: { group: Extract<ReturnType<typeo
   );
 }
 
-function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; daemons: import("@cafe/protocol").DaemonRecord[]; threads: ThreadMeta[]; recent: ThreadMeta[]; stats?: RoutingHint; t: Dict }) {
+function AgentCard({ a, address, daemons, threads, recent, stats, t }: { a: AgentView; address: string; daemons: import("@cafe/protocol").DaemonRecord[]; threads: ThreadMeta[]; recent: ThreadMeta[]; stats?: RoutingHint; t: Dict }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const [menu, setMenu] = useState(false);
@@ -190,7 +191,7 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
             </a>
           ))}
           <span className="mono truncate text-xs text-muted" title={a.address}>
-            {agentAddress(a, daemons)}
+            {address}
           </span>
           {aliases.length > 0 && (
             <span className="mt-1 flex flex-wrap items-center gap-1">

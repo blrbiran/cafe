@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeConfig } from "../packages/web/src/api.ts";
+import type { RuntimeConfig, Snapshot } from "../packages/web/src/api.ts";
 import { dictFor, setLang } from "../packages/web/src/i18n.ts";
 import { SETTINGS_GROUPS, SETTINGS_SECTIONS, settingsLayout } from "../packages/web/src/settingsSections.ts";
 import { refreshStore } from "../packages/web/src/store.ts";
 import { SettingsDrawer } from "../packages/web/src/ui/SettingsDrawer.tsx";
-import { snapshot, stubApi } from "./web-dom.tsx";
+import { barista as agent, snapshot, stubApi } from "./web-dom.tsx";
 
 // #310: the Settings contents and the sections were two hand-written lists — two sections had no
 // entry and the order differed from reading order. Both now come from SETTINGS_SECTIONS, grouped by
@@ -23,15 +23,29 @@ afterEach(() => {
 });
 
 /** Every optional section has something to show unless `sparse`: then join, health and pending have nothing. */
-async function renderDrawer({ sparse = false } = {}) {
+async function renderDrawer({ sparse = false, baristas = [], daemons = [], agents = [] }: {
+  sparse?: boolean;
+  baristas?: Parameters<typeof stubApi>[0][string];
+  daemons?: Snapshot["daemons"];
+  agents?: Snapshot["agents"];
+} = {}) {
   setLang("en");
-  stubApi({
-    "/api/snapshot": snapshot(),
+  const edits: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const saveHost = (url: URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    edits.push({ path: url.pathname, body });
+    if (body.displayName === "legacy#name") return new Response(JSON.stringify({ message: "invalid display name" }), { status: 400 });
+    return { host: body.host ?? "solo" };
+  };
+  const api = stubApi({
+    "/api/snapshot": snapshot({ daemons, agents }),
+    "/api/host": saveHost,
+    "/api/hosts/rename": saveHost,
     "/api/channels": [],
     "/api/teams": [],
     "/api/health": { ok: true, host: "solo", isRoot: true, router: "rules" },
     "/api/router/models": { models: [] },
-    "/api/baristas": [],
+    "/api/baristas": baristas,
     "/api/settings": sparse ? { tokenSet: true, tokenHint: "ab…cd" } : { tokenSet: true, token: "secret-token", join: { address: "10.0.0.1:4777" } },
     "/api/host/join-command": { commands: [] },
     "/api/config": config(sparse ? [] : [{ key: "advertise", file: "10.0.0.1", running: null, mode: "restart-required" }]),
@@ -45,8 +59,110 @@ async function renderDrawer({ sparse = false } = {}) {
   const sectionIds = () => [...drawer.querySelectorAll("section")].map((s) => s.id);
   const expected = sparse ? ALL_IDS.filter((id) => !["settings-join", "settings-health", "settings-pending"].includes(id)) : ALL_IDS;
   await waitFor(() => expect(sectionIds()).toEqual(expected));
-  return { drawer, sectionIds, contents: within(drawer).getByRole("navigation", { name: t.settingsContents }) };
+  return { api, edits, drawer, sectionIds, contents: within(drawer).getByRole("navigation", { name: t.settingsContents }) };
 }
+
+describe("Settings Host aliases (#489)", () => {
+  const host = { displayName: "legacy#name", aliases: ["old-alias"], legacyAliases: [], url: "http://host:4777", online: true, lastSeenAt: 1 };
+
+  it("uses the stable host in an Agent address when an alias shadows an unlisted Host", async () => {
+    const { drawer } = await renderDrawer({
+      daemons: [{ ...host, host: "solo", isRoot: true, displayName: "Team Laptop", aliases: ["remote"] }],
+      agents: [agent({ name: "runner" }), agent({ name: "observer", host: "remote", address: "observer@remote" })],
+    });
+    const scope = within(drawer.querySelector<HTMLElement>("#settings-agents")!);
+    expect(scope.getByText("runner@solo")).toBeTruthy();
+    expect(scope.getByText("observer@remote")).toBeTruthy();
+    expect(scope.queryByText("runner@remote")).toBeNull();
+  });
+
+  it.each([["solo", "/api/host", "settings-this-machine"], ["remote", "/api/hosts/rename", "settings-machines"]])(
+    "edits aliases on %s without resubmitting the old display name", async (name, path, section) => {
+      const { edits, drawer } = await renderDrawer({ daemons: [{ ...host, host: name, isRoot: name === "solo" }] });
+      const scope = within(drawer.querySelector<HTMLElement>(`#${section}`)!);
+      const add = scope.getByPlaceholderText(t.settingsAliasPh);
+      fireEvent.change(add, { target: { value: "new-alias" } });
+      fireEvent.click(scope.getByRole("button", { name: t.settingsAddAlias }));
+      await within(drawer).findByRole("status");
+      fireEvent.click(scope.getByRole("button", { name: `${t.removeAlias} old-alias` }));
+      await within(drawer).findByRole("status");
+      const target = name === "remote" ? { host: "remote" } : {};
+      expect(edits).toEqual([
+        { path, body: { ...target, aliases: ["new-alias"], removeAliases: [] } },
+        { path, body: { ...target, aliases: [], removeAliases: ["old-alias"] } },
+      ]);
+    },
+  );
+});
+
+describe("Settings Baristas (#486)", () => {
+  const worker = { agent: "pi", slot: 1, pid: 1, running: true, state: "running", restarts: 0, log: "/logs/worker.log" };
+  const rosterDir = "/teams/red & blue";
+  const mon = { ...worker, dir: rosterDir, cwd: "/checkouts/monitor", rosterDir, member: "mon" };
+  const dev = { ...worker, dir: rosterDir, cwd: "/checkouts/developer", rosterDir, member: "dev" };
+  const otherMon = { ...worker, dir: "/teams/green", cwd: "/checkouts/other", rosterDir: "/teams/green", member: "mon" };
+  const plain = { ...worker, dir: "/work/plain space" };
+  const workers = [mon, dev, otherMon, plain];
+
+  it("shows the roster and member even when workers share a directory or a name", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const { drawer } = await renderDrawer({ baristas: [...workers, { ...otherMon, dir: "/elsewhere/green", rosterDir: "/elsewhere/green" }] });
+    await waitFor(() => {
+      for (const label of ["red & blue/mon", "red & blue/dev", "green/mon (/teams/green)", "green/mon (/elsewhere/green)", "/work/plain space"]) {
+        expect(within(drawer).getByText(label)).toBeTruthy();
+      }
+    });
+    expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+  });
+
+  it("stops the selected roster member and refreshes the remaining list", async () => {
+    let listed = workers;
+    const { api, drawer } = await renderDrawer({ baristas: (url: URL, init?: RequestInit) => {
+      if (init?.method !== "DELETE") return listed;
+      if (url.searchParams.get("dir") !== rosterDir || url.searchParams.get("team") !== "1" || url.searchParams.get("member") !== "dev") return { stopped: 0 };
+      listed = [mon, otherMon, plain];
+      return { stopped: 1 };
+    } });
+    const stopButtons = () => within(drawer).getAllByRole("button", { name: /^Stop / });
+    const startButton = within(drawer).getByRole("button", { name: t.settingsStart });
+    fireEvent.change(within(drawer).getByRole("textbox", { name: t.settingsDir }), { target: { value: "/work/new" } });
+    const selected = await within(drawer).findByRole("button", { name: "Stop red & blue/dev" });
+    expect(startButton).toHaveProperty("disabled", false);
+    fireEvent.click(selected);
+    expect(startButton).toHaveProperty("disabled", true);
+    expect(stopButtons().map((button) => button.getAttribute("aria-busy"))).toEqual(["false", "true", "false", "false"]);
+    await waitFor(() => expect(stopButtons()).toHaveLength(3));
+    await waitFor(() => expect(startButton).toHaveProperty("disabled", false));
+    const calls = api.calls.filter((call) => call.url.pathname === "/api/baristas");
+    expect(calls.map((call) => call.method)).toEqual(["GET", "DELETE", "GET"]);
+    expect(Object.fromEntries(calls[1]!.url.searchParams)).toEqual({ dir: rosterDir, team: "1", member: "dev" });
+    expect(within(drawer).getByRole("status")).toHaveProperty("textContent", t.settingsStopped);
+  });
+
+  it("still confirms a completed stop if reloading the list fails", async () => {
+    let stopped = false;
+    const { drawer } = await renderDrawer({ baristas: (_url: URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        stopped = true;
+        return { stopped: 1 };
+      }
+      return stopped ? new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }) : [plain];
+    } });
+    fireEvent.click(await within(drawer).findByRole("button", { name: /Stop/ }));
+    expect(await within(drawer).findByRole("status")).toHaveProperty("textContent", "Stopped");
+    expect(within(drawer).queryByText(plain.dir)).toBeNull();
+  });
+
+  it("keeps the directory-only stop for plain workers and reports when none stopped", async () => {
+    const { api, drawer } = await renderDrawer({ baristas: (_url: URL, init?: RequestInit) => init?.method === "DELETE" ? { stopped: 0 } : [plain] });
+    fireEvent.click(await within(drawer).findByRole("button", { name: "Stop /work/plain space" }));
+    expect(await within(drawer).findByRole("alert")).toHaveProperty("textContent", expect.stringMatching(/no .* stopped/i));
+    expect(within(drawer).queryByRole("status")).toBeNull();
+    expect(within(drawer).getByText(plain.dir)).toBeTruthy();
+    const request = api.calls.find((call) => call.method === "DELETE");
+    expect(Object.fromEntries(request!.url.searchParams)).toEqual({ dir: plain.dir });
+  });
+});
 
 describe("Settings sections (#310)", () => {
   it("renders every <section id> from the one list, nowhere else", async () => {

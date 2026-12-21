@@ -1,7 +1,9 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
-import { barista, identity, startDaemon, untilClosed, customer, useCleanup } from "./helpers.ts";
+import type { LogSender } from "../packages/daemon/src/links/sender.ts";
+import { barista, identity, startDaemon, untilClosed, customer, useCleanup, tempDir, waitFor } from "./helpers.ts";
+import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
  * #376 (spec 2026-12-18 legacy history replay, rev.2): a child replaying its Root's history over the
@@ -126,6 +128,167 @@ it("§3.3: accepts subthread.closed from the recorded owner of its Order over a 
   expect(hub.daemon.store.readEvents(hub.daemon.metaOf(created.threadId)!.file).some((e) => e.event.type === "subthread.closed")).toBe(true);
   const other = { meta: { kind: "peer", host: created.host }, hostIdentity: { hostId: "01JTTTTTTTTTTTTTTTTTTTTTTT" }, isClosed: false } as unknown as Peer;
   expect(() => hub.daemon.recordEvent(closedChild("01JSUBTHREADCL0SED0000000B", "01JTTTTTTTTTTTTTTTTTTTTTTT"), { from: other })).toThrow(/parent Thread's own Host/);
+});
+
+it("names a missing Root route of a closed Order without rearming full replay on restart", async () => {
+  const { tempDir } = await import("./helpers.ts");
+  const [created, ...later] = await legacyHistory();
+  if (created?.event.type !== "order.created" || !created.event.decision) throw new Error("expected inline route in fixture");
+  const decision = created.event.decision;
+  const route: ThreadEnvelope = {
+    ...created, eventId: "legacy-separate-route", originSeq: 2,
+    event: { type: "order.routed", decision },
+  };
+  created.event = { type: "order.created", order: created.event.order };
+  const home = tempDir(cleanup, "cafe-closed-history-");
+  const first = await startDaemon("legacy-closed-gap", { home });
+  cleanup.push(first.stop);
+  const daemon = priv(first.daemon);
+  daemon.rootHostId = ROOT_ID;
+  const from = { meta: { kind: "daemon", host: "legacy-root" }, hostIdentity: { hostId: ROOT_ID }, isClosed: false } as unknown as Peer;
+  const receive = (env: ThreadEnvelope) => daemon.applyReceived(structuredClone(env), { from, log: { mode: "fromRoot" } }, "legacy-root");
+  for (const env of [created, ...later]) expect(receive(env).kind).toBe("stored");
+
+  expect(receive(route)).toEqual({ kind: "rejected", code: "closed_history" });
+  expect(daemon.replicationHealth().refusals.recent).toEqual([expect.objectContaining({
+    code: "closed_history", eventId: route.eventId, threadId: route.threadId, orderId: route.orderId,
+  })]);
+  expect(first.daemon.metaOf(route.threadId)?.status).toBe("done");
+  const conflicted: ThreadEnvelope = { ...route, eventId: "prior-classified", event: {
+    type: "order.routed", decision: { ...decision, variants: { worker: "private" } },
+  } };
+  expect(receive(conflicted)).toEqual({ kind: "rejected", code: "bad_assignment" });
+  expect(receive({ ...route, eventId: conflicted.eventId })).toEqual({ kind: "rejected", code: "closed_history" });
+  expect(daemon.replicationHealth().refusals.byCode).toEqual({ closed_history: 1, bad_assignment: 1 });
+  // The full-log retry of the unrelated refusal is unchanged. Remove that test row before checking the restart behavior of closed_history alone.
+  daemon.receivedRefusals.resolve(conflicted.eventId);
+  first.daemon.store.transaction(() => first.daemon.store.logReceived.put({
+    peer: ROOT_ID, logId: "old-root-log", mode: "fromRoot", epochN: null, epochRun: null, pos: 4453, priorCursor: null, ownOrigin: false,
+  }));
+  await first.stop();
+
+  const second = await startDaemon("legacy-closed-gap", { home });
+  cleanup.push(second.stop);
+  expect(second.daemon.store.logReceived.all()).toMatchObject([{ mode: "fromRoot", pos: 4453 }]);
+  expect(second.daemon.replicationHealth().refusals.byCode).toEqual({ closed_history: 1 });
+});
+
+it("restores only provable legacy routes behind an upgraded child's log position", async () => {
+  const [example] = await legacyHistory();
+  if (example?.event.type !== "order.created" || !example.event.decision) throw new Error("expected inline route in fixture");
+  const { order, decision } = example.event;
+  const root = await startDaemon("legacy-root", {
+    mode: "root", home: tempDir(cleanup, "cafe-history-root-"), config: { security: { mode: "tls", tls: { port: 0 } } },
+  });
+  cleanup.push(root.stop);
+  const home = tempDir(cleanup, "cafe-history-upgrade-");
+  const before = await startDaemon("history-child", { home });
+  cleanup.push(before.stop);
+  const candidates = ["done", "done-later", "cancelled", "after-cancel", "conflict", "irrelevant", "deleted", "deleted-in-flight", "after-close", "over-limit"] as const;
+  const threadOf = (name: typeof candidates[number]) => `history-${name === "done-later" ? "done" : name}`;
+  for (const name of candidates) {
+    const threadId = threadOf(name);
+    const orderId = `order-${name}`;
+    const originBase = name === "done-later" ? 3 : 0;
+    const shared = { ...example, threadId, orderId, originHost: "legacy-root" };
+    const created: ThreadEnvelope = {
+      ...shared, eventId: `${name}-created`, originSeq: originBase + 1,
+      event: { type: "order.created", order: { ...order, threadId, orderId, turn: name === "done-later" ? 2 : 1 } },
+    };
+    const route: ThreadEnvelope = {
+      ...shared, eventId: `${name}-route`, originSeq: originBase + 2, event: { type: "order.routed", decision },
+    };
+    const cancel: ThreadEnvelope = {
+      ...shared, eventId: `${name}-cancel`, originSeq: 3, event: { type: "order.cancelled", by: "owner" },
+    };
+    const cancelled = name === "cancelled" || name === "after-cancel";
+    const close: ThreadEnvelope = {
+      ...shared, eventId: `${name}-close`, originSeq: originBase + (cancelled ? 4 : 3), event: { type: "order.closed", status: cancelled ? "cancelled" : "done" },
+    };
+    root.daemon.recordEvent(created);
+    if (name === "after-cancel") root.daemon.recordEvent(cancel);
+    if (name !== "after-close" && name !== "deleted-in-flight") root.daemon.recordEvent(route);
+    if (name === "cancelled") root.daemon.recordEvent(cancel);
+    root.daemon.recordEvent(close);
+    const rootStore = root.daemon.store;
+    if (name === "after-close" || name === "deleted-in-flight") rootStore.appendEvent(root.daemon.metaOf(threadId)!.file, { ...route, at: route.at - 100 });
+    if (name === "over-limit") {
+      for (let i = 0; i < 2; i++) root.daemon.recordEvent({
+        ...shared, eventId: `${name}-report-${i}`, originSeq: 4 + i,
+        event: { type: "order.reported", agentId: "fixture-worker", text: "x".repeat(600_000) },
+      });
+    }
+    if (name !== "irrelevant") rootStore.transaction(() => rootStore.threadHosts.note(threadId, ["history-child"], 0));
+
+    before.daemon.recordEvent({ ...created, eventId: `${orderId}:created` });
+    if (cancelled) before.daemon.recordEvent({ ...cancel, originSeq: 2 });
+    before.daemon.recordEvent({
+      ...close, originSeq: originBase + (cancelled ? 3 : 2),
+      ...(name === "conflict" ? { event: { type: "order.closed", status: "failed" } as const } : {}),
+    });
+    if (name === "deleted") before.daemon.store.deleteThreads([before.daemon.metaOf(threadId)!], "manual");
+  }
+  const log = root.daemon.store.logIdentity();
+  const pos = Math.max(...candidates.flatMap((name) => [...root.daemon.store.logScan.threadRows(threadOf(name), Number.MAX_SAFE_INTEGER, 0)].map((r) => r.rowid)));
+  before.daemon.store.transaction(() => before.daemon.store.logReceived.put({
+    peer: root.daemon.hostId, logId: log.id, mode: "fromRoot", epochN: log.epoch!.n, epochRun: log.epoch!.run, pos, priorCursor: null, ownOrigin: false,
+  }));
+  await before.stop();
+
+  const sender = priv(root.daemon).logSender as LogSender;
+  const sendPrior = sender.handlePrior.bind(sender);
+  let releasePrior: (() => void) | undefined;
+  let failOnce = true;
+  const prior = vi.spyOn(sender, "handlePrior").mockImplementation((peer, params, reply) => {
+    const { threadId } = params as { threadId: string };
+    if (threadId === "history-deleted-in-flight") {
+      releasePrior = () => sendPrior(peer, params, reply);
+      return;
+    }
+    if (threadId === "history-conflict" && failOnce) {
+      failOnce = false;
+      reply.error("not_ready", "try this Thread again");
+      return;
+    }
+    sendPrior(peer, params, reply);
+  });
+  const upgraded = await startEnrolledChild(root, "history-child", { home });
+  cleanup.push(upgraded.stop);
+  await waitFor(() => !!releasePrior);
+  upgraded.daemon.store.deleteThreads([upgraded.daemon.metaOf("history-deleted-in-flight")!], "manual");
+  releasePrior!();
+  await waitFor(() => upgraded.daemon.store.logScan.holds("done-route") && upgraded.daemon.store.logScan.holds("cancelled-route"));
+  await waitFor(() => upgraded.daemon.replicationHealth().closedHistory?.recent.some((r) => r.orderId === "order-over-limit") === true);
+  expect(upgraded.daemon.replicationHealth().refusals.recent.map((r) => r.eventId)).toEqual(["after-cancel-route", "after-close-route"]);
+  expect(upgraded.daemon.replicationHealth().closedHistory?.recent).toEqual([
+    expect.objectContaining({ orderId: "order-conflict", reason: "Root close does not match the local close" }),
+    expect.objectContaining({ orderId: "order-irrelevant", reason: "Root has no available history for the Thread" }),
+    expect.objectContaining({ orderId: "order-over-limit", reason: "Root history exceeds one repair page" }),
+  ]);
+  const requested = prior.mock.calls.map(([, params]) => (params as { threadId: string }).threadId);
+  expect(requested.filter((threadId) => threadId === "history-done")).toHaveLength(1);
+  expect(requested.filter((threadId) => threadId === "history-after-close")).toHaveLength(1);
+  expect(requested.filter((threadId) => threadId === "history-conflict")).toHaveLength(2);
+  expect(upgraded.daemon.store.logReceived.all()).toMatchObject([{ mode: "fromRoot", pos }]);
+  expect(upgraded.daemon.replicationHealth().originSeqReused).toBe(3);
+  expect(upgraded.daemon.thread("history-done")).toMatchObject({ meta: { status: "done", targets: [] }, events: [
+    { eventId: "order-done:created" }, { eventId: "done-close" },
+    { eventId: "order-done-later:created" }, { eventId: "done-later-close" },
+    { eventId: "done-route", at: example.at }, { eventId: "done-later-route", at: example.at },
+  ] });
+  expect(upgraded.daemon.thread("history-cancelled")?.meta.status).toBe("cancelled");
+  expect(upgraded.daemon.store.originSeqIn("history-cancelled", "cancelled-route")).toBeNull();
+  expect(upgraded.daemon.store.originSeqIn("history-cancelled", "cancelled-cancel")).toBe(2);
+  for (const name of candidates.slice(3)) expect(upgraded.daemon.store.logScan.holds(`${name}-route`)).toBe(false);
+  await upgraded.stop();
+
+  const restarted = await startDaemon("history-child", { home });
+  cleanup.push(restarted.stop);
+  expect(restarted.daemon.thread("history-done")?.meta.status).toBe("done");
+  expect(restarted.daemon.thread("history-done")?.events.filter((env) => env.eventId === "done-route")).toHaveLength(1);
+  expect(restarted.daemon.thread("history-cancelled")?.meta.status).toBe("cancelled");
+  expect(restarted.daemon.replicationHealth().closedHistory?.count).toBe(3);
+  expect(restarted.daemon.replicationHealth().refusals.byCode).toEqual({ closed_history: 2 });
 });
 
 it("§3.5: a child reads the Root's log from its start once after the upgrade, never again", async () => {

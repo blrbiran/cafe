@@ -10,6 +10,7 @@ import { runDaemon } from "../packages/daemon/src/index.ts";
 import { waitFor } from "./helpers.ts";
 
 const bin = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
+const timeScale = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
 const sidecar = "daemon-lease.db";
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -24,7 +25,7 @@ function home() {
 
 function launch(dir: string, args: string[]) {
   const child: ChildProcess = spawn(process.execPath, args, {
-    env: { ...process.env, HOME: dir, CAFE_HOME: dir, CAFE_DAEMON: "", CAFE_TOKEN: "", CAFE_DISCOVERY: "0", CAFE_CONNECTOR_SKIP_RUNTIME: "1" },
+    env: { ...process.env, HOME: dir, CAFE_HOME: dir, CAFE_SERVICE_ACCOUNT_HOME: dir, CAFE_DAEMON: "", CAFE_TOKEN: "", CAFE_DISCOVERY: "0", CAFE_CONNECTOR_SKIP_RUNTIME: "1" },
   });
   let output = "";
   child.stdout!.on("data", (data) => { output += data; });
@@ -58,9 +59,9 @@ async function listening(dir: string, proc: ReturnType<typeof cli>) {
     if (start < 0) return false;
     port = Number(/listening on :(\d+) as root/.exec(log.slice(start))?.[1]);
     if (!port) return false;
-    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(500) });
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(500 * timeScale) });
     return res.ok && (await res.json() as { pid: number }).pid === proc.child.pid;
-  }, 5_000);
+  }, 5_000 * timeScale);
   return `http://127.0.0.1:${port}`;
 }
 
@@ -81,6 +82,71 @@ it("acknowledges shutdown only for the expected PID and Home when guarded", asyn
   expect((await proc.exit).code).toBe(0);
 });
 
+it("publishes the bound listener and still finds it when the next port is invalid", async () => {
+  const dir = home();
+  configure(dir);
+  const proc = cli(dir, "daemon", "run", "--port", "0");
+  const base = await listening(dir, proc);
+  const { pid, homeId, startedAt } = (await (await fetch(`${base}/api/health`)).json()) as { pid: number; homeId: string; startedAt: number };
+  writeFileSync(join(dir, "config.yml"), "port: 70000\n");
+  const status = cli(dir, "daemon", "status");
+  expect((await status.exit).code).toBe(0);
+  expect(status.output()).toContain(base);
+  expect(status.output()).toMatch(/config\.yml.*port.*70000/);
+  expect(JSON.parse(readFileSync(join(dir, "daemon.endpoint.json"), "utf8"))).toMatchObject({ pid, homeId, startedAt, port: Number(new URL(base).port) });
+  const stop = cli(dir, "daemon", "stop");
+  expect((await stop.exit).code, stop.output()).toBe(0);
+  expect((await proc.exit).code).toBe(0);
+  expect(existsSync(join(dir, "daemon.endpoint.json"))).toBe(false);
+});
+
+it("leaves the running daemon alone if the requested restart port is occupied", async () => {
+  const dir = home();
+  configure(dir);
+  const first = cli(dir, "daemon", "run", "--port", "0");
+  const base = await listening(dir, first);
+  const blocker = createServer((_req, res) => res.end("not a daemon"));
+  await new Promise<void>((done) => blocker.listen(0, "127.0.0.1", done));
+  cleanups.push(() => new Promise<void>((done) => blocker.close(() => done())));
+  const port = (blocker.address() as { port: number }).port;
+  const saved = cli(dir, "config", "set", "port", String(port));
+  expect((await saved.exit).code).toBe(0);
+  const restart = cli(dir, "daemon", "restart");
+  expect((await restart.exit).code).toBe(1);
+  expect(restart.output()).toMatch(/port .*already in use/);
+  expect((await (await fetch(`${base}/api/health`)).json()).pid).toBe(first.child.pid);
+}, 20_000 * timeScale);
+
+it("restarts the same Home from its bound endpoint onto a newly saved port", async () => {
+  const dir = home();
+  configure(dir);
+  const first = cli(dir, "daemon", "run", "--port", "0");
+  const base = await listening(dir, first);
+  const other = createServer();
+  await new Promise<void>((done) => other.listen(0, "127.0.0.1", done));
+  const address = other.address();
+  if (!address || typeof address === "string") throw new Error("expected a temporary TCP port");
+  await new Promise<void>((done, fail) => other.close((error) => error ? fail(error) : done()));
+  const changed = cli(dir, "config", "set", "port", String(address.port));
+  expect((await changed.exit).code, changed.output()).toBe(0);
+  expect(changed.output()).toContain("restart required");
+  const next = `http://127.0.0.1:${address.port}`;
+  const previous = await (await fetch(`${base}/api/health`)).json();
+  const restart = cli(dir, "daemon", "restart");
+  try {
+    expect((await restart.exit).code, restart.output()).toBe(0);
+    expect(restart.output()).toContain(next);
+    expect((await first.exit).code).toBe(0);
+    const current = await (await fetch(`${next}/api/health`)).json();
+    expect(current.homeId).toBe(previous.homeId);
+    expect(current.pid).not.toBe(previous.pid);
+    expect(current.orderRecovery).toBe("complete");
+  } finally {
+    const stop = cli(dir, "daemon", "stop");
+    expect((await stop.exit).code, stop.output()).toBe(0);
+  }
+}, 30_000 * timeScale);
+
 it("rejects a contender before first config or business writes without a PID marker", async () => {
   const dir = home();
   const alias = join(home(), "alias");
@@ -94,24 +160,31 @@ it("rejects a contender before first config or business writes without a PID mar
   await waitFor(() => holder.output().includes("lease held"));
   const contender = cli(alias, "daemon", "run", "--port", "0");
   const config = join(dir, "config.yml");
-  await waitFor(() => !!contender.result() || existsSync(config), 5_000);
+  await waitFor(() => !!contender.result() || existsSync(config), 5_000 * timeScale);
   expect(existsSync(config)).toBe(false);
   expect(contender.result()?.code, contender.output()).toBe(1);
   expect(contender.output()).toMatch(/already running/);
   for (const file of ["daemon.lock", "cafe.db", "daemon.log", "sessions"]) {
     expect(existsSync(join(dir, file)), file).toBe(false);
   }
+  const status = cli(dir, "daemon", "status");
+  expect((await status.exit).code).toBe(1);
+  expect(status.output()).toContain("writer_still_active");
 });
 
 it("releases ownership when config parsing fails", async () => {
   const dir = home();
   const opts = { home: dir, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {} };
+  const marker = join(dir, "daemon.stopped");
+  writeFileSync(marker, "stopped by the operator\n");
   writeFileSync(join(dir, "config.yml"), "security: [unterminated\n");
-  await expect(runDaemon(opts)).rejects.toThrow(/flow sequence/i);
+  await expect(runDaemon(opts)).rejects.toThrow(/config\.yml: invalid YAML \(line \d+, column \d+\)/i);
   expect(existsSync(join(dir, "daemon.lock"))).toBe(false);
+  expect(readFileSync(marker, "utf8")).toBe("stopped by the operator\n");
   configure(dir);
   const running = await runDaemon(opts);
-  await running.stop();
+  try { expect(existsSync(marker)).toBe(false); }
+  finally { await running.stop(); }
 });
 
 it("restores saved Supervisor state using one business connection per daemon start", async () => {

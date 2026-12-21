@@ -18,6 +18,11 @@ export class Registry extends EventEmitter<{ delta: [RegistryDelta] }> {
     return this.agents.get(agentId);
   }
 
+  hasHost(host: string): boolean {
+    for (const agent of this.agents.values()) if (agent.host === host) return true;
+    return false;
+  }
+
   /** Authoritative mutation (Root, or local-only Daemon while the Root is down). */
   upsert(records: AgentRecord[]): RegistryDelta {
     for (const r of records) this.agents.set(r.agentId, r);

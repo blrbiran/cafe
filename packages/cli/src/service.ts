@@ -472,7 +472,7 @@ export function startOrRunDaemon<T>(
 /** Restart through a managed job when this Home has one; false means the caller may spawn manually. */
 export async function restartManagedService(
   cafeHome: string,
-  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void> },
+  hooks: { verifyRunning: (expectedPid?: number) => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; beforeStart?: () => void },
   opts: ServiceJobOptions & { platform?: NodeJS.Platform; home?: string } = {},
 ): Promise<boolean> {
   const job = serviceJob(cafeHome, { ...opts, platform: opts.platform ?? process.platform, accountHome: opts.accountHome ?? opts.home });
@@ -480,12 +480,20 @@ export async function restartManagedService(
   const { locked, release } = lockServiceJob(job, opts);
   try {
     const observation = locked.inspect(cafeHome);
-    if (allowsStandalone(observation)) return false;
-    if (observation.kind === "foreign" || observation.kind === "unknown") throw serviceJobError(observation);
-    if (await hooks.verifyRunning()) {
+    if (observation.kind !== "owned") {
+      if (allowsStandalone(observation) || observation.kind === "absent") return false;
+      throw serviceJobError(observation);
+    }
+    if (observation.active && !observation.mainPid) throw new CliError("service_job_unknown", "the installed job is active but has no readable PID; no daemon was stopped");
+    if (await hooks.verifyRunning(observation.active ? observation.mainPid : undefined)) {
+      const verified = locked.inspect(cafeHome);
+      if (verified.kind !== "owned" || verified.active !== observation.active || verified.mainPid !== observation.mainPid) {
+        throw new CliError("service_job_unknown", "the installed job changed during the daemon check; no daemon was stopped");
+      }
       await hooks.shutdown();
       await hooks.waitStopped();
     }
+    hooks.beforeStart?.();
     locked.start(cafeHome);
     return true;
   } finally {

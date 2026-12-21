@@ -1,26 +1,40 @@
 import { sanitizedEnv } from "./worker-env.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { accessSync, constants, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { writeAtomic } from "./atomic.ts";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 
-/**
- * Round 92 (#319 v9): the read-only runtime probe for pi/omp Baristas (which tools a read-only worker
- * gets, whether the installed runtime honours that, and a cached probe result). Moved unchanged from
- * `supervisor.ts`; the probe script locator is `defaultProbeScript` in `paths.ts`.
- */
-export function hashFile(path: string): string {
-  try { return createHash("sha256").update(readFileSync(path)).digest("hex"); }
-  catch { return ""; }
+interface FileIdentity {
+  path: string;
+  realPath: string;
+  signature: string;
+}
+
+function fileSignature(stat: BigIntStats): string {
+  return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}` : "";
+}
+
+function identifyFile(path: string): FileIdentity | undefined {
+  try {
+    const realPath = realpathSync.native(path);
+    const signature = fileSignature(statSync(realPath, { bigint: true }));
+    if (signature) return { path, realPath, signature };
+  } catch { /* missing or no longer readable */ }
+}
+
+function sameFile(file: FileIdentity): boolean {
+  const current = identifyFile(file.path);
+  return current?.realPath === file.realPath && current.signature === file.signature;
 }
 
 export type ReadonlyAgent = "pi" | "omp";
 
 export type ProbeCode = "not_found" | "extension_not_found" | "unsupported_runtime" | "probe_protocol_error" | "probe_timeout" | "tool_leak" | "probe_unavailable";
 
-/** One table drives the launch flags, the probe's expected set and the cache digest. */
+export const retryableProbe = (code?: string): boolean => code === "probe_timeout" || code === "probe_unavailable";
+
+/** One table drives the launch flags and the probe's expected tool set. */
 export const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: RegExp; tested: string }> = {
   pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.7" },
   // #230: omp registers `report_issue` by default. It is read-only (it files a bug report; it does
@@ -60,8 +74,7 @@ export function probeToolParams(raw: unknown): Record<string, string[] | null> |
 
 export interface ProbeResult {
   supported: boolean;
-  binaryHash: string;
-  /** The exact executable the probe resolved and ran (#232: never guess which binary). */
+  /** The resolved executable backing the command selected for the probe. */
   binary?: string;
   /** The runtime's reported MAJOR.MINOR, when it could be read. */
   runtimeVersion?: string;
@@ -73,63 +86,92 @@ export interface ProbeResult {
   toolProblem?: string;
   /** #284: each cafe tool's parameter names as the extension knows them on this runtime (null = unknown). */
   cafeToolParams?: Record<string, string[] | null>;
-  fromCache?: boolean;
+  launch?: ProbedLaunch;
 }
 
-/**
- * r48: a child process run without blocking the daemon. `spawnSync` inside the async probe froze
- * the whole event loop (HTTP, WebSocket, pings) for every probe; on a busy machine `cafe` itself
- * timed out reaching the daemon. `error.code` is "ETIMEDOUT" when the timeout killed it.
- */
-export function runAsync(command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number }): Promise<{ status: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
+export interface ProbedLaunch {
+  command: string;
+  args: string[];
+  agent: ReadonlyAgent;
+  changedInput(): string | undefined;
+}
+
+interface ChildResult {
+  status: number | null;
+  signal?: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  error?: NodeJS.ErrnoException;
+  spawned: boolean;
+  elapsedMs: number;
+  truncated?: boolean;
+}
+
+/** Drain both streams, keeping only bounded tails, and terminate the probe's process group on expiry. */
+function runAsync(command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number; signal?: AbortSignal }): Promise<ChildResult> {
   return new Promise((done) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
+    let spawned = false;
+    let truncated = false;
+    const append = (retained: string, chunk: string, limit: number): string => {
+      if (retained.length + chunk.length > limit) truncated = true;
+      return (retained + chunk).slice(-limit);
+    };
+    const started = performance.now();
+    const elapsedMs = () => Math.round(performance.now() - started);
     let child: ChildProcess;
-    try {
-      // Round 90 (#319 v7 B1): detached so a timeout can kill the probe's whole group. The probe's
-      // own runtime is detached again by the probe; its SIGTERM handler calls finish() -> killGroup.
-      child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    } catch (error) {
-      done({ status: null, stdout, stderr, error: error as NodeJS.ErrnoException });
+    if (options.signal?.aborted) {
+      done({ status: null, stdout, stderr, spawned, elapsedMs: elapsedMs(), error: Object.assign(new Error("probe cancelled"), { code: "ABORT_ERR" }) });
       return;
     }
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    try {
+      // Own one process group: the managed RPC runner keeps its runtime in this group.
+      child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    } catch (error) {
+      done({ status: null, stdout, stderr, spawned, elapsedMs: elapsedMs(), error: error as NodeJS.ErrnoException });
+      return;
+    }
+    child.once("spawn", () => { spawned = true; });
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { stdout = append(stdout, chunk, 65_536); });
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr = append(stderr, chunk, 4_096); });
+    const kill = (signal: NodeJS.Signals) => {
+      try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal); else child.kill(signal); } catch { /* already gone */ }
+    };
     let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      // Ask the probe to clean up its detached runtime (SIGTERM -> finish -> killGroup), then SIGKILL
-      // its own group if it does not exit promptly. detached:true makes -pid its group, not ours.
-      try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM"); else child.kill("SIGTERM"); } catch { /* already gone */ }
+    const stop = () => {
+      if (killTimer) return;
+      kill("SIGTERM");
       killTimer = setTimeout(() => {
-        try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { /* already gone */ }
+        kill("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
       }, 1_500);
       killTimer.unref?.();
-    }, options.timeout);
+    };
+    const cancel = () => { cancelled = true; stop(); };
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(() => { timedOut = true; stop(); }, options.timeout);
     let spawnError: NodeJS.ErrnoException | undefined;
     child.on("error", (error) => { spawnError = error as NodeJS.ErrnoException; });
-    child.on("close", (status) => {
+    child.on("close", (status, signal) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
-      const error = timedOut ? Object.assign(new Error(`spawn ${command} ETIMEDOUT`), { code: "ETIMEDOUT" }) as NodeJS.ErrnoException : spawnError;
-      done({ status, stdout, stderr, ...(error ? { error } : {}) });
+      options.signal?.removeEventListener("abort", cancel);
+      // Runtime children inherit the runner's group; sweep it even after the runner exits normally.
+      if (process.platform !== "win32" && child.pid) kill("SIGKILL");
+      const error = cancelled ? Object.assign(new Error("probe cancelled"), { code: "ABORT_ERR" })
+        : timedOut ? Object.assign(new Error(`spawn ${command} ETIMEDOUT`), { code: "ETIMEDOUT" }) : spawnError;
+      done({ status, signal, stdout, stderr, spawned, elapsedMs: elapsedMs(), truncated, ...(error ? { error } : {}) });
     });
   });
 }
 
-/**
- * `major.minor` the runtime reports, undefined when it answers something else, or `null` when `--version`
- * did not run to completion (a timeout on a busy machine, a crash): that is not a version verdict
- * (Round 172: a daemon restart under load reported a tested pi as an "untested major").
- */
-export async function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): Promise<string | undefined | null> {
-  const version = await runAsync(binary, ["--version"], { env: sanitizedEnv(home), timeout: 5000 });
-  if (version.error || version.status !== 0) return null;
-  const reported = `${version.stdout}${version.stderr}`.trim();
-  const match = READONLY_RUNTIMES[agent].version.exec(reported);
-  return match ? `${match[1]}.${match[2]}` : undefined;
+function describeChild(result: ChildResult, budgetMs: number): string {
+  const outcome = [result.error?.code, result.signal ? `signal ${result.signal}` : result.status === null ? undefined : `exit ${result.status}`].filter(Boolean).join(", ");
+  return `${result.spawned ? "spawned" : "spawn pending"}, elapsed ${result.elapsedMs} ms, budget ${budgetMs} ms${outcome ? `, ${outcome}` : ""}`;
 }
 
 export function compatibleVersion(reported: string | undefined, agent: ReadonlyAgent): boolean {
@@ -148,6 +190,7 @@ export interface RuntimeProbeOptions {
   args?: string[];
   /** Internal probe deadline; the supervisor allows a wider backstop. */
   deadlineMs?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -156,17 +199,20 @@ export interface RuntimeProbeOptions {
  * does not see it yet" check (walkthrough P2-4) use this one lookup.
  */
 export function findExecutable(binary: string, path: string): string | undefined {
+  return selectExecutable(binary, path)?.realPath;
+}
+
+function selectExecutable(binary: string, path: string): FileIdentity | undefined {
   const candidates = isAbsolute(binary) ? [binary] : /[\\/]/.test(binary) ? [] : path.split(delimiter)
-    .filter(isAbsolute).map((dir) => join(dir, binary));
+    .filter(isAbsolute).map((dir) => `${dir}/${binary}`);
   for (const candidate of candidates) {
+    const file = identifyFile(candidate);
+    if (!file) continue;
     try {
-      const actual = realpathSync(candidate);
-      if (!statSync(actual).isFile()) continue;
-      accessSync(actual, constants.X_OK);
-      return actual;
+      accessSync(file.realPath, constants.X_OK);
+      return file;
     } catch { /* keep looking on PATH */ }
   }
-  return undefined;
 }
 
 /**
@@ -175,64 +221,90 @@ export function findExecutable(binary: string, path: string): string | undefined
  * call is not required (and is not exposed by either runtime's RPC dispatcher).
  */
 export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent, cafeExtension: string, opts: RuntimeProbeOptions): Promise<ProbeResult> {
-  const realBinary = findExecutable(binary, opts.path ?? process.env.PATH ?? "");
-  if (!realBinary) {
-    return { supported: false, code: "not_found", binaryHash: "", reason: `no '${binary}' executable on the daemon's PATH` };
+  const path = opts.path ?? process.env.PATH ?? "";
+  const executable = selectExecutable(binary, path);
+  if (!executable) {
+    return { supported: false, code: "not_found", reason: `no '${binary}' executable on the daemon's PATH` };
   }
-  let realExtension: string;
-  try {
-    realExtension = realpathSync(resolve(cafeExtension));
-    if (!statSync(realExtension).isFile()) throw new Error("not a file");
-  } catch {
-    return { supported: false, code: "extension_not_found", binaryHash: hashFile(realBinary), reason: `Cafe extension not found: ${cafeExtension}` };
-  }
-  const binaryHash = hashFile(realBinary);
-  if (!opts.probeScript || !hashFile(opts.probeScript)) {
-    return { supported: false, code: "probe_unavailable", binaryHash, reason: `Cafe found ${agent} at ${realBinary} but cannot verify read-only isolation for this runtime. Use a supported read-only runtime or review this worker's access settings.` };
-  }
-  const extensionHash = hashFile(realExtension);
-  const probeHash = hashFile(opts.probeScript);
-  const args = opts.args ?? ["--mode", "rpc", "--no-session", ...readonlyToolArgs(agent, realExtension)];
-  const expected = expectedReadonlyTools(agent);
-  const expectedDigest = createHash("sha256").update(expected.join(",")).digest("hex");
-  const argvHash = createHash("sha256").update(JSON.stringify(args)).digest("hex");
-  const cacheable = realExtension.endsWith(".js");
-  const cacheFile = join(opts.home, "runtime-probes.json");
-  mkdirSync(opts.home, { recursive: true, mode: 0o700 });
-  let cache: Record<string, ProbeResult & { extensionHash?: string; probeHash?: string; argvHash?: string; expectedDigest?: string }> = {};
-  try { cache = JSON.parse(readFileSync(cacheFile, "utf8")); } catch { cache = {}; }
-  if (!cache || typeof cache !== "object" || Array.isArray(cache)) cache = {};
-  const key = `${realBinary}:${binaryHash}:${extensionHash}:${probeHash}:${argvHash}:${expectedDigest}`;
-  const hit = cache[key];
-  if (cacheable && hit?.supported && hit.protocol === 1 && hit.binaryHash === binaryHash &&
-      hit.extensionHash === extensionHash && hit.probeHash === probeHash &&
-      hit.argvHash === argvHash && hit.expectedDigest === expectedDigest) {
-    return { ...hit, fromCache: true };
-  }
-  // #230: the version gate must not short-circuit the probe. Run the real isolation probe first so
-  // the caller gets the honest verdict (e.g. `tool_leak` naming the leaked tool). Only when the probe
-  // itself passes do we treat an untested version as `unsupported_runtime`, and we name both binaries.
-  const out = join(opts.home, `runtime-probe-${process.pid}-${Date.now()}.json`);
-  const observedVersion = await runtimeVersion(realBinary, agent, opts.home);
+  const extension = identifyFile(isAbsolute(cafeExtension) ? cafeExtension : resolve(cafeExtension));
+  const script = opts.probeScript && identifyFile(isAbsolute(opts.probeScript) ? opts.probeScript : resolve(opts.probeScript));
+  const args = opts.args ? [...opts.args] : ["--mode", "rpc", "--no-session", ...readonlyToolArgs(agent, extension?.path ?? cafeExtension)];
+  const realBinary = executable.realPath;
+  const unavailable = (reason: string): ProbeResult => ({ supported: false, binary: realBinary, code: "probe_unavailable", reason });
+  if (!extension) return { supported: false, code: "extension_not_found", reason: `Cafe extension not found: ${cafeExtension}` };
+  if (!script) return unavailable(`Cafe found ${agent} at ${realBinary} but cannot verify read-only isolation for this runtime. Use a supported read-only runtime or review this worker's access settings.`);
+  const launch: ProbedLaunch = {
+    agent,
+    command: executable.path,
+    args,
+    changedInput() {
+      if (!sameFile(executable)) return "runtime executable changed during the probe";
+      if (!sameFile(extension)) return "Cafe extension changed during the probe";
+      if (!sameFile(script)) return "probe script changed during the probe";
+    },
+  };
+  let changed = launch.changedInput();
+  if (changed) return unavailable(changed);
+
+  // Do not reuse successful results from older versions. A launcher or extension can pick up
+  // new dependencies without changing its own file, so every launch needs a live tool check.
+  const env = sanitizedEnv(join(opts.home, "runtime-probe-home"), { ...process.env, PATH: path });
   const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
-  const result = await runAsync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
-    cwd: tmpdir(),
-    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs), CAFE_PROBE_HOME: join(opts.home, "runtime-probe-home") },
-    timeout: deadlineMs + 2000,
-  });
-  try { rmSync(out, { force: true }); } catch { /* best effort */ }
+  const versionBudget = Math.max(5000, deadlineMs);
+  const runnerBudget = deadlineMs + 2000;
+  await mkdir(opts.home, { recursive: true, mode: 0o700 });
+  // --version and RPC must resolve the same runtime inside the same safe profile.
+  for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+    const path = env[name]!;
+    try {
+      try { await mkdir(path, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      const stat = await lstat(path);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return { supported: false, code: "probe_protocol_error", reason: `the probe ${name} is a symlink or not a directory; refusing the profile` };
+      if ((stat.mode & 0o777) !== 0o700) await chmod(path, 0o700);
+    } catch (error) {
+      return unavailable(`cannot prepare the probe ${name} (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`);
+    }
+  }
+  const work = await mkdtemp(join(tmpdir(), "cafe-runtime-probe-"));
+  let version: ChildResult;
+  let result: ChildResult;
+  try {
+    changed = launch.changedInput();
+    if (changed) return unavailable(changed);
+    version = await runAsync(launch.command, ["--version"], { cwd: work, env, timeout: versionBudget, signal: opts.signal });
+    if (opts.signal?.aborted) return unavailable("isolation probe cancelled");
+    changed = launch.changedInput();
+    if (changed) return unavailable(changed);
+    result = await runAsync(process.execPath, [script.path, launch.command, agent, extension.path, join(work, "result.json"), ...launch.args], {
+      cwd: work,
+      env: { ...env, CAFE_PROBE_EXPECTED: expectedReadonlyTools(agent).join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs), CAFE_PROBE_HOME: env.HOME, CAFE_PROBE_MANAGED: "1" },
+      timeout: runnerBudget, signal: opts.signal,
+    });
+  } finally {
+    try { await rm(work, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+  changed = launch.changedInput();
+  if (changed) return unavailable(changed);
+  const versionMatch = version.status === 0 && !version.error && !version.truncated
+    ? READONLY_RUNTIMES[agent].version.exec(`${version.stdout}${version.stderr}`.trim()) : null;
+  const observedVersion = versionMatch ? `${versionMatch[1]}.${versionMatch[2]}` : undefined;
   let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[]; toolProblem?: string; cafeToolParams?: Record<string, string[] | null> };
-  try { outcome = JSON.parse(result.stdout.trim().split(/\n/).pop()!); }
-  catch {
+  try {
+    if (result.error) throw result.error;
+    if (result.truncated) throw new Error("RPC probe exceeded the output limit");
+    outcome = JSON.parse(result.stdout.trim().split(/\n/).pop()!);
+    if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) throw new Error("invalid probe result");
+  } catch {
+    const stage = result.stderr.match(/^cafe-probe-phase: (preparing profile|starting runtime|awaiting extension|cleaning up)$/gm)?.pop()?.slice("cafe-probe-phase: ".length);
     outcome = {
       supported: false,
-      code: result.error && (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? "probe_timeout" : "probe_protocol_error",
-      reason: result.error?.message ?? `probe exited ${result.status}`,
+      code: result.error?.code === "ETIMEDOUT" ? "probe_timeout" : result.error ? "probe_unavailable" : "probe_protocol_error",
+      reason: result.error?.code === "ABORT_ERR" ? "isolation probe cancelled" : `RPC probe${stage ? `, ${stage}` : " runner"}${result.truncated ? " exceeded the output limit" : ""} (${describeChild(result, runnerBudget)})`,
     };
   }
-  let response: ProbeResult = {
-    supported: !!outcome.supported,
-    binaryHash,
+  const response: ProbeResult = {
+    supported: outcome.supported === true && outcome.protocol === 1 && result.status === 0,
     binary: realBinary,
     ...(observedVersion ? { runtimeVersion: observedVersion } : {}),
     ...(outcome.code ? { code: outcome.code } : {}),
@@ -246,20 +318,21 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the
   // real test, so `tool_leak` is reported as such before any version verdict.
   // The version could not be read this time: transient, retried like a probe timeout, never cached.
-  if (response.supported && observedVersion === null) {
-    return { supported: false, code: "probe_timeout", binaryHash, binary: realBinary, reason: `${agent} --version did not answer in time; trying again` };
+  if (!response.supported) {
+    if (response.code === "probe_timeout") {
+      return { ...response, reason: `${response.reason ?? "RPC probe timed out"} at ${launch.command}; --version ${describeChild(version, versionBudget)}` };
+    }
+    return { ...response, code: response.code ?? "probe_protocol_error", reason: response.reason ?? "invalid isolation probe result" };
   }
-  if (response.supported && !compatibleVersion(observedVersion ?? undefined, agent)) {
-    response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this major version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
+  if (version.error || version.status !== 0) {
+    return { supported: false, code: "probe_timeout", binary: realBinary, reason: `${agent} --version at ${launch.command} did not complete (${describeChild(version, versionBudget)})` };
   }
-  if (response.supported && hashFile(realBinary) !== binaryHash) {
-    response = { supported: false, code: "probe_protocol_error", binaryHash, reason: "runtime binary changed during the probe" };
+  if (version.truncated) {
+    return { ...response, supported: false, code: "probe_protocol_error", reason: `${agent} --version exceeded the output limit` };
   }
-  if (cacheable) {
-    if (response.supported) cache[key] = { ...response, extensionHash, probeHash, argvHash, expectedDigest };
-    else delete cache[key];
-    writeAtomic(cacheFile, JSON.stringify(cache, null, 2));
+  if (!compatibleVersion(observedVersion, agent)) {
+    return { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this major version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
   }
-  return response;
+  return { ...response, launch };
 }
 

@@ -3,7 +3,7 @@ import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findCafeFile, loadAgentIdentity, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
@@ -17,7 +17,7 @@ import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.t
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
-import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
+import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, type ProbedLaunch, probeReadonlyRuntime, retryableProbe } from "./proc/runtime-probe.ts";
 import { observeRuntimeLaunch, runtimeChange, runtimeOf, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
 export interface BaristaSpec {
@@ -389,6 +389,8 @@ export class Supervisor {
   private readonly probeDeadlineMs: number;
   private readonly probeSlowRetryMs: number;
   private readonly trustUnverifiedRuntime: boolean;
+  private shuttingDown = false;
+  private readonly probeAbort = new AbortController();
 
   constructor(opts: SupervisorOptions) {
     this.ownsStore = !opts.store;
@@ -1856,10 +1858,13 @@ export class Supervisor {
 
   /** Signal every worker group (SIGTERM, SIGKILL after the grace) and resolve once they are gone or the grace passed. */
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    this.probeAbort.abort();
     this.unwatchSessions();
-    await Promise.allSettled(this.workers.map((w) => w.pendingProbe).filter((p): p is Promise<void> => !!p));
+    const pending = this.workers.map((w) => w.pendingProbe).filter((p): p is Promise<void> => !!p);
     const groups = this.workers.map((w) => w.child?.pid).filter((p): p is number => !!p);
     for (const w of this.workers) this.kill(w);
+    await Promise.allSettled(pending);
     const deadline = Date.now() + this.graceMs + 500;
     while (groups.some((g) => probeGroup(g) === "present") && Date.now() < deadline) await sleep(50);
     // A Store this Supervisor opened for itself (no daemon) closes with it; later process callbacks
@@ -1870,6 +1875,7 @@ export class Supervisor {
   // ---------------------------------------------------------------------------
 
   private launch(w: Worker): void {
+    if (this.shuttingDown || w.stopping) return;
     if (w.writeScope) {
       const scope = w.writeScope;
       const retiring = this.reservedWriter(scope);
@@ -1905,59 +1911,60 @@ export class Supervisor {
         this.save();
         return;
       }
-      w.pendingProbe = probeReadonlyRuntime(bin, agent, this.extension, {
-        home: this.home, probeScript: this.probeScript, path: this.env.PATH, args: this.runtimeArgs(w),
+      const extension = isAbsolute(this.extension) ? this.extension : resolve(this.extension);
+      w.pendingProbe = probeReadonlyRuntime(bin, agent, extension, {
+        home: this.home, probeScript: this.probeScript, path: this.env.PATH ?? "", signal: this.probeAbort.signal, args: this.runtimeArgs(w, agent, extension),
         // r48: a retry after a timeout gets twice the time; the first attempt keeps the default.
         deadlineMs: Math.min(30_000, this.probeDeadlineMs * 2 ** (w.probeAttempts ?? 0)),
       }).catch((error: unknown): ProbeResult => ({
-        supported: false, binaryHash: "", code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
+        supported: false, code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
       })).then((probe) => {
-        if (w.stopping || w.child || w.failed) return;
-        if (!probe.supported) {
-          // #242: a probe that timed out or could not run may be a cold start or a transient
-          // hiccup, not a verdict. Retry those with backoff; a real leak or an unsupported runtime
-          // is still final on the first attempt.
-          const transient = probe.code === "probe_timeout" || probe.code === "probe_unavailable";
-          w.probeAttempts = (w.probeAttempts ?? 0) + 1;
-          if (transient && w.probeAttempts < this.failAfter) {
-            // #242: say it in the worker's own state too, so `barista ls` / the API show a retry.
-            w.lastError = `read-only ${agent} isolation probe failed (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
-            this.log(`worker ${bin}: transient probe failure (${probe.code}${probe.reason ? `: ${probe.reason.slice(0, 300)}` : ""}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
-            const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
-            w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
-            this.save();
+        if (this.shuttingDown || w.stopping || w.child || w.failed || !this.workers.includes(w)) return;
+        const launch = probe.launch;
+        if (probe.supported && launch) {
+          const changed = launch.changedInput();
+          if (!changed) {
+            if (w.probeAttempts) w.lastError = undefined;
+            w.probeAttempts = undefined;
+            this.spawn(w, launch);
             return;
           }
-          w.failed = true;
-          w.probeCode = probe.code;
-          // r48: a timeout is "the check was slow" (seen at load 60+), not a verdict on the runtime.
-          // Walkthrough P2-4: a missing executable is "not found", never "unsupported" (which reads as incompatible).
-          const minutes = Math.round(this.probeSlowRetryMs / 60_000);
-          w.lastError = probe.code === "probe_timeout"
-            ? `read-only ${agent} check did not finish in time after ${w.probeAttempts} tries (the machine may be busy); the worker was not started. cafe tries again by itself every ${minutes || 1} min; \`cafe team start\` (team member) or \`cafe barista start\` tries now.`
-            : probe.code === "not_found" ? `${agent} was not found: ${probe.reason}`
-            : `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
-          this.log(`worker ${bin}: ${w.lastError}`);
-          // Round 172: a check that only ran out of time is tried again later, by itself; a verdict
-          // (a leak, an unsupported runtime, a missing binary) is final. A worker a new start replaced
-          // (no longer listed) or a person stopped is never relaunched by this timer.
-          if (transient) {
-            w.timer = setTimeout(() => {
-              if (w.stopping || !w.failed || !this.workers.includes(w)) return;
-              w.failed = false;
-              w.probeAttempts = 0;
-              w.probeCode = undefined;
-              this.log(`worker ${bin}: trying the read-only ${agent} check again`);
-              this.launch(w);
-            }, this.probeSlowRetryMs);
-            w.timer.unref?.();
-          }
+          probe = { ...probe, supported: false, code: "probe_unavailable", reason: changed };
+        }
+        // #242: transient startup failures retry. A confirmed leak or incompatible runtime is final.
+        const transient = retryableProbe(probe.code);
+        const reason = probe.reason?.replace(/[\r\n\t]+/g, " ").slice(0, 360) ?? "isolation probe failed";
+        const detail = `${probe.code ?? "probe_protocol_error"}: ${reason}`;
+        w.probeAttempts = (w.probeAttempts ?? 0) + 1;
+        if (transient && w.probeAttempts < this.failAfter) {
+          w.lastError = `read-only ${agent} isolation probe failed (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
+          this.log(`worker ${bin}: transient probe failure (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
+          const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
+          w.timer = setTimeout(() => this.launch(w), delay);
           this.save();
           return;
         }
-        if (w.probeAttempts) w.lastError = undefined;
-        w.probeAttempts = undefined;
-        this.spawn(w);
+        w.failed = true;
+        w.probeCode = probe.code;
+        const minutes = Math.round(this.probeSlowRetryMs / 60_000);
+        if (transient) {
+          const failure = probe.code === "probe_timeout" ? "did not finish in time" : "could not run";
+          w.lastError = `read-only ${agent} check ${failure} after ${w.probeAttempts} tries (${detail}). cafe tries again by itself every ${minutes || 1} min; \`cafe team start\` (team member) or \`cafe barista start\` tries now.`;
+          // A replaced or explicitly stopped worker must not return on the slow retry.
+          w.timer = setTimeout(() => {
+            if (w.stopping || !w.failed || !this.workers.includes(w)) return;
+            w.failed = false;
+            w.probeAttempts = 0;
+            w.probeCode = undefined;
+            this.log(`worker ${bin}: trying the read-only ${agent} check again`);
+            this.launch(w);
+          }, this.probeSlowRetryMs);
+          w.timer.unref?.();
+        } else {
+          w.lastError = probe.code === "not_found" ? `${agent} was not found: ${reason}` : `read-only ${agent} runtime is unsupported (${detail})`;
+        }
+        this.log(`worker ${bin}: ${w.lastError}`);
+        this.save();
       }).finally(() => { if (w.pendingProbe) delete w.pendingProbe; });
       return;
     }
@@ -1976,7 +1983,7 @@ export class Supervisor {
   }
 
   /** The runtime argv after the binary and GUARD; the probe receives exactly this list. */
-  private runtimeArgs(w: Worker): string[] {
+  private runtimeArgs(w: Worker, kind = this.runtimeKind(w), extension = this.extension): string[] {
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
     if (w.spec.agent) {
       return [
@@ -1994,13 +2001,12 @@ export class Supervisor {
         ...(w.spec.thread ? ["--thread", w.spec.thread] : []),
       ];
     }
-    const kind = this.runtimeKind(w);
-    const tools = !kind ? ["-e", this.extension]
-      : w.spec.access === "workspace-write" ? isolationArgs(kind, this.extension) : readonlyToolArgs(kind, this.extension);
+    const tools = !kind ? ["-e", extension]
+      : w.spec.access === "workspace-write" ? isolationArgs(kind, extension) : readonlyToolArgs(kind, extension);
     return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
   }
 
-  private spawn(w: Worker): void {
+  private spawn(w: Worker, launch?: ProbedLaunch): void {
     mkdirSync(this.logDir, { recursive: true });
     let log: RotatingLog | undefined;
     w.tail = [];
@@ -2017,8 +2023,8 @@ export class Supervisor {
       }
     };
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
-    const bin = this.workerBin(w);
-    const args = [GUARD, bin, ...this.runtimeArgs(w)];
+    const bin = launch?.command ?? this.workerBin(w);
+    const args = [GUARD, bin, ...(launch?.args ?? this.runtimeArgs(w))];
     const scope = createHash("sha256").update(JSON.stringify([w.rosterDir ?? null, w.member ?? null, workDir, w.slot, w.spec.agent ?? w.spec.bin ?? this.piBin, w.spec.access ?? "read-only", Boolean(w.spec.tui)])).digest("hex");
     const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
@@ -2026,7 +2032,7 @@ export class Supervisor {
       } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
     });
-    const runtime = this.runtimeKind(w);
+    const runtime = launch?.agent ?? this.runtimeKind(w);
     w.runtimeLaunch = runtime ? observeRuntimeLaunch(runtime, bin, workDir, env.PATH) : undefined;
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });

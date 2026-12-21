@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
+import { ADDRESS_LABEL_SOURCE } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
@@ -2030,9 +2031,11 @@ export function formatAddress(name: string, n: number, host: string): string {
   return `${name}#${n}@${host}`;
 }
 
+const ADDRESS = new RegExp(`^(${ADDRESS_LABEL_SOURCE})(?:#(\\d+))?(?:@(${ADDRESS_LABEL_SOURCE}))?$`);
+
 /** Parse an Address; `n` is undefined for group addresses (`name@host`). Host may be omitted (`name`). */
 export function parseAddress(addr: string): { name: string; n?: number; host?: string } | undefined {
-  const m = /^([a-zA-Z0-9_.-]+)(?:#(\d+))?(?:@([a-zA-Z0-9_.-]+))?$/.exec(addr.trim());
+  const m = ADDRESS.exec(addr.trim());
   if (!m) return undefined;
   return { name: m[1]!, n: m[2] ? Number(m[2]) : undefined, host: m[3] };
 }

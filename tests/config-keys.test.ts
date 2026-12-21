@@ -69,6 +69,30 @@ describe("config keys reach every leaf (#94)", () => {
   });
 });
 
+it.each([
+  ["port", "0", /1.*65535/], ["port", "70000", /1.*65535/], ["port", "-1", /1.*65535/],
+  ["port", "1.5", /integer/i], ["port", "abc", /number/i], ["port", "", /number/i],
+  ["security.tls.port", "70000", /65535/], ["router.timeoutMs", "-5", /greater than 0/i],
+])("rejects invalid %s = %j without writing the file", (key, value, reason) => {
+  const h = home();
+  const file = join(h, "config.yml");
+  const before = readFileSync(file, "utf8");
+  const r = cafe(h, "config", "set", key, value, "--json");
+  expect(r.status).toBe(1);
+  expect(JSON.parse(r.stdout)).toMatchObject({ error: "bad_config_value", message: expect.stringMatching(reason), next: expect.stringContaining(key) });
+  expect(readFileSync(file, "utf8")).toBe(before);
+});
+
+it("can correct a port already invalid in config.yml", () => {
+  const h = home();
+  const file = join(h, "config.yml");
+  writeFileSync(file, "port: 70000\n");
+  const fixed = cafe(h, "config", "set", "port", "65535");
+  expect(fixed.status, `${fixed.stdout}${fixed.stderr}`).toBe(0);
+  expect(readFileSync(file, "utf8")).toContain("port: 65535");
+  expect(cafe(h, "config", "set", "security.tls.port", "0").status).toBe(0);
+});
+
 it("does not expose a generated token for an existing config without a stored token (#390)", () => {
   const h = home();
   const file = join(h, "config.yml");

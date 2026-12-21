@@ -1,7 +1,7 @@
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { explicitAliases } from "@cafe/protocol/names";
 
-export { agentAddress, explicitAliases, hostLabel } from "@cafe/protocol/names";
+export { agentAddressFormatter, explicitAliases, hostLabel } from "@cafe/protocol/names";
 
 /** Alias-first for the Agent's own label; the stable Address is still used for routing and copying. */
 export function agentLabel(a: AgentRecord, daemons: DaemonRecord[]): string {

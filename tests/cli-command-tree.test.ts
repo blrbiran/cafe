@@ -71,3 +71,37 @@ it("prints the same root help from the real entry", async () => {
   const program = await inProcessTree();
   expect(scrub(stdout)).toBe(help(program));
 });
+
+it.each([
+  ["--json", "update", "apply", "--version", "0.2.1"],
+  ["update", "--json", "apply", "--version", "0.2.1"],
+  ["update", "apply", "--version", "0.2.1", "--json"],
+  ["update", "apply", "--version=0.2.1", "--json"],
+])("routes a release version to update apply with JSON: %j", async (...argv: string[]) => {
+  const program = await inProcessTree();
+  program.exitOverride().configureOutput({ writeOut: () => {} });
+  const apply = program.commands.find((c) => c.name() === "update")!.commands.find((c) => c.name() === "apply")!;
+  let received: unknown;
+  apply.action((opts, cmd: Command) => { received = { version: opts.version, json: cmd.optsWithGlobals().json }; });
+  await program.parseAsync(argv, { from: "user" });
+  expect(received).toEqual({ version: "0.2.1", json: true });
+});
+
+it.each(["--version", "-V"])("prints only the installed version from the root %s", async (flag) => {
+  const { stdout, stderr } = await run(process.execPath, [BIN, flag], { cwd, env: { ...process.env, ...env } });
+  expect(stdout).toMatch(/^\d+\.\d+\.\d+[^\s]*\n$/);
+  expect(stderr).toBe("");
+});
+
+it("rejects a missing release version before downloading anything", async () => {
+  const program = await inProcessTree();
+  const apply = program.commands.find((c) => c.name() === "update")!.commands.find((c) => c.name() === "apply")!;
+  apply.action(() => {}).exitOverride().configureOutput({ writeErr: () => {} });
+  await expect(program.parseAsync(["update", "apply", "--version", "--json"], { from: "user" }))
+    .rejects.toMatchObject({ code: "commander.invalidArgument" });
+});
+
+it("reports a stray version flag on ask as a usage error, not a successful version query", async () => {
+  await expect(run(process.execPath, [BIN, "ask", "--version", "--json"], { cwd, env: { ...process.env, ...env } }))
+    .rejects.toMatchObject({ code: 1, stdout: expect.stringMatching(/"error":"unknownOption"/) });
+});

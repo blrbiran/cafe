@@ -1,7 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { EncryptedAccess } from "./Security.tsx";
 import { api, forgetToken, token, type BaristaInfo, type DoctorCheck, type RuntimeConfig } from "../api.ts";
-import { agentAddress, agentLabel, removableAgentAliases, removableHostAliases } from "../display.ts";
+import { agentAddressFormatter, agentLabel, removableAgentAliases, removableHostAliases } from "../display.ts";
 import { useT } from "../i18n.ts";
 import { joinCommands, joinCopyPlan } from "../join.ts";
 import { refreshStore, unlinkBrowser, useStore } from "../store.ts";
@@ -40,6 +40,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const [checks, setChecks] = useState<DoctorCheck[]>();
   const [upd, setUpd] = useState<Awaited<ReturnType<typeof api.update>>>();
   const [busy, setBusy] = useState<string>();
+  const [baristaBusy, setBaristaBusy] = useState<string>();
+  const baristaAction = useRef(false);
   const [notice, setNotice] = useState<string>();
   const [error, setError] = useState<string>();
 
@@ -90,8 +92,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       .catch(() => setUpd(undefined));
   }, []);
 
-  const run = async (key: string, fn: () => Promise<string | void>) => {
-    setBusy(key);
+  const run = async (key: string, fn: () => Promise<string | void>, setPending = setBusy) => {
+    setPending(key);
     setError(undefined);
     setNotice(undefined);
     try {
@@ -103,7 +105,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setBusy(undefined);
+      setPending(undefined);
     }
   };
 
@@ -117,14 +119,14 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     void run("host", async () => {
       const a = alias.trim();
       if (!a) return;
-      await api.setHostIdentity(name.trim() || host, [a]);
+      await api.setHostIdentity(undefined, [a]);
       setAlias("");
       return t.settingsSaved;
     });
 
   const removeHostAlias = (a: string) =>
     void run("host", async () => {
-      await api.setHostIdentity(name.trim() || host, [], [a]);
+      await api.setHostIdentity(undefined, [], [a]);
       return t.settingsSaved;
     });
 
@@ -134,18 +136,18 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       return t.settingsSaved;
     });
 
-  const addRemoteHostAlias = (d: { host: string; displayName?: string }, a: string) =>
-    void run(`host:${d.host}`, async () => {
+  const addRemoteHostAlias = (host: string, a: string) =>
+    void run(`host:${host}`, async () => {
       const x = a.trim();
       if (!x) return;
-      await api.renameHost(d.host, d.displayName ?? d.host, [x]);
-      setRemoteAliases((m) => ({ ...m, [d.host]: "" }));
+      await api.renameHost(host, undefined, [x]);
+      setRemoteAliases((m) => ({ ...m, [host]: "" }));
       return t.settingsSaved;
     });
 
-  const removeRemoteHostAlias = (d: { host: string; displayName?: string }, a: string) =>
-    void run(`host:${d.host}`, async () => {
-      await api.renameHost(d.host, d.displayName ?? d.host, [], [a]);
+  const removeRemoteHostAlias = (host: string, a: string) =>
+    void run(`host:${host}`, async () => {
+      await api.renameHost(host, undefined, [], [a]);
       return t.settingsSaved;
     });
 
@@ -175,15 +177,26 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       return t.settingsSaved;
     });
 
-  const stopBarista = (dir: string) =>
-    void run(`barista:${dir}`, async () => {
-      await api.stopBarista(dir);
-      setBaristas(await api.baristas());
-      return t.settingsSaved;
+  // Start and stop both refresh this list; do not let a slower response replace a newer one.
+  const runBarista = (key: string, fn: () => Promise<string | void>) => {
+    if (baristas === undefined || baristaAction.current) return;
+    baristaAction.current = true;
+    void run(key, fn, setBaristaBusy).finally(() => { baristaAction.current = false; });
+  };
+
+  const stopBarista = (key: string, worker: BaristaInfo, dir: string, member?: string) =>
+    runBarista(key, async () => {
+      const { stopped } = await api.stopBarista(dir, member);
+      if (stopped) setBaristas((rows) => rows?.filter((row) => row !== worker));
+      // DELETE already answered whether it stopped. A failed refresh must not change that answer.
+      const latest = await api.baristas().catch(() => undefined);
+      if (latest) setBaristas(latest);
+      if (!stopped) throw new Error(t.settingsBaristaNotStopped);
+      return t.settingsStopped;
     });
 
   const startBarista = () =>
-    void run("startBarista", async () => {
+    runBarista("startBarista", async () => {
       const target = dir.trim();
       if (!target) return;
       // #469: the page always names the runtime, so it starts here as chosen (a bare dir would resume
@@ -204,8 +217,18 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     });
 
   const agentList = Object.values(agents).sort((a, b) => a.address.localeCompare(b.address));
+  const agentAddress = agentAddressFormatter(daemons, agentList);
   const routerText = router ? `${router.router}${router.model ? ` (${router.model})` : ""}` : "…";
-
+  const baristaLabels = new Map<string, number>();
+  const baristaRows = baristas?.map((barista) => {
+    const { rosterDir, member } = barista;
+    const target = rosterDir && member ? { dir: rosterDir, member } : { dir: barista.dir, member: undefined };
+    const label = target.member ? `${target.dir.split(/[\\/]/).filter(Boolean).at(-1) ?? target.dir}/${target.member}` : target.dir;
+    baristaLabels.set(label, (baristaLabels.get(label) ?? 0) + 1);
+    const key = `barista:${JSON.stringify([target.dir, target.member, barista.slot])}`;
+    return { barista, target, key, label };
+  });
+  const baristaPending = baristaBusy !== undefined;
 
   // #310: every section body, keyed by the id in SETTINGS_SECTIONS. A section that is not shown right
   // now (no pending config, no health report yet, no join info) is left out of the contents too.
@@ -280,7 +303,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 <div className="flex min-w-0 flex-col">
                   <b className="truncate text-sm text-fg-strong">{agentLabel(a, daemons)}</b>
                   <span className="mono truncate text-[11px] text-muted" title={a.address}>
-                    {agentAddress(a, daemons)}
+                    {agentAddress(a)}
                   </span>
                   {removableAgentAliases(a).length > 0 && (
                     <span className="mt-1 flex flex-wrap gap-1">
@@ -324,24 +347,28 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     "settings-baristas": (
       <>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsBaristasDesc}</p>
-          {baristas === undefined ? (
+          {baristaRows === undefined ? (
             <div className="hint">{t.loading}</div>
-          ) : baristas.length === 0 ? (
+          ) : baristaRows.length === 0 ? (
             <div className="hint">{t.settingsNoBaristas}</div>
           ) : (
-            baristas.map((b) => (
-              <div key={b.dir} className="flex items-center gap-2 border-t border-line py-2 first:border-t-0">
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <b className="truncate text-sm text-fg-strong">{b.dir}</b>
-                  <span className="text-[11px] text-muted">
-                    {b.agent} · {b.running ? t.online : t.mOffline}
-                  </span>
+            baristaRows.map(({ barista, target, key, label }) => {
+              const ambiguous = target.member && (baristaLabels.get(label) ?? 0) > 1;
+              const display = ambiguous ? `${label} (${target.dir})` : label;
+              return (
+                <div key={key} className="flex items-center gap-2 border-t border-line py-2 first:border-t-0">
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <b className={`${ambiguous ? "break-all" : "truncate"} text-sm text-fg-strong`} title={target.dir}>{display}</b>
+                    <span className="text-[11px] text-muted">
+                      {barista.agent} · {barista.running ? t.online : t.mOffline}
+                    </span>
+                  </div>
+                  <button type="button" className="btn-sm btn-danger" aria-label={`${t.settingsStop} ${display}`} aria-busy={baristaBusy === key} disabled={!barista.running || baristaPending} onClick={() => stopBarista(key, barista, target.dir, target.member)}>
+                    {t.settingsStop}
+                  </button>
                 </div>
-                <button type="button" className="btn-sm btn-danger" aria-busy={busy === `barista:${b.dir}`} disabled={!b.running} onClick={() => stopBarista(b.dir)}>
-                  {t.settingsStop}
-                </button>
-              </div>
-            ))
+              );
+            })
           )}
       </>
     ),
@@ -362,7 +389,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 <option value="claude">claude</option>
               </select>
             </label>
-            <button type="button" className="btn-sm" aria-busy={busy === "startBarista"} disabled={!dir.trim()} onClick={startBarista}>
+            <button type="button" className="btn-sm" aria-busy={baristaBusy === "startBarista"} disabled={!dir.trim() || baristaRows === undefined || baristaPending} onClick={startBarista}>
               {t.settingsStart}
             </button>
           </div>
@@ -438,7 +465,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                   {removableHostAliases(d).map((a) => (
                     <span key={a} className="kind-tag">
                       {a}
-                      <button type="button" className="ml-1 text-muted" aria-label={`${t.removeAlias} ${a}`} disabled={busy === `host:${d.host}`} onClick={() => removeRemoteHostAlias(d, a)}>
+                      <button type="button" className="ml-1 text-muted" aria-label={`${t.removeAlias} ${a}`} disabled={busy === `host:${d.host}`} onClick={() => removeRemoteHostAlias(d.host, a)}>
                         ×
                       </button>
                     </span>
@@ -451,7 +478,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && (remoteAliases[d.host] ?? "").trim()) {
                         e.preventDefault();
-                        addRemoteHostAlias(d, remoteAliases[d.host] ?? "");
+                        addRemoteHostAlias(d.host, remoteAliases[d.host] ?? "");
                       }
                     }}
                   />
@@ -459,7 +486,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                     type="button"
                     className="btn-sm"
                     disabled={!(remoteAliases[d.host] ?? "").trim() || busy === `host:${d.host}`}
-                    onClick={() => addRemoteHostAlias(d, remoteAliases[d.host] ?? "")}
+                    onClick={() => addRemoteHostAlias(d.host, remoteAliases[d.host] ?? "")}
                   >
                     {t.settingsAddAlias}
                   </button>

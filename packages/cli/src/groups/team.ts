@@ -10,6 +10,7 @@ import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
+import { PlainCliError } from "../errors.ts";
 
 import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
 
@@ -223,13 +224,17 @@ team
   .command("status [team]")
   .description("show team status by published name or local roster")
   .option("--all", "list all published teams")
-  .option("--host <host>", "select a published team on this Host")
-  .option("--channel <channel>", "select a published team in this channel")
+  .option("--host <host>", "narrow the lookup to this Host (requires <team>)")
+  .option("--channel <channel>", "narrow the lookup to this channel (requires <team>)")
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (name: string | undefined, o) => {
     const explicitDir = o.teamDir ?? o.dir;
-    if ((name && (o.all || explicitDir)) || (o.all && explicitDir) || (!name && (o.host || o.channel))) {
+    if (!name && (o.host || o.channel)) {
+      const requirement = o.host && o.channel ? "--host and --channel require" : `${o.host ? "--host" : "--channel"} requires`;
+      throw new PlainCliError("missing_team", `${requirement} <team>; these options narrow a named team lookup.\nnext: run cafe team status --all to find the team name`);
+    }
+    if ((name && (o.all || explicitDir)) || (o.all && explicitDir)) {
       throw new Error("use team status <team> [--host <host>] [--channel <channel>], team status --all, or team status [--dir <dir>]");
     }
     await ensureDaemon();

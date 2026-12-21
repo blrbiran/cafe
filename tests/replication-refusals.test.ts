@@ -133,6 +133,16 @@ it("keeps at most the newest refusals, oldest going first", async () => {
   expect(priv(c.d.daemon).store.state.map("replication_refusals")[`01JREFUSED${"0".padStart(16, "0")}`]).toBeUndefined();
 });
 
+it("doctor names a closed Order whose source history could not be checked", () => {
+  const check = replicationCheck({ closedHistory: { count: 1, recent: [
+    { threadId: "thread-old", orderId: "order-old", closeEventId: "close-old", reason: "Root history exceeds one repair page" },
+  ] } });
+  expect(check).toMatchObject({ name: "replication", level: "warn" });
+  expect(check!.detail).toContain("order-old");
+  expect(check!.detail).toContain("exceeds one repair page");
+  expect(check!.detail).not.toContain("refused");
+});
+
 it("doctor warns about refused events and stays quiet without them", () => {
   expect(replicationCheck(undefined)).toBeUndefined();
   expect(replicationCheck({ refusals: { count: 0, byCode: {}, recent: [] } })).toBeUndefined();

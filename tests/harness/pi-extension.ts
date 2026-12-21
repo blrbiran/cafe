@@ -65,7 +65,7 @@ export function fakePi() {
   };
 }
 
-export const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+export const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
 export const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 
 /** The CustomMessage pi builds in AgentSession.sendCustomMessage for an extension sendMessage(). */

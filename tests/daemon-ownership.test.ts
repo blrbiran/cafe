@@ -3,7 +3,7 @@ import { PROTOCOL_VERSION } from "@cafe/protocol";
 // A decoy HTTP server stands in for "some other daemon on the port"; no real daemon is
 // started here, because /api/shutdown on an in-process daemon would SIGTERM the test worker.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -20,18 +20,23 @@ function scratch(): string {
 }
 
 type Decoy = { port: number; hits: string[]; authHeaders: Array<string | undefined> };
-async function decoy(health: Record<string, unknown>): Promise<Decoy> {
+async function decoy(health: Record<string, unknown>, shutdown?: (headers: Record<string, unknown>) => object, stillListening = () => true): Promise<Decoy> {
   const hits: string[] = [];
   const authHeaders: Array<string | undefined> = [];
   const server: Server = createServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);
     authHeaders.push(req.headers.authorization);
-    res.writeHead(200, { "content-type": "application/json" });
     const url = req.url ?? "";
+    if (url === "/api/health" && !stillListening()) {
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
     const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", protocolVersion: PROTOCOL_VERSION, ...health }
       : url === "/api/snapshot" ? { threads: [], agents: [], daemons: [], webStale: false }
       : url === "/api/config" ? { pending: [] }
       : url === "/api/agents" ? []
+      : url === "/api/shutdown" && shutdown ? shutdown(req.headers)
       : { ok: true };
     res.end(JSON.stringify(body));
   });
@@ -46,7 +51,7 @@ function cafe(home: string, ...args: string[]): Promise<{ status: number | null;
 
 function runCafe(home: string, { target, token = "" }: { target: string; token?: string }, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((done) => {
-    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: token } });
+    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_SERVICE_ACCOUNT_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: token, CAFE_DAEMON_START_WAIT_MS: "1500" } });
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (d) => (stdout += d));
@@ -96,11 +101,35 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
 
   it("stops the daemon whose homeId matches this CAFE_HOME", async () => {
     const home = scratch();
-    const d = await decoy({ host: "mine", homeId: homeId(home) });
+    const lock = join(home, "daemon.lock");
+    const id = homeId(home);
+    let received: Record<string, unknown> | undefined;
+    let healthAfterShutdown = 0;
+    const d = await decoy({ host: "mine", homeId: id, pid: process.pid }, (headers) => {
+      received = headers;
+      unlinkSync(lock);
+      return { ok: true, pid: process.pid, homeId: id };
+    }, () => !received || ++healthAfterShutdown === 1);
+    writeFileSync(lock, String(process.pid));
     writeFileSync(join(home, "config.yml"), stringify({ host: "mine", port: d.port, token: "t", security: { mode: "plaintext" } }));
-    const r = await cafe(home, "daemon", "stop");
-    expect(r.status).toBe(0);
-    expect(d.hits).toContain("POST /api/shutdown");
+    const ignored = await decoy({ host: "ignored" });
+    const r = await runCafe(home, { target: `127.0.0.1:${ignored.port}` }, "daemon", "stop");
+    expect(r.status, r.stderr).toBe(0);
+    expect(received).toMatchObject({ "x-cafe-expected-home": id, "x-cafe-expected-pid": String(process.pid) });
+    expect(healthAfterShutdown).toBe(2);
+    expect(ignored.hits).toEqual([]);
+  });
+
+  it("accepts the current local listener despite a stale endpoint record", async () => {
+    const home = scratch();
+    const id = homeId(home);
+    const listener = await decoy({ host: "current-home", homeId: id, pid: process.pid, startedAt: 500 });
+    writeFileSync(join(home, "config.yml"), stringify({ port: listener.port, security: { mode: "plaintext" } }));
+    writeFileSync(join(home, "daemon.lock"), String(process.pid));
+    writeFileSync(join(home, "daemon.endpoint.json"), JSON.stringify({ port: listener.port, pid: process.pid, homeId: id, startedAt: 100 }), { mode: 0o600 });
+    const r = await cafe(home, "daemon", "start");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`http://127.0.0.1:${listener.port}`);
   });
 
   it("refuses an older daemon that cannot report its CAFE_HOME (fail closed, #382)", async () => {
@@ -124,6 +153,17 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/not initialized/);
     expect(existsSync(join(home, "config.yml"))).toBe(false);
+  });
+
+  it("cannot combine automatic startup with an explicit role change", async () => {
+    const server = await decoy({ homeId: "0000000000000000" });
+    const home = initHome(server.port);
+    const file = join(home, "config.yml");
+    const before = readFileSync(file, "utf8");
+    const r = await cafe(home, "daemon", "start", "--auto", "--root");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/--auto.*--root|--root.*--auto/);
+    expect(readFileSync(file, "utf8")).toBe(before);
   });
 
   it("start does not claim another CAFE_HOME's daemon as its own", async () => {
@@ -252,6 +292,19 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
     // Walkthrough P3-8: a step that works in a fresh Home too (there may be no config.yml to check yet).
     expect(r.stdout).toMatch(new RegExp(`give it its own ports \\(any free ones\\): cafe config set port ${d.port + 10} && cafe config set security\\.tls\\.port \\d+`));
     expect(r.stdout).not.toContain("check CAFE_HOME and the port");
+  });
+
+  it("daemon status reads its Home without contacting the inherited target or sending its token", async () => {
+    const home = scratch();
+    const local = await decoy({ host: "local-home", homeId: homeId(home) });
+    const unused = await decoy({ host: "other-home" });
+    writeFileSync(join(home, "config.yml"), stringify({ port: local.port, security: { mode: "plaintext" } }));
+    const result = await runCafe(home, { target: `127.0.0.1:${unused.port}`, token: "test-token" }, "daemon", "status");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`http://127.0.0.1:${local.port}`);
+    expect(local.hits).toContain("GET /api/health");
+    expect(local.authHeaders.every((header) => header === undefined)).toBe(true);
+    expect(unused.hits).toEqual([]);
   });
 
   it("an explicit CAFE_DAEMON is still obeyed", async () => {

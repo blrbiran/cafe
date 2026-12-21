@@ -109,28 +109,35 @@ export function isOmp(): boolean {
   return process.env.CAFE_HOST_AGENT ? process.env.CAFE_HOST_AGENT === "omp" : !!process.versions.bun;
 }
 
-/** oh-my-pi's agent_end has no `aborted` flag: the last assistant message says how it stopped. */
-export function runAborted(messages: readonly unknown[]): boolean {
-  return finalAssistantEnding(messages)?.stopReason === "aborted";
-}
-
 /** #347: how the last assistant message of a run stopped, when the runtime exposes it. */
 export interface RunEnding {
-  stopReason: string;
+  stopReason?: string;
   errorMessage?: string;
 }
 
-export function finalAssistantEnding(messages: readonly unknown[]): RunEnding | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as { role?: string; stopReason?: string; errorMessage?: string };
-    if (m?.role !== "assistant") continue;
-    return {
-      stopReason: typeof m.stopReason === "string" ? m.stopReason : "stop",
-      ...(typeof m.errorMessage === "string" ? { errorMessage: m.errorMessage } : {}),
-    };
-  }
-  return undefined;
+function isAssistant(message: unknown): message is { role: "assistant"; timestamp?: unknown; content?: unknown; stopReason?: unknown; errorMessage?: unknown } {
+  return (message as { role?: unknown } | undefined)?.role === "assistant";
 }
+
+export function finalAssistantEnding(messages: readonly unknown[]): RunEnding | undefined {
+  const message = messages.findLast(isAssistant);
+  if (!message) return undefined;
+  return {
+    ...(typeof message.stopReason === "string" ? { stopReason: message.stopReason } : {}),
+    ...(typeof message.errorMessage === "string" ? { errorMessage: message.errorMessage } : {}),
+  };
+}
+
+function sameAssistant(observed: unknown, candidate: unknown): boolean {
+  if (!isAssistant(observed) || !isAssistant(candidate)) return false;
+  if (observed === candidate) return true;
+  if (typeof observed.timestamp !== "number" || observed.timestamp !== candidate.timestamp || observed.stopReason !== candidate.stopReason) return false;
+  const left = assistantRunText(observed);
+  const right = assistantRunText(candidate);
+  return left?.text === right?.text && left?.withTool === right?.withTool;
+}
+
+type RunEnd = { host: "pi"; aborted: boolean } | { host: "omp"; messages: readonly unknown[] } | { host: "shutdown" };
 
 /**
  * #347: the failure a run ended on, as one of these fixed categories. Only allowlisted text reaches
@@ -170,7 +177,7 @@ export interface ModelFailure {
 export function modelFailureReason(failure: ModelFailure): string {
   const what = FAILURE_TEXT[classifyModelFailure(failure.errorMessage)];
   const partial = failure.partial
-    ? ` after a partial answer (${failure.partial.chars} characters, ${failure.partial.interimStored ? "posted as an interim reply" : "not posted as an interim reply"})`
+    ? ` after a partial answer (${failure.partial.chars} characters, ${failure.partial.interimStored ? "posted as an interim reply" : "could not confirm the interim reply"})`
     : "";
   return `${what}${partial}${failure.errorMessage?.trim() ? "; the raw error is in the runtime log" : ""}`;
 }
@@ -209,6 +216,22 @@ const OMIT_NOTE_ROOM = 160;
 const OMIT_NOTE_SEP = 2;
 
 const isNarration = (t: RunText) => t.withTool && t.text.length < NARRATION_CHARS && !t.text.includes("\n") && !t.text.includes("`");
+
+function composeRunProgress(texts: readonly RunText[], interims: readonly string[]): string {
+  const seen = new Set(interims.map((text) => text.trim()));
+  const progress: string[] = [];
+  let room = RUN_REPLY_MAX;
+  for (const entry of texts) {
+    if (entry.foreign || isNarration(entry) || seen.has(entry.text)) continue;
+    if (progress.length) room -= 2;
+    if (room <= 0) break;
+    progress.push(prefixChars(entry.text, room));
+    if (entry.text.length >= room) break;
+    room -= entry.text.length;
+    seen.add(entry.text);
+  }
+  return progress.join("\n\n");
+}
 
 /** Cut `text` to `room` characters without splitting a surrogate pair. */
 function prefixChars(text: string, room: number): string {
@@ -397,11 +420,15 @@ interface Working {
   ownThreads: Set<string>;
   /** v4-28: texts are being written after another trigger's wake. */
   foreign: boolean;
-  /** A tool began during this Order's own run. */
+  ownedToolCalls?: Set<string>;
+  /** An owned tool reported success. Starts and synthetic errors do not prove execution. */
   sawToolWork?: boolean;
-  /** #347: how the last assistant message of this run stopped (the runtime's failure evidence). */
-  ending?: RunEnding & { foreign?: boolean };
-  finalSubmission?: Promise<void>;
+  /** The latest assistant message in this loop, even if it carried no text. */
+  ending?: RunEnding & { message: unknown; text?: RunText; foreign: boolean };
+  /** True means a final or defer was committed or its receipt is uncertain. */
+  finalSubmission?: Promise<boolean>;
+  declineSubmission?: Promise<void>;
+  settlement?: Promise<void>;
   unconfirmedDefer?: string;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
@@ -545,8 +572,10 @@ export default function cafe(pi: ExtensionAPI) {
   };
   const toolProblem = () => strictToolProblem(cafeTools);
   /** Received Orders waiting their turn; acked and heartbeating from arrival. */
-  const queue: Array<{ handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number }> = [];
+  type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number };
+  const queue: QueuedOrder[] = [];
   let current: Working | undefined;
+  let shuttingDown = false;
   /**
    * v4-25 (#293): the session is waiting at a dialog for the person at this terminal, as pi itself
    * reported it (`ui_prompt_start`/`ui_prompt_end`), or omp is executing its built-in ask tool. While set the session is not
@@ -577,7 +606,7 @@ export default function cafe(pi: ExtensionAPI) {
   type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string };
   const wakes: Wake[] = [];
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
-  let starting: { orderId: string; cancelled: boolean } | undefined;
+  let starting: { order: QueuedOrder; cancelled: boolean } | undefined;
   /** #410: the Cafe event that woke the current run, for provenance of asks made in it. */
   let wokenBy: { threadId: string; orderId: string } | undefined;
   const workingOn = () => current?.seen ? { threadId: current.handle.order.threadId, orderId: current.handle.order.orderId } : activeRun !== undefined ? wokenBy : undefined;
@@ -593,9 +622,9 @@ export default function cafe(pi: ExtensionAPI) {
       return undefined;
     }
   }
-  function settleGrants(ids: string[]): void {
+  function settleGrants(ids: string[], c = client): void {
     for (const id of ids) { grants.delete(id); stoppedGrants.delete(id); }
-    if (ids.length) void client?.orderSettled(ids).catch(() => {});
+    if (ids.length) void c?.orderSettled(ids).catch(() => {});
   }
   /**
    * Every Cafe wake goes through here, under one rule (#410, #423): a managed session starts a model
@@ -1014,14 +1043,15 @@ export default function cafe(pi: ExtensionAPI) {
   }
 
   async function drain(): Promise<void> {
-    if (draining || current || !client) return;
+    const c = client;
+    if (shuttingDown || draining || current || !c) return;
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
       if (queue.length) {
         setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
         // #293 (r76): an Order is held but the session cannot take it; never look idle meanwhile.
-        void client.setStatus("busy").catch(() => {});
+        void c.setStatus("busy").catch(() => {});
       }
       return;
     }
@@ -1029,7 +1059,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!next) {
       if (wakes.length) return injectWake();
       setUiStatus(undefined);
-      void client.setStatus("idle").catch(() => {});
+      void c.setStatus("idle").catch(() => {});
       observeFailures();
       return;
     }
@@ -1037,10 +1067,15 @@ export default function cafe(pi: ExtensionAPI) {
     let again = false;
     try {
       // #410: ask before injecting; hold `draining` across the request and look again after it.
-      starting = { orderId: next.handle.order.orderId, cancelled: false };
+      const attempt = { order: next, cancelled: false };
+      starting = attempt;
       const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
-      const cancelled = starting.cancelled;
-      starting = undefined;
+      if (starting === attempt) starting = undefined;
+      if (shuttingDown || client !== c) {
+        if (grant?.granted) settleGrants([grant.grantId], c);
+        return;
+      }
+      const { cancelled } = attempt;
       if (!cancelled && !grant) {
         // No answer (a brief disconnect): keep the Order queued, still heartbeating, and ask again.
         queue.unshift(next);
@@ -1062,9 +1097,9 @@ export default function cafe(pi: ExtensionAPI) {
       const grantId = grant.grantId;
       current = { grantId, handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
-      void client.setStatus("busy").catch(() => {});
+      void c.setStatus("busy").catch(() => {});
       // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
-      const prompt = orderPrompt(next.handle.order, client.record, next.handle.attachments);
+      const prompt = orderPrompt(next.handle.order, c.record, next.handle.attachments);
       pi.sendMessage(
         { customType: "cafe-order", content: untold.length ? `${cancelledNote(untold)}\n\n${prompt}` : prompt, display: true, details: { order: next.handle.order, ...(grantId ? { grantId } : {}) } },
         { triggerTurn: true, deliverAs: "followUp" },
@@ -1081,12 +1116,17 @@ export default function cafe(pi: ExtensionAPI) {
    */
   async function injectWake(): Promise<void> {
     const wake = wakes.shift();
-    if (!wake || !client) return;
+    const c = client;
+    if (!wake || !c) return;
     draining = true;
     let again = false;
     try {
       const answers = await Promise.all(wake.pairs.map((p) => askGrant(p.threadId, p.orderId)));
       const granted = answers.filter((a): a is { grantId: string; granted: true } => !!a?.granted);
+      if (shuttingDown || client !== c) {
+        settleGrants(granted.map((g) => g.grantId), c);
+        return;
+      }
       if (answers.some((a) => a === undefined) && !granted.length) {
         // The daemon did not answer: keep the wake and try again shortly (never wake unchecked).
         wakes.unshift(wake);
@@ -1246,7 +1286,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
     pendingDialogDeclines.delete(x.orderId);
-    if (starting?.orderId === x.orderId) starting.cancelled = true;
+    if (starting?.order.handle.order.orderId === x.orderId) starting.cancelled = true;
     const i = queue.findIndex((q) => q.handle.order.orderId === x.orderId);
     if (i >= 0) {
       // Still queued: the daemon already closed it; drop silently.
@@ -1279,7 +1319,7 @@ export default function cafe(pi: ExtensionAPI) {
     );
     // Abort only the run that is working on this Order; a not-yet-processed message
     // may still sit behind a human's run, which must not be interrupted.
-    if (w.seen && !isIdle()) {
+    if (w.seen && !w.settlement && !isIdle()) {
       try {
         ctxRef?.abort();
       } catch {
@@ -1288,41 +1328,72 @@ export default function cafe(pi: ExtensionAPI) {
     } else void drain();
   }
 
-  async function finish(aborted: boolean): Promise<void> {
-    const w = current;
-    if (!w) return;
-    release(w);
-    if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
-    // A foreign wake may end this run, but its failure and text aren't evidence about this Order.
-    const endingError = !aborted && !w.frozen && w.ending?.stopReason === "error" ? w.ending : undefined;
-    const failure = endingError?.foreign ? undefined : endingError;
-    const text = endingError?.foreign ? undefined : composeRunReply(failure ? w.texts.filter((t) => !t.foreign) : w.texts, w.interims);
-    if (text && failure) {
-      // #347: an error after some text is not a completed answer. Keep the text readable as an
-      // interim reply, then decline as unavailable with the runtime's failure evidence; the Order
-      // stays retryable and the partial text is not silently promoted to the final result.
-      // Keep the existing started contract. Missing tool events do not prove a lack of side effects.
-      const interimStored = await persist(() => w.handle.reply(text, false), 3).then(() => true, () => false);
-      await persist(() => w.handle.decline(modelFailureReason({ errorMessage: failure.errorMessage, partial: { chars: text.length, interimStored } }), { unavailable: true, started: true })).catch(() => {});
+  function finish(w: Working, end: RunEnd, ctx = ctxRef, runCleanup?: Promise<void>): Promise<void> {
+    // Claim synchronously so shutdown, a later host event, and a tool cannot start a second finish.
+    const c = client;
+    return w.settlement ??= Promise.resolve().then(async () => {
+      if (runCleanup) await runCleanup;
+      if (c && c === client) await settleOrder(w, end, ctx, c);
+    }).finally(() => {
+      if (current === w) release(w);
+    });
+  }
+
+  async function settleOrder(w: Working, end: RunEnd, ctx: ExtensionContext | undefined, c: CafeClient): Promise<void> {
+    const canWrite = () => c === client && !w.declined;
+    const explicit = w.finalSubmission ?? w.declineSubmission?.then(() => true, (error) => !finalReplyWasRejected(error));
+    if (!canWrite() || await explicit) return;
+    if (!canWrite()) return;
+    const writeReply = async (text: string, final: boolean): Promise<boolean> => {
+      let stored = false;
+      await persist(async () => {
+        if (!canWrite()) return;
+        if (!c.connected) throw new Error("cafe is disconnected");
+        try {
+          await w.handle.reply(text, final);
+          stored = true;
+        } catch (error) {
+          // not_registered is the daemon's pre-write check. A lost or unknown receipt is not retryable.
+          if ((error as { code?: string } | undefined)?.code === "not_registered") throw error;
+        }
+      }, shuttingDown ? 1 : final ? 30 : 3).catch(() => {});
+      return stored;
+    };
+
+    const ending = w.ending?.foreign || (w.foreign && !w.frozen) ? undefined : w.ending;
+    const aborted = (end.host === "pi" && end.aborted) || ending?.stopReason === "aborted";
+    const failure = end.host !== "shutdown" && !aborted && !w.frozen && ending?.stopReason === "error" ? ending : undefined;
+    const confirmed = ending && (end.host === "pi" || (end.host === "omp" && (w.frozen
+      ? end.messages.some((message) => sameAssistant(ending.message, message))
+      : sameAssistant(ending.message, end.messages.findLast(isAssistant)))));
+    if (!aborted && confirmed && ending?.stopReason === "stop" && ending.text && !ending.text.withTool && !w.ownedToolCalls?.size) {
+      const text = composeRunReply(w.texts, w.interims)!;
+      const done = finishedOrder(w.handle.order);
+      if (await writeReply(text, true) && canWrite()) rememberFinished(done);
       return;
     }
-    const done = finishedOrder(w.handle.order);
-    if (!text) {
-      // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
-      // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
-      const reason = aborted
-        ? isTui(ctxRef)
-          ? "stopped at the terminal before an answer was produced"
-          : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
-        : w.frozen
-          ? "human took over the run before an answer was produced"
-          : failure
-            ? modelFailureReason({ errorMessage: failure.errorMessage })
-            : "no answer produced";
-      // An error with no visible work cannot prove that hooks or the runtime made no changes.
-      const started = failure && !w.sawToolWork ? {} : { started: true };
-      await persist(() => w.handle.decline(reason, { unavailable: true, ...started })).catch(() => {});
-    } else await persist(() => w.handle.reply(text, true)).then(() => rememberFinished(done), () => {});
+
+    const progress = composeRunProgress(w.texts, w.interims);
+    const interimStored = progress ? await writeReply(progress, false) : false;
+    let reason: string;
+    if (end.host === "shutdown") {
+      reason = "agent session shutting down before a final answer was produced";
+    } else if (aborted) {
+      reason = isTui(ctx) && !progress
+        ? "stopped at the terminal before an answer was produced"
+        : "the run was interrupted before a final answer was produced; see the member's log";
+    } else if (failure) {
+      reason = modelFailureReason({ errorMessage: failure.errorMessage, ...(progress ? { partial: { chars: progress.length, interimStored } } : {}) });
+    } else if (w.frozen) {
+      reason = "human took over the run before an answer was produced";
+    } else {
+      reason = progress || ending?.text ? "the run ended without a verified final answer" : "no answer produced";
+    }
+    if (progress && !failure) reason += interimStored ? " (partial answer posted as interim progress)" : " (interim progress could not be confirmed)";
+    const started = !w.seen ? false : w.sawToolWork || w.interims.length || progress ? true : undefined;
+    await persist(async () => {
+      if (canWrite()) await w.handle.decline(reason, { unavailable: true, started });
+    }, shuttingDown ? 1 : 30).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -1359,6 +1430,7 @@ export default function cafe(pi: ExtensionAPI) {
     startupError = undefined;
     startupNext = undefined;
     if (client || startup) return;
+    shuttingDown = false;
     const attempt: Startup = { controller: new AbortController() };
     startup = attempt;
     anonymousCustomer = false;
@@ -1389,6 +1461,7 @@ export default function cafe(pi: ExtensionAPI) {
       const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => setUiStatus(`☕ cafe: ${m}`) });
       attempt.client = c;
       c.onOrder((h) => {
+        if (shuttingDown) return;
         if (pendingDialogDeclines.has(h.order.orderId)) {
           void sendDialogDecline(h);
           return;
@@ -1556,13 +1629,14 @@ export default function cafe(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
-    const starting = startup;
-    startup = undefined;
-    starting?.controller.abort();
-    starting?.client?.close();
-    pendingDialogDeclines.clear();
+    if (shuttingDown) return;
+    shuttingDown = true;
     const c = client;
-    client = undefined;
+    const startupAttempt = startup;
+    startup = undefined;
+    startupAttempt?.controller.abort();
+    if (startupAttempt?.client !== c) startupAttempt?.client?.close();
+    pendingDialogDeclines.clear();
     startupError = undefined;
     anonymousCustomer = false;
     clearTimeout(observationTimer);
@@ -1582,16 +1656,32 @@ export default function cafe(pi: ExtensionAPI) {
     observedWaits.clear();
     observedOrders.clear();
     lastObservation = -Infinity;
-    if (current) {
-      const w = current;
-      release(w);
-      await w.handle.decline("agent session shutting down", { unavailable: true, started: w.seen }).catch(() => {});
+    const w = current;
+    const pending = queue.splice(0);
+    if (starting) {
+      if (!starting.cancelled) pending.push(starting.order);
+      else starting.order.stopHeartbeat();
     }
-    for (const q of queue.splice(0)) {
+    wakes.length = 0;
+    const settlements = pending.map((q) => {
       q.stopHeartbeat();
-      await q.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
+      return q.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
+    });
+    if (w) {
+      clearTimeout(w.watchdog);
+      settlements.push(finish(w, { host: "shutdown" }));
     }
-    c?.close();
+    // The RPC timeout can outlive the worker's shutdown grace. Stop waiting while still allowing
+    // healthy connections to record the interruption and previously started explicit results.
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.allSettled(settlements), new Promise<void>((resolve) => { timeout = setTimeout(resolve, 2_000); })]);
+    } finally {
+      clearTimeout(timeout);
+      client = undefined;
+      if (current === w && w) release(w);
+      c?.close();
+    }
   });
 
   // r53: rewrite an Order message that was withdrawn before the runtime reached it (see withdrawnContext).
@@ -1615,6 +1705,10 @@ export default function cafe(pi: ExtensionAPI) {
     // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
     // the run is one until it settles.
     if (activeRun === undefined) { activeRun = ++runSeq; runStartedAt = Date.now(); }
+    if (current && !current.frozen && !current.settlement) {
+      current.ending = undefined;
+      current.ownedToolCalls?.clear();
+    }
     let stopped = false;
     for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
     if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
@@ -1626,9 +1720,10 @@ export default function cafe(pi: ExtensionAPI) {
   // before any later human (role "user") message. A run without it never replies.
   pi.on("message_end", async (event, ctx) => {
     const w = current;
-    if (!w) return;
+    if (!w || w.settlement) return;
     const m = event.message as { role?: string };
     if (isOrderMessage(m, w.handle.order.orderId)) {
+      if (w.seen) return;
       w.seen = true;
       latestStartedOrderId = w.handle.order.orderId;
       lastFinished = undefined;
@@ -1655,9 +1750,8 @@ export default function cafe(pi: ExtensionAPI) {
     else if (m.role === "assistant") {
       // #347: the last assistant message is the run's ending, not only its text. An error here is
       // the runtime's failure evidence; a later normal message (a retry) replaces it.
-      const ending = finalAssistantEnding([m]);
-      if (ending) w.ending = { ...ending, foreign: w.foreign };
       const t = assistantRunText(m);
+      w.ending = { ...finalAssistantEnding([m]), message: m, text: t, foreign: w.foreign };
       if (t) w.texts.push(w.foreign ? { ...t, foreign: true } : t);
     } else {
       // v4-28: a wake for another trigger inside this run; what follows answers it, not this Order.
@@ -1670,27 +1764,25 @@ export default function cafe(pi: ExtensionAPI) {
     }
   });
 
-  async function onRunEnd(aborted: boolean, ctx: ExtensionContext, messages?: readonly unknown[]): Promise<void> {
+  async function onRunEnd(end: RunEnd, ctx: ExtensionContext): Promise<void> {
+    const c = client;
+    const w = current?.seen ? current : undefined;
     ctxRef = ctx;
     firstOmpContext = false;
     const run = activeRun;
     activeRun = undefined;
     wokenBy = undefined;
-    if (reapAfterRun) {
-      // #425: a stopped task's run settles only once the commands it started have ended.
-      reapAfterRun = false;
-      await reapRunGroups(runStartedAt).catch(() => []);
-    }
-    if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id));
-    if (current?.seen) {
-      // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not
-      // record an ending, so the runtime's failure evidence is not lost.
-      if (!current.ending && messages?.length) {
-        const ending = finalAssistantEnding(messages);
-        if (ending) current.ending = { ...ending, foreign: current.foreign };
-      }
-      await finish(aborted);
-    }
+    // #425: report grant settlement once the stopped run's commands have ended.
+    const reap = reapAfterRun ? reapRunGroups(runStartedAt).catch(() => []) : undefined;
+    reapAfterRun = false;
+    const settleRunGrants = () => {
+      if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id), c);
+    };
+    const runCleanup = reap ? reap.then(settleRunGrants) : undefined;
+    if (!runCleanup) settleRunGrants();
+    // A shutdown settlement may already own w; even then this host boundary waits for #425.
+    await Promise.all([w && finish(w, end, ctx, runCleanup), runCleanup]);
+    if (shuttingDown || c !== client) return;
     if (queue.length || wakes.length) await drain();
     else if (client && !current && !dialog) {
       void client.setStatus("idle").catch(() => {});
@@ -1698,8 +1790,16 @@ export default function cafe(pi: ExtensionAPI) {
     }
   }
 
-  function noteToolWork(): void {
-    if (current?.seen && !current.foreign && !current.frozen) current.sawToolWork = true;
+  function noteToolStart(toolCallId: string): void {
+    const w = current;
+    if (!w?.seen || w.foreign || w.frozen || w.settlement) return;
+    (w.ownedToolCalls ??= new Set()).add(toolCallId);
+    if (w.ending?.stopReason === "stop") w.ending = undefined;
+  }
+
+  function noteToolResult(toolCallId: string, isError: boolean): void {
+    const w = current;
+    if (w && !w.settlement && w.ownedToolCalls?.delete(toolCallId) && isError === false) w.sawToolWork = true;
   }
 
   function openDialog(kind: WaitingFor["kind"], rawTitle?: string): void {
@@ -1726,9 +1826,12 @@ export default function cafe(pi: ExtensionAPI) {
   if (!isOmp()) {
     pi.on("tool_execution_start", async (event) => {
       runningTools.set(event.toolCallId, event.toolName);
-      noteToolWork();
+      noteToolStart(event.toolCallId);
     });
-    pi.on("tool_execution_end", async (event) => { runningTools.delete(event.toolCallId); });
+    pi.on("tool_execution_end", async (event) => {
+      runningTools.delete(event.toolCallId);
+      noteToolResult(event.toolCallId, event.isError);
+    });
     pi.on("ui_prompt_start", async (event, ctx) => {
       ctxRef = ctx;
       if (!isTui(ctx)) return;
@@ -1743,7 +1846,7 @@ export default function cafe(pi: ExtensionAPI) {
   } else {
     // omp has no prompt events. Its built-in ask is the sole tool that establishes waiting here.
     pi.on("tool_execution_start", async (event, ctx) => {
-      noteToolWork();
+      noteToolStart(event.toolCallId);
       if (!isTui(ctx) || event.toolName !== "ask") return;
       ctxRef = ctx;
       ompAskCallId = event.toolCallId;
@@ -1754,6 +1857,7 @@ export default function cafe(pi: ExtensionAPI) {
       openDialog("ask", typeof question === "string" ? question : label);
     });
     pi.on("tool_execution_end", async (event, ctx) => {
+      noteToolResult(event.toolCallId, event.isError);
       if (event.toolName !== "ask" || event.toolCallId !== ompAskCallId) return;
       ctxRef = ctx;
       ompAskCallId = undefined;
@@ -1764,11 +1868,14 @@ export default function cafe(pi: ExtensionAPI) {
   if (isOmp()) {
     // oh-my-pi has no agent_settled: a run is over at the agent_end that will not continue.
     (pi as any).on("agent_end", async (event: { messages?: unknown[]; willContinue?: boolean }, ctx: ExtensionContext) => {
-      if (event.willContinue) return;
-      await onRunEnd(runAborted(event.messages ?? []), ctx, event.messages ?? []);
+      if (event.willContinue) {
+        if (current && !current.frozen && !current.settlement) current.ending = undefined;
+        return;
+      }
+      await onRunEnd({ host: "omp", messages: event.messages ?? [] }, ctx);
     });
   } else {
-    pi.on("agent_settled", async (event, ctx) => onRunEnd(event.aborted, ctx));
+    pi.on("agent_settled", async (event, ctx) => onRunEnd({ host: "pi", aborted: event.aborted }, ctx));
   }
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -2228,6 +2335,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       if (params.finalResult) {
         const w = current;
+        if (w?.settlement || w?.declineSubmission) throw new Error("The active Cafe Order is already settling.");
         if (params.resultPending && (!w?.seen || w.frozen || w.declined)) {
           throw new Error("Marking a result pending requires an active Cafe Order.");
         }
@@ -2271,16 +2379,20 @@ export default function cafe(pi: ExtensionAPI) {
           throw new Error("A final result uses the active Order's identifiers and requires text only, up to 12000 characters.");
         }
         const c = requireClient();
+        const retryingUnconfirmed = !!params.resultPending && w.unconfirmedDefer === params.text;
         delete w.unconfirmedDefer;
-        w.finalSubmission = params.resultPending
+        const submission = params.resultPending
           ? c.defer({ threadId, orderId, text: params.text })
           : w.handle.reply(params.text, true);
+        w.finalSubmission = submission.then(() => true, (error) => retryingUnconfirmed || !finalReplyWasRejected(error));
         try {
-          await w.finalSubmission;
+          await submission;
           rememberFinished(finishedOrder(w.handle.order));
         } catch (error) {
           if (finalReplyWasRejected(error)) {
-            delete w.finalSubmission;
+            // The retry's rejection says nothing about the earlier request whose receipt was lost.
+            if (retryingUnconfirmed) w.unconfirmedDefer = params.text;
+            else delete w.finalSubmission;
             throw error;
           }
           if (params.resultPending) {
@@ -2319,9 +2431,14 @@ export default function cafe(pi: ExtensionAPI) {
     promptGuidelines: ["Use cafe_decline when a cafe-order message is outside your scope instead of guessing an answer."],
     parameters: objectParams({ reason: Type.String() }),
     async execute(_id, params) {
-      if (!current) throw new Error("no cafe Order in progress");
-      current.declined = true;
-      await current.handle.decline(params.reason);
+      const w = current;
+      if (!w) throw new Error("no cafe Order in progress");
+      if (w.declined || w.settlement || w.finalSubmission || w.declineSubmission) throw new Error("The active Cafe Order is already settling.");
+      w.declineSubmission = w.handle.decline(params.reason);
+      await w.declineSubmission.catch((error) => {
+        if (finalReplyWasRejected(error)) delete w.declineSubmission;
+        throw error;
+      });
       return text("Declined. Stop working on this Order.");
     },
   }));

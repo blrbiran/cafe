@@ -3,8 +3,9 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
+import { RpcError } from "@cafe/protocol/peer";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
-import { initEntry, similar } from "./context.ts";
+import { initEntry, jsonOut, similar } from "./context.ts";
 import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, PlainCliError, splitNext, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 
@@ -13,14 +14,15 @@ initEntry({ main: fileURLToPath(import.meta.url), here });
 
 const program = buildProgram();
 
-// --json is read from argv here because an error can happen before any action's preAction hook
-// sets the JSON flag (a misspelt command never reaches one).
-const WANTS_JSON = process.argv.slice(2).includes("--json");
+// An error can precede preAction (for example a misspelt command). After -- the words are data.
+const argv = process.argv.slice(2);
+const endOfOptions = argv.indexOf("--");
+const WANTS_JSON = (endOfOptions < 0 ? argv : argv.slice(0, endOfOptions)).includes("--json");
 
 /** Under --json every failure is one JSON object on stdout (#87); otherwise text on stderr. */
 function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string; issues?: unknown; exitCode?: number; receipt?: AskReceipt; linkedWork?: CliError["linkedWork"] } = {}): void {
   const code = extra.exitCode ?? 1;
-  if (WANTS_JSON) {
+  if (WANTS_JSON || jsonOut()) {
     // Round 166: the next step is its own field, so an agent reads it without parsing the message.
     const split = splitNext(message);
     const data = JSON.stringify({ error, message: split.message, ...(split.next ? { next: split.next } : {}), ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}), ...(extra.linkedWork ? { linkedWork: extra.linkedWork } : {}), ...extra.receipt });
@@ -74,7 +76,6 @@ function commandPath(args: string[]): string {
 }
 
 // Accept the documented `thread show <id>` spelling alongside `thread <id>`.
-const argv = process.argv.slice(2);
 const commandIndex = argv.findIndex((arg) => !arg.startsWith("-"));
 if (argv[commandIndex] === "thread" && argv[commandIndex + 1] === "show") argv.splice(commandIndex + 1, 1);
 if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
@@ -94,10 +95,12 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   if (err instanceof CafeFileValidationError) {
     return fail("bad_request", WANTS_JSON ? err.validation.message : err.message, { issues: err.validation.issues, receipt });
   }
-  if (err instanceof CliError) {
-    const message = WANTS_JSON || err instanceof PlainCliError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
-    const advice = WANTS_JSON ? [] : cancelLinkedWorkLines(err.linkedWork);
-    return fail(err.code, message, { issues: err.issues, receipt, linkedWork: err.linkedWork, hint: advice.join("\n") });
+  if (err instanceof CliError || err instanceof RpcError) {
+    const json = WANTS_JSON || jsonOut();
+    const message = json || err instanceof PlainCliError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
+    const linkedWork = err instanceof CliError ? err.linkedWork : undefined;
+    const advice = json ? [] : cancelLinkedWorkLines(linkedWork);
+    return fail(err.code, message, { issues: err.issues, receipt, linkedWork, hint: advice.join("\n") });
   }
   fail("failed", (err as Error).message, { receipt });
 });

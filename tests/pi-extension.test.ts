@@ -177,7 +177,8 @@ describe("pi extension", () => {
       assistant("Summary: two files changed."),
     ]);
     const events = await closed;
-    expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ final: true, text: "Summary: two files changed." });
+    expect(events.some(({ event }) => event.type === "order.replied")).toBe(false);
+    expect(events.find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true });
   });
 
   it("submits one final result for the exact active human Order", async () => {
@@ -252,6 +253,152 @@ describe("pi extension", () => {
     await pi.fire("message_end", { type: "message_end", message: assistant("The reply may have arrived.") }, dir);
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
     expect(root.daemon.thread(res.threadId)?.events.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
+  });
+
+  it.each(["pi", "omp"] as const)("settles partial work and queued Orders when shutdown arrives first (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c, root } = await setup();
+    const active = await c.ask({ body: "check the parser", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const activeClosed = untilClosed(c, active.threadId, active.orderId);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const answer = assistant("Parser tests passed.");
+    await pi.fire("message_end", { type: "message_end", message: answer }, dir);
+    const queued = await c.ask({ body: "check the integration suite", to: "widgets@root" });
+    await waitFor(() => root.daemon.thread(queued.threadId)?.events.some(({ event }) => event.type === "order.acked") === true);
+    const queuedClosed = untilClosed(c, queued.threadId, queued.orderId);
+    await pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
+    if (host === "pi") await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    else await pi.fire("agent_end", { type: "agent_end", messages: [answer] }, dir);
+    const events = (await activeClosed).map(({ event }) => event);
+    expect(events.filter(({ type }) => type === "order.replied")).toMatchObject([{ final: false, text: "Parser tests passed." }]);
+    expect(events.find(({ type }) => type === "order.declined")).toMatchObject({ reason: expect.stringMatching(/shutting down/), started: true });
+    expect((await queuedClosed).find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true, started: false });
+    expect(orders(pi)).toHaveLength(1);
+  });
+
+  it("preserves an in-flight defer with a lost receipt during shutdown", async () => {
+    const { pi, root } = await setup();
+    const { threadId, orderId } = await root.daemon.createOrder({ kind: "order", body: "check billing", to: "widgets" }, undefined, "e".repeat(64));
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    let loseReceipt!: () => void;
+    const receipt = new Promise<void>((resolve) => { loseReceipt = resolve; });
+    let markCommitted!: () => void;
+    const committed = new Promise<void>((resolve) => { markCommitted = resolve; });
+    const declineAttempts: unknown[] = [];
+    const request = Peer.prototype.request;
+    const hold = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method === Methods.orderDecline) declineAttempts.push(params);
+      const response = await request.call(this, method, params, timeoutMs);
+      if (method === Methods.orderDefer) {
+        markCommitted();
+        await receipt;
+        throw new RpcError("closed", "connection closed after commit");
+      }
+      return response;
+    });
+    try {
+      const submit = pi.tools.get("cafe_reply").execute("defer", { text: "Waiting for the bill.", finalResult: true, resultPending: true });
+      await committed;
+      const closing = pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
+      loseReceipt();
+      expect((await submit).content[0].text).toContain("could not confirm");
+      await closing;
+      expect(await root.daemon.orderResult(threadId, orderId)).toMatchObject({ status: "done", taskStatus: "awaiting_report" });
+      expect(declineAttempts).toEqual([]);
+    } finally {
+      loseReceipt();
+      hold.mockRestore();
+    }
+  });
+
+  it("does not replace an uncertain defer after a definitively rejected retry", async () => {
+    const { pi, root } = await setup();
+    const { threadId, orderId } = await root.daemon.createOrder({ kind: "order", body: "check billing", to: "widgets" }, undefined, "e".repeat(64));
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const request = Peer.prototype.request;
+    let attempts = 0;
+    const loseThenReject = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method !== Methods.orderDefer) return request.call(this, method, params, timeoutMs);
+      if (++attempts > 1) throw new RpcError("not_registered", "retry did not reach the Order");
+      await request.call(this, method, params, timeoutMs);
+      throw new RpcError("closed", "connection closed after commit");
+    });
+    const reply = pi.tools.get("cafe_reply");
+    const params = { text: "Waiting for the bill.", finalResult: true, resultPending: true };
+    try {
+      expect((await reply.execute("defer", params)).content[0].text).toContain("could not confirm");
+      await expect(reply.execute("retry", params)).rejects.toThrow("retry did not reach the Order");
+      await pi.fire("message_end", { type: "message_end", message: assistant("I'll report later.") }, dir);
+      await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+      expect(root.daemon.thread(threadId)?.events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
+        { final: true, resultPending: true, text: "Waiting for the bill." },
+      ]);
+      expect(await root.daemon.orderResult(threadId, orderId)).toMatchObject({ taskStatus: "awaiting_report" });
+    } finally {
+      loseThenReject.mockRestore();
+    }
+  });
+
+  it("falls back to the shutdown decline when an explicit decline was rejected", async () => {
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the parser", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const request = Peer.prototype.request;
+    const reject = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method === Methods.orderDecline && (params as { reason?: string }).reason === "not mine") throw new RpcError("bad_request", "decline rejected");
+      return request.call(this, method, params, timeoutMs);
+    });
+    try {
+      await expect(pi.tools.get("cafe_decline").execute("decline", { reason: "not mine" })).rejects.toThrow("decline rejected");
+      await pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
+      const events = (await closed).map(({ event }) => event);
+      expect(events.find(({ type }) => type === "order.declined")).toMatchObject({ unavailable: true, reason: expect.stringMatching(/shutting down/) });
+    } finally {
+      reject.mockRestore();
+    }
+  });
+
+  it("does not abort a new human run when the previous Order is cancelled during its final RPC", async () => {
+    const { pi, c } = await setup();
+    pi.setMode("tui");
+    const order = await c.ask({ body: "check the parser", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("message_end", { type: "message_end", message: assistant("The parser passed.") }, dir);
+    let markInFlight!: () => void;
+    const inFlight = new Promise<void>((resolve) => { markInFlight = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const request = Peer.prototype.request;
+    const hold = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method === Methods.orderReply) { markInFlight(); await held; }
+      return request.call(this, method, params, timeoutMs);
+    });
+    const settling = pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    try {
+      await inFlight;
+      pi.setIdle(false);
+      await pi.fire("agent_start", { type: "agent_start" }, dir);
+      const cancelled = c.cancel(order.threadId, order.orderId);
+      await waitFor(() => pi.notices.some((note) => /cancelled by/.test(note)));
+      expect(pi.aborts()).toBe(0);
+      pi.setIdle(true);
+      await cancelled;
+    } finally {
+      release();
+      await settling;
+      hold.mockRestore();
+    }
   });
 
   it("queues Orders while busy and drains on agent_settled", async () => {
@@ -777,7 +924,9 @@ describe("pi extension", () => {
     await run(pi, [asCustom(orders(pi)[0]!), { role: "assistant", content: [{ type: "toolCall", name: "test" }] }]);
     const events = await closed;
     expect(events.some((e) => e.event.type === "order.replied" && e.event.text === "(no answer produced)")).toBe(false);
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "no answer produced", unavailable: true, started: true });
+    const decline = events.find((e) => e.event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ reason: "no answer produced", unavailable: true });
+    expect(decline).not.toHaveProperty("started");
   });
 
   it("does not replace a run interrupted by a human with a placeholder reply", async () => {
@@ -790,7 +939,7 @@ describe("pi extension", () => {
     await run(pi, [asCustom(orders(pi)[0]!), user("also check the logs"), assistant("4")]);
     const events = await closed;
     expect(events.some((e) => e.event.type === "order.replied" && e.event.text === "(no answer produced)")).toBe(false);
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "human took over the run before an answer was produced", unavailable: true, started: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "human took over the run before an answer was produced", unavailable: true });
   });
 
   it("a human message after the Order inside the same run does not become the Reply", async () => {
@@ -850,7 +999,7 @@ describe("pi extension", () => {
     expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "answer after steer" });
   });
 
-  it("a headless run stopped after repeated dialogs declines with the headless wording, never a takeover (#303)", async () => {
+  it("a headless abort after a dialog steer reports interruption without inferring the cause (#484)", async () => {
     const { pi, c } = await setup();
     const res = await c.ask({ body: "widgets?", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
@@ -861,8 +1010,8 @@ describe("pi extension", () => {
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
     const declined = (await closed).find((e) => e.event.type === "order.declined")?.event as { reason?: string } | undefined;
-    expect(declined?.reason).toMatch(/^the run was stopped before an answer was produced \(headless session/);
-    expect(declined?.reason).not.toMatch(/human took over/);
+    expect(declined?.reason).toMatch(/^the run was interrupted/);
+    expect(declined?.reason).not.toMatch(/human took over|dialog/);
   });
 
   it("an Order queued as a follow-up inside a human run is answered by the text after it", async () => {

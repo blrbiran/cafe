@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { Methods } from "@cafe/protocol";
+import { CafeClient } from "@cafe/protocol/client";
+import { Peer, RpcError } from "@cafe/protocol/peer";
+import { describe, expect, it, vi } from "vitest";
 import { untilClosed, waitFor } from "./helpers.ts";
 import { asCustom, assistant, orders, usePiExtensionFixture } from "./harness/pi-extension.ts";
 
@@ -22,7 +25,190 @@ async function endRun(pi: Awaited<ReturnType<typeof setup>>["pi"], host: Host, m
   if (host === "pi") await pi.fire("agent_settled", { type: "agent_settled", aborted }, dir);
 }
 
-describe("pi extension run failure evidence (#347)", () => {
+describe("pi extension run failure evidence (#347, #484, #494)", () => {
+  it.each(["pi", "omp"] as const)("declines a headless abort without claiming dialog trouble or prior work (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    await endRun(pi, host, [asCustom(orders(pi)[0]!), { role: "assistant", content: [], stopReason: "aborted" }], true);
+    const events = await closed;
+    const decline = events.find(({ event }) => event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ unavailable: true, reason: expect.stringMatching(/interrupted/i) });
+    expect(decline).not.toHaveProperty("started");
+    expect(decline).not.toMatchObject({ reason: expect.stringMatching(/dialog/i) });
+  });
+
+  it.each(["pi", "omp"] as const)("keeps real progress on an aborted run as interim only (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    const partial = "The parser tests passed. The integration suite is still running.";
+    await endRun(pi, host, [asCustom(orders(pi)[0]!), { ...assistant(partial), stopReason: "aborted" }], true);
+    const events = await closed;
+    expect(events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
+      { final: false, text: partial },
+    ]);
+    expect(events.find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true, started: true });
+  });
+
+  it.each(["pi", "omp"] as const)("does not finalize a tool lead-in at a terminal event (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    await endRun(pi, host, [
+      asCustom(orders(pi)[0]!),
+      { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "I'll run the tests." }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }] },
+    ]);
+    const events = await closed;
+    expect(events.some(({ event }) => event.type === "order.replied")).toBe(false);
+    const decline = events.find(({ event }) => event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ unavailable: true });
+    expect(decline).not.toHaveProperty("started");
+  });
+
+  it.each(["pi", "omp"] as const)("requires an explicit normal stop reason to deliver final text (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    const partial = { role: "assistant", content: [{ type: "text", text: "The parser tests passed." }] };
+    await endRun(pi, host, [asCustom(orders(pi)[0]!), partial]);
+    const events = await closed;
+    expect(events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
+      { final: false, text: "The parser tests passed." },
+    ]);
+    expect(events.find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true });
+  });
+
+  it("saves progress after a short disconnection before the first write", async () => {
+    process.env.CAFE_HOST_AGENT = "pi";
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const request = Peer.prototype.request;
+    const connected = Object.getOwnPropertyDescriptor(CafeClient.prototype, "connected")!.get!;
+    let unavailable = true;
+    const gap = vi.spyOn(CafeClient.prototype, "connected", "get").mockImplementation(function (this: CafeClient) {
+      if (this.record?.name === "widgets" && unavailable) {
+        unavailable = false;
+        return false;
+      }
+      return connected.call(this) as boolean;
+    });
+    const failedWrite = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method === Methods.orderReply && unavailable) {
+        unavailable = false;
+        throw new RpcError("closed", "transport unavailable before send");
+      }
+      return request.call(this, method, params, timeoutMs);
+    });
+    try {
+      const closed = untilClosed(c, order.threadId, order.orderId);
+      await endRun(pi, "pi", [asCustom(orders(pi)[0]!), assistant("The parser passed."), errorAssistant()]);
+      expect((await closed).map(({ event }) => event).filter(({ type }) => type === "order.replied")).toMatchObject([{ final: false, text: "The parser passed." }]);
+    } finally {
+      failedWrite.mockRestore();
+      gap.mockRestore();
+    }
+  });
+
+  it("retries an implicit final that the daemon rejected before it was registered", async () => {
+    process.env.CAFE_HOST_AGENT = "pi";
+    const { pi, c, root } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const request = Peer.prototype.request;
+    let rejected = false;
+    const rejectBeforeDispatch = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      if (method === Methods.orderReply && !rejected) {
+        rejected = true;
+        throw new RpcError("not_registered", "registration is still completing");
+      }
+      return request.call(this, method, params, timeoutMs);
+    });
+    try {
+      await endRun(pi, "pi", [asCustom(orders(pi)[0]!), assistant("All tests passed.")]);
+      expect(root.daemon.thread(order.threadId)?.events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
+        { final: true, text: "All tests passed." },
+      ]);
+    } finally {
+      rejectBeforeDispatch.mockRestore();
+    }
+  });
+
+  it("preserves an implicit final that committed before its response was lost", async () => {
+    process.env.CAFE_HOST_AGENT = "pi";
+    const { pi, c, root } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const request = Peer.prototype.request;
+    let dropped = false;
+    const dropReceipt = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, params, timeoutMs) {
+      const response = await request.call(this, method, params, timeoutMs);
+      if (method === Methods.orderReply && !dropped) {
+        dropped = true;
+        throw new RpcError("closed", "connection closed after commit");
+      }
+      return response;
+    });
+    try {
+      const closed = untilClosed(c, order.threadId, order.orderId);
+      await endRun(pi, "pi", [asCustom(orders(pi)[0]!), assistant("All tests passed.")]);
+      await closed;
+      const events = root.daemon.thread(order.threadId)?.events.map(({ event }) => event);
+      expect(events?.filter(({ type }) => type === "order.replied")).toMatchObject([{ final: true, text: "All tests passed." }]);
+      expect(events?.some(({ type }) => type === "order.declined")).toBe(false);
+    } finally {
+      dropReceipt.mockRestore();
+    }
+  });
+
+  it.each([true, false])("does not finalize an OMP loop that announced a continuation (next start: %s)", async (nextStart) => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    const messages = [asCustom(orders(pi)[0]!), { ...assistant("The first suite passed."), timestamp: Date.now() }];
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
+    await pi.fire("agent_end", { type: "agent_end", willContinue: true, messages }, dir);
+    if (nextStart) await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: structuredClone(messages) }, dir);
+    const events = await closed;
+    expect(events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toMatchObject([
+      { final: false, text: "The first suite passed." },
+    ]);
+    expect(events.find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true });
+  });
+
+  it.each(["pi", "omp"] as const)("does not infer started from synthetic tool events (%s)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    const prompt = asCustom(orders(pi)[0]!);
+    const error = errorAssistant();
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: prompt }, dir);
+    const tool = { toolCallId: "t1", toolName: "bash" };
+    await pi.fire("tool_execution_start", { type: "tool_execution_start", ...tool }, dir);
+    await pi.fire("tool_execution_end", { type: "tool_execution_end", ...tool, result: { content: [{ type: "text", text: "Tool call did not run" }] }, isError: true }, dir);
+    await pi.fire("message_end", { type: "message_end", message: error }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: [prompt, error] }, dir);
+    if (host === "pi") await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    const decline = (await closed).find(({ event }) => event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ unavailable: true, reason: expect.stringMatching(/^model_error/) });
+    expect(decline).not.toHaveProperty("started");
+  });
   it.each(["pi", "omp"] as const)("declines a crashed run with a fixed model_error category and no raw text (%s)", async (host) => {
     process.env.CAFE_HOST_AGENT = host;
     const { pi, c } = await setup();
@@ -63,6 +249,7 @@ describe("pi extension run failure evidence (#347)", () => {
     await pi.fire("agent_start", { type: "agent_start" }, dir);
     await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
     await pi.fire("tool_execution_start", { type: "tool_execution_start", toolCallId: "t1", toolName: "bash" }, dir);
+    await pi.fire("tool_execution_end", { type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: { content: [{ type: "text", text: "OK" }] }, isError: false }, dir);
     const messages = [asCustom(orders(pi)[0]!), errorAssistant("Cannot find module '/opt/pi/chunk.js'")];
     for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
@@ -160,7 +347,9 @@ describe("pi extension run failure evidence (#347)", () => {
       { role: "assistant", content: [{ type: "toolCall", name: "test" }] },
     ]);
     const events = await closed;
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "no answer produced", unavailable: true, started: true });
+    const decline = events.find((e) => e.event.type === "order.declined")?.event;
+    expect(decline).toMatchObject({ reason: "no answer produced", unavailable: true });
+    expect(decline).not.toHaveProperty("started");
   });
 
   it.each(["pi", "omp"] as const)("keeps the aborted wording, not model_error, when the run was stopped (%s)", async (host) => {
