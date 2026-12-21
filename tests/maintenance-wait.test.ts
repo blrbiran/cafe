@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { acquireMaintenanceLock, maintenanceHeld } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireMaintenanceLock, maintenanceHeld } from "../packages/daemon/src/release/maintenance-lock.ts";
 
 // Round 171 (#27 review C4/N1): while an update holds this Home's maintenance lock, a daemon starter
 // (an implicit start, a TUI session's `daemon start --auto`) waits instead of bringing the old daemon
@@ -33,7 +33,7 @@ async function freePort(): Promise<number> {
 
 /** Another process that holds the maintenance lock until killed; resolves once it holds it. */
 async function holder(h: string): Promise<void> {
-  const code = `import { acquireMaintenanceLock } from ${JSON.stringify(join(root, "packages/cli/src/maintenance-lock.ts"))};
+  const code = `import { acquireMaintenanceLock } from ${JSON.stringify(join(root, "packages/daemon/src/release/maintenance-lock.ts"))};
 acquireMaintenanceLock(${JSON.stringify(h)}); process.stdout.write("held\\n"); setInterval(() => {}, 1000);`;
   const kid = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
   kids.push(kid);

@@ -15,7 +15,7 @@ import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
 import { homeId } from "../packages/daemon/src/config.ts";
 import { applyUpdate as applyUpdateRaw, readUpdateState, rollbackUpdate as rollbackUpdateRaw, updateStatus } from "../packages/cli/src/update.ts";
-import { acquireMaintenanceLock, daemonLeaseFree, maintenancePathInside } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireMaintenanceLock, daemonLeaseFree, maintenancePathInside } from "../packages/daemon/src/release/maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type ServiceJobRunner } from "../packages/cli/src/service-job.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 

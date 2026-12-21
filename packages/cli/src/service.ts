@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { SERVICE_RESTART_SECONDS, lockServiceJob, serviceJobError, observeServiceJob, safeAccountHome, serviceJob, type LockedServiceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 import { assertFileImage, readFileImage, replaceFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { CliError } from "./errors.ts";
-import { acquireDaemonLease } from "./maintenance-lock.ts";
+import { acquireDaemonLease } from "../../daemon/src/release/maintenance-lock.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,

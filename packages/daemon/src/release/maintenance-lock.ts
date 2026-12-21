@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { canonicalPathOrMissing } from "../../daemon/src/team-paths.ts";
-import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
+import { canonicalPathOrMissing } from "../team-paths.ts";
+import { acquireSidecarLock } from "../writer-lease.ts";
 
 export function maintenancePathInside(home: string, path: string): boolean {
   const tail = relative(realpathSync(home), canonicalPathOrMissing(path));

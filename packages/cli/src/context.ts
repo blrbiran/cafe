@@ -430,7 +430,7 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
  * or the autostart job: that is how the updater starts its candidate. True when it waited.
  */
 export async function waitForMaintenance(home: string): Promise<boolean> {
-  const { maintenanceHeld } = await import("./maintenance-lock.ts");
+  const { maintenanceHeld } = await import("../../daemon/src/release/maintenance-lock.ts");
   if (!maintenanceHeld(home)) return false;
   process.stderr.write("cafe: cafe is being updated on this machine; waiting for the update to finish\n");
   const until = Date.now() + (Number(process.env.CAFE_MAINTENANCE_WAIT_MS) || 90_000);

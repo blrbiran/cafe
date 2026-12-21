@@ -8,7 +8,7 @@ import { tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { pinnedServerIdentity } from "../../daemon/src/tls/certs.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { CliError } from "./errors.ts";
-import { createMaintenanceScratch } from "./maintenance-lock.ts";
+import { createMaintenanceScratch } from "../../daemon/src/release/maintenance-lock.ts";
 import { applyUpdate, type ApplyResult } from "./update.ts";
 
 /** What the hub says it runs (`GET /api/release`, the cross-version contract in version.ts). */

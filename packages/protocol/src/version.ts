@@ -68,6 +68,24 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** A release as the "which one runs" rule sees it: its version string and the protocol it speaks. */
+export type ReleaseRef = { version: string; protocol: number };
+
+/**
+ * Round 172 (#27 A2): should `candidate` run instead of `own`? The one rule both the launcher (this
+ * Home's `current` vs this install) and a child's follow trigger (its hub's release vs what it runs)
+ * use, so they cannot disagree and a follow is never undone by the next start (no loop): never an older
+ * protocol or version, never the same version; a newer version or protocol wins. Another build of the
+ * same version (`0.2.0+ab12cd34` vs `0.2.0`) wins only with `builds`: where the hub decides (a follow,
+ * and a launcher whose `current` was followed), never over a hub's or a developer's own install.
+ */
+export function preferRelease(candidate: ReleaseRef, own: ReleaseRef, opts: { builds?: boolean } = {}): boolean {
+  if (candidate.protocol < own.protocol || candidate.version === own.version) return false;
+  if (candidate.protocol > own.protocol) return true;
+  const order = compareVersions(candidate.version, own.version);
+  return order > 0 || (order === 0 && !!opts.builds);
+}
+
 /** Distinct cafe versions among online Daemons; more than one means the network runs mixed releases. */
 export function onlineVersions(daemons: { online: boolean; version?: string }[]): string[] {
   return [...new Set(daemons.filter((d) => d.online).map((d) => (d.version ? releaseVersion(d.version) : "?")))].sort();

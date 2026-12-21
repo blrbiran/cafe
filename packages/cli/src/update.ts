@@ -9,10 +9,10 @@ import { DRAIN_RESPONSE_ALLOWANCE_MS, MAX_DRAIN_MS, MAX_HTTP_JSON_BYTES, MAX_TIM
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { decodeMaintenanceJson } from "../../daemon/src/api/update-maintenance-auth.ts";
-import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
+import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "../../daemon/src/release/maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
-import { assertReleaseIdentity, prepareReleaseTree, releaseTreeIdentity, type PreparedRelease } from "./update-artifact.ts";
+import { assertReleaseIdentity, prepareReleaseTree, releaseTreeIdentity, type PreparedRelease } from "../../daemon/src/release/artifact.ts";
 
 type UpdateHealth = { version?: string; pid?: number; draining?: boolean; homeId?: string };
 

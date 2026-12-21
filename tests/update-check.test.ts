@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareVersions, releaseVersion } from "../packages/protocol/src/version.ts";
+import { compareVersions, preferRelease, releaseVersion } from "../packages/protocol/src/version.ts";
 import { describeUpdateCheck } from "../packages/cli/src/update.ts";
 
 // Round 171 (walkthrough P1-1): `cafe update check` compared strings and offered 0.1.5 to a 0.2.0 machine.
@@ -46,5 +46,33 @@ describe("describeUpdateCheck", () => {
   it("says when npm or the daemon cannot be asked", () => {
     expect(describeUpdateCheck({ running: "0.2.0" }, { usesHub: false })).toContain("npm unreachable");
     expect(describeUpdateCheck({ latest: "0.2.0" }, { usesHub: false })).toContain("not running");
+  });
+});
+
+// Round 172 (#27 A2): one rule for "should this release run instead": the launcher and the follow trigger.
+describe("preferRelease", () => {
+  const r = (version: string, protocol = 10) => ({ version, protocol });
+  it("prefers a newer version or a newer protocol, never an older or the same one", () => {
+    expect(preferRelease(r("0.2.1"), r("0.2.0"))).toBe(true);
+    expect(preferRelease(r("0.3.0", 11), r("0.2.0", 10))).toBe(true);
+    expect(preferRelease(r("0.2.0"), r("0.2.0"))).toBe(false);
+    expect(preferRelease(r("0.1.5"), r("0.2.0"))).toBe(false);
+    expect(preferRelease(r("0.3.0", 9), r("0.2.0", 10))).toBe(false);
+  });
+  it("prefers another build of the same version only where the hub decides (builds)", () => {
+    expect(preferRelease(r("0.2.0+ab12cd34"), r("0.2.0"), { builds: true })).toBe(true);
+    expect(preferRelease(r("0.2.0"), r("0.2.0+ab12cd34"), { builds: true })).toBe(true);
+    expect(preferRelease(r("0.2.0+ab12cd34"), r("0.2.0+ef56ab78"), { builds: true })).toBe(true);
+    // A hub or a developer checkout that once applied a build is never captured by it.
+    expect(preferRelease(r("0.2.0+ab12cd34"), r("0.2.0"))).toBe(false);
+  });
+  it("cannot loop: once the candidate runs, it does not prefer what it replaced, nor itself", () => {
+    const cases: [string, string][] = [["0.2.1", "0.2.0"], ["0.2.0+ab12cd34", "0.2.0"]];
+    for (const [hub, install] of cases) {
+      expect(preferRelease(r(hub), r(install), { builds: true })).toBe(true);
+      expect(preferRelease(r(hub), r(hub), { builds: true })).toBe(false);
+    }
+    // A child whose install is newer than its hub runs the install and does not follow the hub.
+    expect(preferRelease(r("0.2.0"), r("0.2.1"))).toBe(false);
   });
 });

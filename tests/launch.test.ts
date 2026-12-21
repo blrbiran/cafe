@@ -5,55 +5,90 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { launchTarget } from "../packages/cli/src/launch.ts";
 
-// Round 171 (#27): one rule for which release a `cafe` entry runs. A child that followed its hub runs
-// the hub's release from `current` when it is healthy (lastGood) and speaks a newer protocol.
+// Round 171/172 (#27): the launcher is the one place that decides which release runs on a Home.
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-function setup(opts: { protocol?: number; lastGood?: string | null; link?: boolean } = {}) {
+type Opts = { version?: string; protocol?: number; lastGood?: string | null; link?: boolean; install?: string; followed?: string; handover?: boolean };
+
+function release(home: string, version: string, protocol: number | undefined, handover = true): string {
+  const dir = join(home, "releases", version);
+  mkdirSync(join(dir, "bin"), { recursive: true });
+  writeFileSync(join(dir, "bin", "cafe.js"), "");
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@blrbiran/cafe", version, cafe: { ...(protocol === undefined ? {} : { protocol }), ...(handover ? { handover: 1 } : {}) } }));
+  return dir;
+}
+
+function setup(opts: Opts = {}) {
   const home = mkdtempSync(join(tmpdir(), "cafe-launch-"));
   dirs.push(home);
-  const version = "0.3.0+abcdef12";
-  const release = join(home, "releases", version);
-  mkdirSync(join(release, "bin"), { recursive: true });
-  writeFileSync(join(release, "bin", "cafe.js"), "");
-  writeFileSync(join(release, "package.json"), JSON.stringify({ version, ...(opts.protocol === undefined ? {} : { cafe: { protocol: opts.protocol } }) }));
-  if (opts.link !== false) symlinkSync(release, join(home, "current"), "dir");
-  if (opts.lastGood !== null) writeFileSync(join(home, "update.json"), JSON.stringify({ lastGood: opts.lastGood ?? version, log: [] }));
-  const own = join(home, "own-install", "bin", "cafe.js");
-  mkdirSync(join(home, "own-install", "bin"), { recursive: true });
-  writeFileSync(own, "");
-  return { env: { CAFE_HOME: home }, own, bin: join(release, "bin", "cafe.js") };
+  const version = opts.version ?? "0.3.0+abcdef12";
+  const dir = release(home, version, "protocol" in opts ? opts.protocol : PROTOCOL_VERSION + 1, opts.handover ?? true);
+  if (opts.link !== false) symlinkSync(dir, join(home, "current"), "dir");
+  const state = { ...(opts.lastGood === null ? {} : { lastGood: opts.lastGood ?? version }), ...(opts.followed ? { followed: opts.followed } : {}), log: [] };
+  writeFileSync(join(home, "update.json"), JSON.stringify(state));
+  const install = join(home, "own-install");
+  mkdirSync(join(install, "bin"), { recursive: true });
+  writeFileSync(join(install, "bin", "cafe.js"), "");
+  writeFileSync(join(install, "package.json"), JSON.stringify({ name: "@blrbiran/cafe", version: opts.install ?? "0.2.0" }));
+  return { home, env: { CAFE_HOME: home }, own: join(install, "bin", "cafe.js"), bin: join(dir, "bin", "cafe.js") };
 }
 
 describe("launchTarget", () => {
-  it("runs the Home's healthy current release when it speaks a newer protocol", () => {
-    const s = setup({ protocol: PROTOCOL_VERSION + 1 });
+  it("runs the Home's healthy current release when it is newer than this install", () => {
+    const s = setup();
     expect(launchTarget(s.own, s.env)).toBe(s.bin);
+    // A newer version on the same protocol (a same-protocol follow) also wins (A2).
+    const same = setup({ protocol: PROTOCOL_VERSION, version: "0.2.1", install: "0.2.0" });
+    expect(launchTarget(same.own, same.env)).toBe(same.bin);
   });
 
   it("runs this install when the Home has no current, or it cannot be read", () => {
-    expect(launchTarget(setup({ protocol: PROTOCOL_VERSION + 1, link: false }).own, { CAFE_HOME: "/nonexistent/cafe-home" })).toBeUndefined();
-    const s = setup({ protocol: PROTOCOL_VERSION + 1, link: false });
+    expect(launchTarget(setup({ link: false }).own, { CAFE_HOME: "/nonexistent/cafe-home" })).toBeUndefined();
+    const s = setup({ link: false });
     expect(launchTarget(s.own, s.env)).toBeUndefined();
-    const noState = setup({ protocol: PROTOCOL_VERSION + 1, lastGood: null });
+    const noState = setup({ lastGood: null });
     expect(launchTarget(noState.own, noState.env)).toBeUndefined();
   });
 
   it("never runs a candidate that has not passed its health check", () => {
-    const s = setup({ protocol: PROTOCOL_VERSION + 1, lastGood: "0.2.0" });
+    const s = setup({ lastGood: "0.2.0" });
     expect(launchTarget(s.own, s.env)).toBeUndefined();
   });
 
-  it("runs this install when current speaks the same, an older or no protocol", () => {
-    for (const protocol of [PROTOCOL_VERSION, PROTOCOL_VERSION - 1, undefined]) {
-      const s = setup({ protocol });
-      expect(launchTarget(s.own, s.env), String(protocol)).toBeUndefined();
+  it("runs this install when current is older, the same, or speaks an older or no protocol", () => {
+    for (const o of [{ protocol: PROTOCOL_VERSION - 1 }, { protocol: undefined }, { protocol: PROTOCOL_VERSION, version: "0.1.5" }, { protocol: PROTOCOL_VERSION, version: "0.2.0" }]) {
+      const s = setup(o);
+      expect(launchTarget(s.own, s.env), JSON.stringify(o)).toBeUndefined();
     }
   });
 
+  it("lets another build of the same version win only when this Home followed it", () => {
+    const stale = setup({ protocol: PROTOCOL_VERSION, version: "0.2.0+abcdef12", install: "0.2.0" });
+    expect(launchTarget(stale.own, stale.env), "a hub or checkout is never captured by a build").toBeUndefined();
+    const followed = setup({ protocol: PROTOCOL_VERSION, version: "0.2.0+abcdef12", install: "0.2.0", followed: "0.2.0+abcdef12" });
+    expect(launchTarget(followed.own, followed.env)).toBe(followed.bin);
+  });
+
+  it("runs a handover's trial release in that process only, even when it is older than current", () => {
+    const s = setup();
+    const trial = release(s.home, "0.1.9", PROTOCOL_VERSION);
+    writeFileSync(join(s.home, "update.json"), JSON.stringify({ lastGood: "0.3.0+abcdef12", trial: { pid: 4242, to: "0.1.9" }, log: [] }));
+    expect(launchTarget(s.own, s.env, 4242)).toBe(join(trial, "bin", "cafe.js"));
+    // The trial's own launcher does not send it on to the newer current (review C1).
+    expect(launchTarget(join(trial, "bin", "cafe.js"), s.env, 4242)).toBeUndefined();
+    expect(launchTarget(s.own, s.env, 4243), "another process").toBe(s.bin);
+  });
+
+  it("ignores a trial whose release does not declare the handover", () => {
+    const s = setup();
+    release(s.home, "0.1.8", PROTOCOL_VERSION, false);
+    writeFileSync(join(s.home, "update.json"), JSON.stringify({ lastGood: "0.3.0+abcdef12", trial: { pid: 4242, to: "0.1.8" }, log: [] }));
+    expect(launchTarget(s.own, s.env, 4242)).toBe(s.bin);
+  });
+
   it("hands over when the Home is reached through a symlink", () => {
-    const s = setup({ protocol: PROTOCOL_VERSION + 1 });
+    const s = setup();
     const alias = mkdtempSync(join(tmpdir(), "cafe-launch-alias-"));
     dirs.push(alias);
     symlinkSync(s.env.CAFE_HOME, join(alias, "home"), "dir");
@@ -61,7 +96,7 @@ describe("launchTarget", () => {
   });
 
   it("does not hand over to itself", () => {
-    const s = setup({ protocol: PROTOCOL_VERSION + 1 });
+    const s = setup();
     expect(launchTarget(s.bin, s.env)).toBeUndefined();
   });
 });

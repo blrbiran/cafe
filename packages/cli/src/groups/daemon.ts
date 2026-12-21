@@ -228,7 +228,7 @@ daemon
         },
         waitStopped: async () => {
           for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
-          await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
+          await (await import("../../../daemon/src/release/maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
         },
         prepare: toRoot ? () => { setConfigValue("mode", "root", f.cafeHome); roleSaved = true; } : undefined,
       }));
