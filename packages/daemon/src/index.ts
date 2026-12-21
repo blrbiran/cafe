@@ -157,7 +157,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   }
   const notes: string[] = [];
   if (decision.kind === "recover") {
-    const recovery = recoverTrial(home, decision.trial, SCHEMA_VERSION);
+    const recovery = recoverTrial(home, decision.trial, SCHEMA_VERSION, "it stopped before it could serve", alive);
     if (recovery.kind === "forward") {
       releaseLease();
       opts.handover!.execve(process.execPath, [process.execPath, ...process.execArgv, join(home, "releases", recovery.to, "bin", "cafe.js"), "daemon", "run", ...opts.handover!.options]);

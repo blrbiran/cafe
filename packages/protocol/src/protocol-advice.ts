@@ -38,18 +38,18 @@ export function protocolRefusal(advice: ProtocolAdvice): string {
 }
 
 /**
- * Round 171 (#27): what a child does when its hub refused it for running another protocol. Over TLS
- * `cafe update follow` fetches the hub's release, or says the hub is the older one; on plaintext there
- * is no authenticated channel to fetch code over, so a person installs the hub's release here.
+ * Round 171/172 (#27): what a child does when its hub refused it for running another protocol. Over TLS
+ * it follows the hub's release by itself (`cafe update follow` does it now, or says the hub is the
+ * older one); on plaintext there is no authenticated channel to fetch code over, so a person installs it.
  */
 export function hubRefusalNext(encrypted: boolean): string {
   return encrypted
-    ? "cafe update follow (it installs the hub's release here, or says to upgrade the hub if the hub is older)"
+    ? "nothing: this machine installs the hub's release by itself (cafe update status shows how far; cafe update follow does it now, or says to upgrade the hub if the hub is older)"
     : "install the hub's cafe release on this machine (or upgrade the hub if it is the older one), then cafe daemon restart";
 }
 
 /** Round 171: the hub's step for a machine it refused, by which side is older. */
 export function refusedMachineNext(name: string, theirs: number, encrypted: boolean): string {
   if (theirs > PROTOCOL_VERSION) return `${name} runs a newer cafe: upgrade this machine`;
-  return encrypted ? `on ${name}: cafe update follow` : `install the same cafe release as this machine on ${name}`;
+  return encrypted ? `${name} installs this release by itself when it reconnects (cafe update follow on ${name} does it now)` : `install the same cafe release as this machine on ${name}`;
 }

@@ -28,14 +28,18 @@ export type Recovery = { kind: "start"; note?: string } | { kind: "forward"; to:
  * will run next opens (this release when it recovers at start; `trial.fromSchema` when the trial itself
  * failed and falls back). The caller holds the writer lease and the database is closed.
  *
- * - `handover`/`stopped`: never started, or a person stopped it: cleared, nothing recorded as failed.
+ * - `stopped`, or `handover` while its process is still alive (it lost the race for the lease and is
+ *   leaving): cleared, nothing recorded as failed.
+ * - `handover` with its process gone: it died before it could take the lease (a release that cannot
+ *   even load): held like a failure; nothing to restore, it never opened the database.
  * - `running`: failed before any Host link: restore its backup when the next release cannot open the
  *   migrated database (only the trial's own local writes are lost); hold the release.
  * - `networked`: peers may hold its events, so never restored. Next release can open it: hold, go on.
  *   Cannot: recover forward (the trial's release is the only one that opens it), promoted with a hold.
  */
-export function recoverTrial(home: string, trial: Trial, ceiling: number, error = "the update did not finish starting"): Recovery {
-  const failed = trial.phase === "running" || trial.phase === "networked";
+export function recoverTrial(home: string, trial: Trial, ceiling: number, error = "the update did not finish starting", alive: (pid: number) => boolean = () => false): Recovery {
+  const diedLoading = trial.phase === "handover" && trial.pid !== process.pid && !alive(trial.pid);
+  const failed = trial.phase === "running" || trial.phase === "networked" || diedLoading;
   const schema = diskSchema(join(home, "cafe.db"));
   const tooNew = schema !== undefined && schema > ceiling;
   if (failed && tooNew && trial.phase === "networked" && existsSync(join(home, "releases", trial.to))) {

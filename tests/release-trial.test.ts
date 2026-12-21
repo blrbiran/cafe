@@ -34,16 +34,23 @@ describe("decideTrial", () => {
 });
 
 describe("recoverTrial", () => {
-  it("clears a trial that never took the lease, or that a person stopped, without holding it", () => {
+  it("clears a trial still leaving after it lost the race, or that a person stopped, without holding it", () => {
     for (const phase of ["handover", "stopped"] as const) {
       const h = home();
       writeUpdateState(h, { updatedAt: 0, log: [], trial: trial({ phase }) });
-      expect(recoverTrial(h, trial({ phase }), 14).kind).toBe("start");
+      expect(recoverTrial(h, trial({ phase }), 14, "x", () => true).kind).toBe("start");
       const s = readUpdateState(h);
       expect(s.trial).toBeUndefined();
       expect(s.hold).toBeUndefined();
       expect(s.log).toEqual([]);
     }
+  });
+
+  it("holds a trial that died before it could take the lease (a release that cannot load)", () => {
+    const h = home();
+    writeUpdateState(h, { updatedAt: 0, log: [], trial: trial({ phase: "handover" }) });
+    expect(recoverTrial(h, trial({ phase: "handover" }), 14, "it stopped before it could serve", () => false).kind).toBe("start");
+    expect(readUpdateState(h).hold).toMatchObject({ version: "0.2.1", reason: "failed" });
   });
 
   it("restores the pre-update copy of a trial that migrated and failed before any Host link", () => {

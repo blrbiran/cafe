@@ -8,22 +8,29 @@ export const PROTOCOL_VERSION = 10;
 
 /*
  * The cross-version contract (Round 171, #27; docs/superpowers/specs/2026-12-21-cafe-hub-release-follow-design.md
- * §3.3). One protocol per network still holds; these are the only things an OLDER cafe relies on in a
- * NEWER one, because a child's installed `cafe update follow` stages, starts and may stop its hub's newer
- * release. Change them only together with a bootstrap note. tests/release-contract.test.ts pins them.
+ * §3.3, and Round 172's 2026-12-21-cafe-in-place-handover-design.md §3.10). One protocol per network still
+ * holds; these are the only things an OLDER cafe relies on in a NEWER one (and, for 7–8, the reverse within
+ * one handover). Change them only together with a bootstrap note. tests/release-contract.test.ts pins them.
  *   1. JSON-RPC over `/ws`: method `initialize`; `token` and `protocolVersion` read from the raw hello
  *      before its schema; a refusal is error code `protocol_mismatch` (after the token check).
  *   2. Hub, TLS listener, enrolled client certificate: GET /api/release → { version, protocolVersion,
  *      bytes, sha256 }; GET /api/release.tgz → those bytes, an npm-style tarball (package/…).
  *   3. The staged release: `cafe --version`, `cafe protocol-version`, `cafe schema-version` (one line
  *      each); GET /api/health { version, pid, homeId }; GET /api/snapshot 200; POST /api/drain and its
- *      authorization and reply; POST /api/shutdown honouring x-cafe-expected-*; the job argv
- *      `<node> <current>/bin/cafe.js daemon run`; `homeId(home)`; config.yml `port` and `security.tls`.
- *   4. The Home: `current` → releases/<version>; releases/<v>/package.json `cafe.protocol`;
- *      update.json { current, lastGood, previousGood, pending, log[] (action apply | rollback | follow) };
- *      the sidecar locks daemon-lease.db, maintenance-lock.db and daemon.lock; `CAFE_HOME` or ~/.cafe.
+ *      reply; POST /api/shutdown honouring x-cafe-expected-*; the job argv
+ *      `<node> <current>/bin/cafe.js daemon run` (kept for a Round 171 updater's first hop).
+ *   4. The Home: `current` → releases/<version>; releases/<v>/package.json `cafe.protocol` and (Round 172)
+ *      `cafe.handover: 1`; update.json { current, lastGood, previousGood, pending, followed, hold, trial,
+ *      log[] (action apply | rollback | follow | trial) }; the sidecar locks daemon-lease.db,
+ *      maintenance-lock.db and daemon.lock; `CAFE_HOME` or ~/.cafe.
  *   5. The Home links: extension/cafe.js, extension/package.json, skill.
  *   6. TLS: the CA pin, the Host ID encoding `hostIdFromCertificate` reads, client-certificate enrolment.
+ *   7. Round 172, the handover: a daemon writes update.json `trial` { to, from, fromBin, fromSchema, pid,
+ *      reason, phase, at, backup?, options } last, keeps `daemon.lock` (its PID), and `execve`s
+ *      `<node> <execArgv> releases/<to>/bin/cafe.js daemon run <options>` in the same process.
+ *   8. A release declaring `cafe.handover: 1` has a launcher that runs `trial.to` in that PID, and a
+ *      `daemon run` that takes over a `daemon.lock` holding its own PID, settles or promotes the trial,
+ *      and on failure `execve`s `trial.fromBin daemon run <options>`.
  */
 export const DEFAULT_PORT = 4777;
 

@@ -1,30 +1,31 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
-import { Command, Option } from "commander";
+import { join, resolve } from "node:path";
+import { Command } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { MAX_DRAIN_MS } from "@cafe/protocol";
-import { secondsOption } from "../numeric-options.ts";
 import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
-import { cafeVersion, out } from "../context.ts";
+import { out } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
 export function registerUpdate(program: Command): void {
 
-const update = program.command("update").description("upgrade this machine's cafe: follow the hub's release, check npm, apply or roll back a release");
+const update = program.command("update").description("upgrade this machine's cafe: it follows its hub by itself; check npm, apply or roll back a release");
 update
   .command("status")
-  .description("current / lastGood / pending release and the running daemon")
+  .description("this machine's releases, the running one and any update in progress")
   .action(async () => {
     const s = await (await import("../update.ts")).updateStatus(cafeHome());
+    const { updateLines } = await import("../update-line.ts");
+    const last = s.log.at(-1);
     const lines = [
       `current:  ${s.current ?? "(none)"}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}`,
       `lastGood: ${s.lastGood ?? "(none)"}`,
-      `pending:  ${s.pending ?? "(none)"}`,
       `running:  ${s.running ? `${s.running.version} (pid ${s.running.pid})${s.running.draining ? " [draining]" : ""}` : `unconfirmed (${s.runningUnconfirmed})`}`,
-      ...(s.log.length ? [`last:     ${s.log.at(-1)!.action} ${s.log.at(-1)!.ok ? "ok" : `failed: ${s.log.at(-1)!.error ?? ""}`}`] : []),
+      ...(s.trial ? [`updating: to ${s.trial.to} (${s.trial.phase}) since ${new Date(s.trial.at).toISOString()}`] : []),
+      ...(last ? [`last:     ${last.action} ${last.from ?? "?"} → ${last.to ?? "?"} ${last.ok ? "ok" : `failed: ${last.error ?? ""}`}`] : []),
+      ...updateLines(s.update ?? (s.hold ? { hold: s.hold } : undefined)).map((line) => `update:   ${line}`),
     ];
     out(lines.join("\n"), s);
   });
@@ -33,22 +34,19 @@ update
   .description("running version vs the latest published version")
   .action(async () => {
     const { checkUpdate, describeUpdateCheck } = await import("../update.ts");
-    const c = await checkUpdate(cafeHome());
+    const c = await checkUpdate();
     const { installRoot } = await import("../../../daemon/src/paths.ts");
     out(describeUpdateCheck(c, { usesHub: usesHub(loadConfig()), checkout: installRoot()?.kind === "checkout" }), c);
   });
 update
   .command("apply")
-  .description("stage a release, drain, switch current, start and health-check; rolls back on failure")
+  .description("update this machine in place to a release of the same protocol; falls back by itself on failure")
   .option("--file <tgz>", "local release tarball (offline)")
   .option("--version <version>", "download this version from npm, then apply it")
   .option("--sha256 <hex>", "expected sha256 of the tarball (optional; warns when absent)")
-  .addOption(new Option("--timeout <s>", "drain timeout in seconds").argParser(secondsOption(true, MAX_DRAIN_MS)).default(30_000, "30"))
   .action(async (o) => {
     const updater = await import("../update.ts");
-    const home = cafeHome();
-    const expectedEndpoint = updater.resolveUpdateEndpoint(home, true);
-    let file: string | undefined = o.file;
+    let file: string | undefined = o.file && resolve(o.file);
     let tmp: string | undefined;
     if (!file && o.version) {
       tmp = mkdtempSync(join(tmpdir(), "cafe-update-"));
@@ -59,51 +57,35 @@ update
     }
     if (!file) throw new Error("give --file <tgz> or --version <x>");
     try {
-      const r = await updater.applyUpdate({ home, expectedEndpoint, file, sha256: o.sha256, drainTimeoutMs: o.timeout });
-      const svc = (await import("../service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: home, path: "" });
-      const serviceNote =
-        r.ok && existsSync(svc.file) && !readFileSync(svc.file, "utf8").includes(join(cafeHome(), "current", "bin", "cafe.js"))
-          ? "\nautostart still points at the old entry; run `cafe daemon install` to point it at current"
-          : "";
-      out(
-        `update ${r.ok ? "ok" : "FAILED"}: ${r.from ?? "?"} → ${r.to}${r.rolledBack ? " (rolled back)" : ""}\nhealth: ${r.health.ok ? r.health.version : r.health.error}${r.warning ? `\n${r.warning}` : ""}${serviceNote}`,
-        r,
-      );
-      if (!r.ok) process.exitCode = 1;
+      const r = await updater.requestUpdate(cafeHome(), "apply", { file, ...(o.sha256 ? { sha256: o.sha256 } : {}) });
+      printOutcome(r as import("../update.ts").UpdateOutcome);
     } finally {
       if (tmp) rmSync(tmp, { recursive: true, force: true });
     }
   });
 update
   .command("follow")
-  .description("install the release this machine's hub runs (a machine that joined its hub with an invitation)")
+  .description("install the release this machine's hub runs now (it also does so by itself)")
   .action(async () => {
     const home = cafeHome();
-    const updater = await import("../update.ts");
-    const expectedEndpoint = updater.resolveUpdateEndpoint(home, true);
-    const running = (await updater.updateStatus(home)).running?.version ?? cafeVersion();
-    const r = await (await import("../update-follow.ts")).followHub(home, running, { expectedEndpoint });
-    if (!r.followed) return out(`this machine already runs its hub's release (cafe ${r.running})`, r);
-    const a = r.result;
-    out(
-      [
-        `follow ${a.ok ? "ok" : "FAILED"}: ${a.from ?? "?"} → ${a.to} (the hub's release, protocol ${r.release.protocolVersion})`,
-        `health: ${a.health.ok ? a.health.version : a.health.error}`,
-        ...(a.backup ? [`database backup before the update: ${a.backup}`] : []),
-        ...(a.warning ? [a.warning] : []),
-        ...(a.ok ? [await sessionsLine(home)] : []),
-      ].join("\n"),
-      r,
-    );
-    if (!a.ok) process.exitCode = 1;
+    const r = await (await import("../update.ts")).requestUpdate(home, "follow");
+    if ("kind" in r) {
+      const hub = r.hub ? `cafe ${r.hub.version}` : "its release";
+      return out(r.kind === "newer_here" ? `this machine runs a newer release than its hub (${hub}); upgrade the hub` : `this machine already runs its hub's release (${hub})`, r);
+    }
+    printOutcome(r, r.ok ? await sessionsLine(home) : undefined);
   });
 update
   .command("rollback")
-  .description("switch back to the last-known-good release and restart")
-  .action(async () => {
-    const r = await (await import("../update.ts")).rollbackUpdate({ home: cafeHome() });
-    out(`rollback ${r.ok ? "ok" : "FAILED"}: → ${r.to}\nhealth: ${r.health.ok ? r.health.version : r.health.error}`, r);
-    if (!r.ok) process.exitCode = 1;
+  .description("go back to the previous release (with --restore: also its database copy, losing what was written since)")
+  .option("--restore", "with no daemon running: restore the database copy taken before the current release")
+  .action(async (o) => {
+    const updater = await import("../update.ts");
+    const { ownDaemonRunning } = await import("../context.ts");
+    const r = !o.restore && (await ownDaemonRunning())
+      ? await updater.requestUpdate(cafeHome(), "rollback") as import("../update.ts").UpdateOutcome
+      : await updater.rollbackOffline(cafeHome(), { restore: !!o.restore });
+    printOutcome(r);
   });
 
 program
@@ -121,6 +103,13 @@ program
     const { SCHEMA_VERSION } = await import("@cafe/daemon");
     out(String(SCHEMA_VERSION), { schemaVersion: SCHEMA_VERSION });
   });
+}
+
+/** One outcome in plain words (the same for follow, apply and rollback); exit 1 when it failed. */
+function printOutcome(r: import("../update.ts").UpdateOutcome, extra?: string): void {
+  const head = r.pending ? `${r.action} still running` : `${r.action} ${r.ok ? "ok" : "FAILED"}`;
+  out([`${head}: ${r.from ?? "?"} → ${r.to}`, ...(r.error ? [r.error] : []), ...(r.warning ? [r.warning] : []), ...(extra ? [extra] : [])].join("\n"), r);
+  if (!r.ok) process.exitCode = 1;
 }
 
 /**

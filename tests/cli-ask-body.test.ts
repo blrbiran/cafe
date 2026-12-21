@@ -44,8 +44,6 @@ it.each([
   [["ask", "--timeout", "0.0001", "--body-file", "missing.txt"], "--timeout"],
   [["ask", "--deadline", "1.5", "--body-file", "missing.txt"], "--deadline"],
   [["wait", "T1", "--report-wait", "nan"], "--report-wait"],
-  [["update", "apply", "--timeout", "nan"], "--timeout"],
-  [["update", "apply", "--timeout", "1e-400"], "--timeout"],
   [["channel", "threads", "fixture", "--after", "9007199254740990.5"], "--after"],
   [["channel", "threads", "fixture", "--after", "nan"], "--after"],
   [["daemon", "drain", "--timeout", "-1"], "--timeout"],

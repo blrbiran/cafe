@@ -11,7 +11,9 @@ import { startDaemon, useCleanup } from "./helpers.ts";
  * launcher drive a NEWER release, so these shapes must not change with a protocol. The parts with
  * their own tests: the raw-first protocol read (versions.test.ts), GET /api/release(.tgz)
  * (release-route.test.ts), the launcher's reading of the Home (launch.test.ts), the Home links
- * (home-links.test.ts) and the whole flow on real releases (scripts/check-hub-follow.ts).
+ * (home-links.test.ts) and the whole flow on real releases (scripts/check-hub-follow.ts). Round 172's
+ * handover (items 7–8): the trial record (release-handover.test.ts), the launcher's rule 1
+ * (launch.test.ts), the own-PID marker and execve (handover-exec.test.ts), the trial (release-trial.test.ts).
  */
 const cleanup = useCleanup();
 const bin = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");

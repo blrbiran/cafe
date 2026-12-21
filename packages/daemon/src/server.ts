@@ -28,8 +28,8 @@ import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
-import { AUTHENTICATED_MAINTENANCE_PATH, UPDATE_MAINTENANCE_PATH } from "./api/update-maintenance.ts";
 import { updateHealth, type UpdateHealth } from "./release/health.ts";
+import { applyFile, followNow, rollbackNow } from "./release/commands.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -1532,10 +1532,27 @@ const ROUTES: Route[] = [
     if (id !== undefined && (expectedPid !== String(process.pid) || expectedHome !== id)) {
       throw new RpcError("conflict", "the daemon changed before shutdown; no shutdown was scheduled");
     }
-    daemon.updateMaintenance.commitManualStop();
     send(res, 200, id === undefined ? { ok: true } : { ok: true, pid: process.pid, homeId: id });
     setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
     return;
+  } },
+  // Round 172 (#27 A2, spec §3.7): updates run in the daemon. 202 once the release passed its preflight:
+  // this process is about to be replaced, so the CLI waits for the outcome on /api/health.
+  { method: "POST", path: "/api/update/follow", handler: async ({ daemon, req, res }) => {
+    requireOperator(daemon, req, "updating this machine requires the local operator credential");
+    const outcome = await followNow(updateHost(daemon));
+    return send(res, outcome.kind === "started" ? 202 : 200, outcome);
+  } },
+  { method: "POST", path: "/api/update/apply", handler: async ({ daemon, req, res }) => {
+    requireOperator(daemon, req, "updating this machine requires the local operator credential");
+    const body = await readJsonObject(req);
+    if (typeof body.file !== "string" || !body.file) throw new RpcError("bad_request", "file is required");
+    if (body.sha256 !== undefined && (typeof body.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(body.sha256))) throw new RpcError("bad_request", "sha256 must be 64 hex characters");
+    return send(res, 202, await applyFile(updateHost(daemon), body.file, body.sha256 as string | undefined));
+  } },
+  { method: "POST", path: "/api/update/rollback", handler: async ({ daemon, req, res }) => {
+    requireOperator(daemon, req, "updating this machine requires the local operator credential");
+    return send(res, 202, await rollbackNow(updateHost(daemon)));
   } },
   { method: "POST", path: "/api/drain", handler: async ({ daemon, req, res }) => {
     const body = await readJsonObject(req);
@@ -1598,6 +1615,8 @@ for (const route of ROUTES) {
   else if (!EXACT_ROUTES.has(`${route.method} ${route.path}`)) EXACT_ROUTES.set(`${route.method} ${route.path}`, route);
 }
 
+const updateHost = (daemon: Daemon) => ({ home: daemon.store.home, handover: daemon.handover, follow: daemon.follow });
+
 /** Round 172 (#27 A2): the `update` block of /api/health, present only when it has something to say. */
 function withUpdate(daemon: Daemon): { update?: UpdateHealth } {
   const update = updateHealth(daemon.store.home, daemon.handover, daemon.follow, daemon.refusedSession);
@@ -1618,8 +1637,6 @@ export function apiRouteFor(method: string, path: string): string | undefined {
 
 async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string, buildBehind: () => boolean = () => false): Promise<void> {
   const path = url.pathname;
-  if (path.startsWith(UPDATE_MAINTENANCE_PATH)) return daemon.updateMaintenance.handle(req, res, path);
-  if (path.startsWith(AUTHENTICATED_MAINTENANCE_PATH)) return daemon.updateMaintenance.handleAuthenticated(req, res, url);
   const m = req.method ?? "GET";
   const c: ApiContext = { daemon, req, res, url, path, m, webStale, recent, webEntry, buildBehind };
   if (m !== "GET" && SUPERVISED_WRITES.has(path)) daemon.assertSupervisorReady();

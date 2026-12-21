@@ -86,6 +86,9 @@ const BEFORE: string[] = [
   "POST /api/root",
   "POST /api/reload",
   "POST /api/shutdown",
+  "POST /api/update/follow",
+  "POST /api/update/apply",
+  "POST /api/update/rollback",
   "POST /api/drain"
 ];
 

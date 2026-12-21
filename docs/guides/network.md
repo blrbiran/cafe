@@ -32,7 +32,7 @@ Wait for `registered as`. The first invitation says this machine became the hub.
 
 ### Machine A · Connect, ask, and follow up
 
-Run the `cafe connect` command printed on B before starting your daemon. A joins B's network on B's cafe release: when B moves to a newer release, `cafe update follow` on A installs it ([upgrading](operations.md#upgrading-across-protocol-versions)).
+Run the `cafe connect` command printed on B before starting your daemon. A joins B's network on B's cafe release: when B moves to a newer release, A follows it by itself (`cafe update follow` does it at once; [upgrading](operations.md#upgrading-across-protocol-versions)).
 
 ```bash
 cafe daemon start

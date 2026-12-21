@@ -1,0 +1,53 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { RpcError } from "@cafe/protocol/peer";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import type { FollowController, FollowOutcome } from "./follow.ts";
+import type { Handover } from "./handover.ts";
+import { describeRelease, stageRelease } from "./stage.ts";
+import { readUpdateState, releasesDir, type UpdateState } from "./state.ts";
+
+/**
+ * Round 172 (#27 A2, spec §3.7): what `POST /api/update/{follow,apply,rollback}` do. Each answers once
+ * the release passed its preflight (`{ to }`, 202: the process is about to be replaced) or with why not.
+ */
+type Host = { home: string; handover?: Handover; follow?: FollowController };
+
+function handoverOf(d: Host): Handover {
+  if (!d.handover) throw new RpcError("update_unsupported", "this daemon was not started by cafe daemon run, so it cannot update itself in place");
+  return d.handover;
+}
+
+/** `cafe update follow`: one check now, ignoring a hold and the quiet moment. */
+export async function followNow(d: Host): Promise<FollowOutcome> {
+  if (!d.follow) throw new RpcError("not_a_child", "this machine does not use a hub, so there is no hub release to follow\nnext: on a hub or a single machine, install the new release (npm install -g @blrbiran/cafe) and run any cafe command");
+  const outcome = await d.follow.check("manual");
+  if (outcome.kind === "blocked") throw new RpcError("follow_blocked", outcome.reason);
+  if (outcome.kind === "failed") throw new RpcError("follow_failed", outcome.error);
+  if (outcome.kind === "busy") throw new RpcError("update_busy", "an update of this machine is already in progress");
+  return outcome;
+}
+
+/** `cafe update apply`: a release file of this daemon's protocol. */
+export async function applyFile(d: Host, file: string, sha256?: string): Promise<{ to: string; warning?: string }> {
+  let warning: string | undefined;
+  const started = await handoverOf(d).start(async () => {
+    const staged = await stageRelease(d.home, { file, sha256, protocol: PROTOCOL_VERSION, ownProtocol: PROTOCOL_VERSION });
+    warning = staged.warning;
+    return staged;
+  }, { reason: "apply", waitQuiet: false });
+  return { ...started, ...(warning ? { warning } : {}) };
+}
+
+/** The release a rollback returns to: `lastGood` after a refused fallback, else `previousGood`. */
+export function rollbackTarget(s: UpdateState): string | undefined {
+  return s.current && s.lastGood && s.current !== s.lastGood ? s.lastGood : s.previousGood;
+}
+
+/** `cafe update rollback` with a running daemon: a handover to the previous release (spec §3.7). */
+export async function rollbackNow(d: Host): Promise<{ to: string }> {
+  const to = rollbackTarget(readUpdateState(d.home));
+  const dir = to && join(releasesDir(d.home), to);
+  if (!to || !dir || !existsSync(dir)) throw new RpcError("no_rollback", "there is no previous release on this machine to roll back to");
+  return handoverOf(d).start(() => describeRelease(dir, d.home), { reason: "rollback", waitQuiet: false });
+}
