@@ -4,6 +4,60 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 174 — Home 生命周期、任务收尾与 dogfooding 复核
+
+**范围与决策。** 本轮继续用协议 10、schema v14，一个网络一个协议；跨版本引导仍在 `packages/protocol/src/version.ts`，更新仍走 daemon 原地交接，启动版本由 `launch.ts` 统一选。不做 canary、`daemon restart` 改 execve、M8 或 Web 列表虚拟化。0.2.0 未发布，npm publish 仍由 owner 决定。外部信号、旧台账归档及生产库未改动。
+
+**设计与实现。** 规格和计划按 Home 管理、运行收尾、只读探测、历史补齐拆分在 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`，均先经独立规格评审再实施。#483 独立审查发现无父子链接的委派、仍未记账的 replacement 和重启后未重连的执行都可造成错误终态判定；本轮不加依赖历史扫描的猜测逻辑，保留原强停止准入。
+
+1. **#493/#485/#487：Home 生命周期与配置。** 本机 `daemon start/stop/restart/status` 从同一 Home 找实际监听实例；普通命令仍尊重显式连接地址。`daemon.endpoint.json` 是在 writer lease 下发布的定位线索，PID/健康归属才用来确认，不靠裸 PID 停进程。拒绝无效端口、保留待生效设置；重启验证新配置后才动旧进程，合法换端口可沿原生 job 或独立启动路径。`config set` 错误按目标字段给出简明 `error`/`next`。
+2. **CLI 的真实结果。** #476/#477 修复根版本选项和更新参数冲突、npm 下载失败后清理、坏包与协议不匹配的稳定诊断。#475/#479 子机用 hub 而非 npm 判版本，排空区分手动和正在交接。#478 显式目标和广播冲突拒绝。#480 命名查团队的筛选选项不冒充独立入口；#481 保留附件读/上传/下载的错误类别。#488 频道名提示复用规范化；#491 取消成功回执带实际请求的精确 Thread/Order。
+3. **成员与地址。** #486 Web 复用按 rosterDir/member 停单成员，零停止如实报告；即使列表刷新失败，已确认的停止也单独显示，CLI 明确列出团队成员。#490 在 daemon 校验有效启动目录，不把不存在目录说成 Node 不存在。#489 中文或带空格的展示名可保留，命令可复制地址优先使用确定能解析到该 Host 的标签或稳定标识。
+4. **#484/#494：headless 运行收尾。** 模型失败或明确中断后的文字不当 final；缺少完成证据不报成功。保留可归属的中间结果，只凭证据归因和报告 `started`。对话框上限的确切原因由 supervisor 记录；测试者遇到现场停机可看 daemon/worker 日志核对。
+5. **#473：只读探测首批。** 每次现场探测确认真实工具，忽略无法确认对应实际运行内容的旧缓存。版本和工具探测用同一隔离环境和选定命令；用实际文件身份发现启动间的普通替换，不整读大二进制。发布包走查发现 `barista start` 会把临时超时当成终止失败、删除正等重试的 worker：现保留短、慢重试，只有确定失败才清理。持久复用、checkout 构建产物和托管服务最初超时根因未宣称解决。
+
+6. **#376/#474：关闭历史的窄修复。** 当前认证 Root 的复制链路上线后，child 分页查本地缺路由的旧 Order，用现有 `log/prior` 的一页完整记录匹配创建和实际关闭（若有取消也须匹配），以 Root 日志的位置确认先后。只追加可证明的原路由，不重折叠实时任务状态、不倒退复制游标。旧位置已被占用时复用 Store 的保留事件逻辑；无足够证据则在 health/doctor 留诊断，不扩大授权。反向明文 child 的独有旧史导入不在本轮范围。
+
+**门禁与现场。**
+
+- 全量首轮 3026 过、3 跳过、53 失败（并行编辑和高负载；起初失败 25 个文件）。自动隔离复跑 24 个文件转绿，剩 doctor 文件中的旧显式远端状态夹具和超时。修正夹具按本机 Home 查 TLS 后，定向复跑 doctor 29/29；其余 final review 边界 3/3，CLI/daemon 夹具 8/8。不把首轮失败的全量命令写成全绿。稳定构建的精确全量结果以推送后的 CI 核对。
+- 最终 typecheck、Web 类型检查、authority drill 11/11、离线路由 74/74 通过。先一版两机打包跟随与回滚 13/13 通过，最终合并树由 CI 再跑；新增原生 CI 用例独立核对合法端口迁移不替换 job 定义。
+- 多机压力对比 1 轮，本分支 209/209、基线 202/202，无新增失败。写页门禁每单 182.800 → 182.817 页（+0.01%，上限 +1%）。`perf-read --quick` 2,000 Threads：200 行 snapshot p50 28.9ms，列表 44.0ms，50 行 full channel 10.5ms；共享机高负载，数字只作本次 smoke。
+- 本地新包从临时 prefix 安装，20/20 冒烟检查通过。真实 Pi 1.7.0、OMP 19.4.1 均以默认只读启动并完成注册；这不是原生服务停机/冷启动现场复现。未调用付费模型。`round-174` 保留以便审阅，不删分支。接手用 `git log`、`cafe daemon status`、`cafe doctor` 和 `gh run list --branch main` 核对当前提交、现场、CI。
+
+- 已快进合入本地 `main`，合并后 typecheck 和 6 文件 88/88 通过。**尚未推送、尚无本轮 CI**：auto mode 拦下 `git push origin main`，需要审查待推各提交中外部台账的现场标识及归档历史。不要只看最终文件状态。经用户确认公开范围后再推送、看 CI（含原生端口迁移）。
+- **本机未重启**：auto mode 要求确认后才能重启既有 daemon。命令未执行；旧进程仍在服务（0.2.0、协议 10、schema v14，8 个 agent）。`cafe doctor` 无失败，仍有 headless 新鲜度和 Web 构建提示。获准后重建 Web（分支切换会更新 mtime），再重启并复查 daemon 日志、status、doctor。没有远程改动或现场数据写入。
+
+已发布版本升级走查需从 npm 下载并实际运行已发布的 Cafe。auto mode 阻止了这一步，本轮未改用其他方式执行；本地新包走查与该步骤分开。发布仍需补跑完整 `gate:release`，包括明确授权的旧包升级。
+
+**待办与给台账维护者的建议。**（台账由测试者修改；下列是新判据，不要求依旧评）。
+
+```text
+#376｜部分解决。ssh1 已据测试者报告完成协议 10 / schema 14 手动引导。保留空 child 的 Root 历史重放和合成创建去重；复测 #474 的现场四笔。反向旧明文 child 的独有历史不承诺自动进入已认证 Root/peer，不放宽来源校验。
+#474｜请复测后关。Root → child 只在一页内有完整历史、精确创建和实际关闭/取消一致、路由在关闭前时补入；按事件 ID 幂等，原 close、目标终态、后续回合和复制游标不变。若原 origin_seq 已占用，新行存 NULL 且计入 originSeqReused。大或证据不完整的历史只报告无法核对；不要清空游标/旧标记。请复测 ssh1 原四笔（含先取消的那笔），核对原路由 ID、终态及 doctor。
+#457｜部分解决，等 owner 发布 0.2.0。发布前 gate:release；同一发布提交移除 README 中英、network 中英和站点首页 5 处 until-published，再按 README 用全新 npm 安装复测。
+#473｜部分解决。旧缓存不再影响启动；同一选定命令/参数在隔离环境现场检查，避免大文件内容读，超时可区分阶段并自动重试。持久复用待可证实发行形态，不要求给 .ts 直接放开缓存。待用原 launchd/systemd 环境复测冷启动并采集具体 `probe_timeout:` 原因。
+#475｜建议已修。子机用已确认的 hub 构建/协议比较，未知或上次已知时 npm 仅参考，JSON upToDate 为 null；回滚/hold 如实显示，不称从未更新。确认 hold 与 lastError 同时存在时仍可见 hold 和下一步。
+#476｜建议已修。根 --version/-V 仍单行；update apply --version 真正读版本参数，值缺失拒绝，不假成功；--json 支持命令前、中、后。
+#477｜建议已修。缺文件、损坏归档、错误包、校验和/协议不匹配返回稳定错误码和下一步，不暴露 tar 退出码。隔离实测坏归档后 daemon 仍健康。
+#478｜建议已修。CLI 在联网、上传或建单前拒绝 --broadcast 与 --to 同用，notice 也一样；未扩展为新协议限制。
+#479｜建议已修。status、daemon status、doctor、ask 区分手动排空与正在升级；手动状态提示重启，交接提示等待。doctor 仅 warning 仍成功退出；daemon status JSON 带 health 摘要。ask 保留 daemon_draining，并指向相应状态检查。
+#480｜建议已修。--host/--channel 是命名团队查询的筛选器，无 <team> 给 missing_team 和 --all 指引；不增加无名全局选择器。
+#481｜建议已修。--attach 的本地读取失败、服务拒绝分开；下载不存在的附件保留 not_found，不把错误码塞两次。正常传输不变。
+#482｜观察。旧统计随 7 天窗口消退；不猜历史跨队身份、不迁表。
+#483｜建议延后。父 done 不证明整个任务安全结束；先建立明确的任务准入/执行证据，不用扫描或不完整列表猜测。
+#484/#494｜建议已修代码路径，待真实 Pi/OMP stop/restart 复测。只有可归属的正常结束才能隐式 final；中止或证据不足只保留阶段内容，不生成假 done。Supervisor 日志可证对话框上限，Thread 不从通用 abort 猜。started 只按证据断言。
+#485/#487｜用隔离 Home 复测无效端口报错、坏配置可修复与原进程不被误判、合法改端口重启。config set port 拒绝 0/越界，TLS 0 是临时端口；保留内部和旧 fixture 读取 0。配置值按字段解析，负数报范围，不吐原始 Zod 数组。
+#486｜建议已修。Web 精确停 rosterDir/member，其他同目录成员保持在线；目标可从列表移除，不要求保留 running:false 行。零结果、刷新失败各自说明。复测窄屏同名名册和普通 barista。CLI 对 team roster 指向 team stop。
+#488｜建议已修。已有 #name 与 name 不误报；真新频道的提示只写一个 #。
+#489｜建议按修订判据复测。保留中文/带空格显示名；显式别名须符合地址语法，旧坏别名可删除，复制地址回退到可路由标识。同一网络的稳定 Host 优先，别名不得遮住另一个 Host。配置别名使用 host alias/unalias，不新增数组输入语法。
+#490｜建议已修。明确区分工作目录不存在、非目录、不可访问；仍保留真实 spawn 错误、缺 .cafe 和记忆目录的现有规则。
+#491｜建议已修。成功回执包含实际提交的 threadId/orderId/cancelled，保留原诊断，不二次查当前回合。错误行为不变。
+#493｜按新判据复测。daemon start/stop/restart/status 对继承 CAFE_DAEMON/CAFE_TOKEN 指向的另一个 Home 零请求；普通 cafe status 和 ask 仍可用显式连接目标。同 Home/PID 及旧监听已退出才确认 stop。旧版无端点记录又已改端口时可能需要按日志找回原配置，原生管理器排队取消没有重做。
+#492｜暂不改出口码约定。脚本可以读 daemon status --json 的 running；等有明确消费方再定两条状态命令是否统一。
+台账文件｜当前开放 24 项可读；历史归档 issue-20261119.archive.md 及 r198 关闭项导出缺失，测试者应从原副本恢复，不建议直接清除缺失指针。
+```
+
 ### Round 173 — Round 172 的收尾：回滚优先（M5）、TLS 证书 1/256 失败、只读探测超时自愈、root 地址不再被重启改写、子机 update check 对比 hub
 
 **owner 本轮裁定（选项框）。**

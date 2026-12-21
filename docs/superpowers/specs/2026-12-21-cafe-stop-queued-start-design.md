@@ -20,6 +20,10 @@ Record stop under the Home maintenance lock before sampling a possibly still-sta
 
 Explicit launch intent may clear the marker under the Home lock after local validation, as part of a start/restart or an install actually starting the job. Automatic retries/updates and unqualified foreground `daemon run` never clear it. Trial stopped by the marker is classified using the existing `stopped` phase, not a failed hold. This promise requires the binary actually selected by the job to implement the marker rule; mixed old/new service definitions or staged binaries need release verification.
 
+## Implementation review
+
+Service install establishes its Home before it dispatches a new job. Stop also checks owned job evidence for an otherwise uninitialized Home. A failed asynchronous trial startup is classified as stopped if the stop marker arrived during that operation. Explicit lifecycle commands still authorize a start under the Home lock; automatic protocol repair and update wait recovery cannot clear the marker. An isolated native launchd run and a child-process regression cover the queued invocation. Native matrix CI independently checks the job definition and that a refused invocation is not retried.
+
 ## Acceptance
 
 Test a stopped isolated Home with no process then run the same command a native manager runs: no listener/worker/writer, no automatic restart loop and no marker deletion. Test a stop during the pause between process launch and readiness, explicit start and restart after stop, and a healthy shutdown. Keep separate writer-proof tests for foreign Homes. Confirm the same sequence in an isolated native job or CI, keeping the actual job unchanged. Uninstall and other service registration semantics outside the above are unchanged.
