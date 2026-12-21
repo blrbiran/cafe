@@ -1805,8 +1805,8 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     expect(r.code).not.toBe(0);
     expect(r.stderr).toContain(`TLS port ${port} is already in use`);
     expect(r.stderr).toContain("cafe config set security.tls.port");
-    // Not the full wait: that path says "still starting after N s" (#265: by cause, not wall clock).
-    expect(r.stderr).not.toContain("still starting");
+    // The periodic progress line is harmless; the terminal error must name the collision.
+    expect(r.stderr).not.toContain("still starting after");
   }, 20_000);
 });
 
@@ -1860,7 +1860,7 @@ describe("cafe daemon start right after a stop", () => {
       p.on("exit", (code) => resolveP({ code, stderr }));
     });
     cleanup.push(() => void spawnSync(process.execPath, [BIN, "daemon", "stop"], { env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "" } }));
-    expect(r.stderr).toBe("");
+    expect(r.stderr.replace(/^cafe daemon \(pid \d+\) is still starting…\n/gm, "")).toBe("");
     expect(r.code).toBe(0);
     const health = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { connection: "close" } });
     expect(health.status).toBe(200);

@@ -240,9 +240,15 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     }
     if (trial) await trial.promoted;
     if (!opened.stopping) {
-      unpublishEndpoint = publishDaemonEndpoint(home, {
-        port: running.server.port, pid: process.pid, homeId: homeId(home), startedAt: running.daemon.startedAt,
-      });
+      try {
+        unpublishEndpoint = publishDaemonEndpoint(home, {
+          port: running.server.port, pid: process.pid, homeId: homeId(home), startedAt: running.daemon.startedAt,
+        });
+      } catch (error) {
+        // The local discovery hint is not the writer lease or HTTP readiness. A healthy promoted
+        // release must keep serving; the CLI can still verify it on the configured address.
+        running.daemon.log(`could not publish the daemon listener hint: ${(error as Error).message}`);
+      }
       // Failed startup must not undo a stop, nor may startup clear a newer stop request.
       if (stopped) {
         try { assertFileImage(marker, stopped); rmSync(marker); } catch { /* a changed marker stays */ }

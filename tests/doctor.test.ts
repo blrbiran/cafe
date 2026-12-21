@@ -428,9 +428,8 @@ describe("cafe daemon status shows TLS (#81A)", () => {
   it("prints the TLS port and whether daemon links use wss", async () => {
     const root = await startDaemon("root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const tmp = tempDir(cleanup, "cafe-status-tls-");
     const r = await new Promise<{ stdout: string }>((done) => {
-      const p = spawn(process.execPath, [BIN, "daemon", "status"], { env: { ...process.env, CAFE_HOME: tmp, CAFE_DAEMON: root.addr, CAFE_TOKEN: "t0k" } });
+      const p = spawn(process.execPath, [BIN, "daemon", "status"], { env: { ...process.env, CAFE_HOME: root.home, CAFE_DAEMON: "127.0.0.1:1", CAFE_TOKEN: "not-used-for-local-status" } });
       let stdout = "";
       p.stdout.on("data", (d) => (stdout += d));
       p.on("close", () => done({ stdout }));

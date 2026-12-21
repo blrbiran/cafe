@@ -28,7 +28,7 @@ export function isReservedHostLabel(d: Pick<DaemonRecord, "host" | "displayName"
 }
 
 export function hostUsesLabel(d: DaemonRecord, label: string): boolean {
-  return isReservedHostLabel(d, label) || d.aliases.includes(label);
+  return isReservedHostLabel(d, label) || d.aliases?.includes(label) === true;
 }
 
 /** A stable Host wins over any nickname. Ambiguous legacy names have no safe target. */
@@ -45,7 +45,7 @@ export function resolveHostLabel(label: string, daemons: DaemonRecord[]): string
 }
 
 function latestHostAlias(d: DaemonRecord | undefined, usable: (label: string) => boolean): string | undefined {
-  return d?.aliases.findLast((label) => !isReservedHostLabel(d, label) && usable(label));
+  return d?.aliases?.findLast((label) => !isReservedHostLabel(d, label) && usable(label));
 }
 
 /** Presentation only: a valid explicit alias, then the display name (which may contain spaces or Unicode). */

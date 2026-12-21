@@ -131,6 +131,9 @@ it("restarts the same Home from its bound endpoint onto a newly saved port", asy
   expect((await changed.exit).code, changed.output()).toBe(0);
   expect(changed.output()).toContain("restart required");
   const next = `http://127.0.0.1:${address.port}`;
+  const pending = cli(dir, "ask", "--json", "a pending port must not claim the daemon started");
+  expect((await pending.exit).code, pending.output()).toBe(1);
+  expect(JSON.parse(pending.output())).toMatchObject({ error: "daemon_config_pending", message: expect.stringContaining(base), next: "cafe daemon restart" });
   const previous = await (await fetch(`${base}/api/health`)).json();
   const restart = cli(dir, "daemon", "restart");
   try {

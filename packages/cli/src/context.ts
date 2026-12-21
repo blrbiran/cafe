@@ -444,7 +444,10 @@ export async function ensureDaemon(opts: { root?: boolean; explicit?: boolean } 
     throw new CliError("daemon_stopped", "the cafe daemon is stopped (someone ran cafe daemon stop)\nnext: cafe daemon start");
   }
   if (!process.env.CAFE_DAEMON && lastHealthCode === "ECONNREFUSED") {
-    await (await import("./local-management.ts")).captureHome().start({ auto: !opts.explicit });
+    const local = await (await import("./local-management.ts")).captureHome().start({ auto: !opts.explicit });
+    if (new URL(local.url).origin !== new URL(base()).origin) {
+      throw new CliError("daemon_config_pending", `Cafe is still running on ${local.url}; the configured listen port has not taken effect.\nnext: cafe daemon restart`);
+    }
   } else {
     await startLocalDaemon(opts);
   }

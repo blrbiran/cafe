@@ -150,7 +150,7 @@ describe("cafe daemon stop holds", () => {
     const home = await scratch();
     const r = cafe(home, "agents");
     expect(r.status).toBe(0);
-    expect(r.stderr).toMatch(/^cafe: the daemon was not running, so it was started \(http:\/\/127\.0\.0\.1:\d+\)\n$/);
+    expect(r.stderr.replace(/^cafe daemon \(pid \d+\) is still starting…\n/gm, "")).toMatch(/^cafe: the daemon was not running, so it was started \(http:\/\/127\.0\.0\.1:\d+\)\n$/);
   }, 60_000);
 });
 

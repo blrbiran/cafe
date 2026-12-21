@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { backUpDatabase, diskSchema, readUpdateState, writeUpdateState, type Trial } from "../packages/daemon/src/release/state.ts";
 import { decideTrial, promote, recoverTrial } from "../packages/daemon/src/release/trial.ts";
+import { runDaemon } from "../packages/daemon/src/index.ts";
 
 // Round 172 (#27 A2, spec §3.4): a handover's trial and every way it ends.
 const dirs: string[] = [];
@@ -111,6 +112,23 @@ describe("a trial a person stopped", () => {
     expect(s.hold).toBeUndefined();
     expect(s.trial).toBeUndefined();
   });
+});
+
+it("keeps a promoted daemon serving if the optional listener hint cannot be written", async () => {
+  const h = home();
+  mkdirSync(join(h, "daemon.endpoint.json"));
+  writeFileSync(join(h, "config.yml"), "port: 0\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+  writeUpdateState(h, { current: "0.2.0", updatedAt: 0, log: [], trial: trial({ pid: process.pid, at: Date.now() }) });
+  const logs: string[] = [];
+  const never = (): never => { throw new Error("unexpected exit or fallback"); };
+  const running = await runDaemon({ home: h, noSupervisor: true, version: "0.2.1", log: (line) => logs.push(line),
+    handover: { fromBin: "/new/bin/cafe.js", options: [], execve: never, exit: never } });
+  try {
+    const healthy = await fetch(`http://127.0.0.1:${running.server.port}/api/health`);
+    expect(await healthy.json()).toMatchObject({ version: "0.2.1" });
+    expect(readUpdateState(h)).toMatchObject({ current: "0.2.1", log: [expect.objectContaining({ action: "follow", ok: true })] });
+    expect(logs.join("\n")).toContain("could not publish the daemon listener");
+  } finally { await running.stop(); }
 });
 
 describe("promote", () => {
