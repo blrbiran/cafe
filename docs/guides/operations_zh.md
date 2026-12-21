@@ -38,7 +38,7 @@ retention:
 
 同一协议的升级用 `cafe update apply --file <release.tgz>`（或 `--version <x>` 从 npm 下载）：由 daemon 原地更新自己。daemon 一边照常服务，一边把版本暂存到 `~/.cafe/releases/<版本>` 并检查（`--sha256` 校验和、文件与协议、能否打开本机数据库、能否在当前 Node 上运行）；然后排空进行中的 Order、停掉 agent、把数据库复制到 `~/.cafe/backups/<版本>-pre-update`，在同一个进程里换成新版本：launchd、systemd 和自启动任务看到的还是同一个 daemon，任务定义不会被改写。新版本先试运行：能服务后成为 `current`（它之前的版本就是 `cafe update rollback` 回到的版本）；一分钟内起不来，就自己换回原来的版本——如果它已把 schema 推进到旧版本打不开、且还没连上网络，会先恢复那份副本。schema 只向前走：每次 daemon 启动都会把数据库迁到所在版本的 schema。`cafe update status` 显示各版本和进行中的更新；`cafe update rollback` 经 daemon 回到上一个版本，daemon 没在运行时离线切换（`--restore` 还会放回当前版本之前的数据库副本，之后写入的内容会丢失）。更新、`connector install` 和 `connector remove` 在同一 Cafe Home 共用 `maintenance-lock.db`。[原地更新设计](../superpowers/specs/2026-12-21-cafe-in-place-handover-design.md) · [跨协议升级与恢复](#跨协议升级)
 
-升级和回退只操作本机：用 `CAFE_HOME` 选择要维护的 Home，使用其配置中的固定端口。`CAFE_DAEMON` 若指向另一个地址，命令会拒绝执行。遇到 `update_writer_unconfirmed` 时，先核对该 Home 的运行进程及服务作业，确认是否仍有旧进程，再重试；不要通过改目标地址绕过检查。
+升级和回退只操作本机的 daemon：用 `CAFE_HOME` 选择 Home。它们需要该 Home 的本机 operator key，所以 `CAFE_DAEMON` 指向别的机器时会被拒绝。第一次更新之前的版本就是本机安装的 cafe（npm 或检出）：daemon 停止时 `cafe update rollback` 会回到它并启动它。
 
 ### 路由
 
@@ -97,4 +97,4 @@ open http://127.0.0.1:4777/
 
 ### 跨协议升级后的恢复
 
-`cafe update rollback` 切换前会检查上一个版本能否打开数据库。降级不会撤销数据库迁移：如果更新已把 schema 推进到上一个版本打不开的程度，先停 daemon，再执行 `cafe update rollback --restore`，它会放回更新前的副本（之后写入的内容会丢失）；否则向前修复。失败过或被回退的版本，在中心节点换成别的版本、或有人执行 `cafe update follow` 之前，不会再被自动跟随。[原地更新设计](../superpowers/specs/2026-12-21-cafe-in-place-handover-design.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
+`cafe update rollback` 切换前会检查上一个版本能否打开数据库。降级不会撤销数据库迁移：如果更新已把 schema 推进到上一个版本打不开的程度，先停 daemon，再执行 `cafe update rollback --restore`，它会放回更新前的副本（之后写入的内容会丢失）；否则向前修复。失败过或被回退的版本，在中心节点换成别的版本、或有人执行 `cafe update follow` 之前，不会再被自动跟随。即使本机安装的 cafe 比回退到的版本新，回退在重启后也仍然有效；重新安装别的版本、follow 或 apply 会结束它。[原地更新设计](../superpowers/specs/2026-12-21-cafe-in-place-handover-design.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
