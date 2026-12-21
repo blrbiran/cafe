@@ -53,7 +53,21 @@ export function managedAgentResumeStore(file = process.env.CAFE_AGENT_RESUME_FIL
   };
   return {
     daemonScope: file,
-    load: () => loadAgentState<AgentResumeState>(file, 8192),
+    load: () => {
+      const saved = loadAgentState<AgentResumeState>(file, 8192);
+      if (!saved) return;
+      // `daemon start` resolves Home paths; a foreground run may use an alias. Only rebase the
+      // local scope spelling when both names still resolve to this exact state file. The client
+      // still checks the rest of the scope and the daemon still checks the saved registration.
+      try {
+        const scope: unknown = JSON.parse(saved.scope);
+        if (Array.isArray(scope) && typeof scope[0] === "string" && scope[0] !== file && realpathSync(scope[0]) === realpathSync(file)) {
+          scope[0] = file;
+          return { ...saved, scope: JSON.stringify(scope) };
+        }
+      } catch { /* invalid or unrelated scope: let the client start with a fresh registration */ }
+      return saved;
+    },
     save: (state) => saveAgentState(file, state),
     queue: {
       put(item) {

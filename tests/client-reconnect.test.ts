@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -7,8 +7,25 @@ import { WebSocketServer } from "ws";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, defaultReconnectMaxMs } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { identity, startDaemon, waitFor } from "./helpers.ts";
+import { identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
+
+const cleanup = useCleanup();
+
+it("keeps the managed Agent ID when the same worker state is reopened through the real Home path", async () => {
+  const d = await startDaemon("rc-home-alias", { mode: "root" });
+  cleanup.push(d.stop);
+  const alias = join(tempDir(cleanup), "aliased-home");
+  symlinkSync(d.home, alias, "dir");
+  const through = (home: string) => new CafeClient({ daemon: d.addr, resumeStore: managedAgentResumeStore(join(home, "agent-identities", "worker.json")) });
+  const old = through(alias);
+  const next = through(d.home);
+  cleanup.push(() => { old.close(); next.close(); });
+  const agent = identity("keeper");
+  const first = await old.connect(agent);
+  old.close();
+  expect(await next.connect(agent)).toMatchObject({ agentId: first!.agentId });
+});
 
 describe("client reconnect", () => {
   it("keeps retrying while the daemon stays down, then re-registers", async () => {
