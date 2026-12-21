@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Command } from "commander";
-import { cafeHome, homeId, loadConfig, setConfigValue, usesHub } from "../../../daemon/src/config.ts";
+import { cafeHome, homeId, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 import { rootCheck } from "../../../daemon/src/health.ts";
 import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts";
 import { describeFetchError } from "../../../daemon/src/net-errors.ts";
@@ -9,10 +9,10 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { hubLink, type HubLinkInput } from "@cafe/protocol";
-import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
+import { joinAddresses } from "../../../daemon/src/net/addresses.ts";
 import { joinText } from "../join-text.ts";
 
-import { api, assertNotForeign, base, out, ownDaemonRunning } from "../context.ts";
+import { api, base, out, ownDaemonRunning, setRootAndApply } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `root` commands, registered by main.ts in their original order. */
 export function registerRoot(program: Command): void {
@@ -23,16 +23,8 @@ root
   .argument("<host:port>")
   .description("point this daemon at a (moved) Root; updates config.yml and the live connection")
   .action(async (addr: string) => {
-    // Validate before writing: a bad address used to land in config.yml first and only the live API
-    // (when one was running) refused it, leaving a stopped daemon pointed at an unparsable Root (#76).
-    const clean = assertDaemonAddress(addr);
-    const online = process.env.CAFE_DAEMON || await assertNotForeign(cafeHome());
-    if (online) {
-      await api("/api/root", { method: "POST", body: JSON.stringify({ root: clean }) });
-    } else {
-      setConfigValue("root", clean);
-    }
-    out(`root set to ${clean}`, { root: clean });
+    const result = await setRootAndApply(addr);
+    out(result.human, result.data);
   });
 root
   .command("discover")

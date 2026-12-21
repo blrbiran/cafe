@@ -85,6 +85,7 @@ const BEFORE: string[] = [
   "GET /api/baristas/stopped",
   "POST /api/codex-session",
   "POST /api/root",
+  "POST /api/root/settings",
   "POST /api/reload",
   "POST /api/shutdown",
   "POST /api/update/follow",

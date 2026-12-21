@@ -9,7 +9,8 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { assertRootAddress } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
@@ -114,6 +115,10 @@ export async function daemonRequest(path: string, init: RequestInit = {}, opts: 
       endpoint = new URL(next.origin);
     }
   }
+  return requestAt(endpoint, path, init);
+}
+
+async function requestAt(endpoint: URL, path: string, init: RequestInit): Promise<Response> {
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (remoteRequest?.origin !== endpoint.origin) {
     const config = loadConfig();
@@ -136,11 +141,18 @@ export function stoppedAgents(): Promise<StoppedAgent[]> {
   return api<StoppedAgent[]>("/api/baristas/stopped").catch(() => []);
 }
 
-export async function api<T = any>(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<T> {
+function apiHeaders(extra?: HeadersInit): Headers {
   const headers = new Headers({ "content-type": "application/json" });
   if (process.env.CAFE_TOKEN) headers.set("authorization", `Bearer ${process.env.CAFE_TOKEN}`);
-  new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-  const res = await daemonRequest(path, { ...init, headers }, opts);
+  new Headers(extra).forEach((value, key) => headers.set(key, value));
+  return headers;
+}
+
+export async function api<T = any>(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<T> {
+  return readApiResponse<T>(await daemonRequest(path, { ...init, headers: apiHeaders(init.headers) }, opts), path);
+}
+
+async function readApiResponse<T>(res: Response, path: string): Promise<T> {
   const body = await res.json().catch(() => ({} as { error?: unknown; message?: unknown }));
   if (!res.ok) {
     // #383: keep the daemon's code in its own field so `--json` consumers can branch on it.
@@ -237,7 +249,7 @@ export function requireProtocol(opts: { origin?: string; proof?: DaemonHealth | 
   const proof = opts.proof || undefined;
   const key = JSON.stringify([opts.origin ?? base(), !!opts.readOnly, proof?.pid, proof?.startedAt, proof?.protocolVersion]);
   if (protocolChecked?.key !== key) {
-    const result = checkProtocol(proof, !!opts.readOnly).catch((err: unknown) => {
+    const result = checkProtocol(proof, !!opts.readOnly, opts.origin).catch((err: unknown) => {
       // An unreachable daemon is not an answer; the next call asks again.
       if (!(err instanceof CliError) && protocolChecked?.result === result) protocolChecked = undefined;
       throw err;
@@ -250,8 +262,8 @@ export function requireProtocol(opts: { origin?: string; proof?: DaemonHealth | 
 /** At most one automatic restart per process: a failed or useless one is not tried again by a retry loop. */
 let protocolRestart: Promise<DaemonHealth> | undefined;
 
-async function checkProtocol(proof?: DaemonHealth, readOnly = false): Promise<DaemonHealth> {
-  const local = isLocalDaemon();
+async function checkProtocol(proof?: DaemonHealth, readOnly = false, origin?: string): Promise<DaemonHealth> {
+  const local = origin ? isLoopbackHost(new URL(origin).hostname) : isLocalDaemon();
   const h = proof ?? (process.env.CAFE_DAEMON
     ? await api<DaemonHealth>("/api/health", {}, { probe: true })
     : await assertOwnDaemon(implicitTarget()));
@@ -477,6 +489,67 @@ export function assertConfigKey(key: string): void {
   throw new Error(`unknown config key '${key}'${suggestions.length ? `; did you mean ${suggestions.join(", ")}?` : ""}`);
 }
 
+type LiveSettingsWriter = { endpoint: URL; instance?: { homeId: string; pid: number; startedAt: number } };
+
+async function settingsWriter<T>(kind: "root" | "router", save: (home: string) => T): Promise<LiveSettingsWriter | { saved: T }> {
+  if (process.env.CAFE_DAEMON) {
+    const endpoint = new URL(base());
+    const proof = await readApiResponse<DaemonHealth>(await requestAt(endpoint, "/api/health", {
+      headers: apiHeaders(), signal: AbortSignal.timeout(8000),
+    }), "/api/health");
+    await requireProtocol({ origin: endpoint.origin, proof, readOnly: true });
+    return { endpoint };
+  }
+  const scope = (await import("./local-management.ts")).captureHome();
+  // A completely new Home has no listener. Do not contact another Home on the default port.
+  const fresh = !configInitialized(scope.home) && !lockHolder(scope.home);
+  const state = fresh ? {} : await scope.probe();
+  if (state.instance) {
+    const { homeId, pid, startedAt } = state.instance.health;
+    if (!Number.isSafeInteger(startedAt)) throw new CliError(`${kind}_update_required`, `this daemon cannot confirm its start time; upgrade or restart it before saving ${kind} settings`);
+    if (!state.instance.ready) throw scope.uncertain(state);
+    const endpoint = new URL(state.instance.url);
+    await requireProtocol({ origin: endpoint.origin, proof: state.instance.health, readOnly: true });
+    return { endpoint, instance: { homeId, pid, startedAt: startedAt! } };
+  }
+  if (state.holder || (state.code && state.code !== "ECONNREFUSED")) throw scope.uncertain(state);
+  const release = acquireWriterLease(scope.home);
+  if (!release) throw scope.uncertain({ ...state, code: "writer_still_active" });
+  try {
+    if (lockHolder(scope.home) || (fresh && configInitialized(scope.home))) throw scope.uncertain({ ...state, code: "identity_changed" });
+    return { saved: save(scope.home) };
+  } catch (error) {
+    if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
+    throw error;
+  } finally { release(); }
+}
+
+async function writeSetting<T>(writer: LiveSettingsWriter, path: string, body: object, signal?: AbortSignal): Promise<T> {
+  const res = await requestAt(writer.endpoint, path, {
+    method: "POST", headers: apiHeaders(), body: JSON.stringify({ ...body, instance: writer.instance }), signal,
+  });
+  return readApiResponse<T>(res, path);
+}
+
+export async function setRootAndApply(value: string) {
+  const root = assertRootAddress(value);
+  const writer = await settingsWriter("root", (home) => saveRootAddress(home, root, true));
+  if ("saved" in writer) return { human: `root: ${root}\n(saved; takes effect when the daemon starts)`, data: { root: writer.saved, applied: false } };
+  const unknown = () => new CliError("root_outcome_unknown", `could not confirm whether ${writer.endpoint.origin} saved the Root address\nnext: on the same selected daemon, run cafe status --json and cafe config diff --json`);
+  let result: { root?: unknown; applied?: unknown } | null;
+  try {
+    result = await writeSetting(writer, "/api/root/settings", { root }, AbortSignal.timeout(8000));
+  } catch (error) {
+    if (error instanceof CliError) {
+      if (["404", "not_found"].includes(error.code)) throw new CliError("root_update_required", "the selected daemon does not support this Root operation\nnext: upgrade the selected daemon, then retry");
+      if (["bad_request", "bad_config", "is_root", "conflict", "config_busy", "not_ready", "daemon_draining", "unauthorized", "tls_required"].includes(error.code)) throw error;
+    }
+    throw unknown();
+  }
+  if (result?.root !== root || result.applied !== true) throw unknown();
+  return { human: `root: ${root}\n(applied; use cafe status to check the connection)`, data: { root, applied: true } };
+}
+
 async function setRouterAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
   let edit;
   try { edit = parseRouterEdit(key, value); }
@@ -484,31 +557,10 @@ async function setRouterAndApply(key: string, value: string): Promise<{ human: s
     if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
     throw error;
   }
-  let instance: { homeId: string; pid: number; startedAt: number } | undefined;
-  if (!process.env.CAFE_DAEMON) {
-    const scope = (await import("./local-management.ts")).captureHome();
-    const state = await scope.probe();
-    if (state.instance) {
-      const { homeId, pid, startedAt } = state.instance.health;
-      if (!Number.isSafeInteger(startedAt)) throw new CliError("router_update_required", "this daemon cannot confirm its start time; upgrade or restart it before saving router settings");
-      if (!state.instance.ready) throw scope.uncertain(state);
-      instance = { homeId, pid, startedAt: startedAt! };
-    } else {
-      if (state.holder || (state.code && state.code !== "ECONNREFUSED")) throw scope.uncertain(state);
-      const release = acquireWriterLease(scope.home);
-      if (!release) throw scope.uncertain({ ...state, code: "writer_still_active" });
-      try {
-        if (lockHolder(scope.home)) throw scope.uncertain({ ...state, code: "identity_changed" });
-        setConfigValue(key, String(edit.value ?? ""), scope.home);
-        return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
-      } catch (error) {
-        if (error instanceof ConfigValidationError) throw new CliError(error.code, error.message);
-        throw error;
-      } finally { release(); }
-    }
-  }
+  const writer = await settingsWriter("router", (home) => setConfigValue(key, String(edit.value ?? ""), home));
+  if ("saved" in writer) return { human: `${key} = ${value}\n(saved; takes effect when the daemon starts)`, data: { [key]: value, applied: false } };
   let res: { ok?: boolean; router?: string; model?: string; code?: string; error?: string };
-  try { res = await api("/api/router/settings", { method: "POST", body: JSON.stringify({ key, value, instance }) }); }
+  try { res = await writeSetting(writer, "/api/router/settings", { key, value }); }
   catch (error) {
     if (error instanceof CliError && ["404", "not_found"].includes(error.code)) {
       throw new CliError("router_update_required", "the selected daemon does not support this router operation; upgrade it before retrying");
@@ -523,6 +575,7 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   assertConfigKey(key);
   if (key === "router") throw new CliError("bad_request", "set a named router setting, such as router.model");
   if (key.startsWith("router.")) return setRouterAndApply(key, value);
+  if (key === "root") return setRootAndApply(value);
   const home = cafeHome();
   const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";

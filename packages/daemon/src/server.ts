@@ -594,6 +594,15 @@ interface Route {
   handler: (c: ApiContext, match: RegExpExecArray) => unknown;
 }
 
+function assertSettingInstance(daemon: Daemon, instance: unknown): void {
+  if (instance === undefined) return; // an explicitly selected daemon
+  const expected = instance as { homeId?: unknown; pid?: unknown; startedAt?: unknown } | null;
+  if (!expected || typeof expected !== "object" || expected.homeId !== homeId(daemon.store.home) ||
+      expected.pid !== process.pid || expected.startedAt !== daemon.startedAt) {
+    throw new RpcError("conflict", "the selected daemon changed; no setting was saved");
+  }
+}
+
 function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise<unknown>): Route {
   return { method: "POST", path, handler: async ({ daemon, req, res }) => {
     const { host } = await readJsonObject(req);
@@ -677,11 +686,7 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/router/settings", handler: async ({ daemon, req, res }) => {
     const { key, value, instance } = await readJsonObject(req);
-    if (instance !== undefined && (!instance || typeof instance !== "object" ||
-        !("homeId" in instance && "pid" in instance && "startedAt" in instance) ||
-        instance.homeId !== homeId(daemon.store.home) || instance.pid !== process.pid || instance.startedAt !== daemon.startedAt)) {
-      throw new RpcError("conflict", "the selected daemon changed; no router setting was saved");
-    }
+    assertSettingInstance(daemon, instance);
     return send(res, 200, await daemon.setRouterSetting(parseRouterEdit(key, value)));
   } },
   { method: "GET", path: "/api/events/history", handler: async ({ res, url, recent }) => {
@@ -1549,8 +1554,13 @@ const ROUTES: Route[] = [
   { method: "POST", path: "/api/root", handler: async ({ daemon, req, res }) => {
     const { root } = await readJsonObject(req);
     if (typeof root !== "string" || !root) throw new RpcError("bad_request", "root required");
-    daemon.setRoot(root);
-    return send(res, 200, { root });
+    return send(res, 200, { root: daemon.setRoot(root) });
+  } },
+  { method: "POST", path: "/api/root/settings", handler: async ({ daemon, req, res }) => {
+    const { root, instance } = await readJsonObject(req);
+    assertSettingInstance(daemon, instance);
+    if (typeof root !== "string") throw new RpcError("bad_request", "root is required");
+    return send(res, 200, { root: daemon.setRoot(root), applied: true });
   } },
   { method: "POST", path: "/api/reload", handler: async ({ daemon, req, res }) => {
     const { key } = await readJsonObject(req);

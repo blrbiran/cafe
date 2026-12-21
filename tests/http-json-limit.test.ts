@@ -83,7 +83,7 @@ describe("HTTP management JSON objects", () => {
     "/api/prune", "/api/mirrors/abandon", "/api/channels/example/hidden", "/api/baristas",
     "/api/router", "/api/host", "/api/host/invites", "/api/hosts/rename", "/api/hosts/address",
     "/api/hosts/forget", "/api/hosts/test", "/api/hosts/reconnect", "/api/agents/rename",
-    "/api/config", "/api/team-relocate", "/api/team-sync", "/api/team-paths", "/api/root",
+    "/api/config", "/api/team-relocate", "/api/team-sync", "/api/team-paths", "/api/root", "/api/root/settings",
   ])("requires an object on %s", async (path) => {
     const d = await startDaemon("json-object", { mode: "root", bind: "127.0.0.1" });
     cleanup.push(d.stop);

@@ -44,6 +44,7 @@ import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   assertDaemonAddress,
+  assertRootAddress,
   bareHost,
   hostWithPort,
   joinAddresses,
@@ -139,7 +140,7 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField } from "./config.ts";
+import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField, saveRootAddress } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -8856,30 +8857,43 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return !this.isRoot && !!(this.config.root || this.rootAddresses.last || this.rootHostId);
   }
 
-  /** Change the Root address at runtime (CLI `cafe root set`, or Root dial-back). Persists to config.yml. */
-  setRoot(addr: string, opts: { alreadySaved?: boolean } = {}): void {
+  assertSettingsWritable(): void {
+    if (this.stopped || this.routerChangesStopped || this.isDraining) {
+      throw new RpcError("daemon_draining", "this daemon is draining or stopping; no setting was saved");
+    }
+    if (this.recoveringOrders) throw new RpcError("not_ready", "this daemon is recovering Orders; retry shortly");
+  }
+
+  /** Commit only the address, then let the existing link flow adopt it without waiting for the network. */
+  setRoot(addr: string, opts: { alreadySaved?: boolean } = {}): string {
+    this.assertSettingsWritable();
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
-    const clean = assertDaemonAddress(addr);
     const alreadyExpected = this.expectsRoot();
-    if (!opts.alreadySaved) patchConfig(this.store.home, [[["root"], clean]]);
+    const clean = opts.alreadySaved ? assertRootAddress(addr) : saveRootAddress(this.store.home, addr);
     this.config.root = clean;
-    if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
-    // The old hub's refusal says nothing about the new one; the new hub answers for itself.
-    this.setRootRefusal(undefined);
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
     const oldPeer = this.uplink;
     this.uplinkSocket = undefined;
-    old?.close();
-    // User decision 2026-12-08: a hand switch is a disconnect like any other. The old socket's close
-    // handler returns early once it is superseded, so the switch runs the same flow itself.
-    if (oldPeer) {
-      this.dropHostCertificate(oldPeer);
-      oldPeer.closed();
+    try {
+      if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
+      // The old hub's refusal says nothing about the new one; the new hub answers for itself.
+      this.setRootRefusal(undefined);
+      old?.close();
+      // The old socket's close handler returns early once superseded. Run its disconnect flow here.
+      if (oldPeer) {
+        this.dropHostCertificate(oldPeer);
+        oldPeer.closed();
+      }
+      this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
+      this.connectRoot();
+    } catch (error) {
+      // The save and adoption already happened. Do not report a pre-commit refusal.
+      this.log(`could not start the Root reconnection: ${(error as Error).message}`);
+      this.scheduleReconnect();
     }
-    this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
-    this.connectRoot();
+    return clean;
   }
 
   /**

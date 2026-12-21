@@ -10,6 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
+import { assertRootAddress } from "./net/addresses.ts";
 
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
@@ -434,12 +435,12 @@ function editableConfigImage(path: string) {
 }
 
 /** Edit the actual on-disk image, preserving fields outside the synchronous edit. */
-function editConfig<T>(home: string, edit: (raw: ConfigMapping) => { value: T; prepared?: ConfigMapping }) {
+function editConfig<T>(home: string, edit: (raw: ConfigMapping, exists: boolean) => { value: T; prepared?: ConfigMapping }) {
   const path = configPath(home);
   return withConfigLock(home, () => {
     const before = editableConfigImage(path);
     const raw = mapping(home, rawConfig(home, before?.bytes.toString("utf8") ?? null));
-    const { value, prepared = raw } = edit(raw);
+    const { value, prepared = raw } = edit(raw, before !== undefined);
     const bytes = Buffer.from(stringify(prepared));
     if (!before?.bytes.equals(bytes)) replaceConfigBytes(home, bytes, 0o600, () => assertFileImage(path, before));
     return value;
@@ -471,6 +472,18 @@ export function patchConfig(home: string, edits: readonly ConfigChange[] | ((raw
   });
 }
 
+/** Save an address without normalizing other pending settings. Only a new Home gets defaults. */
+export function saveRootAddress(home: string, address: string, offline = false): string {
+  const root = assertRootAddress(address);
+  return editConfig(home, (raw, exists) => {
+    const role = PersistedRole.safeParse(raw);
+    if (!role.success) throw configIssue(home, role.error.issues[0]!, raw);
+    if (offline && role.data.mode === "root") throw new RpcError("is_root", "this Home is the root");
+    raw.root = root;
+    return { value: root, ...(exists ? {} : { prepared: CafeConfig.parse(raw) }) };
+  });
+}
+
 /** Set a dotted key (e.g. `router.model`) and persist. Returns the new config. */
 export function setConfigValue(key: string, value: string, home = cafeHome()): CafeConfig {
   if (!isConfigKey(key)) throw new Error(`unknown config key '${key}'`);
@@ -490,7 +503,7 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
     while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
     const port = key === "port" || key === "security.tls.port";
-    let input: unknown = value === "" && !port ? undefined : value;
+    let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port ? undefined : value;
     if (field instanceof z.ZodNumber && numericInput.test(value)) input = Number(value);
     if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
     setRaw(obj, last, input);

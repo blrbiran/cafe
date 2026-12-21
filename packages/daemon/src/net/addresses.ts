@@ -91,7 +91,25 @@ export function joinCommandsFor(input: {
   });
 }
 
-/** A Root/peer address is accepted only when it can become a WebSocket URL. */
+/** A configured Root is a bare authority with an explicit, nonzero port. */
+export function parseRootAddress(input: string): string | undefined {
+  const match = /^(\[[^\[\]]+\]|[^:/?#@\\\s%]+):([0-9]+)$/.exec(input.trim());
+  if (!match) return;
+  const port = Number(match[2]); // URL.port drops an explicitly specified default port.
+  if (port < 1 || port > 65_535) return;
+  try {
+    const url = new URL(`ws://${match[1]}:${port}`);
+    if (url.hostname && url.pathname === "/" && !url.username && !url.password && !url.search && !url.hash) return `${url.hostname}:${port}`;
+  } catch { /* malformed host */ }
+}
+
+export function assertRootAddress(input: string): string {
+  const address = parseRootAddress(input);
+  if (!address) throw new RpcError("bad_request", "Root address must be host:port, without a scheme or path\nnext: cafe root set <host:port>");
+  return address;
+}
+
+/** A peer address is accepted only when it can become a WebSocket URL. */
 export function assertDaemonAddress(addr: string): string {
   const trimmed = addr.trim();
   if (!trimmed) throw new RpcError("bad_request", "address is required");
