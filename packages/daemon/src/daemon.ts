@@ -30,6 +30,7 @@ import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./arti
 import { Mirrors } from "./mirrors.ts";
 import { OpsMetrics } from "./ops-metrics.ts";
 import { UpdateMaintenance, type DrainResult } from "./api/update-maintenance.ts";
+import type { Handover } from "./release/handover.ts";
 import { OperatorCredentials, type MaintenanceProofs } from "./api/update-maintenance-auth.ts";
 import { HomePerson } from "./home-person.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
@@ -625,6 +626,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Explicit operator drain stays in place until restart. */
   private manualDraining = false;
   readonly updateMaintenance: UpdateMaintenance;
+  /** Round 172 (#27 A2): this process's in-place update (set by runDaemon when `daemon run` started it). */
+  handover?: Handover;
+  /** Round 172: called at every completed Host link (a trial's "networked" phase). */
+  onHostLinked?: () => void;
   private recoveringOrders: boolean;
   private rootHost?: string;
   /** cafe release of the Root, from the last handshake. */
@@ -1691,6 +1696,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // "online · idle" forever. A dead socket is closed and the ordinary close path runs; there is
       // no separate "unresponsive" state. Browser (`ui`) sockets are not pinged.
       if (p.kind === "agent") peer.meta.liveness = this.watchSocket(ws, this.timing.agentPingMs, 3);
+      if (hostLink) this.onHostLinked?.();
       if (p.kind === "daemon") return this.onChildDaemon(peer, p);
       if (p.kind === "peer") {
         peer.meta.host = p.host;
@@ -6592,7 +6598,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   get isDraining(): boolean {
-    return this.manualDraining || this.updateMaintenance.isDraining;
+    return this.manualDraining || this.updateMaintenance.isDraining || !!this.handover?.committing;
+  }
+
+  /**
+   * Round 172 (#27 A2, spec §3.5): a quiet moment for a same-protocol update: no Order this daemon owns
+   * is open, and no agent on this machine is busy (it may be working for another Home's Order).
+   */
+  quiet(): boolean {
+    for (const t of this.tracking.values()) if (t.state.status === "open") return false;
+    for (const rec of this.local.values()) if (rec.status === "busy") return false;
+    return true;
   }
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
@@ -8476,6 +8492,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootAddresses.rememberReachable(target);
         this.setRootRefusal(undefined);
         this.setRootOnline(true);
+        this.onHostLinked?.();
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         if (this.uplinkSocket !== ws || peer.isClosed) return;
         registrySynced = true;

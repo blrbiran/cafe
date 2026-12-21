@@ -55,6 +55,23 @@ export function acquireMaintenanceLock(home: string): () => void {
 }
 
 /**
+ * Round 172 (#27 A2): one non-blocking attempt at the maintenance lock (inside the daemon, which must
+ * not block its event loop), or undefined when another process holds it. `execve` releases it.
+ */
+export function tryMaintenanceLock(home: string): (() => void) | undefined {
+  const held = acquireSidecarLock(home, "maintenance-lock.db", "maintenance lock");
+  if (!held) return undefined;
+  heldHere++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    heldHere--;
+    held();
+  };
+}
+
+/**
  * Round 171 (#27 review C4/N1): true while ANOTHER process holds this Home's maintenance lock (an
  * update, a follow, a connector install). A daemon starter waits for it instead of bringing the old
  * daemon back in the middle of an update. Never true for this process's own lock.

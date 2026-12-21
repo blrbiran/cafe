@@ -1,0 +1,106 @@
+import { existsSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { backUpDatabase, diskSchema, readUpdateState, writeUpdateState, type Trial } from "../packages/daemon/src/release/state.ts";
+import { decideTrial, promote, recoverTrial } from "../packages/daemon/src/release/trial.ts";
+
+// Round 172 (#27 A2, spec §3.4): a handover's trial and every way it ends.
+const dirs: string[] = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+function home(): string {
+  const h = mkdtempSync(join(tmpdir(), "cafe-trial-"));
+  dirs.push(h);
+  for (const v of ["0.2.0", "0.2.1"]) mkdirSync(join(h, "releases", v, "bin"), { recursive: true });
+  return h;
+}
+function schema(h: string, v: number): void {
+  const db = new DatabaseSync(join(h, "cafe.db"));
+  db.exec(`PRAGMA user_version = ${v}`);
+  db.close();
+}
+const trial = (o: Partial<Trial> = {}): Trial => ({ to: "0.2.1", from: "0.2.0", fromBin: "/old/bin/cafe.js", fromSchema: 14, pid: 4242, reason: "follow", phase: "handover", at: 1, options: [], ...o });
+
+describe("decideTrial", () => {
+  it("is this process's trial only for its own PID and version", () => {
+    const s = { updatedAt: 0, log: [], trial: trial() };
+    expect(decideTrial(s, 4242, "0.2.1").kind).toBe("trial");
+    expect(decideTrial(s, 4242, "0.2.0").kind).toBe("recover");
+    expect(decideTrial(s, 99, "0.2.1").kind).toBe("recover");
+    expect(decideTrial({ updatedAt: 0, log: [] }, 4242, "0.2.1").kind).toBe("none");
+  });
+});
+
+describe("recoverTrial", () => {
+  it("clears a trial that never took the lease, or that a person stopped, without holding it", () => {
+    for (const phase of ["handover", "stopped"] as const) {
+      const h = home();
+      writeUpdateState(h, { updatedAt: 0, log: [], trial: trial({ phase }) });
+      expect(recoverTrial(h, trial({ phase }), 14).kind).toBe("start");
+      const s = readUpdateState(h);
+      expect(s.trial).toBeUndefined();
+      expect(s.hold).toBeUndefined();
+      expect(s.log).toEqual([]);
+    }
+  });
+
+  it("restores the pre-update copy of a trial that migrated and failed before any Host link", () => {
+    const h = home();
+    schema(h, 14);
+    const backup = backUpDatabase(h, "0.2.1")!;
+    schema(h, 15);
+    writeUpdateState(h, { updatedAt: 0, log: [], trial: trial({ phase: "running", backup }) });
+    const r = recoverTrial(h, trial({ phase: "running", backup }), 14, "boom");
+    expect(r).toMatchObject({ kind: "start", note: expect.stringContaining("restored") });
+    expect(diskSchema(join(h, "cafe.db"))).toBe(14);
+    const s = readUpdateState(h);
+    expect(s.hold).toMatchObject({ version: "0.2.1", reason: "failed", error: "boom" });
+    expect(s.log.at(-1)).toMatchObject({ action: "trial", ok: false, to: "0.2.1" });
+    expect(s.trial).toBeUndefined();
+  });
+
+  it("never restores once the trial joined the network; holds it when the previous release opens the database", () => {
+    const h = home();
+    schema(h, 14);
+    const backup = backUpDatabase(h, "0.2.1")!;
+    const r = recoverTrial(h, trial({ phase: "networked", backup }), 14);
+    expect(r.kind).toBe("start");
+    expect(readUpdateState(h).hold?.version).toBe("0.2.1");
+  });
+
+  it("recovers forward when the trial joined the network and only it opens the migrated database", () => {
+    const h = home();
+    schema(h, 14);
+    const backup = backUpDatabase(h, "0.2.1")!;
+    schema(h, 15);
+    writeUpdateState(h, { updatedAt: 0, log: [], lastGood: "0.2.0", trial: trial({ phase: "networked", backup }) });
+    const r = recoverTrial(h, trial({ phase: "networked", backup }), 14);
+    expect(r).toMatchObject({ kind: "forward", to: "0.2.1" });
+    expect(diskSchema(join(h, "cafe.db"))).toBe(15);
+    const s = readUpdateState(h);
+    expect(s).toMatchObject({ current: "0.2.1", lastGood: "0.2.1", hold: { version: "0.2.1", reason: "failed" } });
+    expect(readlinkSync(join(h, "current"))).toContain("0.2.1");
+  });
+});
+
+describe("promote", () => {
+  it("makes the trial this Home's release, remembers a follow, and collects old releases", () => {
+    const h = home();
+    mkdirSync(join(h, "releases", "0.1.9"), { recursive: true });
+    writeFileSync(join(h, "update.json"), JSON.stringify({ current: "0.2.0", lastGood: "0.2.0", previousGood: "0.1.9", hold: { version: "0.2.1", reason: "failed", at: 1 }, log: [] }));
+    const s = promote(h, trial());
+    expect(s).toMatchObject({ current: "0.2.1", lastGood: "0.2.1", previousGood: "0.2.0", followed: "0.2.1" });
+    expect(s.hold).toBeUndefined();
+    expect(s.log.at(-1)).toMatchObject({ action: "follow", ok: true, from: "0.2.0", to: "0.2.1" });
+    expect(existsSync(join(h, "releases", "0.1.9"))).toBe(false);
+  });
+
+  it("holds the release a rollback left, and keeps a followed release followed", () => {
+    const h = home();
+    writeFileSync(join(h, "update.json"), JSON.stringify({ current: "0.2.1", lastGood: "0.2.1", previousGood: "0.2.0", log: [{ at: 1, action: "follow", ok: true, to: "0.2.0" }] }));
+    const s = promote(h, trial({ to: "0.2.0", from: "0.2.1", reason: "rollback" }));
+    expect(s).toMatchObject({ current: "0.2.0", lastGood: "0.2.0", previousGood: "0.2.1", followed: "0.2.0", hold: { version: "0.2.1", reason: "rolled_back" } });
+  });
+});

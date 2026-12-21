@@ -25,8 +25,29 @@ daemon
   .option("--root", "run as the Root Daemon")
   .option("--port <port>", "listen port", Number)
   .action(async (o) => {
-    const { runDaemon } = await import("@cafe/daemon");
-    const running = await runDaemon({ mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion() });
+    const { runDaemon, TrialSuperseded } = await import("@cafe/daemon");
+    // Round 172 (#27 A2): an in-place update re-runs `<release>/bin/cafe.js daemon run <these options>`.
+    const at = process.argv.findIndex((a, i) => a === "daemon" && process.argv[i + 1] === "run");
+    const execve = (process as { execve?: (file: string, args: string[], env?: NodeJS.ProcessEnv) => never }).execve;
+    let running: Awaited<ReturnType<typeof runDaemon>>;
+    try {
+      running = await runDaemon({
+        mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion(),
+        handover: {
+          fromBin: join(here, "..", "bin", "cafe.js"),
+          options: at >= 0 ? process.argv.slice(at + 2) : [],
+          execve: (file, args) => {
+            if (!execve) throw new Error("this Node cannot replace the process (process.execve)");
+            return execve(file, args, process.env);
+          },
+          exit: (code) => process.exit(code),
+        },
+      });
+    } catch (err) {
+      // A trial that lost this Home to another daemon leaves without touching anything (spec §3.4).
+      if (err instanceof TrialSuperseded) { console.error(`cafe: ${err.message}`); process.exit(0); }
+      throw err;
+    }
     // Round 161: an upgraded cafe reaches the next Claude Code session (spec 2026-12-19 member failure truth
     // §2.3). After start, so this Home's daemon lease is held; a failure never stops the daemon.
     try {

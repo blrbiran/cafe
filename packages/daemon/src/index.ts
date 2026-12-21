@@ -20,6 +20,10 @@ import { readTlsConfig } from "./tls/trust.ts";
 import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, localAddresses, missingSans } from "./tls/certs.ts";
 import { createPublicKey } from "node:crypto";
 import { acquireWriterLease } from "./writer-lease.ts";
+import { SCHEMA_VERSION } from "./store.ts";
+import { Handover } from "./release/handover.ts";
+import { readUpdateState, type Trial } from "./release/state.ts";
+import { decideTrial, markTrial, promote, recoverTrial } from "./release/trial.ts";
 
 export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";
 export { advertisedAddress, assertDaemonAddress, bareHost, hostWithPort, joinAddresses, joinCommandsFor, lanAddress } from "./net/addresses.ts";
@@ -66,6 +70,15 @@ export function acquireLock(home: string): (() => void) | undefined {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(existsSync(path) ? readFileSync(path, "utf8") : "0");
+      // Round 172 (spec §3.6): a marker holding this very PID was written by this process's earlier
+      // image, kept across an in-place update's `execve` so starters saw a live holder. Take it over.
+      if (pid === process.pid) return () => {
+        try {
+          if (readFileSync(path, "utf8") === String(process.pid)) rmSync(path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      };
       if (pid && alive(pid)) return undefined;
       rmSync(path, { force: true });
     }
@@ -95,11 +108,26 @@ export interface RunOptions {
   noSupervisor?: boolean;
   /** cafe release reported to other Daemons. */
   version?: string;
+  /**
+   * Round 172 (#27 A2): what an in-place update needs from the process `daemon run` started: this
+   * code's own `bin/cafe.js`, its `daemon run` options, and the process image calls. Absent (tests,
+   * embedded daemons): no handover, and a trial record is never this process's.
+   */
+  handover?: { fromBin: string; options: string[]; execve(file: string, args: string[]): never; exit(code: number): never };
 }
+
+/** A trial that lost the writer lease to another daemon (spec §3.4): the CLI exits 0, touching nothing. */
+export class TrialSuperseded extends Error {
+  constructor() { super("another cafe daemon took this Home while the update was starting; it keeps running"); }
+}
+
+/** How long a trial has, from the old image's handover, to serve (spec §3.4). */
+export const TRIAL_DEADLINE_MS = 60_000;
 
 export interface Running {
   daemon: Daemon;
   server: ServerHandle;
+  /** A person's stop (SIGTERM, /api/shutdown): also cancels an update in progress. */
   stop(): Promise<void>;
 }
 
@@ -109,41 +137,140 @@ interface StartupResources {
   log?: ReturnType<typeof daemonLog>;
   stopDiscovery?: () => void;
   stopping?: boolean;
+  /** A person asked to stop (not a handover's own shutdown). */
+  stopRequested?: boolean;
+  /** Round 172: a trial's "networked" phase, called by the daemon at its first completed Host link. */
+  onHostLinked?: () => void;
 }
 
 export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const home = opts.home ?? cafeHome();
   const busy = () => new Error(`another cafe daemon is already running for ${home}`);
+  // Round 172 (#27 A2, spec §3.4): a handover record decides before anything opens.
+  const decision = opts.handover && opts.version ? decideTrial(readUpdateState(home), process.pid, opts.version) : { kind: "none" as const };
   const releaseLease = acquireWriterLease(home);
-  if (!releaseLease) throw busy();
+  if (!releaseLease) {
+    if (decision.kind === "trial") throw new TrialSuperseded();
+    throw busy();
+  }
+  const notes: string[] = [];
+  if (decision.kind === "recover") {
+    const recovery = recoverTrial(home, decision.trial, SCHEMA_VERSION);
+    if (recovery.kind === "forward") {
+      releaseLease();
+      opts.handover!.execve(process.execPath, [process.execPath, ...process.execArgv, join(home, "releases", recovery.to, "bin", "cafe.js"), "daemon", "run", ...opts.handover!.options]);
+    }
+    if (recovery.note) notes.push(recovery.note);
+  }
   // A running daemon is not stopped, whoever started it (see stoppedMarker).
   rmSync(stoppedMarker(home), { force: true });
   const opened: StartupResources = {};
   let releasePid: (() => void) | undefined;
   let stopping: Promise<void> | undefined;
-  const stop = () => stopping ??= cleanup();
-  async function cleanup(): Promise<void> {
+  const stop = () => {
+    opened.stopRequested = true;
+    return stopping ??= cleanup();
+  };
+  /**
+   * The shutdown sequence. A handover's (`forHandover`) keeps the PID marker, so starters keep seeing a
+   * live holder across `execve` (spec §3.6), and runs `whileLeaseHeld` once the database is closed but
+   * no other daemon can open it yet (the pre-update copy).
+   */
+  async function cleanup(forHandover?: { whileLeaseHeld: () => void }): Promise<void> {
     opened.stopping = true;
     const errors: unknown[] = [];
     // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
     // Round 95: no JSONL drain here. Rows the mirror has not written yet are written by the next
     // start (`Store.startJournal`: persisted cursor + file tail check, no duplicate).
     for (const close of [opened.stopDiscovery, () => opened.daemon?.supervisor?.shutdown(),
-      () => opened.daemon?.stop(), () => opened.server?.close(), () => opened.log?.close(), releasePid, releaseLease]) {
+      () => opened.daemon?.stop(), forHandover?.whileLeaseHeld, () => opened.server?.close(), () => opened.log?.close(),
+      forHandover ? undefined : releasePid, releaseLease]) {
       try { await close?.(); } catch (error) { errors.push(error); }
     }
     if (errors.length) throw errors[0];
   }
+  const shutdownForHandover = (whileLeaseHeld: () => void) => stopping ??= cleanup({ whileLeaseHeld });
+  const trial = decision.kind === "trial" ? startTrial(home, decision.trial, opened, opts.handover!, shutdownForHandover) : undefined;
   try {
     // Compatibility with the CLI's PID marker and already-running legacy processes.
     // Its existence is not evidence of the managed writer lock.
     releasePid = acquireLock(home);
     if (!releasePid) throw busy();
-    return await startOwnedDaemon(home, opts, opened, stop);
+    const running = await startOwnedDaemon(home, opts, opened, stop);
+    for (const note of notes) running.daemon.log(note);
+    if (opts.handover) {
+      running.daemon.handover = new Handover({
+        home, version: opts.version ?? "dev", schema: SCHEMA_VERSION, fromBin: opts.handover.fromBin, options: opts.handover.options,
+        quiet: () => running.daemon.quiet(),
+        drain: (ms) => running.daemon.drain(ms),
+        shutdownForHandover,
+        stopRequested: () => !!opened.stopRequested,
+        execve: opts.handover.execve,
+        exit: opts.handover.exit,
+        log: (m) => running.daemon.log(m),
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms).unref()),
+      });
+    }
+    if (trial) await trial.promoted;
+    return running;
   } catch (error) {
+    if (trial && !trial.settled) await trial.fail(error as Error);
     try { await stop(); } catch { /* preserve the original startup failure */ }
     throw error;
   }
+}
+
+/**
+ * Round 172 (#27 A2, spec §3.4): this process is a handover's trial. From here: the deadline, the
+ * networked phase, a person's stop, the self check and the promotion, or the fallback. `promoted`
+ * resolves once the trial is this Home's release; `fail` settles the record while the writer lease is
+ * still held (review C2) and `execve`s what ran before (never returns).
+ */
+function startTrial(home: string, t: Trial, opened: StartupResources, hooks: NonNullable<RunOptions["handover"]>, shutdown: (whileLeaseHeld: () => void) => Promise<void>) {
+  markTrial(home, "running");
+  let settled = false;
+  const onStop = () => { if (!settled) markTrial(home, "stopped"); };
+  process.once("SIGTERM", onStop);
+  process.once("SIGINT", onStop);
+  const done = () => {
+    settled = true;
+    clearTimeout(deadline);
+    process.off("SIGTERM", onStop);
+    process.off("SIGINT", onStop);
+  };
+  const fail = async (error: Error): Promise<never> => {
+    done();
+    let bin = t.fromBin;
+    await shutdown(() => {
+      const phase = readUpdateState(home).trial?.phase ?? "running";
+      const recovery = recoverTrial(home, { ...t, phase }, t.fromSchema, error.message);
+      if (recovery.kind === "forward") bin = join(home, "releases", recovery.to, "bin", "cafe.js");
+    }).catch(() => { /* the fallback runs regardless */ });
+    return hooks.execve(process.execPath, [process.execPath, ...process.execArgv, bin, "daemon", "run", ...t.options]);
+  };
+  const deadline = setTimeout(() => {
+    if (!settled) void fail(new Error(`it did not serve within ${TRIAL_DEADLINE_MS / 1000} s`));
+  }, Math.max(1_000, t.at + TRIAL_DEADLINE_MS - Date.now()));
+  opened.onHostLinked = () => { if (!settled && readUpdateState(home).trial?.phase === "running") markTrial(home, "networked"); };
+  const promoted = (async () => {
+    for (;;) {
+      if (settled) return;
+      const server = opened.server;
+      if (server && opened.daemon) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${server.port}/api/snapshot`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
+          await res.body?.cancel();
+          if (res.ok) break;
+        } catch { /* not serving yet */ }
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (settled) return;
+    done();
+    promote(home, t);
+    opened.daemon?.log(`updated in place: cafe ${t.from} → ${t.to} (${t.reason})`);
+  })();
+  return { promoted, fail, get settled() { return settled; } };
 }
 
 async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"]): Promise<Running> {
@@ -161,6 +288,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     recoveringOrders: true,
     onFatal: opts.onFatal,
   });
+  daemon.onHostLinked = () => opened.onHostLinked?.();
   daemon.setSupervisorBooting(!opts.noSupervisor);
   // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the
   // Web, the Agents and the CLI must not wait for it. An Order that arrives meanwhile waits for it.
