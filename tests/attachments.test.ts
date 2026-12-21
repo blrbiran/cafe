@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
@@ -101,7 +101,7 @@ describe("attachments", () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
     // A blob with no row at all (a deleted Thread / restored backup) is an orphan.
-    const orphanPath = join(d.home, "artifacts", "_staging", "NO-ROW-orphan.bin");
+    const orphanPath = join(realpathSync(d.home), "artifacts", "_staging", "NO-ROW-orphan.bin");
     mkdirSync(dirname(orphanPath), { recursive: true });
     writeFileSync(orphanPath, "stray bytes");
     const report = d.daemon.artifacts.orphans();
