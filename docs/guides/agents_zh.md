@@ -56,10 +56,12 @@ concurrency: 1       # headless worker 进程数
 ### Pi / oh-my-pi（持久安装）
 
 ```bash
-cafe extension install --agent all          # pi 写入 ~/.pi/agent/settings.json，omp 走 omp install
-cafe extension status                       # 检查两边是否真的加载
-cafe extension install --agent pi --dry-run # 只显示会写什么
+cafe extension install                     # 为检测到的 pi 和 omp 安装扩展
+cafe extension status                      # 检查哪些运行时会加载扩展
+cafe extension install --agent pi --dry-run # 预览 Pi 设置的改动
 ```
+
+`install` 和 `uninstall` 默认只处理在 `PATH` 上找到的运行时。已有 `~/.pi/agent/settings.json` 也算检测到了 Pi。用 `--agent pi` 可单独操作 Pi，也可在 Pi 加入 `PATH` 前预先写入设置。用 `--agent omp` 单独操作 oh-my-pi，用 `--agent all` 同时指定两者。如果显式指定的目标缺失，或某个操作失败，Cafe 会以非零状态退出。加 `--json` 后，`ok` 表示整体结果，`results` 保留每个目标的结果，包括已成功的目标。
 
 `pi -e "$(cafe pi-extension-path)"` / `omp -e ...` 仍然可用，但只对本次启动有效，适合临时调试。
 

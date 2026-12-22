@@ -56,10 +56,12 @@ For work that needs team acceptance, Orca Studio can request a second opinion fr
 ### Pi / oh-my-pi (persistent install)
 
 ```bash
-cafe extension install --agent all          # pi: writes ~/.pi/agent/settings.json; omp: omp install
-cafe extension status                       # check both hosts actually load it
-cafe extension install --agent pi --dry-run # only show what would be written
+cafe extension install                     # install for pi and omp when detected
+cafe extension status                      # check which runtimes load it
+cafe extension install --agent pi --dry-run # preview the Pi settings change
 ```
+
+Both `install` and `uninstall` use the runtimes found on `PATH` by default. Existing `~/.pi/agent/settings.json` also counts as a Pi setup. Use `--agent pi` to select Pi or prepare its settings before Pi is on `PATH`, `--agent omp` for oh-my-pi, or `--agent all` to request both. If a requested target is missing or an operation fails, Cafe exits nonzero. With `--json`, `ok` reports overall success and `results` includes each target's outcome, including any that succeeded.
 
 `pi -e "$(cafe pi-extension-path)"` / `omp -e ...` still work, but only for that one launch — handy for temporary debugging.
 

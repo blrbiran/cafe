@@ -545,8 +545,9 @@ Usage: cafe search [options] <text...>
 find past questions and answers containing some text
 
 Options:
-  --limit <n>  max threads (default: 20)
-  -h, --help   display help for command
+  --limit <n>       max threads (default: 20)
+  --channel <name>  only search this channel
+  -h, --help        display help for command
 
 === cafe prune
 Usage: cafe prune [options]
@@ -1284,19 +1285,18 @@ Options:
   -h, --help           display help for command
 
 Commands:
-  install [options]    add the extension to pi's settings and link it with omp
+  install [options]    install the extension for detected pi / omp runtimes
   status               show whether pi / omp load the cafe extension
-  uninstall [options]  remove the extension from pi's settings and unlink it
-                       from omp
+  uninstall [options]  remove the extension from detected pi / omp runtimes
   help [command]       display help for command
 
 === cafe extension install
 Usage: cafe extension install [options]
 
-add the extension to pi's settings and link it with omp
+install the extension for detected pi / omp runtimes
 
 Options:
-  --agent <name>  pi, omp or all (default: "all")
+  --agent <name>  pi, omp or all (omit to use detected runtimes)
   --dry-run       print what would change without writing
   --force         reinstall / relink
   -h, --help      display help for command
@@ -1312,10 +1312,10 @@ Options:
 === cafe extension uninstall
 Usage: cafe extension uninstall [options]
 
-remove the extension from pi's settings and unlink it from omp
+remove the extension from detected pi / omp runtimes
 
 Options:
-  --agent <name>  pi, omp or all (default: "all")
+  --agent <name>  pi, omp or all (omit to use detected runtimes)
   -h, --help      display help for command
 
 === cafe commands

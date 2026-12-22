@@ -284,9 +284,33 @@ export function removePiExtension(home: string, source: string): { changed: bool
   return { changed, settingsPath: c.settingsPath, removed };
 }
 
+export type ExtensionAction = "install" | "uninstall";
+export type ExtensionOutcome =
+  | { ok: true; detail: string }
+  | { ok: false; detail: string; next: string; exitCode?: number };
+
 /** The host's own install command: omp links packages and single files the same way. */
-export function ompExtensionCommand(action: "install" | "uninstall", source: string, opts: { dryRun?: boolean; force?: boolean }): string[] {
+export function ompExtensionCommand(action: ExtensionAction, source: string, opts: { dryRun?: boolean; force?: boolean }): ["omp", ...string[]] {
   return ["omp", action, source, ...(opts.dryRun ? ["--dry-run"] : []), ...(opts.force ? ["--force"] : []), "--json"];
+}
+
+export function updateOmpExtension(action: ExtensionAction, source: string, opts: { dryRun?: boolean; force?: boolean }): ExtensionOutcome {
+  const cmd = ompExtensionCommand(action, source, opts);
+  if (opts.dryRun) return { ok: true, detail: `would run ${cmd.join(" ")}` };
+
+  const [bin, ...args] = cmd;
+  const r = spawnSync(bin, args, { encoding: "utf8" });
+  if (!r.error && r.status === 0) return { ok: true, detail: action === "install" ? "installed" : "uninstalled" };
+
+  const next = "run `omp --version`, check the oh-my-pi installation, then retry";
+  if (r.error) {
+    const operation = r.pid ? "complete" : "start";
+    const code = (r.error as NodeJS.ErrnoException).code;
+    return { ok: false, detail: `could not ${operation} omp (${code ?? "unknown error"})`, next };
+  }
+  const reason = summarizeProcessError(r.stderr ?? "", r.stdout ?? "");
+  if (r.signal) return { ok: false, detail: `omp terminated by ${r.signal}: ${reason}`, next };
+  return { ok: false, detail: reason, next, exitCode: r.status ?? undefined };
 }
 
 export interface OmpExtensionState {

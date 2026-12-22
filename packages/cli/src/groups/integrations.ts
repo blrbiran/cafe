@@ -1,19 +1,111 @@
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join, sep } from "node:path";
 import { Command } from "commander";
 import { type AgentRecord } from "@cafe/protocol";
 import { cafeHome } from "../../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
+import { findExecutable } from "../../../daemon/src/proc/runtime-probe.ts";
 import { homeLinkPaths, refreshHomeLinks } from "../home-links.ts";
 import { hostPaths } from "./maintenance.ts";
 import { PRESETS, presetCommand, serve } from "../serve.ts";
-import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "../extension.ts";
-import { commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
+import {
+  type ExtensionAction, type ExtensionOutcome, describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
+  installPiExtension, ompExtensionState, piExtensionState, piSettingsPath, removePiExtension, summarizeProcessError, updateOmpExtension,
+} from "../extension.ts";
+import { COMMAND_AGENTS, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
+import { PlainCliError } from "../errors.ts";
 
 import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
+
+const EXTENSION_AGENTS = ["pi", "omp"] as const;
+
+function validateAgent(agent: string, choices: readonly string[]): void {
+  if (!choices.includes(agent)) {
+    throw new PlainCliError("bad_request", `--agent must be ${choices.slice(0, -1).join(", ")} or ${choices.at(-1)}`);
+  }
+}
+
+function updatePiExtension(action: ExtensionAction, home: string, source: string, entry: string, dryRun?: boolean): ExtensionOutcome {
+  try {
+    if (action === "uninstall") {
+      const r = removePiExtension(home, source);
+      // #314: both lists pi loads from; naming them shows the uninstall was complete.
+      const from = [...(r.removed.extensions ? ["extensions"] : []), ...(r.removed.packages ? ["packages"] : [])].join(" and ");
+      return { ok: true, detail: r.changed ? `removed from ${from} in ${r.settingsPath}` : "not installed" };
+    }
+    const r = installPiExtension(home, source, { dryRun, entry });
+    // #313: replace an old entry or drop it when the package form already loads cafe.
+    const installed = `already installed via ${r.via.join(" and ")}`;
+    if (r.migratedFrom && r.alreadyInstalled) {
+      return { ok: true, detail: `${dryRun ? "would remove" : "removed"} the old entry ${r.migratedFrom} from ${r.settingsPath} (${installed})` };
+    }
+    if (r.migratedFrom) {
+      return { ok: true, detail: `${dryRun ? "would replace" : "replaced"} the old entry ${r.migratedFrom} with ${entry} in ${r.settingsPath}` };
+    }
+    return { ok: true, detail: r.alreadyInstalled ? installed : `${dryRun ? "would add" : "added"} ${entry} to ${r.settingsPath}` };
+  } catch (error) {
+    return {
+      ok: false,
+      detail: summarizeProcessError(error instanceof Error ? error.message : String(error)),
+      next: `check ${piSettingsPath(home)} and its permissions, then retry`,
+    };
+  }
+}
+
+function updateExtensions(action: ExtensionAction, opts: { agent?: string; dryRun?: boolean; force?: boolean }): void {
+  if (opts.agent !== undefined) validateAgent(opts.agent, [...EXTENSION_AGENTS, "all"]);
+  const userHome = homedir();
+  // Resolve relative PATH entries as the child process does. A Pi settings file also counts
+  // as an existing setup, and --agent pi can prepare settings before Pi is on PATH.
+  const cwd = process.cwd();
+  const path = (process.env.PATH ?? "/usr/bin:/bin").split(delimiter)
+    .map((dir) => isAbsolute(dir) ? dir : `${cwd}${sep}${dir}`)
+    .join(delimiter);
+  const targets = EXTENSION_AGENTS
+    .filter((agent) => opts.agent === undefined || opts.agent === "all" || opts.agent === agent)
+    .map((agent) => ({
+      agent,
+      present: (agent === "pi" && (opts.agent === "pi" || existsSync(piSettingsPath(userHome)))) || !!findExecutable(agent, path),
+    }))
+    .filter(({ present }) => opts.agent !== undefined || present);
+
+  const home = cafeHome();
+  const source = defaultExtensionPath();
+  const links = homeLinkPaths(home);
+  let preparationFailure: ExtensionOutcome | undefined;
+  // Round 171 (#27): both hosts load this Home's link, which follows the daemon's release.
+  if (action === "install" && !opts.dryRun && targets.some(({ present }) => present)) {
+    try {
+      refreshHomeLinks(home, { extension: source, skill: hostPaths(entryHere()).skillSrc, version: cafeVersion() });
+    } catch (error) {
+      preparationFailure = {
+        ok: false,
+        detail: summarizeProcessError(error instanceof Error ? error.message : String(error)),
+        next: `check the Cafe Home at ${home} and its permissions, then retry`,
+      };
+    }
+  }
+
+  const results = targets.map(({ agent, present }) => {
+    if (!present) {
+      const runtime = agent === "pi" ? "Pi" : "oh-my-pi";
+      return { agent, ok: false as const, detail: `${agent} not found on PATH`, next: `install ${runtime} or put ${agent} on PATH, then retry` };
+    }
+    if (preparationFailure) return { agent, ...preparationFailure };
+    const outcome = agent === "pi"
+      ? updatePiExtension(action, userHome, source, links.extension, opts.dryRun)
+      : updateOmpExtension(action, links.extensionDir, opts);
+    return { agent, ...outcome };
+  });
+  const ok = results.every((r) => r.ok);
+  if (!ok) process.exitCode = 1;
+  const lines = results.map((r) => r.ok ? `${r.agent}: ${r.detail}` : `${r.agent}: failed: ${r.detail}\n  next: ${r.next}`);
+  out(lines.join("\n") || `No pi or omp runtime found. Nothing to ${action}.`, { ok, results, ...(opts.dryRun ? { dryRun: true } : {}) });
+}
 
 /** Round 92 (#319 v9 E2): the `integrations` commands, registered by main.ts in their original order. */
 export function registerIntegrations(program: Command): void {
@@ -151,41 +243,11 @@ program
 const extension = program.command("extension").description("install the cafe extension so new pi / omp sessions load it automatically");
 extension
   .command("install")
-  .description("add the extension to pi's settings and link it with omp")
-  .option("--agent <name>", "pi, omp or all", "all")
+  .description("install the extension for detected pi / omp runtimes")
+  .option("--agent <name>", "pi, omp or all (omit to use detected runtimes)")
   .option("--dry-run", "print what would change without writing")
   .option("--force", "reinstall / relink")
-  .action((o) => {
-    if (!["pi", "omp", "all"].includes(o.agent)) throw new Error("--agent must be pi, omp or all");
-    const source = defaultExtensionPath();
-    // Round 171 (#27): pi and omp load this Home's link, which every daemon start points at the release
-    // it runs; installing writes the link first, so it works with no daemon running.
-    const links = homeLinkPaths(cafeHome());
-    if (!o.dryRun) refreshHomeLinks(cafeHome(), { extension: source, skill: hostPaths(entryHere()).skillSrc, version: cafeVersion() });
-    const chosen = (o.agent === "all" ? ["pi", "omp"] : [o.agent]) as ("pi" | "omp")[];
-    const results: string[] = [];
-    for (const agent of chosen) {
-      if (agent === "pi") {
-        const r = installPiExtension(homedir(), source, { dryRun: o.dryRun, entry: links.extension });
-        // #313: an old src/index.ts entry is replaced (or dropped when the package form already loads cafe).
-        const migrate = r.migratedFrom
-          ? r.alreadyInstalled
-            ? `${o.dryRun ? "would remove" : "removed"} the old entry ${r.migratedFrom} from ${r.settingsPath} (already installed via ${r.via.join(" and ")})`
-            : `${o.dryRun ? "would replace" : "replaced"} the old entry ${r.migratedFrom} with ${links.extension} in ${r.settingsPath}`
-          : undefined;
-        results.push(`pi: ${migrate ?? (r.alreadyInstalled ? `already installed via ${r.via.join(" and ")}` : o.dryRun ? `would add ${links.extension} to ${r.settingsPath}` : `added ${links.extension} to ${r.settingsPath}`)}`);
-      } else {
-        const cmd = ompExtensionCommand("install", links.extensionDir, { dryRun: o.dryRun, force: o.force });
-        if (o.dryRun) {
-          results.push(`omp: would run ${cmd.join(" ")}`);
-          continue;
-        }
-        const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
-        results.push(`omp: ${r.error ? "omp not found on PATH" : r.status === 0 ? "installed" : `failed: ${summarizeProcessError(r.stderr ?? "", r.stdout ?? "")}`}`);
-      }
-    }
-    out(results.join("\n"), results);
-  });
+  .action((o) => updateExtensions("install", o));
 extension
   .command("status")
   .description("show whether pi / omp load the cafe extension")
@@ -217,28 +279,9 @@ extension
   });
 extension
   .command("uninstall")
-  .description("remove the extension from pi's settings and unlink it from omp")
-  .option("--agent <name>", "pi, omp or all", "all")
-  .action((o) => {
-    if (!["pi", "omp", "all"].includes(o.agent)) throw new Error("--agent must be pi, omp or all");
-    const source = defaultExtensionPath();
-    const links = homeLinkPaths(cafeHome());
-    const chosen = (o.agent === "all" ? ["pi", "omp"] : [o.agent]) as ("pi" | "omp")[];
-    const results: string[] = [];
-    for (const agent of chosen) {
-      if (agent === "pi") {
-        const r = removePiExtension(homedir(), source);
-        // #314: both lists pi loads from; naming them shows the uninstall was complete.
-        const from = [...(r.removed.extensions ? ["extensions"] : []), ...(r.removed.packages ? ["packages"] : [])].join(" and ");
-        results.push(`pi: ${r.changed ? `removed from ${from} in ${r.settingsPath}` : "not installed"}`);
-      } else {
-        const cmd = ompExtensionCommand("uninstall", links.extensionDir, {});
-        const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
-        results.push(`omp: ${r.error ? "omp not found on PATH" : r.status === 0 ? "uninstalled" : `failed: ${(r.stderr || r.stdout).trim().split("\n").at(-1)}`}`);
-      }
-    }
-    out(results.join("\n"), results);
-  });
+  .description("remove the extension from detected pi / omp runtimes")
+  .option("--agent <name>", "pi, omp or all (omit to use detected runtimes)")
+  .action((o) => updateExtensions("uninstall", o));
 
 const commandsCmd = program.command("commands").description("slash-command entry points for pi / omp / Claude Code / Codex");
 commandsCmd
@@ -252,10 +295,11 @@ commandsCmd
 commandsCmd
   .command("install")
   .description("install the /cafe command for Claude Code (agents/ask/status/thread, same as pi/omp; replaces the old /cafe-ask)")
-  .requiredOption("--agent <agent>", "pi | omp | claude | codex")
+  .requiredOption("--agent <agent>", COMMAND_AGENTS.join(" | "))
   .option("--dry-run", "print what would change")
   .option("--force", "replace a command file cafe does not own")
   .action((o) => {
+    validateAgent(o.agent, COMMAND_AGENTS);
     if (o.agent !== "claude") {
       const hint = o.agent === "codex" ? "Codex uses the `$cafe` skill: run `cafe skill install`." : `${o.agent} gets /cafe from the cafe extension: run \`cafe extension install --agent ${o.agent}\`.`;
       out(hint, { agent: o.agent, manual: true });
@@ -270,8 +314,9 @@ commandsCmd
 commandsCmd
   .command("uninstall")
   .description("remove the /cafe command file (never a person's own command)")
-  .requiredOption("--agent <agent>", "pi | omp | claude | codex")
+  .requiredOption("--agent <agent>", COMMAND_AGENTS.join(" | "))
   .action((o) => {
+    validateAgent(o.agent, COMMAND_AGENTS);
     if (o.agent !== "claude") {
       out(`${o.agent} has no cafe-managed command file; ${o.agent === "codex" ? "$cafe comes from the skill" : "/cafe comes from the extension"}.`, { agent: o.agent, removed: false });
       return;

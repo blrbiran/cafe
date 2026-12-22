@@ -79,8 +79,10 @@ export function uninstallClaudeCommand(home = homedir()): { path: string; remove
   return { path, removed: state === "ours" || legacyOurs };
 }
 
+export const COMMAND_AGENTS = ["pi", "omp", "claude", "codex"] as const;
+
 export interface CommandStatus {
-  agent: "pi" | "omp" | "claude" | "codex";
+  agent: typeof COMMAND_AGENTS[number];
   entry: string;
   status: "installed" | "missing" | "conflict" | "unavailable";
   detail: string;
