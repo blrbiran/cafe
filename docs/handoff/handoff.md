@@ -327,19 +327,19 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 179 — 入网保护、有效凭据和报告回执（开发分支，未集成）
+### Round 179 — 入网保护、有效凭据和报告回执
 
-**接续入口。** 在 `round-179` 看本轮提交和 [实施计划](../superpowers/plans/2026-12-22-cafe-join-and-receipts.md)。先完成 [独立评审过的规格](../superpowers/specs/2026-12-22-cafe-join-and-receipts-design.md) 中 #519 的旧身份切换，再考虑集成。协议 10、schema v14 不变。未直接改外部台账，未发布 npm。Round 178 的部署记录已归历史；主分支和线上 daemon 仍是上一轮。
+**接续入口。** 本轮已验证改动按维护者后续指示快进合入本地 `main`，保留 `round-179`，未推送或部署。继续按 [实施计划](../superpowers/plans/2026-12-22-cafe-join-and-receipts.md) 和 [独立评审规格](../superpowers/specs/2026-12-22-cafe-join-and-receipts-design.md) 完成 #519 的旧身份切换。协议 10、schema v14 不变；线上 daemon 仍是 Round 178。外部台账未改，未发布 npm。
 
 **已实施。** 读取配置时不再生成随机 token，启动初始化在配置锁内写一次已有 Home 的缺失凭据；空值不写，已有网络子机不被静默换一份无效凭据。Root 和 daemon 分别以正在运行的有效凭据发邀请和加密配对链接，明文不发邀请、不隐式切换角色，连接端给出对应诊断。路由名、公布地址、证书指纹/Root ID 和 SAN 在各自入口校验；重启必需设置不谎报已应用。CLI 和 Agent 对报告回执使用精确 Thread/Order/event 标识，报告已保存和上游未确认分开，不增加同步往返。
 
 **#519 只做了防止损坏。** 两个临时 TLS Home 实测：老路径先给新 Host ID 和已保存回执，启动再撞 `UNIQUE(host)`。新增守卫在首次发布前持 Home writer lease 核对同名的 SQLite 绑定和旧证书，即使 leaf 文件缺失也拒绝覆盖；旧配置、CA、已有密钥不变，旧 Home 能用原身份重启。已兑换的一次性请求可以保留，不代表本机已切换。跨中断的凭据发布、持 writer lease 后的旧工作检查、旧历史只在原本机可读的授权和复制隔离、以前已经损坏且无旧归属证据时的恢复仍未完成。不做通用按名称覆盖，不引导用户删库或开新 Home 来冒充结案。附件 #516 不并入本阶段，其独立的文件归属事务、写入背压和回收边界待下一片规格。
 
-**验证状态。** 独立规格评审先于计划；实作终审的主要修正包括实际 token 语法、坏配置可经 CLI 修复、CA pin 解析与诊断、IPv6 SAN 的 Node 原生匹配、真实签发前校验，以及保留自由展示名、只限制路由别名。Web 根据 Root 的能力提示启用 TLS，不显示无效复制模板。首次全量 3156 通过、3 跳过、6 失败；发布路由和 Web 本机别名两例单独重跑通过，间歇记录随提交。其余四例（首次离线 Root 保存、配置锁连接释放两例、Root ID 夹具）修正后相关 14 文件 150/150，后续 100/100、报告及 TLS 回放 45/45、Web 入网 27/27；套件有重叠。CLI/daemon 类型检查和 Web 类型检查通过；最终 TLS CLI/签发 19/19，`npm run test:release` 通过（有效安装包、隔离 daemon/Web、免模型问答、实际 Pi 1.7.0 和 OMP 19.4.1 只读上线）。未把修正后的定向结果当成全量绿。未调用付费模型。未达本轮全部完成条件前不快进 `main`、不推 `origin main`、不重启在用实例。
+**验证状态。** 独立规格评审先于计划；实作终审的主要修正包括实际 token 语法、坏配置可经 CLI 修复、CA pin 解析与诊断、IPv6 SAN 的 Node 原生匹配、真实签发前校验，以及保留自由展示名、只限制路由别名。Web 根据 Root 的能力提示启用 TLS，不显示无效复制模板。首次全量 3156 通过、3 跳过、6 失败；发布路由和 Web 本机别名两例单独重跑通过，间歇记录随提交。其余四例（首次离线 Root 保存、配置锁连接释放两例、Root ID 夹具）修正后相关 14 文件 150/150，后续 100/100、报告及 TLS 回放 45/45、Web 入网 27/27；套件有重叠。CLI/daemon 类型检查和 Web 类型检查通过；最终 TLS CLI/签发 19/19，`npm run test:release` 通过（有效安装包、隔离 daemon/Web、免模型问答、实际 Pi 1.7.0 和 OMP 19.4.1 只读上线）。未调用付费模型。后续合并前的全量复测发现 Store 模块误引 `node:path`；已将路径和只读 SQLite 连接生命周期移到 CLI，保留参数化查询与入网保护，不放宽架构检查。修复后全量 3172 通过、3 跳过、0 失败，类型检查通过。仅合入本地 `main`，不推送或重启在用实例。
 
 **继续等现场。** #376/#474 等两端闭库副本、读取授权、Thread/Order 标识：先含取消的一单，再对其余三笔核原路由 ID、内容、来源和终态；不以游标到顶代替。#473 等获准的隔离 Linux 用户 systemd 环境：同一包、全新 Home、实际只读 Pi/OMP 默认恢复；对齐 MainPID、health 与精确注册实例。两项都不访问未授权数据或机器。
 
-**给台账维护者（分支未集成，以下按该分支复验）。**
+**给台账维护者（本地 `main` 可复验，尚未推送或部署）。**
 
 ```text
 #519｜建议部分解决：同名入网不会覆盖现有证书或配置并拖垮重启；已经用过的 Home 成功切换以及旧版损坏恢复尚待后续。
