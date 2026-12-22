@@ -68,10 +68,13 @@
 - The host permission check did not allow running the plugin's external workspace script. Track completed outcomes here; no alternate workspace script was run.
 - Task 1: complete (`c92b933`), eight RED→GREEN contract cases; 84 focused tests and typecheck passed.
 - Task 2: complete (`8d0935d`), invalid saved address, deletion advice, on-disk TLS recovery, and superseded-attempt RED→GREEN; 64 focused tests and typecheck passed.
+- Task 3: complete (`cdd8b6e`), four inspection errors RED→GREEN, plus extraction of duplicate conversions; 157 focused tests and typecheck passed.
 - Task 3 ruling: keep subprocess inspection scenarios together in `tests/config-inspection.test.ts`, rather than continuing to grow the mixed API/config contract file. The observable CLI behavior, not a particular file, is the gate.
+- Final review: fixed compatibility of old stored/join addresses, inaccurate config differences, non-Cafe responses, unsafe parser diagnostics, stale candidates, and superseded TLS retry. 187 focused tests passed. The one retry worker processes only the latest intent after in-flight I/O; it does not launch parallel attempts to hide timeout cost. The source patch does not aim to shorten a transport operation already underway.
+- Ruling: test real TLS repair with locally issued certificates, preserve intentional no-enrollment behavior, and defer cross-network re-enrollment and whole-daemon lifecycle changes. No synthetic test substitutes for original multi-machine or systemd evidence.
 
 ### Integration
 
-- [ ] Independent review of the complete branch. Fix and rerun any affected files.
-- [ ] Typecheck CLI/daemon and Web; run the agreed gate with the full suite once and related retries if needed. Run the final built/installed package against scratch Homes; use local/no-paid model unless the check requires it. Do not act on actual child history without authorized evidence and do not enter the blocked Linux VM.
+- [x] Independent review of the complete branch. Fix and rerun any affected files.
+- [x] Typecheck CLI/daemon and Web; `gate:release` 8/8, full suite 3124 passed and 3 skipped. The installed final package passed the two-Home config and real read-only Pi loopback smoke. Original child history and Linux runtime evidence remain pending.
 - [ ] Write Round 177 handoff, move the previous round to history, review every staged change before committing, locally merge to `main`, verify typecheck, push `origin main` once via the authorized path, check CI on that commit, and only then restart and read back the owning local daemon, Web build and logs. Preserve the branch and do not publish npm. If push or evidence is blocked, keep independent work done and report the precise blocker.
