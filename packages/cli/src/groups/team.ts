@@ -178,14 +178,9 @@ team
     // The daemon publishes the roster from disk even when only TUI members remain, so a team that
     // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
     const publish = selected;
-    if (publish.length) {
-      await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) });
-    }
+    const launched = publish.length ? await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) }) : [];
     const requested = new Set(missingHeadless.map((m) => m.name));
-    const launched = requested.size
-      ? await api<SupervisedWorker[]>("/api/baristas").catch(() => [])
-      : [];
-    const states = launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member));
+    const states = Array.isArray(launched) ? (launched as SupervisedWorker[]).filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member)) : [];
     const readiness = new Map<string, boolean>();
     const extensionReady = (kind: string): boolean => {
       if (kind !== "pi" && kind !== "omp") return false;

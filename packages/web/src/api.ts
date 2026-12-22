@@ -130,6 +130,8 @@ export interface RuntimeConfig {
   pending: ConfigDiffRow[];
 }
 
+const taskStopPath = (threadId: string, orderId: string) => `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/stop`;
+
 export const api = {
   snapshot: (channel?: string) => call<Snapshot>("GET", `/api/snapshot${channel ? `?channel=${encodeURIComponent(channel)}` : ""}`),
   connectors: (signal: AbortSignal) => call<ConnectorStatusRow[]>("GET", "/api/connectors", undefined, signal),
@@ -209,8 +211,9 @@ export const api = {
     if (location.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
       throw new Error("Open Cafe over HTTPS to stop this task.");
     }
-    return call<TaskStopView>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/stop`, undefined, undefined, orderOwnerKey());
+    return call<TaskStopView>("POST", taskStopPath(threadId, orderId), undefined, undefined, orderOwnerKey());
   },
+  taskStopStatus: (threadId: string, orderId: string, signal?: AbortSignal) => call<TaskStopView>("GET", taskStopPath(threadId, orderId), undefined, signal),
   kick: (agentId: string) => call<{}>("DELETE", `/api/agents/${encodeURIComponent(agentId)}`),
   /** Last 7 days per Barista identity (`name@host`); survives Barista restarts. */
   routingHints: () => call<{ learn: boolean; hints: Record<string, RoutingHint> }>("GET", "/api/routing/hints"),

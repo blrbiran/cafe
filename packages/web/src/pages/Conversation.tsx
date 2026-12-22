@@ -162,16 +162,24 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const [stopTaskError, setStopTaskError] = useState<string>();
   const [stopReceipt, setStopReceipt] = useState<{ threadId: string; orderId: string; view: TaskStopView }>();
   // The receipt is scoped to the requested Order; the task root in `view` can be another Thread.
-  const acceptedStop = stopReceipt && stopReceipt.threadId === threadId && stopReceipt.orderId === detail?.meta.orderId ? stopReceipt.view : undefined;
-  const taskStop = detail?.meta.taskStop ?? acceptedStop;
-  // A stop reads "Stopping…" for a bounded time, then "not confirmed" if it still is; nothing pushes
-  // that change, so look again once it is due.
+  const stopOrderId = detail?.meta.threadId === threadId ? detail.meta.orderId : undefined;
+  const acceptedStop = stopReceipt && stopReceipt.threadId === threadId && stopReceipt.orderId === stopOrderId ? stopReceipt.view : undefined;
+  const taskStop = acceptedStop ?? detail?.meta.taskStop;
+  // Follow our own receipt with an exact, later read, not with a conversation snapshot that could
+  // have been in flight before the POST. Other viewers still read the existing conversation view.
   const pendingStop = taskStop?.state === "stopping" ? taskStop : undefined;
   useEffect(() => {
-    if (!pendingStop) return;
-    const timer = setTimeout(() => void openThread(detail!.meta.threadId), Math.max(1_000, pendingStop.requestedAt + 31_000 - Date.now()));
-    return () => clearTimeout(timer);
-  }, [pendingStop?.requestedAt, detail?.meta.threadId]);
+    if (!pendingStop || !stopOrderId) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      if (!acceptedStop) { void openThread(threadId); return; }
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+      void api.taskStopStatus(threadId, stopOrderId, signal).then((view) => {
+        if (!signal.aborted) setStopReceipt({ threadId, orderId: stopOrderId, view });
+      }).catch(() => {});
+    }, Math.max(1_000, pendingStop.requestedAt + 31_000 - Date.now()));
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [!!acceptedStop, pendingStop?.requestedAt, stopOrderId, threadId]);
   const [copied, setCopied] = useState(false);
 
   const events = detail?.events ?? [];

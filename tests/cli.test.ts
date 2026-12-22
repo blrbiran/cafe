@@ -1,4 +1,5 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { clock } from "../packages/cli/src/clock.ts";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -161,6 +162,51 @@ it.each(["online", "replaced", "unavailable"])("observes only the requested memb
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({ member: "worker", instanceId: "request-1", observation: expected });
   expect(paths.filter((path) => !path.endsWith("/health"))).toEqual(["POST /api/baristas", "GET /api/baristas"]);
+});
+
+it("bounds health reads after a Barista start was already accepted", async () => {
+  const { createServer } = await import("node:http");
+  const dir = home();
+  const pending = { dir, slot: 1, agent: "pi", instanceId: "pending", running: false, startup: { phase: "checking" } };
+  let posted = false;
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health" && !posted) return res.end(JSON.stringify({ protocolVersion: PROTOCOL_VERSION }));
+    if (req.url === "/api/baristas" && req.method === "POST") { posted = true; return res.end(JSON.stringify([pending])); }
+    // The old observation did not bound its health request. Give it a finite red-case exit.
+    setTimeout(() => res.writeHead(503).end("{}"), 1800).unref();
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  cleanup.push(() => new Promise<void>((done) => { server.closeAllConnections(); server.close(() => done()); }));
+  const { port } = server.address() as { port: number };
+  const began = Date.now();
+  const { stdout } = await promisify(execFile)(process.execPath, [BIN, "barista", "start", "--dir", dir, "--json"], {
+    env: { ...process.env, CAFE_HOME: dir, CAFE_DAEMON: `127.0.0.1:${port}`, CAFE_BARISTA_START_WAIT_MS: "200" }, timeout: 5000,
+  });
+  expect(Date.now() - began).toBeLessThan(1750);
+  expect(JSON.parse(stdout)[0]).toMatchObject({ instanceId: "pending", observation: "unavailable" });
+});
+
+it("team start describes the receipt, not a subsequent same-member launch", async () => {
+  const { createServer } = await import("node:http");
+  const dir = home();
+  writeFileSync(join(dir, ".cafe"), "name: receipt-team\nteam:\n  members:\n    - { name: dev, duty: orchestrator }\n");
+  let reads = 0;
+  const worker = { dir: realpathSync(dir), rosterDir: realpathSync(dir), member: "dev", running: false, state: "waiting", instanceId: "original", startup: { phase: "checking" } };
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health") return res.end(JSON.stringify({ host: "local", protocolVersion: PROTOCOL_VERSION }));
+    if (req.url === "/api/baristas" && req.method === "POST") return res.end(JSON.stringify([worker]));
+    if (req.url === "/api/baristas") return res.end(JSON.stringify(++reads === 1 ? [] : [{ ...worker, instanceId: "replacement", startup: { phase: "needs_attention" } }]));
+    return res.end("[]");
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  cleanup.push(() => new Promise<void>((done) => { server.closeAllConnections(); server.close(() => done()); }));
+  const { port } = server.address() as { port: number };
+  const result = await cafeAsync(dir, `127.0.0.1:${port}`, "team", "start", "--dir", dir, "dev");
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("dev: checking");
+  expect(reads).toBe(1);
 });
 
 describe("team setup guidance", () => {

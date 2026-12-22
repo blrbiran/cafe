@@ -106,8 +106,8 @@ export async function daemonRequest(path: string, init: RequestInit = {}, opts: 
   } else {
     let target = local;
     for (let attempt = 0; ; attempt++) {
-      const proof = target && await assertOwnDaemon(target);
-      if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol({ origin: endpoint.origin, proof, readOnly: opts.readOnly });
+      const proof = target && await assertOwnDaemon(target, init.signal ?? undefined);
+      if (!PROTOCOL_EXEMPT.has(path)) await requireProtocol({ origin: endpoint.origin, proof, readOnly: opts.readOnly, signal: init.signal ?? undefined });
       if (!target) break;
       const next = implicitTarget(target.home);
       if (targetKey(next) === targetKey(target) && (!next.hint || (proof?.pid === next.hint.pid && proof?.startedAt === next.hint.startedAt))) break;
@@ -246,28 +246,41 @@ let protocolChecked: { key: string; result: Promise<DaemonHealth> } | undefined;
  * script or `--json` gets the refusal and its next step instead: restarting the daemon that runs the
  * agent from inside its own command would cut its work off.
  */
-export function requireProtocol(opts: { origin?: string; proof?: DaemonHealth | false; readOnly?: boolean } = {}): Promise<DaemonHealth> {
+export function requireProtocol(opts: { origin?: string; proof?: DaemonHealth | false; readOnly?: boolean; signal?: AbortSignal } = {}): Promise<DaemonHealth> {
   const proof = opts.proof || undefined;
   const key = JSON.stringify([opts.origin ?? base(), !!opts.readOnly, proof?.pid, proof?.startedAt, proof?.protocolVersion]);
   if (protocolChecked?.key !== key) {
-    const result = checkProtocol(proof, !!opts.readOnly, opts.origin).catch((err: unknown) => {
+    const result = checkProtocol(proof, !!opts.readOnly, opts.origin, opts.signal).catch((err: unknown) => {
       // An unreachable daemon is not an answer; the next call asks again.
       if (!(err instanceof CliError) && protocolChecked?.result === result) protocolChecked = undefined;
       throw err;
     });
     protocolChecked = { key, result };
   }
-  return protocolChecked.result;
+  return waitForProof(protocolChecked.result, opts.signal);
+}
+
+/** A caller's budget also bounds waiting on a shared ownership/protocol proof. */
+async function waitForProof<T>(proof: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return proof;
+  let abort: (() => void) | undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([proof, interrupted]); }
+  finally { if (abort) signal.removeEventListener("abort", abort); }
 }
 
 /** At most one automatic restart per process: a failed or useless one is not tried again by a retry loop. */
 let protocolRestart: Promise<DaemonHealth> | undefined;
 
-async function checkProtocol(proof?: DaemonHealth, readOnly = false, origin?: string): Promise<DaemonHealth> {
+async function checkProtocol(proof?: DaemonHealth, readOnly = false, origin?: string, signal?: AbortSignal): Promise<DaemonHealth> {
   const local = origin ? isLoopbackHost(new URL(origin).hostname) : isLocalDaemon();
   const h = proof ?? (process.env.CAFE_DAEMON
-    ? await api<DaemonHealth>("/api/health", {}, { probe: true })
-    : await assertOwnDaemon(implicitTarget()));
+    ? await api<DaemonHealth>("/api/health", { signal }, { probe: true })
+    : await assertOwnDaemon(implicitTarget(), signal));
   const advice = protocolAdvice(h, local);
   if (advice?.restartFixes && !readOnly && restartsOldDaemon()) {
     // A health read and a business read can arrive with independently confirmed observations.
@@ -345,12 +358,12 @@ export function assertHealthIsMine(h: HomeHealth, home: string, target = base())
 const ownershipChecks = new Map<string, Promise<DaemonHealth>>();
 
 /** Share one health proof across simultaneous requests to the same candidate. */
-async function assertOwnDaemon(target: HomeTarget): Promise<DaemonHealth> {
+async function assertOwnDaemon(target: HomeTarget, signal?: AbortSignal): Promise<DaemonHealth> {
   const { home, hint, origin } = target;
   if (!hint && !configInitialized(home)) throw notInitialized(home);
   const key = targetKey(target);
   const checking = ownershipChecks.get(key);
-  if (checking) return checking;
+  if (checking) return waitForProof(checking, signal);
   const check = (async () => {
     const h = await probeHealth(origin, "");
     let rejected: unknown;
@@ -376,7 +389,7 @@ async function assertOwnDaemon(target: HomeTarget): Promise<DaemonHealth> {
       : new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${origin}.\nnext: check 'cafe daemon status'`);
   })().finally(() => { ownershipChecks.delete(key); });
   ownershipChecks.set(key, check);
-  return check;
+  return waitForProof(check, signal);
 }
 
 export async function healthy(): Promise<boolean> {

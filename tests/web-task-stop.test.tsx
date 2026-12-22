@@ -38,6 +38,30 @@ it.each(["en", "zh"] as const)("offers Stop task for delegated work still runnin
   expect(api.calls.find((c) => c.url.pathname === "/api/threads/front")?.headers.get("x-cafe-order-owner")).toMatch(/^[0-9a-f]{64}$/);
 });
 
+it("keeps the stop receipt over a stale detail that also contains a stop", async () => {
+  setLang("en");
+  const { taskStopUnconfirmed, taskStopped, stopTask, stopTaskGo } = dictFor("en");
+  const base = { threadId: "front", orderId: "front-order", requestedAt: Date.now(), reasons: [] };
+  let finish!: (view: unknown) => void;
+  let detail = running;
+  const stopped = { ...base, state: "stopped" };
+  stubApi({
+    "/api/threads/front": () => ({ meta: detail, events: [], viewer: { cancel: false, stop: true } }),
+    "/api/threads": [],
+    "/api/threads/front/orders/front-order/stop": (_url: URL, init?: RequestInit) => init?.method === "POST" ? new Promise((r) => { finish = r; }) : stopped,
+  });
+  await act(async () => openThread("front"));
+  render(<ConversationPage threadId="front" />);
+  fireEvent.click(await screen.findByRole("button", { name: stopTask }));
+  fireEvent.click(screen.getByRole("button", { name: stopTaskGo }));
+  detail = { ...running, taskStop: { ...base, state: "unconfirmed" } };
+  await act(async () => openThread("front"));
+  expect(screen.getAllByText(taskStopUnconfirmed).length).toBeGreaterThan(0);
+  await act(async () => finish(stopped));
+  expect(screen.getAllByText(taskStopped).length).toBeGreaterThan(0);
+  expect(screen.queryByText(taskStopUnconfirmed)).toBeNull();
+});
+
 it("offers no Stop task to a viewer the daemon says may not stop it, and says why (spec 2026-12-19 one person)", async () => {
   setLang("en");
   const t = dictFor("en");
