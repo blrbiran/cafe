@@ -60,4 +60,4 @@ Tasks 1–3 implemented and verified in separate commits. The independent branch
 - [x] Run release gates and validate with installed Pi/OMP in an isolated Home under launchd. Seven non-suite gates passed; final full suite passed after updating two old expectations. Browser package execution was blocked; DOM tests and packaged HTTP smoke ran. No existing VM or snapshots accessed.
 - [x] Complete independent branch review, fix the important findings, archive previous round and verify the local main fast-forward.
 - [x] Review and record the authorized, summarized handoff, archive and progress update. Do not include the original external issue ledger or field records.
-- [ ] Verify CI on the integrated main revision, deploy after it is green, and recheck local PID, protocol, schema, Web, doctor and logs.
+- [x] Verify CI on the integrated main revision and deploy after it is green. Only the cancelled macOS/Node 24 job was rerun; CI passed 8/8. After the authorized restart, local PID, protocol 10, schema v14, the served Web bundle, doctor and logs were checked.
