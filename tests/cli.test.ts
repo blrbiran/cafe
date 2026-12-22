@@ -1116,7 +1116,7 @@ describe("cafe thread last-reported terminal wait (#293)", () => {
     }
     const json = await cafeAsync(h, addr, "--json", "thread", "t1", "--order", "o2");
     expect(json.status, json.stderr).toBe(0);
-    expect(JSON.parse(json.stdout)).toEqual({ ...active, taskStatus: null, replies: [], reports: [] });
+    expect(JSON.parse(json.stdout)).toEqual({ ...active, status: "working", taskStatus: null, replies: [], reports: [] });
   });
 });
 

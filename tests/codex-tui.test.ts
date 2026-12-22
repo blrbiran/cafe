@@ -343,7 +343,7 @@ describe("barista start reports a Barista that cannot start (#82)", () => {
     expect(root.daemon.supervisor!.list()).toEqual([]);
   }, 20_000);
 
-  it("reports a worker that exits at once, with its reason and log, and leaves nothing behind", async () => {
+  it("reports a worker that exits at once, retaining its diagnostic until an explicit stop", async () => {
     const { tmp, dir } = workDir("crashes");
     // A supported Pi name that passes the isolation probe, then fails at once: the worker's own
     // reason must reach the person (#82) without the probe refusing an unverified binary first.
@@ -369,6 +369,12 @@ else { console.error("cafe: this worker cannot start here"); process.exit(1); }`
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("this worker cannot start here");
     expect(r.stderr).toMatch(/barista-work-[0-9a-f]{8}-1\.log/);
+    expect(root.daemon.supervisor!.list()).toMatchObject([{
+      running: false, pid: undefined, startup: { phase: "needs_attention" }, lastError: "cafe: this worker cannot start here",
+    }]);
+    const stopped = await cli(root.addr, {}, "barista", "stop", "--dir", dir, "--json");
+    expect(stopped.status, stopped.stderr).toBe(0);
+    expect(JSON.parse(stopped.stdout)).toEqual({ stopped: 1 });
     expect(root.daemon.supervisor!.list()).toEqual([]);
   }, 30_000);
 });
