@@ -5,6 +5,7 @@ import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { FAST, barista, customer, identity, readState, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
+import { startEnrolledChild } from "./tls-helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
@@ -582,12 +583,15 @@ describe("team sessions (v4-13)", () => {
     expect(injected).toBe(1);
   });
 
-  it("recovers a late result report after the reporting and requester Hosts reconnect", async () => {
-    const root = await startDaemon("report-root", { mode: "root" });
+  it.each(["plaintext", "tls"] as const)("recovers a late result report after the reporting and requester Hosts reconnect (%s)", async (mode) => {
+    const root = await startDaemon("report-root", { mode: "root", config: { security: { mode, tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const origin = await startDaemon("report-origin", { config: { root: root.addr } });
+    const spawnChild = (host: string) => mode === "tls"
+      ? startEnrolledChild(root, host)
+      : startDaemon(host, { config: { root: root.addr } });
+    const origin = await spawnChild("report-origin");
     cleanup.push(origin.stop);
-    const remote = await startDaemon("report-remote", { config: { root: root.addr } });
+    const remote = await spawnChild("report-remote");
     cleanup.push(remote.stop);
     const agent = await barista(remote.addr, identity("lead"));
     cleanup.push(() => agent.client.close());
@@ -606,7 +610,9 @@ describe("team sessions (v4-13)", () => {
     expect(await agent.client.report(report)).toEqual({ ...saved, reported: false });
     remote.daemon.setRoot(root.addr);
     const hasReport = (events: import("@cafe/protocol").ThreadEnvelope[]) => events.filter((env) => env.event.type === "order.reported");
+    expect(hasReport(remote.daemon.thread(parent.threadId)?.events ?? []).map((env) => env.eventId)).toEqual([saved?.eventId]);
     await waitFor(() => hasReport(root.daemon.thread(parent.threadId)?.events ?? []).length === 1);
+    expect(hasReport(root.daemon.thread(parent.threadId)?.events ?? []).map((env) => env.eventId)).toEqual([saved?.eventId]);
     origin.daemon.setRoot(root.addr);
     await waitFor(() => origin.daemon.rootOnline);
     const url = `http://${origin.addr}/api/threads/${parent.threadId}`;
@@ -615,7 +621,10 @@ describe("team sessions (v4-13)", () => {
       return result.reports?.some((entry: { text: string }) => entry.text === report.text) === true;
     });
     const detail = await (await fetch(url)).json();
-    expect(hasReport(detail.events)).toEqual([expect.objectContaining({ orderId: parent.orderId, event: { type: "order.reported", agentId: agent.rec.agentId, text: report.text } })]);
+    expect(hasReport(detail.events)).toEqual([expect.objectContaining({
+      eventId: saved?.eventId, orderId: parent.orderId,
+      event: expect.objectContaining({ type: "order.reported", agentId: agent.rec.agentId, text: report.text }),
+    })]);
     expect(detail.meta.status).toBe("done");
   });
 
