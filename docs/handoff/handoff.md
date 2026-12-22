@@ -109,7 +109,7 @@ open http://127.0.0.1:4777/
 The same gate runs in CI (`.github/workflows/ci.yml`) on every push/PR: typecheck, the full test
 suite, `routing:eval` (rules only), web check + build, and `test:release`. The Claude plugin test is a
 separate job that is skipped when `claude` is not on the runner. The `native-service` job (Round 164)
-runs `node scripts/check-native-service.ts --real-service` on `macos-latest` and `ubuntu-latest`: the real
+runs `node scripts/check-native-service.ts --real-service` on `macos-15-intel` and `ubuntu-latest`: the real
 `cafe daemon install/stop/start/restart/uninstall` against launchd and systemd --user, judged by
 launchctl/systemctl. It uses the production job name, so it refuses to run where a cafe service exists;
 never run it on the user's Mac. Locally it runs in the OrbStack VM `round128-native-check`; for macOS push
