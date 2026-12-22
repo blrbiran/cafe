@@ -660,7 +660,7 @@ function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
   if (!latestOrderId || latestOrderId === orderId || daemon.hasOrder(threadId, orderId)) return;
   return {
     error: "order_not_in_thread",
-    message: `That Order is not in this Thread. Use the current Order ID ${latestOrderId} to read it, or check which turn you intended to select.`,
+    message: `Order ${orderId} is not in Thread ${threadId}. Use the current Order ID ${latestOrderId} to read it, or check which turn you intended to select.`,
     latestOrderId,
   };
 }

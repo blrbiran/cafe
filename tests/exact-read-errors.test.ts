@@ -84,7 +84,10 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
   for (const [operation, path, payload] of writes) {
     const response = await fetch(`http://${d.addr}${path}`, { method: "POST", headers: writeHeaders, body: JSON.stringify(payload) });
     expect(response.status, operation).toBe(400);
-    expect(await response.json(), operation).toMatchObject({ error: "order_not_in_thread", latestOrderId: second.orderId });
+    expect(await response.json(), operation).toMatchObject({
+      error: "order_not_in_thread", latestOrderId: second.orderId,
+      message: expect.stringContaining(first.threadId),
+    });
   }
   const unknown = await fetch(`http://${d.addr}/api/threads/unknown-thread/result?orderId=unknown-order`);
   expect(unknown.status).toBe(404);
