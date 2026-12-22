@@ -119,13 +119,15 @@ it("joins an independent ask to the task only with delivery proof", async () => 
   expect(d.daemon.metaOf(claimed.threadId)?.task).toBeUndefined();
 }, 30_000);
 
-it("#421: a stop counts only its own task, not a later turn of the same root Thread", async () => {
+it.each([0, 1] as const)("#421: stopping turn %i only changes its exact task", async (stoppedTurn) => {
   const d = await startDaemon("stop-turns");
   cleanup.push(d.stop);
-  const hold = () => async (h: OrderHandle) => { await h.ack(); await new Promise(() => {}); };
-  const devA = await barista(d.addr, identity("deva"), hold());
-  const devB = await barista(d.addr, identity("devb"), hold());
-  cleanup.push(() => devA.client.close(), () => devB.client.close());
+  let release!: () => void;
+  const held = new Promise<void>((done) => { release = done; });
+  const hold = async (h: OrderHandle) => { await h.ack(); await held; };
+  const devA = await barista(d.addr, identity("deva"), hold);
+  const devB = await barista(d.addr, identity("devb"), hold);
+  cleanup.push(() => devA.client.close(), () => devB.client.close(), release);
   const delegated: Array<{ threadId: string; orderId: string }> = [];
   let turn = 0;
   const front = await barista(d.addr, identity("front"), async (h) => {
@@ -143,18 +145,26 @@ it("#421: a stop counts only its own task, not a later turn of the same root Thr
   await waitFor(() => delegated.length === 1 && d.daemon.metaOf(a.threadId)?.status === "done");
   const b = await post("/api/orders", { body: "task B", to: "front", threadId: a.threadId });
   expect(b.status, JSON.stringify(b.body)).toBe(200);
-  await waitFor(() => delegated.length === 2);
+  await waitFor(() => delegated.length === 2 && d.daemon.metaOf(a.threadId)?.status === "done");
   expect(d.daemon.metaOf(delegated[1]!.threadId)?.task).toMatchObject({ orderId: b.body.orderId });
 
-  const stopped = await post(`/api/threads/${a.threadId}/orders/${a.orderId}/stop`, {});
+  const [stopping, untouched] = stoppedTurn === 0 ? [a.orderId, b.body.orderId] : [b.body.orderId, a.orderId];
+  const stopped = await post(`/api/threads/${a.threadId}/orders/${stopping}/stop`, {});
   expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
   const who = (stopped.body.reasons as Array<{ who?: string }>).map((r) => r.who ?? "");
-  expect(who.some((w) => w.startsWith("deva"))).toBe(true);
-  expect(who.some((w) => w.startsWith("devb"))).toBe(false);
-  // Task B goes on: its delegated Order stays open.
-  await waitFor(() => d.daemon.closingEvent(delegated[0]!.threadId, delegated[0]!.orderId) !== undefined);
-  expect(d.daemon.closingEvent(delegated[1]!.threadId, delegated[1]!.orderId)).toBeUndefined();
-  const exact = async (orderId: string) => (await fetch(`http://${d.addr}/api/threads/${a.threadId}/result?orderId=${orderId}`)).json();
-  expect(await exact(a.orderId)).toMatchObject({ status: "done", taskStop: { orderId: a.orderId, state: "unconfirmed" } });
-  expect(await exact(b.body.orderId)).not.toHaveProperty("taskStop");
+  expect(who.some((w) => w.startsWith(stoppedTurn === 0 ? "deva" : "devb"))).toBe(true);
+  expect(who.some((w) => w.startsWith(stoppedTurn === 0 ? "devb" : "deva"))).toBe(false);
+  // The other task goes on: its delegated Order stays open.
+  const closing = (index: number) => d.daemon.closingEvent(delegated[index]!.threadId, delegated[index]!.orderId);
+  await waitFor(() => closing(stoppedTurn) !== undefined);
+  expect(closing(1 - stoppedTurn)).toBeUndefined();
+  const exact = async (orderId: string) => {
+    const response = await fetch(`http://${d.addr}/api/threads/${a.threadId}/result?orderId=${orderId}`);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await exact(stopping)).toMatchObject({ status: "done", taskStop: { orderId: stopping, state: "unconfirmed" } });
+  const independent = await exact(untouched);
+  expect(independent).toMatchObject({ status: "done" });
+  expect(independent).not.toHaveProperty("taskStop");
 }, 30_000);
