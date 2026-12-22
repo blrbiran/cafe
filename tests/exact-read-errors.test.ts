@@ -74,6 +74,18 @@ it("tells an authorized observer which Order ID to use instead of hiding the Thr
   const body = await http.json() as { error?: string; latestOrderId?: string };
   expect(body.error).toBe("order_not_in_thread");
   expect(body.latestOrderId).toBe(second.orderId);
+  const operatorKey = (await import("node:fs")).readFileSync(join(d.home, "operator.key"), "utf8");
+  const writeHeaders = { "content-type": "application/json", "x-cafe-operator-key": operatorKey };
+  const writes = [
+    ["report", `/api/threads/${first.threadId}/orders/${elsewhere.orderId}/report`, { text: "wrong order" }],
+    ["stop", `/api/threads/${first.threadId}/orders/${elsewhere.orderId}/stop`, {}],
+    ["reply", `/api/threads/${first.threadId}/orders/${elsewhere.orderId}/reply`, { agent: "orch", text: "wrong order" }],
+  ] as const;
+  for (const [operation, path, payload] of writes) {
+    const response = await fetch(`http://${d.addr}${path}`, { method: "POST", headers: writeHeaders, body: JSON.stringify(payload) });
+    expect(response.status, operation).toBe(400);
+    expect(await response.json(), operation).toMatchObject({ error: "order_not_in_thread", latestOrderId: second.orderId });
+  }
   const unknown = await fetch(`http://${d.addr}/api/threads/unknown-thread/result?orderId=unknown-order`);
   expect(unknown.status).toBe(404);
 });

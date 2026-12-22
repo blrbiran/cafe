@@ -178,10 +178,12 @@ it("rejects invalid inputs before initializing the Cafe Home", async () => {
   const home = tempDir(cleanup);
   const empty = join(home, "empty");
   const invalid = join(home, "invalid");
+  const whitespace = join(home, "whitespace");
   const escaped = join(home, "escaped");
   const tooLargeWithEnvelope = join(home, "near-limit");
   writeFileSync(tooLargeWithEnvelope, Buffer.alloc(1024 * 1024 - 11, 0x61));
   writeFileSync(empty, "");
+  writeFileSync(whitespace, " \n\t");
   writeFileSync(invalid, Buffer.from([0xc3, 0x28]));
   writeFileSync(escaped, "\x00".repeat(180_000));
   const cases: Array<[string[], number, string]> = [
@@ -190,6 +192,9 @@ it("rejects invalid inputs before initializing the Cafe Home", async () => {
     [["ask", "--origin", "invalid"], 1, "missing_body"],
     [["ask", "--origin", "invalid", "--body-file", empty, "text"], 2, "conflictingArgument"],
     [["ask", "--body-file", empty], 1, "empty_body"],
+    [["ask", ""], 1, "empty_body"],
+    [["ask", "--notice", " \t\n"], 1, "empty_body"],
+    [["ask", "--body-file", whitespace], 1, "empty_body"],
     [["ask", "--body-file", join(home, "missing")], 1, "body_read_failed"],
     [["ask", "--body-file", invalid], 1, "invalid_body_encoding"],
     [["ask", "--body-file", escaped], 1, "body_too_large"],

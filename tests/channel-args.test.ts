@@ -4,6 +4,30 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { barista, identity, startDaemon, useCleanup, waitFor } from "./helpers.ts";
 
+it("filters cafe search by channel before returning matches", async () => {
+  const d = await startDaemon("channel-search");
+  cleanup.push(d.stop);
+  const dev = await barista(d.addr, identity("dev", { channels: ["search-a", "search-b"] }));
+  cleanup.push(() => dev.client.close());
+  const owner = "e".repeat(64);
+  const create = async (channel: string) => {
+    const response = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ body: "channel-filter-needle", channel, to: "dev" }),
+    });
+    expect(response.status).toBe(200);
+    return await response.json() as { threadId: string };
+  };
+  const wanted = await create("search-a");
+  const other = await create("search-b");
+  const result = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "search", "channel-filter-needle", "--channel", "search-a", "--json"], {
+    env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  });
+  const rows = JSON.parse(result.stdout) as Array<{ meta: { threadId: string } }>;
+  expect(rows.map((row) => row.meta.threadId)).toEqual([wanted.threadId]);
+  expect(rows.map((row) => row.meta.threadId)).not.toContain(other.threadId);
+}, 30_000);
+
 /** #415: a channel named as lists print it (`#name`) reads the same as `name`, on every route. */
 const cleanup = useCleanup();
 const OWNER = "d".repeat(64);

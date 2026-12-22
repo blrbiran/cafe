@@ -42,7 +42,6 @@ export async function readAskBodyFile(source: string): Promise<string> {
     if (error instanceof CliError) throw error;
     throw new CliError("body_read_failed", `cannot read ${label}: ${(error as Error).message}`);
   }
-  if (!bytes.length) throw new CliError("empty_body", `${label} is empty; provide an Order body`);
   let body: string;
   try {
     // ignoreBOM means do not treat a BOM specially: keep it as the first code point.

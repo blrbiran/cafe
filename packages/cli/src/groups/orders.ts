@@ -62,6 +62,7 @@ program
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
     const waitTimeoutMs = o.waitTimeout ?? (o.timeout > 0 ? undefined : caller.waitTimeoutMs);
     const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
+    if (!body.trim()) throw new PlainCliError("empty_body", "the message is empty; provide text as an argument or with --body-file\nnext: cafe ask --help");
     const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
     const request = {
       body,
@@ -235,7 +236,7 @@ program
     if (!orderId) throw new Error("an exact Order ID is required");
     const attachments = [];
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
-    const res = await api(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
+    const res = await api<{ threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean }>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
       method: "POST",
       headers: { "x-cafe-operator-key": operatorKey },
       redirect: "error",
@@ -247,7 +248,7 @@ program
         ...(attachments.length ? { attachments } : {}),
       }),
     });
-    out(`operator override recorded for ${id}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
+    out(`operator override recorded for Order ${res.orderId ?? orderId}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
   });
 
 program
