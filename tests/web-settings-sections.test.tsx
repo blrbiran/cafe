@@ -23,8 +23,9 @@ afterEach(() => {
 });
 
 /** Every optional section has something to show unless `sparse`: then join, health and pending have nothing. */
-async function renderDrawer({ sparse = false, baristas = [], daemons = [], agents = [] }: {
+async function renderDrawer({ sparse = false, baristas = [], daemons = [], agents = [], initiallyVisible = true }: {
   sparse?: boolean;
+  initiallyVisible?: boolean;
   baristas?: Parameters<typeof stubApi>[0][string];
   daemons?: Snapshot["daemons"];
   agents?: Snapshot["agents"];
@@ -53,13 +54,21 @@ async function renderDrawer({ sparse = false, baristas = [], daemons = [], agent
     "/api/update": { current: "1.0.0" },
     "/api/tls": { ca: null, fingerprint256: null },
   });
+  let reportVisibility: (visible: boolean) => void = () => {};
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: IntersectionObserverCallback) {
+      reportVisibility = (isIntersecting) => callback([{ isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    observe() { reportVisibility(initiallyVisible); }
+    disconnect() {}
+  });
   await act(async () => refreshStore());
-  render(<SettingsDrawer onClose={() => {}} />);
+  const mounted = render(<SettingsDrawer onClose={() => {}} />);
   const drawer = screen.getByRole("complementary", { name: t.settingsTitle });
   const sectionIds = () => [...drawer.querySelectorAll("section")].map((s) => s.id);
   const expected = sparse ? ALL_IDS.filter((id) => !["settings-join", "settings-health", "settings-pending"].includes(id)) : ALL_IDS;
   await waitFor(() => expect(sectionIds()).toEqual(expected));
-  return { api, edits, drawer, sectionIds, contents: within(drawer).getByRole("navigation", { name: t.settingsContents }) };
+  return { api, edits, drawer, sectionIds, mounted, reportVisibility, contents: within(drawer).getByRole("navigation", { name: t.settingsContents }) };
 }
 
 describe("Settings Host aliases (#489)", () => {
@@ -133,10 +142,11 @@ describe("Settings Baristas (#486)", () => {
     expect(stopButtons().map((button) => button.getAttribute("aria-busy"))).toEqual(["false", "true", "false", "false"]);
     await waitFor(() => expect(stopButtons()).toHaveLength(3));
     await waitFor(() => expect(startButton).toHaveProperty("disabled", false));
+    await waitFor(() => expect(api.count("/api/baristas")).toBe(3));
     const calls = api.calls.filter((call) => call.url.pathname === "/api/baristas");
     expect(calls.map((call) => call.method)).toEqual(["GET", "DELETE", "GET"]);
     expect(Object.fromEntries(calls[1]!.url.searchParams)).toEqual({ dir: rosterDir, team: "1", member: "dev" });
-    expect(within(drawer).getByRole("status")).toHaveProperty("textContent", t.settingsStopped);
+    expect(within(drawer).getByRole("status")).toHaveProperty("textContent", t.settingsBaristaStopRequested);
   });
 
   it("still confirms a completed stop if reloading the list fails", async () => {
@@ -149,8 +159,82 @@ describe("Settings Baristas (#486)", () => {
       return stopped ? new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }) : [plain];
     } });
     fireEvent.click(await within(drawer).findByRole("button", { name: /Stop/ }));
-    expect(await within(drawer).findByRole("status")).toHaveProperty("textContent", "Stopped");
+    expect(await within(drawer).findByRole("status")).toHaveProperty("textContent", "Stop requested");
     expect(within(drawer).queryByText(plain.dir)).toBeNull();
+  });
+
+  it("can stop an automatically retrying worker without calling it offline", async () => {
+    let requested = false;
+    const retrying = { ...dev, instanceId: "worker-1", running: false, state: "failed", startup: { phase: "retrying", retryAt: Date.now() + 300_000 } };
+    const { drawer } = await renderDrawer({ baristas: (_url: URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") { requested = true; return { stopped: 1 }; }
+      return requested ? [] : [retrying];
+    } });
+    const selected = await within(drawer).findByRole("button", { name: "Stop red & blue/dev" });
+    expect(within(drawer).getByText(/will retry automatically/i)).toBeTruthy();
+    expect(selected).toHaveProperty("disabled", false);
+    fireEvent.click(selected);
+    await waitFor(() => expect(within(drawer).queryByText("red & blue/dev")).toBeNull());
+    expect(requested).toBe(true);
+  });
+
+  it("keeps the accepted start when the member list cannot be read", async () => {
+    const { drawer, api } = await renderDrawer({ baristas: (_url: URL, init?: RequestInit) => init?.method === "POST"
+      ? [plain] : new Response("{}", { status: 503 }) });
+    fireEvent.change(within(drawer).getByRole("textbox", { name: t.settingsDir }), { target: { value: plain.dir } });
+    fireEvent.click(within(drawer).getByRole("button", { name: t.settingsStart }));
+    expect(await within(drawer).findByRole("status")).toHaveProperty("textContent", "Start requested");
+    expect(api.calls.some((call) => call.method === "POST" && call.url.pathname === "/api/baristas")).toBe(true);
+  });
+
+  it("refreshes when the member section comes into view and ignores an older read after Stop", async () => {
+    const active = { ...plain, instanceId: "active-1", startup: { phase: "starting" } };
+    let deleted = false;
+    let gets = 0;
+    let finishOldRead!: (rows: unknown) => void;
+    let oldSignal: AbortSignal | null | undefined;
+    const { api, drawer, mounted, reportVisibility } = await renderDrawer({ initiallyVisible: false, baristas: (_url: URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") { deleted = true; return { stopped: 1 }; }
+      if (++gets === 2) {
+        oldSignal = init?.signal;
+        return new Promise((resolve) => { finishOldRead = resolve; });
+      }
+      return deleted ? [] : [active];
+    } });
+    expect(api.count("/api/baristas")).toBe(0);
+    act(() => reportVisibility(true));
+    const button = await within(drawer).findByRole("button", { name: "Stop /work/plain space" });
+    // Re-entering the section fetches immediately, without waiting for the interval.
+    act(() => reportVisibility(false));
+    act(() => reportVisibility(true));
+    await waitFor(() => expect(oldSignal).toBeDefined());
+    fireEvent.click(button);
+    await waitFor(() => expect(oldSignal?.aborted).toBe(true));
+    expect(await within(drawer).findByRole("status")).toHaveProperty("textContent", "Stop requested");
+    await act(async () => finishOldRead([active]));
+    expect(within(drawer).queryByText(plain.dir)).toBeNull();
+    expect(deleted).toBe(true);
+    mounted.unmount();
+  });
+
+  it("shows automatic recovery without a click and stops refreshing when hidden", async () => {
+    let reads = 0;
+    const { api, drawer, mounted, reportVisibility } = await renderDrawer({ initiallyVisible: false, baristas: () => [{ ...plain,
+      startup: ++reads === 1 ? { phase: "retrying", retryAt: Date.now() + 100 } : { phase: "online", address: "online#1@home" },
+    }] });
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      await act(async () => reportVisibility(true));
+      expect(within(drawer).getByText(/will retry automatically/i)).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      expect(within(drawer).getByText(/pi · connected/i)).toBeTruthy();
+      hidden.mockReturnValue(true);
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(api.count("/api/baristas")).toBe(2);
+      mounted.unmount();
+    } finally { vi.useRealTimers(); }
   });
 
   it("keeps the directory-only stop for plain workers and reports when none stopped", async () => {

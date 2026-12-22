@@ -24,7 +24,7 @@ export function stubApi(routes: Record<string, Answer>) {
     calls.push({ method: init?.method ?? "GET", url, headers: new Headers(init?.headers) });
     if (!(url.pathname in routes)) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
     const route = routes[url.pathname];
-    const body = typeof route === "function" ? (route as (u: URL, i?: RequestInit) => unknown)(url, init) : route;
+    const body = typeof route === "function" ? await (route as (u: URL, i?: RequestInit) => unknown)(url, init) : route;
     return body instanceof Response ? body : new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
   vi.stubGlobal("fetch", fetch);

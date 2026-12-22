@@ -1460,7 +1460,7 @@ const ROUTES: Route[] = [
           if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
           daemon.publishRoster(rosterDir, loaded.team, undefined, { preserveCommittedWriterIdentity: true });
           const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
-          return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
+          return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members).filter((worker) => worker.member === member));
         });
       }
       // Only cafe's own agents (#65). A free-form `bin`/`args` meant any local executable could be

@@ -10,7 +10,8 @@ export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: stri
  * #319 v18 §3.B.6: the HTTP view types live in @cafe/protocol/views so the Daemon's producers and
  * this consumer share one shape; these names are the historical import surface.
  */
-import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit, InboxView } from "@cafe/protocol/views";
+import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit, InboxView, SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
+export type { SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
 export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit, InboxView };
 
 /**
@@ -91,18 +92,6 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   if (res.status === 401) authState.markRequired();
   if (!res.ok) throw new ApiError(data.error ?? String(res.status), data.message ?? data.error ?? `${res.status} ${res.statusText}`);
   return data as T;
-}
-
-export interface BaristaInfo {
-  dir: string;
-  rosterDir?: string;
-  member?: string;
-  agent: string;
-  slot: number;
-  pid?: number;
-  restarts: number;
-  startedAt?: number;
-  running: boolean;
 }
 
 export interface RouterState {
@@ -247,7 +236,7 @@ export const api = {
   renameAgent: (address: string, displayName: string) => call<unknown>("POST", "/api/agents/rename", { address, displayName }),
   aliasAgent: (address: string, alias: string) => call<unknown>("POST", "/api/agents/rename", { address, alias }),
   removeAgentAlias: (address: string, removeAlias: string) => call<unknown>("POST", "/api/agents/rename", { address, removeAlias }),
-  baristas: () => call<BaristaInfo[]>("GET", "/api/baristas"),
+  baristas: (signal?: AbortSignal) => call<BaristaInfo[]>("GET", "/api/baristas", undefined, signal),
   /** Start a supervised Barista. `bin` picks pi (default) or omp; `agent` picks codex or claude. */
   startBarista: (p: { dir: string; agent: "pi" | "omp" | "codex" | "claude"; access?: "read-only" | "workspace-write" }) =>
     call<BaristaInfo[]>("POST", "/api/baristas", p),

@@ -12,7 +12,8 @@ import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionS
 import { quoteShellArg } from "../shell.ts";
 import { PlainCliError } from "../errors.ts";
 
-import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
+import type { SupervisedWorker } from "@cafe/protocol/views";
+import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time, workerStartupText } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
@@ -182,7 +183,7 @@ team
     }
     const requested = new Set(missingHeadless.map((m) => m.name));
     const launched = requested.size
-      ? await api<Array<{ rosterDir?: string; member?: string; state: string; lastError?: string }>>("/api/baristas").catch(() => [])
+      ? await api<SupervisedWorker[]>("/api/baristas").catch(() => [])
       : [];
     const states = launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member));
     const readiness = new Map<string, boolean>();
@@ -201,7 +202,7 @@ team
     const lines = [
       `${spec.name} (#${spec.channel}) in ${rosterDir}`,
       ...(requested.size ? [`requested start for ${requested.size} headless member(s): ${[...requested].join(", ")}`] : []),
-      ...states.map((w) => `${w.member}: ${w.state}${w.lastError ? ` — ${w.lastError}` : ""}`),
+      ...states.map((w) => `${w.member}: ${workerStartupText(w)}${w.lastError && !w.running ? ` — ${w.lastError}` : ""}`),
       ...missingTui.map((m) => {
         const dir = resolve(rosterDir, m.dir);
         const agent = m.agent ?? spec.agent ?? "pi";

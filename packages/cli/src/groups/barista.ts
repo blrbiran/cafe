@@ -1,10 +1,10 @@
 import { basename, resolve } from "node:path";
 import { Command } from "commander";
 import { headlessDialogCancellationText } from "@cafe/protocol";
-import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
+import type { SupervisedWorker } from "@cafe/protocol/views";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
-import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time } from "../context.ts";
+import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time, workerStartupText } from "../context.ts";
 import { cafeOf, resumeCommand, startFailureStep } from "../start-next.ts";
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
@@ -53,35 +53,28 @@ barista
       ...(o.teamDir ? { teamDir: resolve(o.teamDir) } : {}),
     };
     if (o.member) await requireProtocol();
-    const ws = await api<WorkerInfo[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
-    // #461: say what actually started (the daemon may have resumed the remembered runtime and access).
-    const runtime = ws[0]?.agent ?? o.agent ?? "pi";
-    const how = o.tui ? " (answers in the running Codex session)" : ws[0]?.access === "workspace-write" || o.write ? " (may edit files)" : " (read-only)";
-    // A member's cwd is the roster entry's dir, not --dir; that check belongs to `cafe team status`.
-    if (o.member) {
-      out(`started ${ws.length} worker(s) in ${dir}${how}`, ws);
-      return;
-    }
-    // "started" must mean it came up: wait for it to register, or report how it failed (#82).
-    // #469: the daemon may resume the agent where it last ran, another directory of its .cafe tree.
-    const ranIn = ws[0]?.dir ?? dir;
-    const moved = ranIn !== dir ? `\nnote: it last ran in ${ranIn}, so it runs there; to run it in ${dir}, pass the options you want there; they are then exactly what you pass (e.g. --agent ${runtime}${ws[0]?.access === "workspace-write" ? " --write" : ""})` : "";
-    const outcome = await awaitBarista(ranIn);
-    if (outcome.failed) {
-      await api(`/api/baristas?dir=${encodeURIComponent(ranIn)}`, { method: "DELETE" }).catch(() => {});
-      // Walkthrough P2-4: the step addresses the failure (the same start would fail the same way).
-      const lastError = outcome.failed.lastError ?? "it exited at once";
-      const step = startFailureStep(runtime, { reason: lastError, ...(outcome.failed.probeCode ? { code: outcome.failed.probeCode } : {}) }, resumeCommand({ dir: ranIn, cafe: cafeOf(ranIn) ?? "" }, cafeOf()));
+    const target = await api<SupervisedWorker[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
+    const initial = target.find((worker) => worker.member === (o.member || undefined));
+    if (!initial) throw new Error("no background worker was requested for this member\nnext: cafe team status or cafe barista list");
+    const runtime = initial.agent ?? o.agent ?? "pi";
+    const how = o.tui ? " (answers in the running Codex session)" : initial.access === "workspace-write" || o.write ? " (may edit files)" : " (read-only)";
+    const ranIn = initial.cwd ?? initial.dir;
+    const moved = !o.member && initial.dir !== dir ? `\nnote: it last ran in ${ranIn}, so it runs there; to run it in ${dir}, pass the options you want there; they are then exactly what you pass (e.g. --agent ${runtime}${initial.access === "workspace-write" ? " --write" : ""})` : "";
+    const { worker, observation, address } = await awaitBarista(initial);
+    if (observation === "failed") {
+      const lastError = worker.lastError ?? "it exited at once";
+      const next = o.member ? `cafe team status` : resumeCommand({ dir: ranIn, cafe: cafeOf(ranIn) ?? "" }, cafeOf());
+      const step = startFailureStep(runtime, { reason: lastError, ...(worker.probeCode ? { code: worker.probeCode } : {}) }, next);
       const said = lastError.split("\n").filter((line) => !line.startsWith("next: ")).join("\n");
-      throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${outcome.failed.log}\nnext: ${step.next}`);
+      throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${worker.log}\nnext: ${step.next}`);
     }
-    const retrying = outcome.retrying;
-    if (retrying) {
-      return out(`the read-only ${runtime} check has not passed yet; Cafe will try again automatically\nnext: cafe barista list`, ws.map((worker) => worker.slot === retrying.slot ? retrying : worker));
-    }
-    const ready = outcome.agent ? `; registered as ${outcome.agent}` : "; not registered yet (check `cafe barista list` and `cafe agents`)";
-    const warnings = Array.isArray(ws) ? ws.map((worker: { warning?: string }) => worker.warning).filter(Boolean) as string[] : [];
-    out(`started ${ws.length} ${runtime} worker(s) in ${ranIn}${how}${ready}${warnings.length ? `\nwarning: ${warnings.join("; ")}` : ""}${moved}`, ws);
+    const status = observation === "online" ? `registered as ${address}`
+      : observation === "retrying" ? "Cafe will try again automatically"
+      : observation === "replaced" ? "the requested worker is no longer listed"
+      : observation === "unavailable" ? "could not confirm its current state" : "not registered yet";
+    const next = observation === "online" ? "" : "\nnext: cafe barista list";
+    const warning = worker.warning ?? initial.warning;
+    out(`start requested for ${runtime} in ${ranIn}${how}; ${status}${next}${warning ? `\nwarning: ${warning}` : ""}${moved}`, [{ ...worker, ...(warning ? { warning } : {}), observation }]);
   });
 barista
   .command("stop")
@@ -98,7 +91,7 @@ barista
   .alias("ls")
   .description("list supervised headless workers (not all agents; see `cafe agents`)")
   .action(async () => {
-    const ws = await api<WorkerInfo[]>("/api/baristas");
+    const ws = await api<SupervisedWorker[]>("/api/baristas");
     // #461: agents a person stopped are listed too, with the command that brings them back as they ran.
     const stopped = await stoppedAgents();
     const here = cafeOf();
@@ -108,9 +101,8 @@ barista
       return `stopped ${s.agent.padEnd(6)} ${s.name ?? "(unreadable .cafe)"} ${s.dir}${s.access === "workspace-write" ? " (may edit files)" : ""}${step ? `\n    could not start last time: ${step.why}` : ""}\n    next: ${step?.next ?? resumeCommand(s, here)}`;
     });
     if (ws.length || stopped.length) {
-      const line = (w: WorkerInfo) => {
-        // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".
-        const state = `${w.state ?? (w.running ? "running" : "waiting")}${w.probeRetries ? ` (probe retry ${w.probeRetries}/${w.probeRetryLimit ?? "?"})` : ""}`;
+      const line = (w: SupervisedWorker) => {
+        const state = workerStartupText(w);
         const target = w.rosterDir && w.member
           ? `${basename(w.rosterDir) || w.rosterDir}/${w.member} (roster: ${w.rosterDir}${w.cwd && w.cwd !== w.rosterDir ? `; cwd: ${w.cwd}` : ""})`
           : `${w.dir}#${w.slot}`;

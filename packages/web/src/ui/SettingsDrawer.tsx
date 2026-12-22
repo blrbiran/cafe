@@ -7,6 +7,11 @@ import { joinCommands, joinCopyPlan } from "../join.ts";
 import { refreshStore, unlinkBrowser, useStore } from "../store.ts";
 import { settingsLayout, type SettingsSectionId } from "../settingsSections.ts";
 import { Pill } from "./bits.tsx";
+import { useBaristaRows } from "./useBaristaRows.ts";
+
+function baristaKey(worker: BaristaInfo): string {
+  return worker.instanceId ?? JSON.stringify([worker.rosterDir ?? worker.dir, worker.member, worker.slot]);
+}
 
 const show = (v: unknown, notSet: string) => (v === undefined ? notSet : typeof v === "string" ? v : JSON.stringify(v));
 
@@ -24,7 +29,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const [models, setModels] = useState<string[]>();
   const [model, setModel] = useState("");
   const [router, setRouter] = useState<{ router: string; model?: string; error?: string }>();
-  const [baristas, setBaristas] = useState<BaristaInfo[]>();
+  const baristas = useBaristaRows(closing);
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [hostEdits, setHostEdits] = useState<Record<string, string>>({});
   const [remoteAliases, setRemoteAliases] = useState<Record<string, string>>({});
@@ -67,10 +72,6 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       .routerModels()
       .then((r) => setModels(r.models))
       .catch(() => setModels([]));
-    api
-      .baristas()
-      .then((b) => setBaristas(b))
-      .catch(() => setBaristas([]));
     api
       .settings()
       .then((c) => {
@@ -179,20 +180,22 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
 
   // Start and stop both refresh this list; do not let a slower response replace a newer one.
   const runBarista = (key: string, fn: () => Promise<string | void>) => {
-    if (baristas === undefined || baristaAction.current) return;
+    if (baristaAction.current) return;
     baristaAction.current = true;
-    void run(key, fn, setBaristaBusy).finally(() => { baristaAction.current = false; });
+    baristas.pause();
+    void run(key, fn, setBaristaBusy).finally(() => {
+      baristaAction.current = false;
+      baristas.resume();
+    });
   };
 
   const stopBarista = (key: string, worker: BaristaInfo, dir: string, member?: string) =>
     runBarista(key, async () => {
       const { stopped } = await api.stopBarista(dir, member);
-      if (stopped) setBaristas((rows) => rows?.filter((row) => row !== worker));
-      // DELETE already answered whether it stopped. A failed refresh must not change that answer.
-      const latest = await api.baristas().catch(() => undefined);
-      if (latest) setBaristas(latest);
       if (!stopped) throw new Error(t.settingsBaristaNotStopped);
-      return t.settingsStopped;
+      // The receipt acknowledges retirement of the supervised worker. Refresh is independent.
+      baristas.setRows((rows) => rows?.filter((row) => baristaKey(row) !== baristaKey(worker)));
+      return t.settingsBaristaStopRequested;
     });
 
   const startBarista = () =>
@@ -203,8 +206,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       // the agent as it last ran, possibly elsewhere). pi and omp run read-only from the page.
       const agent = agentKind as "pi" | "omp" | "codex" | "claude";
       await api.startBarista({ dir: target, agent, ...(write && (agent === "codex" || agent === "claude") ? { access: "workspace-write" as const } : {}) });
-      setBaristas(await api.baristas());
-      return t.settingsStarted;
+      return t.settingsBaristaStartRequested;
     });
 
   const renameHost = (host: string) =>
@@ -220,12 +222,12 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const agentAddress = agentAddressFormatter(daemons, agentList);
   const routerText = router ? `${router.router}${router.model ? ` (${router.model})` : ""}` : "…";
   const baristaLabels = new Map<string, number>();
-  const baristaRows = baristas?.map((barista) => {
+  const baristaRows = baristas.rows?.map((barista) => {
     const { rosterDir, member } = barista;
     const target = rosterDir && member ? { dir: rosterDir, member } : { dir: barista.dir, member: undefined };
     const label = target.member ? `${target.dir.split(/[\\/]/).filter(Boolean).at(-1) ?? target.dir}/${target.member}` : target.dir;
     baristaLabels.set(label, (baristaLabels.get(label) ?? 0) + 1);
-    const key = `barista:${JSON.stringify([target.dir, target.member, barista.slot])}`;
+    const key = `barista:${baristaKey(barista)}`;
     return { barista, target, key, label };
   });
   const baristaPending = baristaBusy !== undefined;
@@ -347,10 +349,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
     "settings-baristas": (
       <>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsBaristasDesc}</p>
+          {baristas.readFailed && <div className="hint" role="alert">{t.settingsBaristasUnreadable}</div>}
           {baristaRows === undefined ? (
-            <div className="hint">{t.loading}</div>
+            !baristas.readFailed && <div className="hint">{t.loading}</div>
           ) : baristaRows.length === 0 ? (
-            <div className="hint">{t.settingsNoBaristas}</div>
+            !baristas.readFailed && <div className="hint">{t.settingsNoBaristas}</div>
           ) : (
             baristaRows.map(({ barista, target, key, label }) => {
               const ambiguous = target.member && (baristaLabels.get(label) ?? 0) > 1;
@@ -360,10 +363,10 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                   <div className="flex min-w-0 flex-1 flex-col">
                     <b className={`${ambiguous ? "break-all" : "truncate"} text-sm text-fg-strong`} title={target.dir}>{display}</b>
                     <span className="text-[11px] text-muted">
-                      {barista.agent} · {barista.running ? t.online : t.mOffline}
+                      {barista.agent} · {barista.startup ? t.settingsWorkerStates[barista.startup.phase] : barista.running ? t.settingsWorkerProcessRunning : t.settingsWorkerUnknown}
                     </span>
                   </div>
-                  <button type="button" className="btn-sm btn-danger" aria-label={`${t.settingsStop} ${display}`} aria-busy={baristaBusy === key} disabled={!barista.running || baristaPending} onClick={() => stopBarista(key, barista, target.dir, target.member)}>
+                  <button type="button" className="btn-sm btn-danger" aria-label={`${t.settingsStop} ${display}`} aria-busy={baristaBusy === key} disabled={(!barista.startup && !barista.running) || baristaPending} onClick={() => stopBarista(key, barista, target.dir, target.member)}>
                     {t.settingsStop}
                   </button>
                 </div>
@@ -389,7 +392,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 <option value="claude">claude</option>
               </select>
             </label>
-            <button type="button" className="btn-sm" aria-busy={baristaBusy === "startBarista"} disabled={!dir.trim() || baristaRows === undefined || baristaPending} onClick={startBarista}>
+            <button type="button" className="btn-sm" aria-busy={baristaBusy === "startBarista"} disabled={!dir.trim() || baristaPending} onClick={startBarista}>
               {t.settingsStart}
             </button>
           </div>
@@ -694,7 +697,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
             </div>
             <div className={`rounded-card border px-4 ${g.readOnly ? "border-dashed border-line bg-transparent" : "border-line bg-card"}`}>
               {g.sections.map((s) => (
-                <section key={s.id} id={s.id} className="scroll-mt-3 border-t border-line py-4 first:border-t-0">
+                <section key={s.id} id={s.id} ref={s.id === "settings-baristas" ? baristas.section : undefined} className="scroll-mt-3 border-t border-line py-4 first:border-t-0">
                   <h3 className={`m-0 text-sm font-semibold ${g.readOnly ? "text-fg" : "text-fg-strong"}`}>{t[s.label]}</h3>
                   {bodies[s.id]}
                 </section>

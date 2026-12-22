@@ -134,6 +134,35 @@ it.each([false, true])("does not remove a Barista after a retryable read-only pr
   expect(result.stdout).toContain(slow ? "will try again" : "registered as tester#1@local");
 });
 
+it.each(["online", "replaced", "unavailable"])("observes only the requested member instance (%s)", async (expected) => {
+  const { createServer } = await import("node:http");
+  const dir = home();
+  const worker = { dir, rosterDir: dir, agent: "pi", slot: 1, running: false, member: "worker", instanceId: "request-1", startup: { phase: "checking" } };
+  const ready = { ...worker, running: true, startup: { phase: "online", address: "worker#1@local" } };
+  const other = { ...ready, member: "first", instanceId: "some-other-worker", startup: { phase: "online", address: "first#1@local" } };
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health") return res.end(JSON.stringify({ protocolVersion: PROTOCOL_VERSION }));
+    if (req.url === "/api/baristas" && req.method === "POST") return res.end(JSON.stringify([other, worker]));
+    if (req.url === "/api/baristas" && req.method === "GET") {
+      if (expected === "unavailable") return res.writeHead(503).end("{}");
+      return res.end(JSON.stringify([other, expected === "replaced" ? { ...ready, instanceId: "request-2" } : ready]));
+    }
+    res.writeHead(404).end("{}");
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  cleanup.push(() => new Promise<void>((done) => { server.closeAllConnections(); server.close(() => done()); }));
+  const { port } = server.address() as { port: number };
+  const result = await cafeAsync(dir, `127.0.0.1:${port}`, "barista", "start", "--dir", dir, "--member", "worker", "--json");
+  expect(result.status, result.stderr).toBe(0);
+  const rows = JSON.parse(result.stdout);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ member: "worker", instanceId: "request-1", observation: expected });
+  expect(paths.filter((path) => !path.endsWith("/health"))).toEqual(["POST /api/baristas", "GET /api/baristas"]);
+});
+
 describe("team setup guidance", () => {
   it("looks up an offline published team by name and lists published teams without a local roster", async () => {
     const d = await startDaemon("status-host", { mode: "root", noSupervisor: false });

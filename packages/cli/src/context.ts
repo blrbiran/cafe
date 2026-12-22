@@ -1,4 +1,5 @@
-import type { StoppedAgent, WorkerInfo } from "../../daemon/src/supervisor.ts";
+import type { StoppedAgent } from "../../daemon/src/supervisor.ts";
+import type { SupervisedWorker } from "@cafe/protocol/views";
 import { retryableProbe } from "../../daemon/src/proc/runtime-probe.ts";
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
@@ -439,30 +440,65 @@ export function localDaemon(): boolean {
   return !target || isLoopbackAddr(target);
 }
 
-/**
- * After `barista start`: wait until an Agent from `dir` registers, or a worker for it exits with an
- * error. A worker that fails at once is reported instead of being called "started" (#82).
- */
-export async function awaitBarista(dir: string, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<{ agent?: string; failed?: WorkerInfo; retrying?: WorkerInfo }> {
-  const deadline = Date.now() + timeoutMs;
-  let retrying: WorkerInfo | undefined;
-  while (Date.now() < deadline) {
-    const ws = await api<WorkerInfo[]>("/api/baristas").catch(() => []);
-    const worker = ws.find((w) => w.dir === dir && !w.member);
-    retrying = undefined;
-    if (worker && !worker.running) {
-      // A probe's last error describes the attempt, not the requested worker's terminal state.
-      if (worker.probeRetries || retryableProbe(worker.probeCode)) {
-        retrying = worker;
-        if (worker.state === "failed") return { retrying }; // the next attempt is delayed
-      } else if (worker.state === "failed" || worker.lastError) return { failed: worker };
-    }
-    const agents = await api<any[]>("/api/agents").catch(() => []);
-    const mine = agents.find((a) => !a.team && a.cwd === (worker?.cwd ?? dir) && a.status !== "offline");
-    if (mine) return { agent: mine.address ?? mine.name };
-    await new Promise((r) => setTimeout(r, 250));
+export function workerStartupText(worker: SupervisedWorker): string {
+  switch (worker.startup?.phase) {
+    case "online": return "online";
+    case "checking": return "checking";
+    case "retrying": return "retrying automatically";
+    case "starting": return "waiting to register";
+    case "needs_attention": return "needs attention";
+    default: return `${worker.state ?? (worker.running ? "running" : "waiting")}${worker.probeRetries ? ` (probe retry ${worker.probeRetries}/${worker.probeRetryLimit ?? "?"})` : ""}`;
   }
-  return { retrying };
+}
+
+type BaristaObservation = {
+  worker: SupervisedWorker;
+  observation: "online" | "retrying" | "starting" | "failed" | "replaced" | "unavailable";
+  address?: string;
+};
+
+/** Observe this start, not another worker that happens to use the same directory or member name. */
+export async function awaitBarista(initial: SupervisedWorker, timeoutMs = Number(process.env.CAFE_BARISTA_START_WAIT_MS) || 15_000): Promise<BaristaObservation> {
+  const budget = Math.max(1, Math.min(60_000, Math.floor(timeoutMs)));
+  const signal = AbortSignal.timeout(budget);
+  const deadline = Date.now() + budget;
+  let worker = initial;
+  let observation: BaristaObservation["observation"] = "starting";
+  let delay = 0;
+  try {
+    while (!signal.aborted) {
+      const startup = worker.startup;
+      observation = "starting";
+      if (startup?.phase === "online") return { worker, observation: "online", address: startup.address };
+      if (startup?.phase === "needs_attention") return { worker, observation: "failed" };
+      if (startup?.phase === "retrying") {
+        observation = "retrying";
+        if (startup.retryAt >= deadline) break;
+        delay = Math.max(250, startup.retryAt - Date.now());
+      }
+      if (delay) await new Promise((r) => setTimeout(r, Math.min(delay, Math.max(0, deadline - Date.now()))));
+      if (signal.aborted || Date.now() >= deadline) break;
+      const rows = await api<SupervisedWorker[]>("/api/baristas", { signal }, { readOnly: true });
+      const next = initial.instanceId ? rows.find((w) => w.instanceId === initial.instanceId)
+        : rows.find((w) => w.dir === initial.dir && w.member === initial.member);
+      if (!next) return { worker, observation: "replaced" };
+      worker = next;
+      delay = 250;
+      if (worker.startup) continue;
+      // Pre-upgrade daemons have no ready proof. Preserve the legacy single-worker observation.
+      if (!worker.running && (worker.probeRetries || retryableProbe(worker.probeCode))) {
+        observation = "retrying";
+        if (worker.state === "failed") break;
+      } else if (worker.state === "failed") return { worker, observation: "failed" };
+      if (initial.member) break;
+      const agents = await api<any[]>("/api/agents", { signal }, { readOnly: true });
+      const mine = agents.find((a) => !a.team && a.cwd === (worker.cwd ?? initial.dir) && a.status !== "offline");
+      if (mine) return { worker, observation: "online", address: mine.address ?? mine.name };
+    }
+  } catch {
+    return { worker, observation: "unavailable" };
+  }
+  return { worker, observation };
 }
 
 /** Upload one file to the local daemon; the returned metadata goes on the Order. */
