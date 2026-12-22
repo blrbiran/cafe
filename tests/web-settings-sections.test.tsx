@@ -23,8 +23,9 @@ afterEach(() => {
 });
 
 /** Every optional section has something to show unless `sparse`: then join, health and pending have nothing. */
-async function renderDrawer({ sparse = false, baristas = [], daemons = [], agents = [], initiallyVisible = true }: {
+async function renderDrawer({ sparse = false, plaintextRoot = false, baristas = [], daemons = [], agents = [], initiallyVisible = true }: {
   sparse?: boolean;
+  plaintextRoot?: boolean;
   initiallyVisible?: boolean;
   baristas?: Parameters<typeof stubApi>[0][string];
   daemons?: Snapshot["daemons"];
@@ -47,7 +48,9 @@ async function renderDrawer({ sparse = false, baristas = [], daemons = [], agent
     "/api/health": { ok: true, host: "solo", isRoot: true, router: "rules" },
     "/api/router/models": { models: [] },
     "/api/baristas": baristas,
-    "/api/settings": sparse ? { tokenSet: true, tokenHint: "ab…cd" } : { tokenSet: true, token: "secret-token", join: { address: "10.0.0.1:4777" } },
+    "/api/settings": sparse ? { tokenSet: true, tokenHint: "ab…cd" }
+      : plaintextRoot ? { tokenSet: true, token: "secret-token", joinUnavailable: "tls_required" }
+      : { tokenSet: true, token: "secret-token", join: { address: "10.0.0.1:4777" } },
     "/api/host/join-command": { commands: [] },
     "/api/config": config(sparse ? [] : [{ key: "advertise", file: "10.0.0.1", running: null, mode: "restart-required" }]),
     "/api/doctor": sparse ? { ok: true, checks: [] } : { ok: true, checks: [{ name: "disk", level: "ok", detail: "fine" }] },
@@ -70,6 +73,14 @@ async function renderDrawer({ sparse = false, baristas = [], daemons = [], agent
   await waitFor(() => expect(sectionIds()).toEqual(expected));
   return { api, edits, drawer, sectionIds, mounted, reportVisibility, contents: within(drawer).getByRole("navigation", { name: t.settingsContents }) };
 }
+
+it("explains why a plaintext Root cannot invite without showing a copyable template", async () => {
+  const { drawer, api } = await renderDrawer({ plaintextRoot: true });
+  const section = within(drawer.querySelector<HTMLElement>("#settings-join")!);
+  expect(section.getByText(/enable TLS/i)).toBeTruthy();
+  expect(section.queryByRole("button", { name: t.settingsJoinCopy })).toBeNull();
+  expect(api.count("/api/host/join-command")).toBe(0);
+});
 
 describe("Settings Host aliases (#489)", () => {
   const host = { displayName: "legacy#name", aliases: ["old-alias"], legacyAliases: [], url: "http://host:4777", online: true, lastSeenAt: 1 };

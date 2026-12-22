@@ -10,12 +10,16 @@ import { customer, identity, startDaemon, untilClosed, waitFor, useCleanup } fro
 const cleanup = useCleanup();
 
 describe("an explicit result report with the same text as the final answer (#348)", () => {
-  it.each(["root", "daemon"] as const)("returns the durable report on a %s without an upstream", async (mode) => {
+  it.each([
+    { mode: "root" },
+    { mode: "daemon" },
+    { mode: "daemon", config: { root: "127.0.0.1:1", security: { mode: "tls", tls: { port: 0 } } } },
+  ] as const)("returns a local report when the upstream cannot receive this origin ($mode)", async (opts) => {
     const cafeHome = mkdtempSync(join(tmpdir(), "cafe-r348-"));
     const saved = process.env.CAFE_HOME;
     process.env.CAFE_HOME = cafeHome;
     cleanup.push(() => { process.env.CAFE_HOME = saved; rmSync(cafeHome, { recursive: true, force: true }); });
-    const d = await startDaemon("r348", { mode });
+    const d = await startDaemon("r348", opts);
     cleanup.push(d.stop);
     d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "orchestrator", channels: ["lab"] }] }));
     const me = identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "orchestrator", channels: ["lab"], mode: "headless" });

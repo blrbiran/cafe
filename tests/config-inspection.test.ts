@@ -107,7 +107,7 @@ it("initializes an existing standalone config's missing credential exactly once,
   } finally { await second.stop(); }
 });
 
-it.each(["", "   "])("rejects an empty token edit without changing any config bytes", (token) => {
+it.each(["", "   ", "TOKEN", "literal-with-trailing-space "])("rejects an unusable token edit without changing any config bytes", (token) => {
   const text = "host: fixture\ntoken: keep-this-token\n";
   const { home, path } = fixture(text);
   expect(() => setConfigValue("token", token, home)).toThrow(expect.objectContaining({ code: "bad_config_value" }));
@@ -131,6 +131,31 @@ it("accepts TLS configuration that can actually be used", () => {
   expect(setConfigValue("advertise", "[2001:db8::7]:4810", home).advertise).toBe("[2001:db8::7]:4810");
   expect(setConfigValue("security.tls.sans", '["desk.example.com", "192.0.2.10", "2001:db8::7"]', home).security.tls.sans)
     .toEqual(["desk.example.com", "192.0.2.10", "2001:db8::7"]);
+});
+
+it("normalizes saved advertise without writing the file", () => {
+  const text = 'advertise: "desk.local:4777 "\n';
+  const { home, path } = fixture(text);
+  expect(loadConfig(home).advertise).toBe("desk.local:4777");
+  expect(readFileSync(path, "utf8")).toBe(text);
+});
+
+it("repairs an invalid saved token through the ordinary CLI when the daemon is stopped", async () => {
+  const { home, path } = fixture('host: fixture\nport: 0\ntoken: "TOKEN"\n');
+  const call = () => promisify(execFile)(process.execPath, [cli, "config", "set", "token", "fixture-replacement", "--json"], {
+    env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: "", CAFE_TOKEN: "" }, timeout: 8000,
+  });
+  await expect(call().then(({ stdout }) => JSON.parse(stdout), (error: { stdout: string }) => JSON.parse(error.stdout)))
+    .resolves.toMatchObject({ applied: false });
+  expect(readFileSync(path, "utf8")).toContain("token: fixture-replacement");
+});
+
+it("diagnoses a malformed saved CA pin without repeating it", async () => {
+  const { home } = fixture('security: {tls: {caFingerprint: "fake-private-fixture"}}\n');
+  const rc = await run(home, "--json");
+  expect(rc.rc).toBe(1);
+  expect(JSON.parse(rc.stdout)).toMatchObject({ error: "bad_config", message: expect.stringContaining("security.tls.caFingerprint") });
+  expect(rc.stdout).not.toContain("fake-private-fixture");
 });
 
 it("names the unusable custom CA field without printing the filesystem error", async () => {

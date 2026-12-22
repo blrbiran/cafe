@@ -139,7 +139,7 @@ export function randomSerial(): string {
 }
 
 function isIp(name: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(name) || name.includes(":");
+  return isIP(name) !== 0;
 }
 
 /**
@@ -162,6 +162,7 @@ export function validSanName(input: string): boolean {
   const name = input.trim();
   if (name.includes("%")) return false;
   if (isIP(name)) return true;
+  if (/^\d+(?:\.\d+){3}\.?$/.test(name)) return false;
   const bare = name.replace(/\.$/, "");
   return bare.length > 0 && bare.length <= 253 && bare.split(".").every((label) => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(label));
 }
@@ -190,7 +191,8 @@ export function sanList(input: { host: string; advertise?: string; lan?: string 
 
 /** The names in `names` that `certPem` does not carry as a SAN entry (#91: doctor names them). */
 export function missingSans(certPem: string, names: string[]): string[] {
-  return names.filter((n) => !sanCovers(certPem, n));
+  const cert = new X509Certificate(certPem);
+  return names.filter((n) => !coversName(cert, n));
 }
 
 /**
@@ -200,11 +202,13 @@ export function missingSans(certPem: string, names: string[]): string[] {
  * `ERR_TLS_CERT_ALTNAME_INVALID`.
  */
 export function sanCovers(certPem: string, name: string): boolean {
-  const sanText = new X509Certificate(certPem).subjectAltName ?? "";
-  const kind = /^\d+\.\d+\.\d+\.\d+$/.test(name) || name.includes(":") ? "IP Address" : "DNS";
-  // Node prints SANs as a comma-separated list; an entry ends at the separator, so require the exact
-  // `Kind:name` token rather than a prefix of a longer one.
-  return sanText.split(/,\s*/).some((entry) => entry === `${kind}:${name}`);
+  return coversName(new X509Certificate(certPem), name);
+}
+
+/** Test an explicit SAN with Node; CN fallback and wildcard matching do not count. */
+function coversName(cert: X509Certificate, name: string): boolean {
+  return isIP(name) ? cert.checkIP(name) !== undefined
+    : cert.checkHost(name, { subject: "never", wildcards: false }) !== undefined;
 }
 
 /**

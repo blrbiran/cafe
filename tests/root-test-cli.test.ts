@@ -75,7 +75,7 @@ it("root test on the hub, on a machine without one, and on a stopped hub agrees 
 it("root test on a stopped child that knows its hub only by Host ID says to start the daemon", async () => {
   const childHome = tempDir(cleanup, "cafe-root-test-");
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(join(childHome, "config.yml"), "host: pinned\ntoken: t0k\nsecurity:\n  mode: tls\n  tls:\n    rootHostId: H-PINNED-0001\n");
+  writeFileSync(join(childHome, "config.yml"), "host: pinned\ntoken: t0k\nsecurity:\n  mode: tls\n  tls:\n    rootHostId: 01MAEV5MZYSRVS2YY5PABDAD0Z\n");
   const r = await rootTestJson({ CAFE_HOME: childHome });
   expect(r.code).toBe(1);
   expect(r.json.message).not.toContain("no root configured");

@@ -254,8 +254,8 @@ it.each(["database", "operator key"] as const)("closes initialized SQLite connec
   try {
     await expect(runDaemon({ home: dir, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {} }))
       .rejects.toThrow(fault === "database" ? /not a database/i : /invalid Cafe operator key/);
-    // The real failed business DB initialization and the independent lease are both disposed.
-    expect(close).toHaveBeenCalledTimes(2);
+    // Initialization closes its config lock, then the failed business database and writer lease.
+    expect(close).toHaveBeenCalledTimes(3);
     expect(existsSync(join(dir, "daemon.lock"))).toBe(false);
   } finally {
     close.mockRestore();

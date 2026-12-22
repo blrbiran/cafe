@@ -57,6 +57,9 @@ describe("settings token and join command (#249, #247)", () => {
   it("refuses to issue a join command on a plaintext Root", async () => {
     const d = await startDaemon("plain-root", { mode: "root" });
     try {
+      const settings = await (await fetch(`http://${d.addr}/api/settings`)).json();
+      expect(settings).toMatchObject({ joinUnavailable: "tls_required" });
+      expect(settings.join).toBeUndefined();
       const res = await fetch(`http://${d.addr}/api/host/join-command`, { method: "POST", body: "{}" });
       expect(res.ok).toBe(false);
       expect(await res.json()).toMatchObject({ error: "tls_required" });

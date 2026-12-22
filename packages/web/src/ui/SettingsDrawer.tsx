@@ -551,6 +551,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               );
             })()}
       </details>
+    ) : conn?.joinUnavailable === "tls_required" ? (
+      <p className="m-0 text-xs text-muted">{t.settingsJoinRequiresTls}</p>
     ) : undefined,
     "settings-connection": (
       <>

@@ -889,7 +889,7 @@ const ROUTES: Route[] = [
       // The last 4 characters help tell tokens apart; a short token would be shown whole, so mask it all.
       ...(token ? { tokenHint: token.length >= 12 ? `${"•".repeat(token.length - 4)}${token.slice(-4)}` : "•".repeat(8) } : {}),
       // How another machine joins this Root (#18): the address and CA pin, never the token itself.
-      ...(daemon.isRoot ? { join: daemon.joinHint() } : {}),
+      ...(daemon.isRoot ? daemon.tlsContext?.issueHost ? { join: daemon.joinHint() } : { joinUnavailable: "tls_required" } : {}),
       // Where another device opens this Web encrypted (v4-9); absent when TLS is off.
       ...(daemon.webHttps() ? { web: { https: daemon.webHttps() } } : {}),
     });

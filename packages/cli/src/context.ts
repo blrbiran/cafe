@@ -10,7 +10,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
+import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
@@ -628,7 +628,16 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
   const port = key === "port" || key === "security.tls.port";
   const restartKey = configApplyMode(key) !== "hot";
   // Port edits are offline, including when repairing an invalid existing listener config.
-  if (!port && !process.env.CAFE_DAEMON) await assertNotForeign(home);
+  if (!port && !process.env.CAFE_DAEMON) {
+    try { await assertNotForeign(home); }
+    catch (error) {
+      // An invalid sibling must not prevent selection of a valid saved listener for repairs.
+      // With no known port and no writer, the edit below is confined to the files of this Home.
+      if (!(error instanceof ConfigValidationError) || lockHolder(home)) throw error;
+      const savedPort = configuredListenerPort(home);
+      if (savedPort !== undefined) await assertNotForeign(home, "local-preview", savedPort);
+    }
+  }
   const runningBefore = restartKey && !!lockHolder(home);
   setConfigValue(key, value, home);
   // Only hot keys can be applied to a running daemon; say which mode a key has instead of pretending.

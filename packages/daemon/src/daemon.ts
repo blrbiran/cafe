@@ -57,7 +57,7 @@ import {
 import { discoverRoots } from "./discovery.ts";
 import type { TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
-import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, pinnedServerIdentity, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
+import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, pinnedServerIdentity, sanCovers, sanList, validSanName, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
@@ -1080,7 +1080,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         replacement = { replaceHostSlug: host };
       }
     } else {
-      if (input.name && !/^[a-zA-Z0-9_.-]{1,64}$/.test(input.name)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
+      if (input.name && (!isAddressLabel(input.name) || input.name.length > 64)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
       host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
       if (this.store.hosts.getHostIdentityByHost(host)?.state === "revoked") {
         throw new RpcError("conflict", `'${host}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${host}`);
@@ -1099,7 +1099,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_request", "inviteCode, requestId, and an SPKI public key are required");
     }
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
-    if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
+    if (!sans.length || sans.length > 64 || !input.sans.every(validSanName)) {
+      throw new RpcError("bad_request", "sans must contain 1–64 valid DNS names or IPv4/IPv6 addresses");
+    }
     const inviteDigest = ownershipDigest(input.inviteCode);
     const invite = this.store.hosts.getHostInvite(inviteDigest);
     if (!invite) throw new RpcError("invite_not_found", "Host invite is unknown or expired");
@@ -1181,7 +1183,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_signature", "the renewal proof was not signed by the enrolled Host key");
     }
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
-    if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
+    if (!sans.length || sans.length > 64 || !input.sans.every(validSanName)) {
+      throw new RpcError("bad_request", "sans must contain 1–64 valid DNS names or IPv4/IPv6 addresses");
+    }
     this.hostChallenges.delete(input.hostId);
     const leaf = await this.tlsContext.issueHost(sans, input.hostId, input.publicKey);
     const binding = this.store.hosts.getHostIdentity(input.hostId);
@@ -3334,7 +3338,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.assertAgentNameFree(displayName, rec.host, agentId);
       const name = displayName.trim();
       const prev = rec.displayName ?? rec.name;
-      const legacyAliases = [...new Set([...rec.legacyAliases, ...(prev !== name ? [prev] : [])])];
+      const legacyAliases = [...new Set([...rec.legacyAliases, ...(prev !== name && isAddressLabel(prev) ? [prev] : [])])];
       const aliases = rec.aliases.filter((a) => a !== name && !legacyAliases.includes(a));
       return { ...rec, displayName: name, aliases, legacyAliases };
     });
@@ -3363,7 +3367,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   aliasAgent(agentId: string, alias: string): AgentRecord {
     return this.updateLocalAgent(agentId, (rec) => {
       this.assertAgentNameFree(alias, rec.host, agentId);
-      return { ...rec, aliases: [...new Set([...rec.aliases, alias.trim()])] };
+      const label = alias.trim();
+      if (!isAddressLabel(label)) throw new RpcError("bad_request", "agent alias must use letters, digits, dot, underscore or dash");
+      return { ...rec, aliases: [...new Set([...rec.aliases, label])] };
     });
   }
 
@@ -3653,7 +3659,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const n = name.trim();
     if (!n) throw new RpcError("bad_request", `${what} must not be empty`);
     if (/[@#]/.test(n)) throw new RpcError("bad_request", `${what} must not contain '@' or '#'`);
-    if (!isAddressLabel(n)) throw new RpcError("bad_request", `${what} must use letters, digits, dot, underscore or dash`);
     return n;
   }
 

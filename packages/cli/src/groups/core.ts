@@ -1,7 +1,7 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { agentAddressFormatter } from "@cafe/protocol/names";
+import { agentAddressFormatter, isAddressLabel } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
-import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts";
+import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
@@ -594,9 +594,10 @@ program
     if (!token) throw new Error("--token is required (cafe config get token on the Root)");
     // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
     // any write, or the Host records a token that can never authenticate.
-    if (/^<[^>]*>$/.test(token.trim()) || /^(TOKEN|CODE)$/i.test(token.trim())) {
+    if (isTokenPlaceholder(token)) {
       throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
     }
+    if (!isNetworkToken(token)) throw new CliError("bad_request", TOKEN_REQUIREMENT);
     const clean = parseSavedRootAddress(addr);
     if (!clean) throw new CliError("bad_request", `${ROOT_ADDRESS_REQUIREMENT}\nnext: cafe connect --help`);
     // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
@@ -706,7 +707,7 @@ program
         }
         throw err;
       }
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(enrolled.host) || !enrolled.cert || !enrolled.hostId ||
+      if (!isAddressLabel(enrolled.host) || enrolled.host.length > 64 || !enrolled.cert || !enrolled.hostId ||
           hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
           keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
         throw new Error("the Root returned a certificate without the matching Host identity or public key");

@@ -104,7 +104,7 @@ describe("TLS listener", () => {
     const err = await startDaemon("tls", {
       home,
       mode: "root",
-      config: { security: { mode: "tls", tls: { port: 0, caFingerprint: "AA:BB:CC" } } },
+      config: { security: { mode: "tls", tls: { port: 0, caFingerprint: "AA:".repeat(31) + "AA" } } },
     }).then(
       () => undefined,
       (e: Error) => e,

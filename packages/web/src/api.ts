@@ -253,7 +253,7 @@ export const api = {
   },
   /** Root and a masked token for the Settings panel; never the full secret. */
   // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
-  settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
+  settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; joinUnavailable?: "tls_required"; web?: { https: string[] } }>("GET", "/api/settings"),
   /** #247: a join command from the Root itself (loopback only). The Web cannot hold the operator
    * credential, so when no invite can be minted the command names the one step that produces a code. */
   joinCommand: (p: { replaceHost?: string } = {}) => call<import("./join.ts").JoinCommand>("POST", "/api/host/join-command", p),

@@ -1,6 +1,6 @@
 import { createPublicKey, X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { fingerprintOf, generateCa, issueLeaf, randomSerial, sanList, type CertPair } from "../packages/daemon/src/tls/certs.ts";
+import { fingerprintOf, generateCa, issueLeaf, missingSans, randomSerial, sanCovers, sanList, type CertPair } from "../packages/daemon/src/tls/certs.ts";
 
 describe("cafe TLS certificates", () => {
   it("draws serials that DER encodes minimally: never a leading 0x00, never negative (Round 173)", () => {
@@ -36,6 +36,13 @@ describe("cafe TLS certificates", () => {
     expect(x.subjectAltName).toContain("DNS:localhost");
     expect(x.subjectAltName).toContain("IP Address:127.0.0.1");
     expect(x.subjectAltName).toContain("IP Address:10.0.0.5");
+  });
+
+  it("matches IP SANs by address rather than the certificate's displayed spelling", async () => {
+    const leaf = await issueLeaf(await generateCa(), ["2001:db8::7", "127.0.0.1", "desk.example"]);
+    expect(sanCovers(leaf.cert, "2001:db8::7")).toBe(true);
+    expect(sanCovers(leaf.cert, "2001:db8::70")).toBe(false);
+    expect(missingSans(leaf.cert, ["2001:db8::7", "127.0.0.1", "desk.example", "desk"])).toEqual(["desk"]);
   });
 
   it("computes the SAN list from a host, its advertise address and its LAN IP", () => {

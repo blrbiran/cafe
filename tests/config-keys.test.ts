@@ -19,7 +19,7 @@ afterEach(() => {
 function home(): string {
   const h = mkdtempSync(join(tmpdir(), "cafe-keys-"));
   homes.push(h);
-  writeFileSync(join(h, "config.yml"), `host: desk\nport: 47841\ntoken: t0k\nsecurity:\n  mode: tls\n  tls:\n    port: 4778\n    caFingerprint: "7F:88:C0:39"\n`);
+  writeFileSync(join(h, "config.yml"), `host: desk\nport: 47841\ntoken: t0k\nsecurity:\n  mode: tls\n  tls:\n    port: 4778\n    caFingerprint: "${Array(32).fill("7F").join(":")}"\n`);
   return h;
 }
 
@@ -39,7 +39,7 @@ describe("config keys reach every leaf (#94)", () => {
   it("reads the TLS keys that config set writes", () => {
     const h = home();
     expect(cafe(h, "config", "get", "security.tls.port").stdout.trim()).toBe("4778");
-    expect(cafe(h, "config", "get", "security.tls.caFingerprint").stdout.trim()).toBe("7F:88:C0:39");
+    expect(cafe(h, "config", "get", "security.tls.caFingerprint").stdout.trim()).toBe([...Array(32)].map(() => "7F").join(":"));
     expect(JSON.parse(cafe(h, "config", "get", "security.tls.pins", "--json").stdout)).toEqual({});
   });
 
@@ -112,7 +112,7 @@ describe("cafe root show before this Host has the network CA (#94)", () => {
     const h = home();
     const r = cafe(h, "root", "show");
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain("7F:88:C0:39");
+    expect(r.stdout).toContain([...Array(32)].map(() => "7F").join(":"));
     expect(r.stdout).toMatch(/not .*joined|has not joined/i);
   });
 });

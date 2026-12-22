@@ -124,7 +124,7 @@ describe("cafe daemon renew-cert --san", () => {
     const path = join(d.home, "config.yml");
     const old = readFileSync(path, "utf8");
     const cert = d.daemon.tlsContext!.current().cert;
-    for (const body of [{ sans: ["fe80::1%eth0"] }, { extra: ["bad name"] }, { sans: "x" }, { sans: [""] }]) {
+    for (const body of [{ sans: ["fe80::1%eth0"] }, { extra: ["bad name"] }, { sans: "x" }, { sans: [""] }, { sans: ["127.0.0.999"] }]) {
       const res = await fetch(`http://${d.addr}/api/tls/renew`, { method: "POST", body: JSON.stringify(body) });
       expect(res.status).toBe(400);
       expect(await res.json()).toMatchObject({ error: "bad_request" });

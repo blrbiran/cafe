@@ -212,9 +212,10 @@ describe("name conflicts", () => {
     expect(() => root.daemon.renameAgent(a.rec.agentId, "gadgets")).toThrow(/already used/);
     expect(() => root.daemon.renameAgent(a.rec.agentId, "gadgets#1")).toThrow(/must not contain/);
     expect(() => root.daemon.aliasAgent(a.rec.agentId, "gadgets")).toThrow(/already used/);
-    expect(() => root.daemon.renameAgent(a.rec.agentId, "bad name")).toThrow(expect.objectContaining({ code: "bad_request" }));
+    expect(root.daemon.renameAgent(a.rec.agentId, "研发 二组").displayName).toBe("研发 二组");
+    expect(root.daemon.registry.get(a.rec.agentId)?.address).toBe(a.rec.address);
     expect(() => root.daemon.aliasAgent(a.rec.agentId, "bad alias")).toThrow(expect.objectContaining({ code: "bad_request" }));
-    expect(root.daemon.registry.get(a.rec.agentId)).not.toHaveProperty("displayName", "bad name");
+    expect(root.daemon.renameAgent(a.rec.agentId, "widgets-help").legacyAliases).not.toContain("研发 二组");
   });
 
   it("allows the same Agent display name on different Hosts", async () => {

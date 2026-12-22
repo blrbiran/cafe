@@ -112,6 +112,10 @@ describe("Root Host enrollment identity", () => {
       publicKey: pair.publicKey,
       sans: ["127.0.0.1", "localhost", "redeem-child"],
     };
+    const invalid = await postTls({ host: "127.0.0.1", port: root.server.tlsPort!, path: "/api/tls/leaf", ca,
+      headers: { authorization: "Bearer t0k" }, body: { ...body, sans: ["bad name"] } });
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.error).toBe("bad_request");
     const first = await postTls({ host: "127.0.0.1", port: root.server.tlsPort!, path: "/api/tls/leaf", ca,
       headers: { authorization: "Bearer t0k" }, body });
     expect(first.status).toBe(200);

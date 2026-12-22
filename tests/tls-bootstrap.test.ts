@@ -287,7 +287,7 @@ describe("CA bootstrap", () => {
     // A configured pin that does not match the Root's CA must refuse enrolment.
     const err = await startDaemon("mmchild", {
       home: childHome,
-      config: { root: `127.0.0.1:${root.server.tlsPort}`, security: { mode: "tls", tls: { port: 0, caFingerprint: "AA:BB:CC" } } },
+      config: { root: `127.0.0.1:${root.server.tlsPort}`, security: { mode: "tls", tls: { port: 0, caFingerprint: "AA:".repeat(31) + "AA" } } },
     }).then(
       () => undefined,
       (e: Error) => e,

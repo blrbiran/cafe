@@ -18,6 +18,16 @@ import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
 
+export const CA_FINGERPRINT_REQUIREMENT = "expected 64 hex digits (optional sha256: prefix and colon separators)";
+export const TOKEN_REQUIREMENT = "token must be a nonempty printable value without surrounding whitespace or a template placeholder";
+export function isTokenPlaceholder(value: string): boolean {
+  return /^<[^>]*>$|^(TOKEN|CODE)$/i.test(value.trim());
+}
+export function isNetworkToken(value: string): boolean {
+  return value === value.trim() && /^[\x20-\x7e]+$/.test(value) && !isTokenPlaceholder(value);
+}
+const newNetworkToken = () => randomBytes(16).toString("hex");
+
 const RouterFields = z.object({
   /** `provider/model`, resolved through pi's ModelRuntime. Unset = rules only. */
   model: z.string().optional(),
@@ -42,8 +52,12 @@ export const CafeConfig = z.object({
   /** Old names kept for routing only (automatic on rename); not shown as the current label. */
   legacyAliases: z.array(z.string()).default([]),
   /** Address other Daemons should use to reach this one; defaults to first LAN IPv4. */
-  advertise: z.string().refine((v) => parseAdvertiseAddress(v) !== undefined, ADVERTISE_REQUIREMENT).optional(),
-  token: z.string().refine((value) => value.trim().length > 0, "token must not be empty").optional(),
+  advertise: z.string().transform((v, ctx) => {
+    const address = parseAdvertiseAddress(v);
+    if (address === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: ADVERTISE_REQUIREMENT });
+    return address ?? z.NEVER;
+  }).optional(),
+  token: z.string().refine(isNetworkToken, TOKEN_REQUIREMENT).optional(),
   /** host:port of the Root Daemon (mode=daemon). */
   root: z.string().optional(),
   router: RouterSettings,
@@ -83,7 +97,7 @@ export const CafeConfig = z.object({
           /** CA certificate path; defaults to `CAFE_HOME/tls/ca.crt`. */
           ca: z.string().optional(),
           /** TOFU pin for the CA (`cafe connect --ca-fingerprint`). */
-          caFingerprint: z.string().optional(),
+          caFingerprint: z.string().refine((pin) => parseCaFingerprint(pin) !== undefined, CA_FINGERPRINT_REQUIREMENT).optional(),
           /** Stable Root Host ID pinned together with the CA at enrollment. */
           rootHostId: z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/, "expected a Root Host ID (26 character ULID)").optional(),
           /**
@@ -401,7 +415,7 @@ export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}):
     if (usesHub(current)) {
       throw new ConfigValidationError("bad_config", `${configPath(home)}: token is missing for this machine's configured hub`, "restore the hub's current token with cafe config set token <token>, then start this daemon");
     }
-    const value = { ...current, token: randomBytes(16).toString("hex") };
+    const value = { ...current, token: newNetworkToken() };
     return { value, prepared: exists ? { ...raw, token: value.token } : value };
   });
 }
@@ -506,7 +520,7 @@ export function saveRootAddress(home: string, address: string, offline = false):
     if (!role.success) throw configIssue(home, role.error.issues[0]!, raw);
     if (offline && role.data.mode === "root") throw new RpcError("is_root", "this Home is the root");
     raw.root = root;
-    return { value: root, ...(exists ? {} : { prepared: CafeConfig.parse(raw) }) };
+    return { value: root, ...(exists ? {} : { prepared: { ...CafeConfig.parse(raw), token: newNetworkToken() } }) };
   });
 }
 
@@ -532,7 +546,7 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port && key !== "token" && key !== "host" ? undefined : value;
     if (input !== undefined && key === "security.tls.caFingerprint") {
       input = parseCaFingerprint(value);
-      if (!input) throw new ConfigValidationError("bad_config_value", "security.tls.caFingerprint: expected 64 hex digits (optional sha256: prefix and colon separators)", "copy the CA fingerprint shown by cafe root show on the Root");
+      if (!input) throw new ConfigValidationError("bad_config_value", `security.tls.caFingerprint: ${CA_FINGERPRINT_REQUIREMENT}`, "copy the CA fingerprint shown by cafe root show on the Root");
     }
     if (input !== undefined && key === "security.tls.sans") {
       try { input = JSON.parse(value); }
