@@ -83,6 +83,30 @@ describe("Daemon addresses on a TLS network (#92)", () => {
   }, 40_000);
 });
 
+describe("explicit IPv6 join address (#528)", () => {
+  it("serves the advertised IPv6 TLS endpoint without losing IPv4 management", async () => {
+    const d = await startDaemon("ipv6-root", { mode: "root", config: { ...TLS, advertise: "::1" } });
+    cleanup.push(d.stop);
+    expect((await fetch(`http://${d.addr}/api/health`)).ok).toBe(true);
+    const { discoverTls } = await import("../packages/daemon/src/tls/bootstrap.ts");
+    const address = d.daemon.joinHint().address;
+    expect(address).toBe(`[::1]:${d.server.tlsPort}`);
+    const found = await discoverTls(address, { ca: d.daemon.tlsContext!.ca });
+    expect(found).toMatchObject({ rootHostId: d.daemon.hostId, tlsPort: d.server.tlsPort });
+  });
+
+  it("does not issue a direct IPv6 invitation on an IPv4-only listener", async () => {
+    const d = await startDaemon("ipv4-root", { mode: "root", bind: "127.0.0.1", config: { ...TLS, advertise: "::1" } });
+    cleanup.push(d.stop);
+    expect(d.daemon.tlsBind).toBe("127.0.0.1");
+    expect(d.daemon.joinAddressProblem()).toBeDefined();
+    const response = await fetch(`http://${d.addr}/api/host/join-command`, { method: "POST", body: "{}" });
+    expect(await response.json()).toMatchObject({ error: "join_address_unavailable" });
+    const doctor = await (await fetch(`http://${d.addr}/api/doctor`)).json() as { checks: Array<{ name: string; level: string }> };
+    expect(doctor.checks).toContainEqual(expect.objectContaining({ name: "join-address", level: "warn" }));
+  });
+});
+
 // #365: an SSH tunnel can forward only the Root's TLS listener to an unrelated local port. Typing that
 // tunnel endpoint must resolve to its own TLS port, so `cafe connect <host:port>` enrols without a
 // separate plaintext mapping or a `wss://` scheme.

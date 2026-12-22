@@ -553,6 +553,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       </details>
     ) : conn?.joinUnavailable === "tls_required" ? (
       <p className="m-0 text-xs text-muted">{t.settingsJoinRequiresTls}</p>
+    ) : conn?.joinUnavailable === "join_address_unavailable" ? (
+      <div className="flex flex-col gap-1 text-xs text-muted">
+        <p className="m-0">{conn.joinAddressProblem?.detail ?? t.settingsJoinAddressUnavailable}</p>
+        {conn.joinAddressProblem?.next && <span>next: {conn.joinAddressProblem.next}</span>}
+      </div>
     ) : undefined,
     "settings-connection": (
       <>

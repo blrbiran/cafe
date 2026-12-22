@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { generateCa } from "../packages/daemon/src/tls/certs.ts";
 import { readTlsConfig } from "../packages/daemon/src/tls/trust.ts";
 import { startDaemon, waitFor } from "./helpers.ts";
+import { runDaemon } from "../packages/daemon/src/index.ts";
 import { parse } from "yaml";
 import { setConfigValue } from "../packages/daemon/src/config.ts";
 
@@ -52,6 +53,19 @@ describe("cafe root show", () => {
     expect(r.stdout).toMatch(/sha256/i);
   });
 
+  it("does not print an IPv6 address that the live TLS listener cannot accept", async () => {
+    const d = await startDaemon("ipv4-show", { mode: "root", bind: "127.0.0.1", config: { advertise: "::1", security: { mode: "tls", tls: { port: 0 } } } });
+    try {
+      const { stdout } = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "root", "show", "--json"], {
+        env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: d.addr, CAFE_DISCOVERY: "0" }, encoding: "utf8", timeout: 15_000,
+      });
+      const shown = JSON.parse(stdout) as { join?: string; joinUnavailable?: string; next?: string };
+      expect(shown).toMatchObject({ joinUnavailable: "join_address_unavailable" });
+      expect(shown.join).toBeUndefined();
+      expect(shown.next).toMatch(/cafe config set advertise <address>/);
+    } finally { await d.stop(); }
+  });
+
   // #18 (narrowed): the Root says how another machine joins it; the token is named, never printed.
   it("on the Root, prints the cafe connect command for another machine without the token", async () => {
     const h = home();
@@ -82,11 +96,15 @@ describe("cafe root show", () => {
 });
 
 describe("cafe connect --invite", () => {
-  it.each([false, true])("keeps a used standalone Home bootable when a same-name invitation cannot be activated (leaf missing: %s)", async (missingLeaf) => {
+  it.each([
+    { missingLeaf: false, inviteName: "used-desk" },
+    { missingLeaf: true, inviteName: "used-desk" },
+    { missingLeaf: false, inviteName: "new-name" },
+  ])("keeps a used standalone Home bootable before first join ($inviteName, leaf missing: $missingLeaf)", async ({ missingLeaf, inviteName }) => {
     const root = await startDaemon("used-home-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     const original = await startDaemon("used-desk", { home: home(), config: { security: { mode: "tls", tls: { port: 0 } } } });
     const h = original.home;
-    let restarted: Awaited<ReturnType<typeof startDaemon>> | undefined;
+    let restarted: Awaited<ReturnType<typeof runDaemon>> | undefined;
     try {
       const { hostId: oldHostId } = original.daemon;
       await original.stop();
@@ -96,7 +114,7 @@ describe("cafe connect --invite", () => {
         renameSync(leaf, `${leaf}.saved`);
       }
       const before = files.map((file) => readFileSync(file));
-      const response = await fetch(`http://${root.addr}/api/host/invites`, { method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") }, body: JSON.stringify({ name: "used-desk" }) });
+      const response = await fetch(`http://${root.addr}/api/host/invites`, { method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") }, body: JSON.stringify({ name: inviteName }) });
       expect(response.status).toBe(200);
       const { command } = await response.json();
       const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
@@ -104,8 +122,9 @@ describe("cafe connect --invite", () => {
         env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
       }).then(({ stdout }) => JSON.parse(stdout), (error: { stdout: string }) => JSON.parse(error.stdout));
       expect(result).toMatchObject({ error: "join_requires_local_transition" });
+      expect(root.daemon.store.hosts.getHostIdentityByHost(inviteName)).toBeUndefined();
       expect(files.map((file) => readFileSync(file))).toEqual(before);
-      restarted = await startDaemon("used-desk", { home: h, config: { security: { mode: "tls", tls: { port: 0 } } } });
+      restarted = await runDaemon({ home: h, noSupervisor: true, log: () => {} });
       expect(restarted.daemon.hostId).toBe(oldHostId);
       expect(restarted.daemon.expectsRoot()).toBe(false);
     } finally {

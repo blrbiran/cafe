@@ -73,13 +73,20 @@ root
     // On the Root: the command another machine runs to join (the token is read here, never printed).
     // Every candidate address unless `advertise` pins one (#95).
     let candidates = joinAddresses({ advertise: c.advertise, port: c.port, tlsPort: tls.mode === "tls" ? tls.port : undefined, lan: localAddresses() });
-    if (c.mode === "root" && tls.mode === "tls" && tls.port === 0 && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(base())) {
+    if (c.mode === "root" && tls.mode === "tls") {
       try {
         const signal = AbortSignal.timeout(500);
         const health = await fetch(`${base()}/api/health`, { signal }).then((response) => response.json());
         if (health.isRoot && health.homeId === homeId()) {
           const settings = await fetch(`${base()}/api/settings`, { signal }).then((response) => response.json());
           if (settings.join?.addresses?.length) candidates = settings.join;
+          else if (settings.joinUnavailable === "join_address_unavailable" && settings.joinAddressProblem) {
+            out(`${where}\nCA fingerprint: sha256:${fingerprint}\njoin address unavailable: ${settings.joinAddressProblem.detail}\nnext: ${settings.joinAddressProblem.next}`, {
+              mode: c.mode, root: c.root, security: tls.mode, ca: caPath, fingerprint256: fingerprint,
+              joinUnavailable: settings.joinUnavailable, joinAddressProblem: settings.joinAddressProblem, next: settings.joinAddressProblem.next,
+            });
+            return;
+          }
         }
       } catch {
         // If the daemon is not reachable, the configured main address is the discovery endpoint.

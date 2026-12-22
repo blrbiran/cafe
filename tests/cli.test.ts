@@ -856,6 +856,11 @@ describe("thread child results", () => {
       body: JSON.stringify({ agent: helper.rec.address, text: "reviewed" }),
     });
     expect(reply.status).toBe(200);
+    const receipt = await reply.json() as { threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean };
+    const saved = d.daemon.store.readOrderEvents(d.daemon.thread(order.threadId)!.meta.file, order.orderId)
+      .filter((entry) => entry.event.type === "order.overridden");
+    expect(saved).toHaveLength(1);
+    expect(receipt).toEqual({ threadId: order.threadId, orderId: order.orderId, eventId: saved[0]!.eventId, targetAgentId: helper.rec.agentId, final: true });
     await untilClosed(c, order.threadId, order.orderId);
     const shown = await cafeAsync(d.home, d.addr, "thread", order.threadId);
     expect(shown.stdout).toContain("operator override");
@@ -1861,7 +1866,7 @@ describe("cafe daemon start reports why the daemon did not start", () => {
   it("prints the port-in-use reason without waiting for the full timeout", async () => {
     const { createServer } = await import("node:net");
     const blocker = createServer();
-    await new Promise<void>((r) => blocker.listen(0, "0.0.0.0", r));
+    await new Promise<void>((r) => blocker.listen(0, "::", r));
     cleanup.push(() => new Promise<void>((r) => blocker.close(() => r())));
     const port = (blocker.address() as { port: number }).port;
     // A free main port (bind, read, release) and the TLS port taken: the second-daemon-on-one-machine case.

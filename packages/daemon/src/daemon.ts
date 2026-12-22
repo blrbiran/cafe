@@ -3,6 +3,7 @@ import { batchedFrames } from "./net/batched-socket.ts";
 import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision, withChannelAlternatives } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
+import { isIP } from "node:net";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1338,6 +1339,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The TLS listener's port (set by `runDaemon`); advertised in `/api/tls` and in `url()`. */
   tlsPort?: number;
+  tlsBind?: string;
   /** Why this child has not joined the TLS network yet (v4-6 §10.3); cleared once it has. */
   tlsWaiting?: string;
   tlsNeedsEnrollment = false;
@@ -1399,6 +1401,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { address: j.addresses[0]!, ...j, ...(fp ? { caFingerprint: `sha256:${fp}` } : {}), ...(this.isRoot && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(this.hostId) ? { rootHostId: this.hostId } : {}) };
   }
 
+  /** An external forwarded port is a candidate, not a claim about what this socket accepts. */
+  joinAddressProblem(): { detail: string; next: string } | undefined {
+    const address = this.config.advertise;
+    const bind = this.tlsBind;
+    if (!address || !bind || bind === "::" || isIP(bind) !== 4 || isIP(bareHost(address).replace(/^\[|\]$/g, "")) !== 6) return;
+    const host = bareHost(address);
+    if (address !== host && address !== hostWithPort(host, this.config.port) && address !== hostWithPort(host, this.tlsPort!)) return;
+    return {
+      detail: `the advertised address ${address} uses IPv6, but this Cafe's encrypted listener accepts only IPv4`,
+      next: "set advertise to a reachable IPv4 address with cafe config set advertise <address>, then restart this daemon",
+    };
+  }
+
   /**
    * Encrypted Web addresses for other devices (v4-9): the TLS port serves the same Web UI. One
    * `https://` per address `joinAddresses()` offers, keeping only those the current leaf names (a
@@ -1408,7 +1423,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   webHttps(): string[] | undefined {
     const ctx = this.tlsContext;
-    if (!ctx?.network || !this.tlsPort) return undefined;
+    if (!ctx?.network || !this.tlsPort || this.joinAddressProblem()) return undefined;
     const cert = ctx.current().cert;
     const advertise = this.config.advertise ? bareHost(this.config.advertise) : undefined;
     return joinAddresses({ advertise, port: this.tlsPort, lan: localAddresses() })
@@ -6804,7 +6819,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
-  replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): {} {
+  replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): { threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean } {
     const meta = this.metaOf(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     const orderId = p.orderId;
@@ -6819,14 +6834,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
     const attachments = p.attachments?.length ? this.artifacts.commit(p.attachments, threadId) : undefined;
     const actor = { kind: "operator" as const, principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
-    this.emitEvent(t.order, {
+    const final = p.final ?? true;
+    const saved = this.emitEvent(t.order, {
       type: "order.overridden",
       targetAgentId: targetId,
       text: p.text,
-      final: p.final ?? true,
+      final,
       ...(attachments?.length ? { attachments } : {}),
     }, { actor });
-    return {};
+    return { threadId, orderId, eventId: saved.eventId, targetAgentId: targetId, final };
   }
 
   // -------------------------------------------------------------------------
@@ -9274,6 +9290,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       now: Date.now(),
     };
     const checks = machineChecks(snapshot);
+    const joinAddress = this.joinAddressProblem();
+    if (joinAddress) checks.push({ name: "join-address", level: "warn", ...joinAddress });
     return { ok: !checks.some((c) => c.level === "fail"), checks };
   }
 

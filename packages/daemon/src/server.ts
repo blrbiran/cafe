@@ -63,6 +63,8 @@ function mintJoinCommands(daemon: Daemon, input: { name?: string; replaceHost?: 
   if (!daemon.tlsContext?.issueHost || !join.caFingerprint || !join.rootHostId) {
     throw new RpcError("tls_required", `a plaintext Root cannot issue Host invitations\nnext: ${TLS_INVITE_NEXT}`);
   }
+  const addressProblem = daemon.joinAddressProblem();
+  if (addressProblem) throw new RpcError("join_address_unavailable", `${addressProblem.detail}\nnext: ${addressProblem.next}`);
   const token = daemon.config.token;
   if (!token) throw new RpcError("bad_config", "the Root has no active network token\nnext: cafe daemon restart");
   const addresses = join.addresses.flatMap((address) => parseRootAddress(address) ?? []);
@@ -195,8 +197,9 @@ const recentEvents = new WeakMap<Daemon, ThreadEnvelope[]>();
 export interface ServerHandle {
   close(): Promise<void>;
   port: number;
-  /** Port of the TLS listener (v4-6); undefined in `mode: plaintext`. */
+  /** Port and address of the actual TLS listener; both absent in plaintext mode. */
   tlsPort?: number;
+  tlsBind?: string;
 }
 
 export interface TlsServerOptions {
@@ -446,22 +449,32 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       }),
     ));
   };
-  const listen = async (listener: typeof server | NonNullable<typeof tlsServer>, port: number, key: "port" | "security.tls.port") => {
+  const listen = async (listener: typeof server | NonNullable<typeof tlsServer>, port: number, key: "port" | "security.tls.port", host: string) => {
     await new Promise<void>((ready, reject) => {
-      listener.once("error", (err) => reject(portInUse(err, key, port)));
-      // The Promise executor also catches synchronous validation errors from listen().
-      listener.listen(port, opts.bind ?? "0.0.0.0", ready);
+      const failed = (err: Error) => {
+        listener.off("listening", listening);
+        reject(portInUse(err, key, port));
+      };
+      const listening = () => { listener.off("error", failed); ready(); };
+      try {
+        listener.once("error", failed);
+        listener.listen({ port, host, ipv6Only: false }, listening);
+      } catch (err) { failed(err as Error); }
     });
     const address = listener.address();
-    return typeof address === "object" && address ? address.port : port;
+    if (!address || typeof address === "string") throw new Error("Cafe's TCP listener did not report its bound address");
+    return address;
   };
   try {
-    const port = await listen(server, opts.port, "port");
+    const { port } = await listen(server, opts.port, "port", opts.bind ?? "0.0.0.0");
     if (!opts.tls) return { port, close };
-    // Binding TLS is required; never leave the plaintext listener open if it fails.
+    // The encrypted listener can serve both families; do not expand the plaintext listener or mask a port conflict.
     tlsServer = createTlsServer(opts.tls, handleRequest, handleUpgrade);
-    const tlsPort = await listen(tlsServer, opts.tlsPort ?? 0, "security.tls.port");
-    return { port, tlsPort, close };
+    const tls = await listen(tlsServer, opts.tlsPort ?? 0, "security.tls.port", opts.bind ?? "::").catch((error: NodeJS.ErrnoException) => {
+      if (opts.bind || !["EAFNOSUPPORT", "EADDRNOTAVAIL", "EPROTONOSUPPORT"].includes(error.code ?? "")) throw error;
+      return listen(tlsServer!, opts.tlsPort ?? 0, "security.tls.port", "0.0.0.0");
+    });
+    return { port, tlsPort: tls.port, tlsBind: tls.address, close };
   } catch (error) {
     await close();
     throw error;
@@ -879,6 +892,8 @@ const ROUTES: Route[] = [
   { method: "GET", path: "/api/settings", handler: async ({ daemon, req, res }) => {
     const token = daemon.config.token ?? "";
     const loopback = isLoopback(req);
+    const addressProblem = daemon.isRoot && daemon.tlsContext?.issueHost ? daemon.joinAddressProblem() : undefined;
+    const https = daemon.webHttps();
     return send(res, 200, {
       root: daemon.config.root,
       tokenSet: !!token,
@@ -889,9 +904,11 @@ const ROUTES: Route[] = [
       // The last 4 characters help tell tokens apart; a short token would be shown whole, so mask it all.
       ...(token ? { tokenHint: token.length >= 12 ? `${"•".repeat(token.length - 4)}${token.slice(-4)}` : "•".repeat(8) } : {}),
       // How another machine joins this Root (#18): the address and CA pin, never the token itself.
-      ...(daemon.isRoot ? daemon.tlsContext?.issueHost ? { join: daemon.joinHint() } : { joinUnavailable: "tls_required" } : {}),
+      ...(daemon.isRoot ? !daemon.tlsContext?.issueHost ? { joinUnavailable: "tls_required" }
+        : addressProblem ? { joinUnavailable: "join_address_unavailable", joinAddressProblem: addressProblem }
+        : { join: daemon.joinHint() } : {}),
       // Where another device opens this Web encrypted (v4-9); absent when TLS is off.
-      ...(daemon.webHttps() ? { web: { https: daemon.webHttps() } } : {}),
+      ...(https?.length ? { web: { https } } : {}),
     });
   } },
   { method: "GET", path: "/api/config", handler: async ({ daemon, res }) => {
@@ -1209,6 +1226,8 @@ const ROUTES: Route[] = [
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
     if (operatorKey !== undefined) requireOperator(daemon, req, "operator reports require the local operator credential on the Order's Host");
+    const wrong = wrongOrderInThread(daemon, match[1]!, match[2]!);
+    if (wrong) return send(res, 400, wrong);
     return send(res, 200, await daemon.reportAsOwner(match[1]!, match[2]!, String(body?.text ?? ""), {
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       operator: typeof operatorKey === "string",
@@ -1256,6 +1275,8 @@ const ROUTES: Route[] = [
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
+    const wrong = wrongOrderInThread(daemon, match[1]!, match[2]!);
+    if (wrong) return send(res, 400, wrong);
     return send(res, 200, await daemon.stopTask(match[1]!, match[2]!, {
       loopback,
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
@@ -1267,6 +1288,8 @@ const ROUTES: Route[] = [
     const p = await readJson(req);
     const orderId = match[2] ?? p?.orderId;
     if (typeof orderId !== "string" || !orderId || typeof p?.agent !== "string" || !p.agent || typeof p.text !== "string") throw new RpcError("bad_request", "orderId, agent and text are required");
+    const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
+    if (wrong) return send(res, 400, wrong);
     return send(res, 200, daemon.replyAs(match[1]!, { ...p, orderId }));
   } },
   { method: "DELETE", path: /^\/api\/agents\/([^/]+)$/, handler: async ({ daemon, res }, match) => {

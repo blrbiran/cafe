@@ -564,7 +564,10 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   checkStartAllowed(home);
   tls = tlsOpts && server.tlsPort !== undefined ? { tlsPort: server.tlsPort, current: tlsOpts.current } : undefined;
   // Our TLS endpoint, for `url()` and `/api/tls` (v4-6 §10.3).
-  if (tls) daemon.tlsPort = tls.tlsPort;
+  if (tls) {
+    daemon.tlsPort = tls.tlsPort;
+    daemon.tlsBind = server.tlsBind;
+  }
   config.port = server.port;
   daemon.log(`listening on :${server.port} as ${mode} (${daemon.url()})`);
   if (tls) daemon.log(`tls on :${tls.tlsPort} (ca ${daemon.tlsContext?.caFingerprint})`);

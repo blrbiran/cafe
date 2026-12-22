@@ -1,7 +1,7 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { agentAddressFormatter, isAddressLabel } from "@cafe/protocol/names";
+import { agentAddressFormatter, channelWithoutHash, isAddressLabel } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
-import { readSavedHostId } from "../../../daemon/src/store/hosts.ts";
+import { hasPreEnrollmentHistory } from "../../../daemon/src/store/hosts.ts";
 import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
@@ -30,13 +30,20 @@ import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, stoppedAgents, time } from "../context.ts";
 
 
-/** Inspect one binding under the caller's Home writer lease without opening a writable Store. */
-function readLocalHostId(home: string, host: string): string | undefined {
+/** Inspect existing local authority under the caller's lease without opening a writable Store. */
+function requireFreshJoinHome(home: string): void {
   const path = join(home, "cafe.db");
   if (!existsSync(path)) return;
   const db = new DatabaseSync(path, { readOnly: true });
-  try { return readSavedHostId(db, host); }
-  finally { db.close(); }
+  try {
+    if (hasPreEnrollmentHistory(db)) throw new CliError("join_requires_local_transition", "this Home already has a local identity or history; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
+  } finally { db.close(); }
+}
+
+function firstJoinLease(home: string): () => void {
+  const release = acquireWriterLease(home);
+  if (!release) throw new CliError("join_requires_local_transition", "this Home is still running; its active settings were not changed\nnext: finish current work, stop this Home, then retry the same invitation");
+  return release;
 }
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
@@ -305,10 +312,11 @@ program
   .description("find past questions and answers containing some text")
   .argument("<text...>")
   .option("--limit <n>", "max threads", Number, 20)
+  .option("--channel <name>", "only search this channel")
   .action(async (words: string[], o) => {
     await ensureDaemon();
     const q = words.join(" ");
-    const found = await api<{ meta: ThreadMeta; hits: { who: string; text: string; at: number }[] }[]>(`/api/search?${new URLSearchParams({ q, limit: String(o.limit) })}`);
+    const found = await api<{ meta: ThreadMeta; hits: { who: string; text: string; at: number }[] }[]>(`/api/search?${new URLSearchParams({ q, limit: String(o.limit), ...(o.channel ? { channel: channelWithoutHash(o.channel) } : {}) })}`);
     const lines = found.flatMap((f) => [
       `${f.meta.threadId}  ${time(f.meta.createdAt)}  ${f.meta.summary.replace(/\s+/g, " ").slice(0, 70)}`,
       ...f.hits.slice(0, 3).map((h) => `    ${h.who}: ${h.text.replace(/\s+/g, " ")}`),
@@ -633,16 +641,17 @@ program
         throw new CliError("bad_config", "this Home's Root binding changed while preparing the join; no join settings were saved");
       }
       if (cert && !existingRoot) {
-      const previousLeaf = readLeaf(home, cert.host);
-      const previousId = previousLeaf && hostIdFromCertificate(previousLeaf.cert);
-      const storedId = readLocalHostId(home, cert.host);
-      if ((previousId && previousId !== cert.hostId) || (storedId && storedId !== cert.hostId)) {
-        // #519: an existing local leaf can also own this slug in cafe.db. Installing the new pair
-        // first can leave the Home unable to start. Leave the prepared redemption for an exact retry.
-        throw new CliError("join_requires_local_transition", "this Home already has a local identity with the invited name; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
+        requireFreshJoinHome(home);
+        const oldHost = raw.host ?? pre.host;
+        if (typeof oldHost !== "string" || !isAddressLabel(oldHost)) throw new CliError("bad_config", "this Home's Host name is invalid; no join settings were saved");
+        for (const host of new Set([oldHost, cert.host])) {
+          const leaf = readLeaf(home, host);
+          if (leaf && hostIdFromCertificate(leaf.cert) !== cert.hostId) {
+            throw new CliError("join_requires_local_transition", "this Home already has a different local certificate; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
+          }
+        }
       }
-    }
-    cert?.publish(); // hold the same config lock across admission and publishing credentials
+      cert?.publish(); // hold the same config lock across admission and publishing credentials
       const fingerprint = cert?.fingerprint ?? pin;
       return [
         [["mode"], "daemon"], [["root"], clean], [["token"], token],
@@ -677,6 +686,11 @@ program
       if (placeholder && enrolledRoot && config.mode === "daemon" && config.root === clean) return repoint("the invitation is still the placeholder (CODE)");
       if (placeholder) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
       if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
+      if (!enrolledRoot) {
+        const release = firstJoinLease(home);
+        try { requireFreshJoinHome(home); }
+        finally { release(); }
+      }
       const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
       if (discovered.plaintext) throw new CliError("tls_required", `the Root at ${clean} uses plaintext; Host invitations require TLS\nnext: ${TLS_INVITE_NEXT}`);
       if (!discovered.ca || !discovered.rootHostId) throw new CliError("enrollment_unavailable", `the server at ${clean} did not provide the Root's TLS enrollment identity\nnext: check cafe doctor on the Root, then request a new invitation`);
@@ -735,10 +749,7 @@ program
           { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
         return;
       }
-      const release = !enrolledRoot ? acquireWriterLease(home) : undefined;
-      if (!enrolledRoot && !release) {
-        throw new CliError("join_requires_local_transition", "this Home is still running; its active settings were not changed\nnext: finish current work, stop this Home, then retry the same invitation");
-      }
+      const release = !enrolledRoot ? firstJoinLease(home) : undefined;
       try {
         saveJoin(home, { host: enrolled.host, hostId: enrolled.hostId, rootHostId: saved.rootHostId, fingerprint, publish: () => {
           writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
