@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import { DEFAULT_CHANNEL, MAX_TIMER_MS, orderDeliveryFailure, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, MAX_TIMER_MS, orderDeliveryFailure, type ReportReceipt, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
 import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
@@ -264,12 +264,12 @@ program
     if (!orderId) throw new Error("an exact Order ID is required");
     // Owner key by default; --as needs the local operator credential and must run on the Order's Host.
     const headers: Record<string, string> = o.as ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
-    const res = await api(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/report`, {
+    const res = await api<ReportReceipt>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/report`, {
       method: "POST",
       headers,
       redirect: "error",
       body: JSON.stringify({ text: words.join(" "), ...(o.as ? { as: o.as } : {}) }),
     });
-    out(`result reported for Order ${orderId}${res.reported === false ? " (already recorded)" : ""}`, res);
+    out(`result reported for Order ${orderId}${res.reported === false ? " (already recorded)" : ""}${res.sync === "pending" ? "; saved locally, waiting to sync" : ""}`, res);
   });
 }

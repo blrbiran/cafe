@@ -1148,6 +1148,13 @@ export const ThreadEnvelope = z.object({
 });
 export type ThreadEnvelope = z.infer<typeof ThreadEnvelope>;
 
+/** A committed report on this Home. Pending means eligible for replication, not confirmed upstream. */
+export const ReportReceipt = z.object({
+  threadId: z.string().min(1), orderId: z.string().min(1), eventId: z.string().min(1),
+  reported: z.boolean(), sync: z.enum(["local", "pending"]),
+});
+export type ReportReceipt = z.infer<typeof ReportReceipt>;
+
 /** Bounded failure evidence from the HTTP exact Order result, not a peer event schema. */
 export type OrderFailureEvent = Extract<ThreadEnvelope["event"], { type: "order.failed" | "order.declined" }>;
 export type OrderFailureEvidence = OrderFailureEvent & Pick<ThreadEnvelope, "eventId" | "at">;

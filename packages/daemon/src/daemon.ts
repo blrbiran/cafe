@@ -109,6 +109,7 @@ import {
   type RelayRefItem,
   type Party,
   type RoutingDecision,
+  type ReportReceipt,
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
@@ -2054,9 +2055,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         actor: { kind: "agent", principalId: agentId },
         event: { type: "order.reported", agentId, ...(this.tlsContext?.network ? { assignmentId: delivery.assignmentId } : {}), text: p.text },
       };
-      if (!duplicate) this.recordEvent(report);
-      if (!this.isRoot) this.deliverReportToRoot(order.threadId, report);
-      return {};
+      return this.saveResultReport(report, !duplicate);
     });
     const cancel = (p: { threadId: string; orderId: string }) => this.cancel(p?.threadId, p?.orderId, { peer });
     peer.on(Methods.orderCancel, cancel);
@@ -5828,14 +5827,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.awaitingRoute.size && this.remoteRoutesFresh) this.scheduleWake(undefined);
   }
 
-  /**
-   * A report written on a child reaches the Root through the log (#319 v16 §4.10). `report_pending`
-   * keeps the "saved here, will sync later" contract when the Root is away; the log sends it when the
-   * Root is back.
-   */
-  private deliverReportToRoot(_threadId: string, _report: ThreadEnvelope): void {
-    if (this.rootOnline && this.uplink) return;
-    throw new RpcError("report_pending", "report saved on this Host and will sync when Root reconnects");
+  /** Project a durable receipt; only the existing log sender can deliver a child's report. */
+  private saveResultReport(report: ThreadEnvelope, reported: boolean): ReportReceipt {
+    if (reported && this.recordEvent(report).kind !== "stored") {
+      throw new RpcError("report_not_saved", "the report was not saved on this machine");
+    }
+    const { threadId, orderId, eventId, host, eventHostId, originHost } = report;
+    // A temporary TLS identity doesn't stamp the network Host ID. The TLS sender only ships its
+    // current origin; an already-recorded report from a retired local origin stays local as well.
+    const eligible = this.config.security.mode === "plaintext" ||
+      (host === this.host && eventHostId === this.hostId && (originHost ?? eventHostId) === this.hostId);
+    return { threadId, orderId, eventId, reported, sync: this.expectsRoot() && eligible ? "pending" : "local" };
   }
 
   private deliverLocal(order: Order, agentId: string, assignment: OrderAssignmentDelivery): void {
@@ -8979,7 +8981,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * It records `order.reported { source: "operator" }`, attributed to the owner, never impersonating a
    * Barista, and needs no agent assignment.
    */
-  async reportAsOwner(threadId: string, orderId: string, text: string, auth: { ownerKey?: string; operator?: boolean; asMember?: string }): Promise<{ reported: boolean; threadId: string; orderId: string }> {
+  async reportAsOwner(threadId: string, orderId: string, text: string, auth: { ownerKey?: string; operator?: boolean; asMember?: string }): Promise<ReportReceipt> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) throw new RpcError("bad_request", "threadId and orderId are required");
     if (typeof text !== "string" || !text.trim() || text.length > 12_000) throw new RpcError("bad_request", "report text (up to 12000 characters) is required");
     const order = this.findParentOrder(orderId, threadId);
@@ -8990,10 +8992,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
     const meta = this.metaOf(threadId)!;
     const duplicate = this.existingResultReport(order, meta.file, text, { source: "operator" });
-    if (duplicate) {
-      if (!this.isRoot) this.deliverReportToRoot(threadId, duplicate);
-      return { reported: false, threadId, orderId };
-    }
+    if (duplicate) return this.saveResultReport(duplicate, false);
     // --as labels a new operator report; a retry does not depend on that member remaining in the registry.
     let targetAgentId: string | undefined;
     if (auth.asMember) {
@@ -9008,9 +9007,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       actor,
       event: { type: "order.reported", agentId: targetAgentId ?? "operator", source: "operator", text },
     };
-    this.recordEvent(report);
-    if (!this.isRoot) this.deliverReportToRoot(threadId, report);
-    return { reported: true, threadId, orderId };
+    return this.saveResultReport(report, true);
   }
 
   /** Delete exactly one finished Thread and everything derived from it (#166). Refuses an open

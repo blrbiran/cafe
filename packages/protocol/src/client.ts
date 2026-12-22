@@ -8,6 +8,7 @@ import {
   HEARTBEAT_INTERVAL_MS,
   Methods,
   PROTOCOL_VERSION,
+  ReportReceipt,
   type AgentIdentity,
   type AgentRecord,
   type AgentStatus,
@@ -778,8 +779,14 @@ export class CafeClient {
     return res;
   }
 
-  async report(params: { threadId: string; orderId: string; text: string }): Promise<void> {
-    await this.req(Methods.orderReport, params);
+  async report(params: { threadId: string; orderId: string; text: string }): Promise<ReportReceipt | undefined> {
+    if (!this.peer) throw new Error("not connected to cafe daemon");
+    const result = await this.peer.request(Methods.orderReport, params);
+    // Older same-protocol daemons return {}. Never infer an event or sync status from it.
+    if (result && typeof result === "object" && Object.keys(result).length === 0) return undefined;
+    const receipt = ReportReceipt.parse(result);
+    if (receipt.threadId !== params.threadId || receipt.orderId !== params.orderId) throw new Error("the report receipt names a different Order");
+    return receipt;
   }
 
   /**

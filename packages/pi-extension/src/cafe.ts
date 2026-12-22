@@ -2301,9 +2301,11 @@ export default function cafe(pi: ExtensionAPI) {
     // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
     const reportCancelled = cancelledSeen.get(orderId);
     if (reportCancelled) throw cancelledError(reportCancelled);
-    await requireClient().report({ threadId, orderId, text: params.text });
+    const receipt = await requireClient().report({ threadId, orderId, text: params.text });
     settleWakes(orderId);
-    return text("Report added to the original conversation.");
+    return text(receipt?.sync === "pending"
+      ? "Report added to the original conversation on this machine; waiting to sync."
+      : "Report added to the original conversation.");
   }
 
   pi.registerTool(strictCafeTool({
@@ -2349,11 +2351,7 @@ export default function cafe(pi: ExtensionAPI) {
           // v4-29: a delegation whose parent Order was cancelled after it started owes nothing.
           const parentCancelled = target ? cancelledSeen.get(target.parentOrderId) : undefined;
           if (parentCancelled) throw cancelledError(parentCancelled);
-          if (target) {
-            await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
-            settleWakes(target.parentOrderId);
-            return text("Report added to the original conversation.");
-          }
+          if (target) return reportResult(target.parentThreadId, target.parentOrderId, { text: params.text });
           const named = cancelledFor(params.orderId, params.threadId);
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");

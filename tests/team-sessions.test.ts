@@ -601,7 +601,9 @@ describe("team sessions (v4-13)", () => {
     remote.daemon.setRoot("127.0.0.1:1");
     await waitFor(() => !origin.daemon.rootOnline && !remote.daemon.rootOnline);
     const report = { threadId: parent.threadId, orderId: parent.orderId, text: "final release review" };
-    await expect(agent.client.report(report)).rejects.toMatchObject({ code: "report_pending" });
+    const saved = await agent.client.report(report);
+    expect(saved).toMatchObject({ threadId: parent.threadId, orderId: parent.orderId, reported: true, sync: "pending" });
+    expect(await agent.client.report(report)).toEqual({ ...saved, reported: false });
     remote.daemon.setRoot(root.addr);
     const hasReport = (events: import("@cafe/protocol").ThreadEnvelope[]) => events.filter((env) => env.event.type === "order.reported");
     await waitFor(() => hasReport(root.daemon.thread(parent.threadId)?.events ?? []).length === 1);
