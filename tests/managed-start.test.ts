@@ -15,7 +15,7 @@ describe("managed start outcome", () => {
     expect(mark).toEqual({ file, from: 21 });
     expect(startupReason(file, mark.from)).toBeUndefined();
     appendFileSync(file, "(node:1) a warning\ncafe: port 4777 is already in use (another program)\n");
-    expect(startupReason(file, mark.from)).toBe("port 4777 is already in use (another program)");
+    expect(startupReason(file, mark.from)).toEqual({ message: "port 4777 is already in use (another program)" });
     expect(stdoutLogMark(join(home, "missing"))).toEqual({ file: join(home, "missing", "daemon.stdout.log"), from: 0 });
   });
 
@@ -30,6 +30,33 @@ describe("managed start outcome", () => {
     expect(error.message).toMatch(/^installed \/x\/dev\.cafe\.daemon\.plist, but the daemon could not start: port 4777 is already in use\n/);
     expect(error.message).toMatch(/tries again every 10 s, so it starts by itself once that is fixed \(cafe daemon uninstall stops the retries\)/);
     expect(error.message).toContain(join(home, "daemon.log"));
+  });
+
+  it("keeps the repair step with its own startup failure, not an older failure", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-managed-"));
+    const mark = stdoutLogMark(home);
+    writeFileSync(mark.file, "cafe: an older error\nnext: an unrelated fix\ncafe: bad_config: token is missing\nnext: restore the hub's token\n");
+    const error = await awaitManagedStart(home, mark, "started", async () => false).catch((e) => e);
+    expect(error.message).toContain("bad_config: token is missing");
+    expect(error.message).toContain("next: restore the hub's token");
+    expect(error.message).not.toContain("an unrelated fix");
+  });
+
+  it("reads failure advice written during the last health probe", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-managed-"));
+    const mark = stdoutLogMark(home);
+    const oldBudget = process.env.CAFE_DAEMON_START_WAIT_MS;
+    process.env.CAFE_DAEMON_START_WAIT_MS = "30";
+    let probes = 0;
+    try {
+      await expect(awaitManagedStart(home, mark, "started", async () => {
+        if (++probes === 2) writeFileSync(mark.file, "cafe: bad_config: token is missing\nnext: restore the hub's token\n");
+        return false;
+      })).rejects.toThrow("next: restore the hub's token");
+    } finally {
+      if (oldBudget === undefined) delete process.env.CAFE_DAEMON_START_WAIT_MS;
+      else process.env.CAFE_DAEMON_START_WAIT_MS = oldBudget;
+    }
   });
 
   it("keeps waiting when the job's daemon lost the lease to another daemon of this Home", async () => {

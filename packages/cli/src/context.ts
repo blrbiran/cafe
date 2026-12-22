@@ -772,7 +772,8 @@ export async function startLocalDaemon(opts: { root?: boolean; local?: HomeManag
   // A daemon that exits at once (port in use, bad config) printed its reason; show it here instead of
   // only pointing at the log.
   const reason = startupReason(stdoutLog, from);
-  throw new Error(`cafe daemon did not start${reason ? `: ${reason}` : ""}\nsee ${join(home, "daemon.log")} and ${stdoutLog}`);
+  const logs = `see ${join(home, "daemon.log")} and ${stdoutLog}`;
+  throw new Error(`cafe daemon did not start${reason ? `: ${reason.message}` : ""}\n${logs}${startupNext(reason)}`);
 }
 
 /** Poll health every 100 ms for up to `ms` while `alive()`; after 5 s, say once that it is still starting. */
@@ -804,20 +805,31 @@ export function lockHolder(home: string): number | undefined {
 /** Kept as the CLI's name for the shared check. */
 export const alivePid = processAlive;
 
-/**
- * The daemon's own `cafe: …` error line written to daemon.stdout.log since byte `from`, if any. Reads only
- * the bytes after `from` (the file is not capped and this runs on every poll of a start).
- */
-export function startupReason(file: string, from: number): string | undefined {
+type StartupReason = { message: string; next?: string };
+
+function startupNext(reason: StartupReason | undefined): string {
+  return reason?.next ? `\nnext: ${reason.next}` : "";
+}
+
+/** Read the latest daemon diagnostic and its adjacent repair step from this startup's bounded log tail. */
+export function startupReason(file: string, from: number): StartupReason | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(file, "r");
     const size = fstatSync(fd).size;
     if (size <= from) return undefined;
-    const bytes = Buffer.alloc(Math.min(size - from, 64 * 1024));
-    readSync(fd, bytes, 0, bytes.length, size - bytes.length);
-    const line = bytes.toString("utf8").split("\n").reverse().find((l) => l.startsWith("cafe: "));
-    return line?.slice("cafe: ".length).trim();
+    const start = Math.max(from, size - 64 * 1024);
+    const readFrom = start === 0 ? 0 : start - 1;
+    const bytes = Buffer.alloc(size - readFrom);
+    const count = readSync(fd, bytes, 0, bytes.length, readFrom);
+    const lines = bytes.toString("utf8", 0, count).split("\n");
+    lines.pop(); // ignore a partial final line if the writer is still appending it
+    if (start > 0) lines.shift(); // discard the previous byte and any truncated first line
+    const index = lines.findLastIndex((line) => line.startsWith("cafe: "));
+    if (index < 0) return;
+    const message = lines[index]!.slice("cafe: ".length).trim();
+    const next = lines[index + 1]?.match(/^next: (.+)/)?.[1]?.trim();
+    return { message, ...(next ? { next } : {}) };
   } catch {
     return undefined;
   } finally {
@@ -842,13 +854,12 @@ export function stdoutLogMark(home: string): { file: string; from: number } {
  */
 export async function awaitManagedStart(home: string, mark: { file: string; from: number }, done: string, probe: () => Promise<boolean> = healthy, target: () => string = base): Promise<void> {
   const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
-  let reason: string | undefined;
-  // A reason is final only while no daemon holds this Home: one that exited because another starter won
-  // the lease ("already running") means the winner is coming up, as in the manual path. One more probe
-  // covers a daemon that came up between the last poll and the reason.
-  const failed = () => (reason = startupReason(mark.file, mark.from)) !== undefined && lockHolder(home) === undefined;
+  // A losing starter can print an error while the actual holder is still coming up.
+  const failed = () => startupReason(mark.file, mark.from) !== undefined && lockHolder(home) === undefined;
   if (await untilHealthy(waitMs, () => !failed(), undefined, probe) || await probe()) return;
-  if (lockHolder(home) !== undefined) reason = undefined;
+  // A diagnostic can also arrive during the final health probe.
+  const latest = startupReason(mark.file, mark.from);
+  const reason = lockHolder(home) === undefined ? latest : undefined;
   const logs = `see ${join(home, "daemon.log")} and ${mark.file}`;
   if (!reason) {
     throw new CliError("daemon_not_started", `${done}, but the daemon is not answering on ${target()} after ${Math.round(waitMs / 1000)} s.\nnext: run cafe daemon status in a moment; ${logs}`);
@@ -856,8 +867,8 @@ export async function awaitManagedStart(home: string, mark: { file: string; from
   const { SERVICE_RESTART_SECONDS } = await import("./service-job.ts");
   throw new CliError(
     "daemon_not_started",
-    `${done}, but the daemon could not start: ${reason}\n` +
-      `The autostart job tries again every ${SERVICE_RESTART_SECONDS} s, so it starts by itself once that is fixed (cafe daemon uninstall stops the retries); ${logs}`,
+    `${done}, but the daemon could not start: ${reason.message}\n` +
+      `The autostart job tries again every ${SERVICE_RESTART_SECONDS} s, so it starts by itself once that is fixed (cafe daemon uninstall stops the retries); ${logs}${startupNext(reason)}`,
   );
 }
 
