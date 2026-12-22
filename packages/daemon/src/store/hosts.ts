@@ -1,11 +1,11 @@
 import type { HostIdentity } from "@cafe/protocol";
 import type { SqliteDb } from "./core.ts";
 
-/** Old Homes may not have an identity table; inspect without initializing it. */
-export function readSavedHostId(db: SqliteDb, host: string): string | undefined {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'host_identities'").get()) return;
-  const row = db.prepare("SELECT host_id FROM host_identities WHERE host = ?").get(host);
-  return typeof row?.host_id === "string" ? row.host_id : undefined;
+/** First join must not select new credentials over any existing local identity or history. */
+export function hasPreEnrollmentHistory(db: SqliteDb): boolean {
+  const names = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('host_identities', 'threads', 'events')").all().map((row) => row.name));
+  if (names.size === 0) return true; // an unrecognized database is not a fresh Home
+  return ["host_identities", "threads", "events"].some((table) => names.has(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
 }
 
 /**
