@@ -47,6 +47,10 @@ export class ArtifactRecords {
     return (this.db.prepare("SELECT * FROM artifacts WHERE thread_id = ? ORDER BY created_at").all(threadId) as unknown as ArtifactRow[]).map(artifactOf);
   }
 
+  totalBytes(threadId: string): number {
+    return (this.db.prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM artifacts WHERE thread_id = ?").get(threadId) as { bytes: number }).bytes;
+  }
+
   /** Uploads that never became part of an Order, older than `cutoff` (orphan staging cleanup). */
   staged(cutoff: number): StoredArtifact[] {
     return (this.db.prepare("SELECT * FROM artifacts WHERE thread_id IS NULL AND created_at < ?").all(cutoff) as unknown as ArtifactRow[]).map(artifactOf);

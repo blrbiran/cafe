@@ -255,6 +255,36 @@ describe("attachments", () => {
     expect(meta.summary).toBe("look at this");
   });
 
+  it("rejects too many CLI attachments before staging any of them", async () => {
+    const d = await startDaemon("attach-preflight", { config: { attachments: { maxCount: 1 } } });
+    cleanup.push(d.stop);
+    const file = join(d.home, "example.txt");
+    writeFileSync(file, "example");
+    const result = await cli(d.home, d.addr, "ask", "test", "--async", "--attach", file, "--attach", file, "--json");
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ error: "too_many_attachments" });
+    expect(d.daemon.store.artifacts.all()).toEqual([]);
+    expect(existsSync(join(d.home, "artifacts", "_staging"))).toBe(false);
+  });
+
+  it("checks a manifest against the Thread's existing stored bytes", async () => {
+    const d = await startDaemon("attach-thread-total", { config: { attachments: { maxMb: 1, threadMaxMb: 1 } } });
+    cleanup.push(d.stop);
+    d.daemon.store.artifacts.put({ id: "existing", threadId: "T1", host: d.daemon.host, name: "old.txt", mime: "text/plain", size: 900 * 1024, sha256: "x", createdAt: Date.now() });
+    expect(() => d.daemon.artifacts.checkSizes([124 * 1024, 1], "T1")).toThrow(expect.objectContaining({ code: "attachment_too_large" }));
+    expect(() => d.daemon.artifacts.checkSizes([124 * 1024], "T1")).not.toThrow();
+    expect(() => d.daemon.artifacts.checkSizes([125 * 1024], "T1")).toThrow(expect.objectContaining({ code: "attachment_too_large" }));
+  });
+
+  it("rejects an upload over the per-file limit without creating a staged row", async () => {
+    const d = await startDaemon("attach-large-upload", { config: { attachments: { maxMb: 1 } } });
+    cleanup.push(d.stop);
+    const response = await fetch(`http://${d.addr}/api/artifacts?name=large.bin`, { method: "POST", body: Buffer.alloc(1024 * 1024 + 10, 1) });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "attachment_too_large" });
+    expect(d.daemon.store.artifacts.all()).toEqual([]);
+  });
+
   it("rejects an empty upload and a path-traversal name", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);

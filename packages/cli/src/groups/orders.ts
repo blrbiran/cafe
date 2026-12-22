@@ -6,7 +6,7 @@ import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
 import { startAgentNext } from "../start-next.ts";
 import { AskSubmittedError, CliError, PlainCliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
@@ -117,6 +117,7 @@ program
       warnings.push(`--parent without --parent-thread records provenance only: this Order will not appear as a linked task. Use --delegate, or pass --parent-thread.`);
     }
     const attachments = [];
+    await preflightAttachments(o.attach as string[], o.thread);
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
     const headers: Record<string, string> = { "x-cafe-order-owner": orderOwnerKey() };
     // The hint is diagnostic only. Never send a local directory, or a hint about a different Home.
@@ -235,6 +236,7 @@ program
     const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
     if (!orderId) throw new Error("an exact Order ID is required");
     const attachments = [];
+    await preflightAttachments(o.attach as string[], id);
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
     const res = await api<{ threadId?: unknown; orderId?: unknown; eventId?: unknown; targetAgentId?: unknown; final?: unknown } | null>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
       method: "POST",

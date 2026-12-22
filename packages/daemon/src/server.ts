@@ -5,8 +5,8 @@ import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { Readable } from "node:stream";
-import { finished, pipeline } from "node:stream/promises";
+import { PassThrough, Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
@@ -30,6 +30,7 @@ import { envelopeJson } from "./wire.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
+import { receiveUpload } from "./api/artifact-upload.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
 import { updateHealth, type UpdateHealth } from "./release/health.ts";
 import { applyFile, followNow, rollbackNow } from "./release/commands.ts";
@@ -150,31 +151,30 @@ function fingerprintIcons(html: Buffer, statics: Map<string, StaticFile>): Buffe
   return Buffer.from(html.toString("utf8").replaceAll('href="/icon.svg"', `href="/${alias}"`));
 }
 
-/** Stream an upload to disk while hashing; never buffer the whole file. */
+/** Stream an upload to disk while hashing; Node's pipeline bounds buffering under backpressure. */
 async function readUpload(req: IncomingMessage, dest: string, maxBytes: number): Promise<{ size: number; sha256: string }> {
   const out = createWriteStream(dest);
-  const hash = createHash("sha256");
-  let size = 0;
+  // Do not put IncomingMessage in the pipeline: its destruction would close the response socket.
+  const body = new PassThrough();
+  const abort = (error?: Error) => body.destroy(error ?? new Error("upload interrupted"));
+  req.once("error", abort);
+  req.once("aborted", abort);
+  const result = receiveUpload(body, out, maxBytes);
+  req.pipe(body);
   try {
-    for await (const chunk of req) {
-      const buf = chunk as Buffer;
-      size += buf.length;
-      if (size > maxBytes) throw new RpcError("attachment_too_large", `file exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
-      hash.update(buf);
-      out.write(buf);
-    }
-    out.end();
-    await finished(out);
+    return await result;
   } catch (err) {
-    out.destroy();
     try {
       unlinkSync(dest);
     } catch {
       // already gone
     }
     throw err;
+  } finally {
+    req.unpipe(body);
+    req.off("error", abort);
+    req.off("aborted", abort);
   }
-  return { size, sha256: hash.digest("hex") };
 }
 
 /** Only real raster images keep their type; everything else is an opaque download. */
@@ -939,6 +939,16 @@ const ROUTES: Route[] = [
   { method: "GET", path: "/api/doctor", handler: async ({ daemon, res, webStale, buildBehind }) => {
     return send(res, 200, daemon.doctor(webStale(), buildBehind()));
   } },
+  { method: "POST", path: "/api/artifacts/preflight", handler: async ({ daemon, req, res }) => {
+    const body = await readJsonObject(req);
+    const sizes = body.sizes;
+    if (!Array.isArray(sizes) || !sizes.every((size): size is number => typeof size === "number" && Number.isSafeInteger(size) && size >= 0)) {
+      throw new RpcError("bad_request", "sizes must be an array of non-negative integers");
+    }
+    if (body.threadId !== undefined && typeof body.threadId !== "string") throw new RpcError("bad_request", "threadId must be a string");
+    daemon.artifacts.checkSizes(sizes, body.threadId);
+    return send(res, 200, { ok: true });
+  } },
   { method: "POST", path: "/api/artifacts", handler: async ({ daemon, req, res, url }) => {
     const name = (url.searchParams.get("name") ?? "file").slice(0, 200);
     const mime = url.searchParams.get("mime") ?? "application/octet-stream";
@@ -946,7 +956,11 @@ const ROUTES: Route[] = [
     const id = ulid();
     const dest = daemon.artifacts.path({ id, name });
     daemon.artifacts.ensureDir();
-    const { size, sha256 } = await readUpload(req, dest, daemon.artifacts.limits().maxBytes);
+    const uploaded = await readUpload(req, dest, daemon.artifacts.limits().maxBytes).catch((error) => {
+      if (!req.complete && !res.destroyed) res.setHeader("connection", "close");
+      throw error;
+    });
+    const { size, sha256 } = uploaded;
     if (size === 0) {
       try {
         unlinkSync(dest);

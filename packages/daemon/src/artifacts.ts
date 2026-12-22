@@ -68,6 +68,27 @@ export class Artifacts {
     return { maxBytes: a.maxMb * 1024 * 1024, threadMaxBytes: a.threadMaxMb * 1024 * 1024, maxCount: a.maxCount };
   }
 
+  private checkCount(count: number): void {
+    const { maxCount } = this.limits();
+    if (count > maxCount) throw new RpcError("too_many_attachments", `at most ${maxCount} attachments per Order`);
+  }
+
+  private checkThreadBytes(total: number): void {
+    if (total > this.limits().threadMaxBytes) throw new RpcError("attachment_too_large", "this Thread exceeds attachments.threadMaxMb");
+  }
+
+  /** Validate the manifest before a client uploads; commit still validates real stored bytes. */
+  checkSizes(sizes: readonly number[], threadId?: string): void {
+    this.checkCount(sizes.length);
+    const { maxBytes } = this.limits();
+    let total = threadId ? this.deps.store.artifacts.totalBytes(threadId) : 0;
+    for (const size of sizes) {
+      if (size > maxBytes) throw new RpcError("attachment_too_large", `file exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
+      total += size;
+      this.checkThreadBytes(total);
+    }
+  }
+
   /** Keep the download name filesystem-safe; only the display name keeps the original. */
   static safeName(name: string): string {
     const base = name.split(/[\\/]/).pop() ?? "file";
@@ -101,15 +122,14 @@ export class Artifacts {
 
   /** Validate without moving anything: a rejected Order must not leave half the blobs in the Thread. */
   inspect(requested: Attachment[], threadId: string): StoredArtifact[] {
-    const limits = this.limits();
-    if (requested.length > limits.maxCount) throw new RpcError("too_many_attachments", `at most ${limits.maxCount} attachments per Order`);
-    let total = this.deps.store.artifacts.forThread(threadId).reduce((n, a) => n + a.size, 0);
+    this.checkCount(requested.length);
+    let total = this.deps.store.artifacts.totalBytes(threadId);
     return requested.map((req) => {
       const stored = this.deps.store.artifacts.get(req.id);
       if (!stored || stored.host !== this.deps.host) throw new RpcError("bad_request", `unknown attachment ${req.id}`);
       if (stored.threadId && stored.threadId !== threadId) throw new RpcError("bad_request", `attachment ${req.id} belongs to another thread`);
       total += stored.size;
-      if (total > limits.threadMaxBytes) throw new RpcError("attachment_too_large", "this Thread exceeds attachments.threadMaxMb");
+      this.checkThreadBytes(total);
       if (!stored.threadId && !existsSync(this.path(stored))) throw new RpcError("attachment_unavailable", `attachment ${req.id} is missing on this host`);
       return stored;
     });

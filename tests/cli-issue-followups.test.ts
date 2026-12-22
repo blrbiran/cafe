@@ -70,6 +70,7 @@ it.each(["ask", "reply"])("%s identifies an unreadable --attach file before any 
 
 it("reports a daemon upload rejection with its own error code, not a local read error (#481)", async () => {
   const cli = await fixture({
+    "POST /api/artifacts/preflight": json({ ok: true }),
     "POST /api/artifacts?name=empty.txt&mime=text%2Fplain": json({ error: "bad_request", message: "bad_request: empty files are not accepted" }, 400),
   });
   const file = join(cli.home, "empty.txt");
@@ -94,6 +95,7 @@ it("keeps successful attachment upload/download and no-overwrite behavior (#481)
   const attachment = { id: "A1", name: "note.txt", mime: "text/plain", size: Buffer.byteLength(bytes), sha256 };
   const seen: unknown[] = [];
   const cli = await fixture({
+    "POST /api/artifacts/preflight": json({ ok: true }),
     "POST /api/artifacts?name=note.txt&mime=text%2Fplain": (req, res) => {
       let body = "";
       req.setEncoding("utf8").on("data", (chunk) => { body += chunk; });

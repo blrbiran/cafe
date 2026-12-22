@@ -514,6 +514,29 @@ export async function awaitBarista(initial: SupervisedWorker, timeoutMs = Number
   return { worker, observation };
 }
 
+/** Validate the manifest before reading or uploading; older daemons without this endpoint keep the commit checks. */
+export async function preflightAttachments(files: string[], threadId?: string): Promise<void> {
+  if (!files.length) return;
+  const sizes: number[] = [];
+  for (const file of files) {
+    let size: number;
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile()) throw new Error("not a regular file");
+      size = stat.size;
+    } catch {
+      throw new PlainCliError("attachment_read_failed", `cannot read --attach ${JSON.stringify(file)}\nnext: check the file path and read permissions, then retry`);
+    }
+    sizes.push(size);
+  }
+  try {
+    await api("/api/artifacts/preflight", { method: "POST", body: JSON.stringify({ ...(threadId ? { threadId } : {}), sizes }) });
+  } catch (error) {
+    if (error instanceof CliError && error.code === "not_found") return;
+    throw error;
+  }
+}
+
 /** Upload one file to the local daemon; the returned metadata goes on the Order. */
 export async function uploadAttachment(file: string) {
   try {
