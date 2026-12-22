@@ -613,13 +613,22 @@ program
         throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
       }
     }
-    const saveJoin = (home: string, cert?: { host: string; rootHostId: string; fingerprint: string; publish: () => void }, expectedRoot?: string) => patchConfig(home, (raw) => {
+    const saveJoin = (home: string, cert?: { host: string; hostId: string; rootHostId: string; fingerprint: string; publish: () => void }, expectedRoot?: string) => patchConfig(home, (raw) => {
       if (raw.mode === "root") throw new CliError("bad_config", "this Home is now configured as a Root; no join settings were saved");
       const existingRoot = raw.security?.tls?.rootHostId;
       if ((cert && existingRoot && existingRoot !== cert.rootHostId) || (expectedRoot && existingRoot !== expectedRoot)) {
         throw new CliError("bad_config", "this Home is now configured for a different Root; no join settings were saved");
       }
-      cert?.publish(); // hold the same config lock across admission and publishing credentials
+      if (cert && !existingRoot) {
+      const previousLeaf = readLeaf(home, cert.host);
+      const previousId = previousLeaf && hostIdFromCertificate(previousLeaf.cert);
+      if (previousId && previousId !== cert.hostId) {
+        // #519: an existing local leaf can also own this slug in cafe.db. Installing the new pair
+        // first can leave the Home unable to start. Leave the prepared redemption for an exact retry.
+        throw new CliError("join_requires_local_transition", "this Home already has a local identity with the invited name; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
+      }
+    }
+    cert?.publish(); // hold the same config lock across admission and publishing credentials
       const fingerprint = cert?.fingerprint ?? pin;
       return [
         [["mode"], "daemon"], [["root"], clean], [["token"], token],
@@ -712,7 +721,7 @@ program
           { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
         return;
       }
-      saveJoin(home, { host: enrolled.host, rootHostId: saved.rootHostId, fingerprint, publish: () => {
+      saveJoin(home, { host: enrolled.host, hostId: enrolled.hostId, rootHostId: saved.rootHostId, fingerprint, publish: () => {
         writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
         const caFile = loadConfig(home).security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
         writeFileSync(caFile, rootCa, { mode: 0o644 });

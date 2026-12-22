@@ -82,6 +82,35 @@ describe("cafe root show", () => {
 });
 
 describe("cafe connect --invite", () => {
+  it("keeps a used standalone Home bootable when a same-name invitation cannot be activated", async () => {
+    const root = await startDaemon("used-home-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const original = await startDaemon("used-desk", { home: home(), config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const h = original.home;
+    let restarted: Awaited<ReturnType<typeof startDaemon>> | undefined;
+    try {
+      const { hostId: oldHostId } = original.daemon;
+      await original.stop();
+      const files = [join(h, "config.yml"), join(h, "tls", "used-desk.crt"), join(h, "tls", "used-desk.key"), join(h, "tls", "ca.crt")];
+      const before = files.map((file) => readFileSync(file));
+      const response = await fetch(`http://${root.addr}/api/host/invites`, { method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") }, body: JSON.stringify({ name: "used-desk" }) });
+      expect(response.status).toBe(200);
+      const { command } = await response.json();
+      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
+      const result = await promisify(execFile)(process.execPath, [bin, ...command.split(" ").slice(1), "--json"], {
+        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+      }).then(({ stdout }) => JSON.parse(stdout), (error: { stdout: string }) => JSON.parse(error.stdout));
+      expect(result).toMatchObject({ error: "join_requires_local_transition" });
+      expect(files.map((file) => readFileSync(file))).toEqual(before);
+      restarted = await startDaemon("used-desk", { home: h, config: { security: { mode: "tls", tls: { port: 0 } } } });
+      expect(restarted.daemon.hostId).toBe(oldHostId);
+      expect(restarted.daemon.expectsRoot()).toBe(false);
+    } finally {
+      await restarted?.stop();
+      await original.stop();
+      await root.stop();
+    }
+  }, 30_000);
+
   it("distinguishes a plaintext Root from a missing enrollment capability", async () => {
     const root = await startDaemon("plaintext-root", { home: home(), mode: "root" });
     const child = home();
