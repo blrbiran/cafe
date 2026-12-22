@@ -82,6 +82,17 @@ it("reports a daemon upload rejection with its own error code, not a local read 
   expect(cli.requests).not.toContain("POST /api/orders");
 });
 
+it.skipIf(process.platform === "win32")("lets the upload endpoint validate readable sources with no stat size", async () => {
+  const cli = await fixture({
+    "POST /api/artifacts/preflight": json({ ok: true }),
+    "POST /api/artifacts?name=null&mime=application%2Foctet-stream": json({ error: "bad_request", message: "empty files are not accepted" }, 400),
+  });
+  expect(await cli.runJson("ask", "test", "--async", "--attach", "/dev/null")).toMatchObject({ code: 1, value: {
+    error: "bad_request", message: expect.stringContaining("empty files are not accepted"),
+  } });
+  expect(cli.requests).toContain("POST /api/artifacts?name=null&mime=application%2Foctet-stream");
+});
+
 it("keeps the daemon's download error code out of the message (#481)", async () => {
   const cli = await fixture({ "GET /api/artifacts/A1": json({ error: "not_found", message: "not_found: unknown attachment A1" }, 404) });
   expect(await cli.runJson("thread", "T1", "--download", "A1")).toEqual({ code: 1, value: {

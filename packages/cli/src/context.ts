@@ -521,8 +521,9 @@ export async function preflightAttachments(files: string[], threadId?: string): 
   for (const file of files) {
     let size: number;
     try {
-      const stat = statSync(file);
-      if (!stat.isFile()) throw new Error("not a regular file");
+      const stat = statSync(resolve(file));
+      if (stat.isDirectory()) throw new Error("not a regular file");
+      if (!stat.isFile()) return; // devices, FIFOs and other readable sources: let the daemon count real bytes
       size = stat.size;
     } catch {
       throw new PlainCliError("attachment_read_failed", `cannot read --attach ${JSON.stringify(file)}\nnext: check the file path and read permissions, then retry`);
