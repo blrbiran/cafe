@@ -1,6 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -129,6 +130,67 @@ describe("cafe connect --invite", () => {
       expect(restarted.daemon.expectsRoot()).toBe(false);
     } finally {
       await restarted?.stop();
+      await original.stop();
+      await root.stop();
+    }
+  }, 30_000);
+
+  it("refuses first join after deletion leaves history evidence in a plaintext Home", async () => {
+    const root = await startDaemon("pruned-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const original = await startDaemon("pruned-desk", { home: home() });
+    const h = original.home;
+    try {
+      const history = await original.daemon.createOrder({ kind: "order", body: "stays local" });
+      original.daemon.deleteThread(history.threadId);
+      await original.stop();
+      const db = new DatabaseSync(join(h, "cafe.db"), { readOnly: true });
+      try {
+        for (const table of ["threads", "events", "host_identities"]) expect(db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()).toBeUndefined();
+        expect(db.prepare("SELECT 1 FROM deleted_threads LIMIT 1").get()).toBeDefined();
+      } finally { db.close(); }
+      const bytes = readFileSync(join(h, "config.yml"));
+      const invite = await fetch(`http://${root.addr}/api/host/invites`, {
+        method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") },
+        body: JSON.stringify({ name: "brand-new" }),
+      }).then((r) => r.json()) as { command: string };
+      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
+      const result = await promisify(execFile)(process.execPath, [bin, ...invite.command.split(" ").slice(1), "--json"], {
+        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+      }).then(({ stdout }) => JSON.parse(stdout), (e: { stdout: string }) => JSON.parse(e.stdout));
+      expect(result).toMatchObject({ error: "join_requires_local_transition" });
+      expect(readFileSync(join(h, "config.yml"))).toEqual(bytes);
+    } finally {
+      await original.stop();
+      await root.stop();
+    }
+  }, 30_000);
+
+  it("refuses first join for a plaintext Home with local conversations", async () => {
+    const root = await startDaemon("plain-used-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const h = home();
+    const original = await startDaemon("plain-desk", { home: h });
+    try {
+      const history = await original.daemon.createOrder({ kind: "order", body: "local only" });
+      expect(history.orderId).toBeTruthy();
+      const local = await original.daemon.metaOf(history.threadId)?.summary;
+      expect(local).toBe("local only");
+      const db = new DatabaseSync(join(h, "cafe.db"));
+      try {
+        expect(db.prepare("SELECT COUNT(*) AS n FROM threads").get()).toMatchObject({ n: 1 });
+      } finally { db.close(); }
+      await original.stop();
+      const bytes = readFileSync(join(h, "config.yml"));
+      const invite = await fetch(`http://${root.addr}/api/host/invites`, {
+        method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") },
+        body: JSON.stringify({ name: "desk-other" }),
+      }).then((r) => r.json()) as { command: string };
+      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
+      const result = await promisify(execFile)(process.execPath, [bin, ...invite.command.split(" ").slice(1), "--json"], {
+        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+      }).then(({ stdout }) => JSON.parse(stdout), (e: { stdout: string }) => JSON.parse(e.stdout));
+      expect(result).toMatchObject({ error: "join_requires_local_transition" });
+      expect(readFileSync(join(h, "config.yml"))).toEqual(bytes);
+    } finally {
       await original.stop();
       await root.stop();
     }

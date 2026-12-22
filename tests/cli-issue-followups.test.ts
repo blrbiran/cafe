@@ -141,6 +141,17 @@ it("still submits an Order if the channel catalog cannot be read (#488)", async 
   expect(value.warnings ?? []).toEqual([]);
 });
 
+it("refuses a reply without the daemon's exact override receipt", async () => {
+  const cli = await fixture({
+    "GET /api/threads/T1": json({ meta: { orderId: "O1" } }),
+    "POST /api/threads/T1/orders/O1/reply": json({}),
+  });
+  writeFileSync(join(cli.home, "operator.key"), "a".repeat(64), { mode: 0o600 });
+  expect(await cli.runJson("reply", "T1", "text", "--agent", "dev", "--order", "O1")).toEqual({ code: 1, value: {
+    error: "invalid_receipt", message: expect.stringContaining("reply response"), next: "cafe thread T1 --order O1",
+  } });
+});
+
 it("receipts the exact Order targeted by a successful default cancel (#491)", async () => {
   const cli = await fixture({
     "GET /api/threads/T1": json({ meta: { orderId: "CURRENT" } }),

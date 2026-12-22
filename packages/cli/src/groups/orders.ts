@@ -236,7 +236,7 @@ program
     if (!orderId) throw new Error("an exact Order ID is required");
     const attachments = [];
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
-    const res = await api<{ threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean }>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
+    const res = await api<{ threadId?: unknown; orderId?: unknown; eventId?: unknown; targetAgentId?: unknown; final?: unknown } | null>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
       method: "POST",
       headers: { "x-cafe-operator-key": operatorKey },
       redirect: "error",
@@ -248,7 +248,11 @@ program
         ...(attachments.length ? { attachments } : {}),
       }),
     });
-    out(`operator override recorded for Order ${res.orderId ?? orderId}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
+    if (!res || res.threadId !== id || res.orderId !== orderId || typeof res.eventId !== "string" || !res.eventId ||
+        typeof res.targetAgentId !== "string" || !res.targetAgentId || res.final !== !o.interim) {
+      throw new CliError("invalid_receipt", `the daemon accepted the request but did not return an exact reply response for Order ${orderId}; check the Order before retrying\nnext: cafe thread ${id} --order ${orderId}`);
+    }
+    out(`operator override recorded for Order ${res.orderId}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
   });
 
 program

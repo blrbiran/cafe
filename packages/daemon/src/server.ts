@@ -11,11 +11,11 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { ChannelName, CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
-import { channelWithoutHash } from "@cafe/protocol/names";
+import { channelWithoutHash, isChannelName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 import type { Daemon } from "./daemon.ts";
@@ -679,7 +679,7 @@ function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found";
 export function channelArg(raw: string | null | undefined): string | undefined {
   if (raw === null || raw === undefined || raw === "") return undefined;
   const name = channelWithoutHash(raw);
-  if (!ChannelName.safeParse(name).success) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
+  if (!isChannelName(name)) throw new RpcError("bad_request", `invalid channel '${raw}': channel names use a-z, 0-9, _ and -, at most 64 chars`);
   return name;
 }
 

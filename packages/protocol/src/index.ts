@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { ADDRESS_LABEL_SOURCE } from "./names.ts";
+import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
@@ -124,7 +124,7 @@ export const AgentMode = z.enum(["tui", "headless", "cli", "web"]);
 export type AgentMode = z.infer<typeof AgentMode>;
 
 /** A message scope (v4-11). `default` is implicit; channels are not security boundaries. */
-export const ChannelName = z.string().regex(/^[a-z0-9_-]{1,64}$/, "channel names use a-z, 0-9, _ and -, at most 64 chars");
+export const ChannelName = z.string().regex(new RegExp(`^${CHANNEL_NAME_SOURCE}$`), "channel names use a-z, 0-9, _ and -, at most 64 chars");
 export type ChannelName = z.infer<typeof ChannelName>;
 export const DEFAULT_CHANNEL = "default";
 

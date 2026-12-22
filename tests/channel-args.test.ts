@@ -26,6 +26,12 @@ it("filters cafe search by channel before returning matches", async () => {
   const rows = JSON.parse(result.stdout) as Array<{ meta: { threadId: string } }>;
   expect(rows.map((row) => row.meta.threadId)).toEqual([wanted.threadId]);
   expect(rows.map((row) => row.meta.threadId)).not.toContain(other.threadId);
+
+  const missingDaemon = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "search", "channel-filter-needle", "--channel", "BAD NAME"], {
+    env: { HOME: d.home, CAFE_HOME: join(d.home, "not-a-home"), CAFE_DAEMON: "127.0.0.1:1", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  }).then(({ stdout }) => ({ ok: true, stdout, stderr: "" }), (e: { stdout?: string; stderr?: string }) => ({ ok: false, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
+  expect(missingDaemon.ok).toBe(false);
+  expect(`${missingDaemon.stdout}${missingDaemon.stderr}`).toMatch(/invalid channel/);
 }, 30_000);
 
 /** #415: a channel named as lists print it (`#name`) reads the same as `name`, on every route. */

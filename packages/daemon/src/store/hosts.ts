@@ -3,9 +3,18 @@ import type { SqliteDb } from "./core.ts";
 
 /** First join must not select new credentials over any existing local identity or history. */
 export function hasPreEnrollmentHistory(db: SqliteDb): boolean {
-  const names = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('host_identities', 'threads', 'events')").all().map((row) => row.name));
-  if (names.size === 0) return true; // an unrecognized database is not a fresh Home
-  return ["host_identities", "threads", "events"].some((table) => names.has(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
+  // Fresh stores contain only kv, search_index_data and search_index_config. Any of these
+  // tables holding a row is durable evidence of identity, history or local work, including
+  // deleted/pruned histories and staged attachments. An unknown database is not fresh either.
+  const tables = ["host_identities", "threads", "events", "deleted_threads", "artifacts", "caller_principals",
+    "agent_events", "agent_sessions", "pending_events", "pending_relays", "order_assignments", "event_assignments",
+    "journal_export", "recipient_assignments", "recipient_assignment_receipts", "owner_delivery_data", "search_meta",
+    "thread_participants", "thread_hosts", "log_epochs", "host_invites", "invite_redemptions", "registry", "channel_stats"];
+  const names = new Set(db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (${tables.map(() => "?").join(",")})`).all(...tables).map((row) => row.name));
+  const known = new Set(["kv", "search_index_data", "search_index_config", ...tables]);
+  const anyKnown = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().some((row) => typeof row.name === "string" && known.has(row.name));
+  if (!anyKnown) return true;
+  return tables.some((table) => names.has(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
 }
 
 /**

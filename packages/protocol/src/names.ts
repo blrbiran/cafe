@@ -1,8 +1,13 @@
 import type { AgentRecord, DaemonRecord } from "./index.ts";
 
-/** A channel as lists print it (`#name`) names the channel `name`. */
+/** A channel as lists print it (`#name`) names the channel `name`; the grammar is shared by CLI and daemon. */
+export const CHANNEL_NAME_SOURCE = "[a-z0-9_-]{1,64}";
+const CHANNEL_NAME = new RegExp(`^${CHANNEL_NAME_SOURCE}$`);
 export function channelWithoutHash(raw: string): string {
   return raw.startsWith("#") ? raw.slice(1) : raw;
+}
+export function isChannelName(value: string): boolean {
+  return CHANNEL_NAME.test(value);
 }
 
 /**

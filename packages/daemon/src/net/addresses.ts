@@ -33,6 +33,39 @@ export function bareHost(addr: string): string {
   return addr.replace(/:\d+$/, "");
 }
 
+/** Return an error if an IPv6 join address cannot be reached by the IPv4-only TLS listener. */
+export function joinAddressProblem(input: {
+  advertise?: string;
+  bind?: string;
+  addresses: readonly string[];
+  ipv6Available?: boolean;
+  port: number;
+  tlsPort?: number;
+}): { detail: string; next: string } | undefined {
+  if (!input.bind) return;
+  const ipv4Only = isIP(input.bind) === 4;
+  const next = (family: string) => `set advertise to a reachable ${family} address with cafe config set advertise <address>, then restart this daemon`;
+  if (!input.advertise) {
+    if (input.addresses.length === 1 && bareHost(input.addresses[0]!) === "127.0.0.1" && input.ipv6Available) {
+      return {
+        detail: ipv4Only ? "this machine has only IPv6 network addresses, but this Cafe's encrypted listener accepts only IPv4"
+          : "the automatic join address is local-only; set the IPv6 address other machines use to reach this Cafe",
+        next: next(ipv4Only ? "IPv4" : "IPv6"),
+      };
+    }
+    return;
+  }
+  if (!ipv4Only) return;
+  const host = bareHost(input.advertise);
+  if (isIP(host.replace(/^\[|\]$/g, "")) !== 6) return;
+  // An explicit forwarding port is not the direct listener; do not infer its address family.
+  if (hasPort(input.advertise) && input.advertise !== hostWithPort(host, input.port) && input.advertise !== hostWithPort(host, input.tlsPort ?? input.port)) return;
+  return {
+    detail: `the advertised address ${input.advertise} uses IPv6, but this Cafe's encrypted listener accepts only IPv4`,
+    next: next("IPv4"),
+  };
+}
+
 export function lanAddress(): string {
   for (const list of Object.values(networkInterfaces())) {
     for (const ni of list ?? []) if (ni.family === "IPv4" && !ni.internal) return ni.address;

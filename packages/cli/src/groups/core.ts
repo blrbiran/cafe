@@ -1,7 +1,7 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { agentAddressFormatter, channelWithoutHash, isAddressLabel } from "@cafe/protocol/names";
+import { agentAddressFormatter, channelWithoutHash, isAddressLabel, isChannelName } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -313,10 +313,14 @@ program
   .argument("<text...>")
   .option("--limit <n>", "max threads", Number, 20)
   .option("--channel <name>", "only search this channel")
-  .action(async (words: string[], o) => {
-    await ensureDaemon();
+  .action(async (words: string[], o: { limit: string; channel?: string }) => {
     const q = words.join(" ");
-    const found = await api<{ meta: ThreadMeta; hits: { who: string; text: string; at: number }[] }[]>(`/api/search?${new URLSearchParams({ q, limit: String(o.limit), ...(o.channel ? { channel: channelWithoutHash(o.channel) } : {}) })}`);
+    const channel = o.channel ? channelWithoutHash(o.channel) : undefined;
+    if (channel !== undefined && !isChannelName(channel)) {
+      throw new PlainCliError("bad_request", `invalid channel '${o.channel}': channel names use a-z, 0-9, _ and -, at most 64 chars\nnext: cafe search --help`);
+    }
+    await ensureDaemon();
+    const found = await api<{ meta: ThreadMeta; hits: { who: string; text: string; at: number }[] }[]>(`/api/search?${new URLSearchParams({ q, limit: String(o.limit), ...(channel ? { channel } : {}) })}`);
     const lines = found.flatMap((f) => [
       `${f.meta.threadId}  ${time(f.meta.createdAt)}  ${f.meta.summary.replace(/\s+/g, " ").slice(0, 70)}`,
       ...f.hits.slice(0, 3).map((h) => `    ${h.who}: ${h.text.replace(/\s+/g, " ")}`),

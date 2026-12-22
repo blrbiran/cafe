@@ -1,9 +1,9 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { batchedFrames } from "./net/batched-socket.ts";
 import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision, withChannelAlternatives } from "./orders/routing.ts";
+import { networkInterfaces } from "node:os";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
-import { isIP } from "node:net";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,6 +51,7 @@ import {
   bareHost,
   hostWithPort,
   joinAddresses,
+  joinAddressProblem,
   lanAddress,
   pinnedDialAddress,
   verifiedDialAddress,
@@ -1403,15 +1404,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** An external forwarded port is a candidate, not a claim about what this socket accepts. */
   joinAddressProblem(): { detail: string; next: string } | undefined {
-    const address = this.config.advertise;
-    const bind = this.tlsBind;
-    if (!address || !bind || bind === "::" || isIP(bind) !== 4 || isIP(bareHost(address).replace(/^\[|\]$/g, "")) !== 6) return;
-    const host = bareHost(address);
-    if (address !== host && address !== hostWithPort(host, this.config.port) && address !== hostWithPort(host, this.tlsPort!)) return;
-    return {
-      detail: `the advertised address ${address} uses IPv6, but this Cafe's encrypted listener accepts only IPv4`,
-      next: "set advertise to a reachable IPv4 address with cafe config set advertise <address>, then restart this daemon",
-    };
+    return joinAddressProblem({
+      advertise: this.config.advertise, bind: this.tlsBind, addresses: this.joinHint().addresses,
+      ipv6Available: Object.values(networkInterfaces()).some((list) => list?.some((ni) => ni.family === "IPv6" && !ni.internal)),
+      port: this.config.port, tlsPort: this.tlsPort,
+    });
   }
 
   /**

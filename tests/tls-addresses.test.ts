@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { joinAddressProblem } from "../packages/daemon/src/net/addresses.ts";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
@@ -93,6 +94,19 @@ describe("explicit IPv6 join address (#528)", () => {
     expect(address).toBe(`[::1]:${d.server.tlsPort}`);
     const found = await discoverTls(address, { ca: d.daemon.tlsContext!.ca });
     expect(found).toMatchObject({ rootHostId: d.daemon.hostId, tlsPort: d.server.tlsPort });
+  });
+
+  it("does not offer an automatic IPv6-only candidate on an IPv4-only listener when advertise is unset", () => {
+    expect(joinAddressProblem({ bind: "127.0.0.1", addresses: ["127.0.0.1:4778"], ipv6Available: true, port: 4777, tlsPort: 4778 })).toMatchObject({
+      detail: expect.stringMatching(/IPv6/),
+      next: expect.stringContaining("config set advertise"),
+    });
+    expect(joinAddressProblem({ bind: "127.0.0.1", addresses: ["127.0.0.1:4778"], ipv6Available: false, port: 4777, tlsPort: 4778 })).toBeUndefined();
+    expect(joinAddressProblem({ bind: "::", addresses: ["127.0.0.1:4778"], ipv6Available: true, port: 4777, tlsPort: 4778 })).toMatchObject({
+      next: expect.stringContaining("reachable IPv6 address"),
+    });
+    expect(joinAddressProblem({ bind: "::", addresses: ["192.0.2.10:4778"], ipv6Available: true, port: 4777, tlsPort: 4778 })).toBeUndefined();
+    expect(joinAddressProblem({ advertise: "[2001:db8::7]:8443", bind: "0.0.0.0", addresses: ["[2001:db8::7]:8443"], port: 4777, tlsPort: 4778 })).toBeUndefined();
   });
 
   it("does not issue a direct IPv6 invitation on an IPv4-only listener", async () => {
