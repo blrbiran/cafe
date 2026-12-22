@@ -70,6 +70,13 @@ it("stamps delegated work with its task, stops it, and refuses new work in it", 
   expect(stdout).toContain(`stop requested for the task in ${root.threadId}`);
   expect(stdout).toMatch(/dev\S* cannot confirm it stopped/);
   expect(stdout).not.toContain("task status: awaiting_report");
+  expect(stdout).toContain("order status: done");
+  const { stdout: listed } = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "threads"], {
+    env: { ...process.env, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "t0k", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  });
+  const row = listed.split("\n").find((line) => line.includes(root.threadId));
+  expect(row).toMatch(/^done\s/);
+  expect(row).toContain("[task: stop unconfirmed]");
 }, 30_000);
 
 it("keeps naming who cannot confirm after they disconnect, and records that the effects ran", async () => {
@@ -147,4 +154,7 @@ it("#421: a stop counts only its own task, not a later turn of the same root Thr
   // Task B goes on: its delegated Order stays open.
   await waitFor(() => d.daemon.closingEvent(delegated[0]!.threadId, delegated[0]!.orderId) !== undefined);
   expect(d.daemon.closingEvent(delegated[1]!.threadId, delegated[1]!.orderId)).toBeUndefined();
+  const exact = async (orderId: string) => (await fetch(`http://${d.addr}/api/threads/${a.threadId}/result?orderId=${orderId}`)).json();
+  expect(await exact(a.orderId)).toMatchObject({ status: "done", taskStop: { orderId: a.orderId, state: "unconfirmed" } });
+  expect(await exact(b.body.orderId)).not.toHaveProperty("taskStop");
 }, 30_000);

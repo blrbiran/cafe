@@ -50,8 +50,8 @@ export function formatThreadRow(
   const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : t.to ? `${t.to} (not delivered)` : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
-  const status = clarificationLabel(t) ?? stop ?? (t.openQuestions ? "needs your answer" : t.status);
-  return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
+  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : t.status);
+  return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${stop ? `  [task: ${stop}]` : ""}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
 }
 
 /** v4-20: a copy of another Host's open Order, in plain words. */

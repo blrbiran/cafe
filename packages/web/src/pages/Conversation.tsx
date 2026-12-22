@@ -1,6 +1,6 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useState } from "react";
-import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
@@ -160,9 +160,13 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // #410: the Stop task confirmation and its error.
   const [stopTaskConfirm, setStopTaskConfirm] = useState(false);
   const [stopTaskError, setStopTaskError] = useState<string>();
+  const [stopReceipt, setStopReceipt] = useState<{ threadId: string; orderId: string; view: TaskStopView }>();
+  // The receipt is scoped to the requested Order; the task root in `view` can be another Thread.
+  const acceptedStop = stopReceipt && stopReceipt.threadId === threadId && stopReceipt.orderId === detail?.meta.orderId ? stopReceipt.view : undefined;
+  const taskStop = detail?.meta.taskStop ?? acceptedStop;
   // A stop reads "Stopping…" for a bounded time, then "not confirmed" if it still is; nothing pushes
   // that change, so look again once it is due.
-  const pendingStop = detail?.meta.taskStop?.state === "stopping" ? detail.meta.taskStop : undefined;
+  const pendingStop = taskStop?.state === "stopping" ? taskStop : undefined;
   useEffect(() => {
     if (!pendingStop) return;
     const timer = setTimeout(() => void openThread(detail!.meta.threadId), Math.max(1_000, pendingStop.requestedAt + 31_000 - Date.now()));
@@ -297,7 +301,6 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
   const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
   // #410: a task still running after its first reply (delegated work) gets one Stop task action.
-  const taskStop = meta.taskStop;
   const taskStopText = taskStop && (taskStop.state === "stopped" ? t.taskStopped : taskStop.state === "stopping" ? t.taskStopping : t.taskStopUnconfirmed);
   // Spec 2026-12-19 one person §4.3: offer an action only when this viewer passes its check.
   const viewer = detail.viewer;
@@ -313,7 +316,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const stopWholeTask = async () => {
     setStopTaskError(undefined);
     try {
-      await api.stopTask(meta.threadId, meta.orderId);
+      const view = await api.stopTask(meta.threadId, meta.orderId);
+      setStopReceipt({ threadId: meta.threadId, orderId: meta.orderId, view });
       setStopTaskConfirm(false);
     } catch (e) {
       setStopTaskError((e as Error).message);

@@ -415,6 +415,7 @@ program
       const result = await api<{
         status?: ThreadMeta["status"];
         taskStatus?: ThreadMeta["taskStatus"];
+        taskStop?: ThreadMeta["taskStop"];
         resultPending?: true;
         evidencePartial?: true;
         linkedOpen?: number;
@@ -434,7 +435,8 @@ program
         `Order ${o.order}`,
         // r55 (#291): what was asked, whole, above its answers.
         ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
-        `task status: ${taskStatus ?? "none"}`,
+        ...(result.status ? [`order status: ${result.status}`] : []),
+        ...(result.taskStop ? taskStopLines(result.taskStop.threadId, result.taskStop) : [`task status: ${taskStatus ?? "none"}`]),
         ...orderWaitingLines(agents.values(), id, o.order, result.status),
         ...(closeNote ? [closeNote] : []),
         ...linkedTaskEvidenceLines(result),
@@ -449,7 +451,9 @@ program
       return out(lines.join("\n"), {
         threadId: id,
         orderId: o.order,
+        ...(result.status ? { status: result.status } : {}),
         taskStatus,
+        ...(result.taskStop ? { taskStop: result.taskStop } : {}),
         ...(result.resultPending ? { resultPending: true } : {}),
         ...(result.linkedOpen !== undefined ? { linkedOpen: result.linkedOpen } : {}),
         ...(result.order ? { order: result.order } : {}),
@@ -516,8 +520,8 @@ program
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe abandon-copy ${id}` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(delegation ? [delegation.replace("<id>", id)] : []),
-      // #426: a stopped task reads as the list and the Web read it; its task status would mislead.
-      ...(t.meta.taskStop ? taskStopLines(id, t.meta.taskStop) : taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
+      // #483: the stop is for the task; the Order retains the outcome it already recorded.
+      ...(t.meta.taskStop ? [`order status: ${status}`, ...taskStopLines(t.meta.taskStop.threadId, t.meta.taskStop)] : taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...orderWaitingLines(agents.values(), id, orderId, status),
       ...att,
       ...history,

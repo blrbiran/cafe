@@ -1131,7 +1131,10 @@ const ROUTES: Route[] = [
     const orderId = url.searchParams.get("orderId");
     if (!orderId) throw new RpcError("bad_request", "orderId is required");
     const result = await daemon.orderResult(match[1]!, orderId);
-    if (result) return send(res, 200, result);
+    if (result) {
+      const taskStop = daemon.taskStopOf(match[1]!, orderId, undefined, true);
+      return send(res, 200, taskStop ? { ...result, taskStop } : result);
+    }
     const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
     if (wrong) return send(res, 400, wrong);
     return send(res, 404, daemon.metaOf(match[1]!) ? { error: "not_found", message: `Order ${orderId} in Thread ${match[1]} has no result yet` } : threadNotFound(daemon, match[1]!));

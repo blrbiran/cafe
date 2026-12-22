@@ -30,6 +30,9 @@ it.each(["en", "zh"] as const)("offers Stop task for delegated work still runnin
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: t.stopTaskGo })); });
   const call = api.calls.find((c) => c.url.pathname === "/api/threads/front/orders/front-order/stop");
   expect(call?.method).toBe("POST");
+  // No thread update was pushed, and GET still serves the pre-stop snapshot.
+  expect(screen.getAllByText(t.taskStopping).length).toBeGreaterThan(0);
+  expect(screen.queryByRole("button", { name: t.stopTask })).toBeNull();
   expect(call?.headers.get("x-cafe-order-owner")).toMatch(/^[0-9a-f]{64}$/);
   // The detail read asked as this browser, so the daemon could say what it may do.
   expect(api.calls.find((c) => c.url.pathname === "/api/threads/front")?.headers.get("x-cafe-order-owner")).toMatch(/^[0-9a-f]{64}$/);
