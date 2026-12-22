@@ -27,10 +27,12 @@ describe("Settings shows how to join this Root", () => {
     expect(body.tokenHint).toContain("•");
   }, 30_000);
 
-  it("has no CA fingerprint in plaintext mode and no join hint on a child", async () => {
+  it("explains the TLS requirement on a plaintext Root and gives no join hint on a child", async () => {
     const root = await startDaemon("proot", { mode: "root" });
     cleanup.push(root.stop);
-    expect((await settings(root.addr)).body.join).toEqual({ address: `127.0.0.1:${root.server.port}`, addresses: [`127.0.0.1:${root.server.port}`], advertised: true });
+    const plain = (await settings(root.addr)).body;
+    expect(plain).toMatchObject({ joinUnavailable: "tls_required" });
+    expect(plain.join).toBeUndefined();
     const child = await startDaemon("pchild", { config: { root: root.addr } });
     cleanup.push(child.stop);
     expect((await settings(child.addr)).body.join).toBeUndefined();
