@@ -17,7 +17,7 @@ import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, ke
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
-import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
+import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT, TLS_INVITE_NEXT } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
 import { apiErrorFields, CliError, PlainCliError, cancelLinkedWorkLines } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
@@ -655,7 +655,8 @@ program
       if (placeholder) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
       if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
       const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
-      if (!discovered.ca || !discovered.rootHostId) throw new Error(`the Root at ${clean} does not expose TLS Host identity; upgrade and restart the Root first`);
+      if (discovered.plaintext) throw new CliError("tls_required", `the Root at ${clean} uses plaintext; Host invitations require TLS\nnext: ${TLS_INVITE_NEXT}`);
+      if (!discovered.ca || !discovered.rootHostId) throw new CliError("enrollment_unavailable", `the server at ${clean} did not provide the Root's TLS enrollment identity\nnext: check cafe doctor on the Root, then request a new invitation`);
       const rootCa = discovered.ca;
       const fingerprint = fingerprintOf(rootCa);
       if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {

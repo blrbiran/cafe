@@ -3,7 +3,6 @@ import { type AgentRecord, type DaemonRecord } from "@cafe/protocol";
 import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts";
 import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
 import { editHostNames, type HostNameEdit } from "../../../daemon/src/host-names.ts";
-import { joinCommandsFor } from "../../../daemon/src/net/addresses.ts";
 import { CliError } from "../errors.ts";
 import { inviteText } from "../join-text.ts";
 
@@ -68,21 +67,14 @@ host
     }
     const role = await hub.becomeRoot({ implicit: true });
     const roleLine = hub.becameRootLine(role);
-    const r = await api<{ inviteCode: string; hostId: string; host: string; expiresAt: number }>("/api/host/invites", {
+    const r = await api<{ inviteCode: string; hostId: string; host: string; expiresAt: number; command?: string; otherAddresses?: string[] }>("/api/host/invites", {
       method: "POST",
       headers: { "x-cafe-operator-key": localOperatorKey() },
       body: JSON.stringify({ ...(o.name ? { name: o.name } : {}), ...(o.replace ? { replaceHost: o.replace } : {}) }),
     });
-    // #247: the person is on the Root and holds the token, so print the command ready to run.
-    const settings = await api<{ join?: { addresses?: string[]; address?: string; caFingerprint?: string } }>("/api/settings").catch(() => ({}) as { join?: undefined });
-    const addresses = settings.join?.addresses?.length ? settings.join.addresses : settings.join?.address ? [settings.join.address] : ["<root-address>"];
-    // The token this CLI just authenticated with is the Root's (CAFE_TOKEN wins over config, as in api()).
-    const token = process.env.CAFE_TOKEN || loadConfig().token || "<token>";
-    const [command] = joinCommandsFor({ addresses: addresses.slice(0, 1), token, inviteCode: r.inviteCode, caFingerprint: settings.join?.caFingerprint ?? "<root-ca>" });
-    const incomplete = /<[^>]+>/.test(command!);
-    const text = inviteText({ host: r.host, expiresAt: r.expiresAt, command: command!, otherAddresses: addresses.slice(1) });
-    const shown = incomplete ? `${text}\nwarning: this Root's address, CA pin or token could not be read; replace the <...> parts (cafe root show).` : text;
-    out(roleLine ? `${roleLine}\n${shown}` : shown, { ...r, command, otherAddresses: addresses.slice(1), ...(incomplete ? { incomplete: true } : {}), ...(role.becameRoot ? { becameRoot: true } : {}) });
+    if (!r.command) throw new CliError("invite_unconfirmed", "the serving Root did not return a runnable invitation\nnext: restart the Root on the current Cafe release, then run cafe host invite again");
+    const shown = inviteText({ host: r.host, expiresAt: r.expiresAt, command: r.command, otherAddresses: r.otherAddresses ?? [] });
+    out(roleLine ? `${roleLine}\n${shown}` : shown, { ...r, ...(role.becameRoot ? { becameRoot: true } : {}) });
   });
 
 host

@@ -1046,6 +1046,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.#operatorCredentials.verify(candidate);
   }
 
+  acceptsNetworkToken(candidate: unknown): boolean {
+    const token = this.config.token;
+    return !!token && candidate === token;
+  }
+
   /** Rotate the local operator key in place; `reset` is the explicit recovery when the old key is lost. */
   rotateOperatorKey(opts: { currentKey?: string; reset?: boolean }): { rotated: true } {
     this.store.flushBeforeDurableWrite();
@@ -1723,7 +1728,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // raw hello before its schema, so a hello from another protocol is `protocol_mismatch` even when
       // the shape of InitializeParams changed between the two releases.
       const hello = looseHello(raw);
-      if (!local && hello.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
+      if (!local && !this.acceptsNetworkToken(hello.token)) throw new RpcError("unauthorized", "bad token");
       if (hello.protocolVersion !== PROTOCOL_VERSION) {
         this.noteProtocolRefusal(hello, certificate);
         // Round 172 (#27 A2, review I9): after an unattended update, a terminal session on this machine
@@ -1749,7 +1754,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           throw new RpcError("bad_identity", "Host identity does not match the enrolled certificate binding");
         }
         const { id, binding } = enrolled;
-        if (p.token !== this.config.token) throw new RpcError("unauthorized", "bad token");
+        if (!this.acceptsNetworkToken(p.token)) throw new RpcError("unauthorized", "bad token");
         this.bindHostCertificate(peer, certificate, id);
         this.refusedPlaintext.delete(binding.host);
       }

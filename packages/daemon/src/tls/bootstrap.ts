@@ -173,12 +173,17 @@ function loopbackHost(host: string): boolean {
  * `fallbackPorts` are always tried; the implicit default is skipped for loopback, where a port names
  * one instance and 4778 would be an unrelated Daemon.
  */
-export async function discoverTls(addr: string, opts: { ca?: string; timeoutMs?: number; fallbackPorts?: number[] } = {}): Promise<{ ca?: string; fingerprint256?: string; hostId?: string; rootHostId?: string; tlsPort: number }> {
+export async function discoverTls(addr: string, opts: { ca?: string; timeoutMs?: number; fallbackPorts?: number[] } = {}): Promise<{ ca?: string; fingerprint256?: string; hostId?: string; rootHostId?: string; tlsPort: number; plaintext?: true }> {
   const { host, port } = splitAddr(addr);
+  const fromResponse = (body: { ca?: string | null; fingerprint256?: string | null; hostId?: string; rootHostId?: string; tlsPort?: number; mode?: string; note?: string }, tlsPort?: number) => ({
+    ca: body.ca ?? undefined, fingerprint256: body.fingerprint256 ?? undefined, hostId: body.hostId,
+    rootHostId: body.rootHostId, tlsPort: tlsPort ?? body.tlsPort ?? DEFAULT_TLS_PORT,
+    ...(body.ca === null && (body.mode === "plaintext" || body.note === "TLS is off (security.mode: plaintext)") ? { plaintext: true as const } : {}),
+  });
   let first: Error | undefined;
   try {
     const r = await getJson(httpRequest, addr, "/api/tls", { timeoutMs: opts.timeoutMs });
-    if (r.status === 200) return { ca: r.body.ca ?? undefined, fingerprint256: r.body.fingerprint256 ?? undefined, hostId: r.body.hostId ?? undefined, rootHostId: r.body.rootHostId ?? undefined, tlsPort: r.body.tlsPort ?? DEFAULT_TLS_PORT };
+    if (r.status === 200) return fromResponse(r.body);
     first = new Error(`HTTP ${r.status}`);
   } catch (err) {
     first = err as Error;
@@ -191,7 +196,7 @@ export async function discoverTls(addr: string, opts: { ca?: string; timeoutMs?:
   const viaTls = async (target: string, hint?: number) => {
     const r = await getJson(request, target, "/api/tls", { ...(opts.ca ? { ca: opts.ca } : { insecure: true }), timeoutMs: opts.timeoutMs });
     if (r.status !== 200) throw new Error(`HTTP ${r.status} over TLS at ${target}`);
-    return { ca: r.body.ca ?? undefined, fingerprint256: r.body.fingerprint256 ?? undefined, hostId: r.body.hostId ?? undefined, rootHostId: r.body.rootHostId ?? undefined, tlsPort: hint ?? r.body.tlsPort ?? DEFAULT_TLS_PORT };
+    return fromResponse(r.body, hint);
   };
   try {
     return await viaTls(addr, port);

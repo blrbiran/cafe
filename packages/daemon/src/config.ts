@@ -40,7 +40,7 @@ export const CafeConfig = z.object({
   legacyAliases: z.array(z.string()).default([]),
   /** Address other Daemons should use to reach this one; defaults to first LAN IPv4. */
   advertise: z.string().optional(),
-  token: z.string().default(() => randomBytes(16).toString("hex")),
+  token: z.string().refine((value) => value.trim().length > 0, "token must not be empty").optional(),
   /** host:port of the Root Daemon (mode=daemon). */
   root: z.string().optional(),
   router: RouterSettings,
@@ -382,21 +382,27 @@ function validatedConfig<T extends z.ZodTypeAny>(home: string, schema: T, text: 
   return parsed.data;
 }
 
+type InitializedConfig = CafeConfig & { token: string };
+
+export function loadConfig(home: string | undefined, opts: { persist: true }): InitializedConfig;
+export function loadConfig(home?: string, opts?: { persist?: boolean }): CafeConfig;
 export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}): CafeConfig {
-  const path = configPath(home);
   const text = readConfigText(home);
   const cfg = validatedConfig(home, CafeConfig, text ?? null);
-  // Persist generated defaults (token, host) so they stay stable across runs.
-  if (!opts.persist || text !== undefined) return cfg;
-  return withConfigLock(home, () => {
-    const current = readFileImage(path);
-    if (current) return loadConfig(home);
-    replaceConfigBytes(home, Buffer.from(stringify(cfg)), 0o600, () => assertFileImage(path, undefined));
-    return cfg;
+  if (!opts.persist || cfg.token !== undefined) return cfg;
+  return editConfig(home, (raw, exists) => {
+    const parsed = CafeConfig.safeParse(raw);
+    if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
+    const current = parsed.data;
+    // Another initializer may have won the lock. Keep that credential and its exact file image.
+    if (current.token !== undefined) return { value: current, unchanged: true };
+    if (usesHub(current)) {
+      throw new ConfigValidationError("bad_config", `${configPath(home)}: token is missing for this machine's configured hub`, "restore the hub's current token with cafe config set token <token>, then start this daemon");
+    }
+    const value = { ...current, token: randomBytes(16).toString("hex") };
+    return { value, prepared: exists ? { ...raw, token: value.token } : value };
   });
 }
-
-const DisplayConfig = CafeConfig.partial({ token: true });
 const PersistedRole = CafeConfig.pick({ mode: true });
 
 function readConfigText(home: string): string | undefined {
@@ -407,10 +413,10 @@ function readConfigText(home: string): string | undefined {
 }
 
 /** A config inspection may show operational defaults, but never invent an enrollment credential. */
-export function readConfigForDisplay(home: string, key?: string): z.infer<typeof DisplayConfig> | undefined {
+export function readConfigForDisplay(home: string, key?: string): CafeConfig | undefined {
   const text = readConfigText(home);
   if (text === undefined) return;
-  const cfg = validatedConfig(home, DisplayConfig, text);
+  const cfg = validatedConfig(home, CafeConfig, text);
   if ((!key || key === "root") && cfg.root && !parseSavedRootAddress(cfg.root)) {
     throw new ConfigValidationError("bad_config", `${configPath(home)}: root: ${ROOT_ADDRESS_REQUIREMENT}`, ROOT_ADDRESS_NEXT);
   }
@@ -452,12 +458,13 @@ function editableConfigImage(path: string) {
 }
 
 /** Edit the actual on-disk image, preserving fields outside the synchronous edit. */
-function editConfig<T>(home: string, edit: (raw: ConfigMapping, exists: boolean) => { value: T; prepared?: ConfigMapping }) {
+function editConfig<T>(home: string, edit: (raw: ConfigMapping, exists: boolean) => { value: T; prepared?: ConfigMapping; unchanged?: boolean }) {
   const path = configPath(home);
   return withConfigLock(home, () => {
     const before = editableConfigImage(path);
     const raw = mapping(home, rawConfig(home, before?.bytes.toString("utf8") ?? null));
-    const { value, prepared = raw } = edit(raw, before !== undefined);
+    const { value, prepared = raw, unchanged } = edit(raw, before !== undefined);
+    if (unchanged) return value;
     const bytes = Buffer.from(stringify(prepared));
     if (!before?.bytes.equals(bytes)) replaceConfigBytes(home, bytes, 0o600, () => assertFileImage(path, before));
     return value;
@@ -520,7 +527,7 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
     while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
     const port = key === "port" || key === "security.tls.port";
-    let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port ? undefined : value;
+    let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port && key !== "token" ? undefined : value;
     if (field instanceof z.ZodNumber && numericInput.test(value)) input = Number(value);
     if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
     setRaw(obj, last, input);
@@ -531,7 +538,6 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     const next = CafeConfig.safeParse(raw);
     if (!next.success) throw configIssue(home, next.error.issues[0]!, raw, key);
     if (!raw.host) raw.host = next.data.host;
-    if (raw.token === undefined) raw.token = next.data.token;
     return { value: next.data, ...(newHome ? { prepared: next.data } : {}) };
   });
 }

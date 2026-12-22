@@ -8,6 +8,7 @@ import { generateCa } from "../packages/daemon/src/tls/certs.ts";
 import { readTlsConfig } from "../packages/daemon/src/tls/trust.ts";
 import { startDaemon, waitFor } from "./helpers.ts";
 import { parse } from "yaml";
+import { setConfigValue } from "../packages/daemon/src/config.ts";
 
 /**
  * TLS CLI surface (v4-6 §3.6): `cafe root show` prints the CA fingerprint a person reads out to
@@ -81,6 +82,16 @@ describe("cafe root show", () => {
 });
 
 describe("cafe connect --invite", () => {
+  it("distinguishes a plaintext Root from a missing enrollment capability", async () => {
+    const root = await startDaemon("plaintext-root", { home: home(), mode: "root" });
+    const child = home();
+    try {
+      const args = [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "connect", root.addr, "--token", "t0k", "--invite", "1".repeat(64), "--json"];
+      const result = await promisify(execFile)(process.execPath, args, { env: { ...process.env, CAFE_HOME: child }, timeout: 10_000 })
+        .then(() => undefined, (error: { stdout: string }) => JSON.parse(error.stdout));
+      expect(result).toMatchObject({ error: "tls_required", message: expect.stringContaining("plaintext") });
+    } finally { await root.stop(); }
+  });
   it("enrolls a separate CLI process and starts the child with the pinned Root identity", async () => {
     const root = await startDaemon("invite-cli-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     const childHome = home();
@@ -89,7 +100,7 @@ describe("cafe connect --invite", () => {
       const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
       try {
         const { stdout } = await promisify(execFile)(process.execPath, [bin, ...args, "--json"], {
-          env: { ...process.env, CAFE_HOME: cafeHome, CAFE_DAEMON: addr, CAFE_DISCOVERY: "0", CAFE_TOKEN: "t0k" }, timeout: 15_000,
+          env: { ...process.env, CAFE_HOME: cafeHome, CAFE_DAEMON: addr, CAFE_DISCOVERY: "0", CAFE_TOKEN: "caller-fixture-token" }, timeout: 15_000,
         });
         return JSON.parse(stdout);
       } catch (error) {
@@ -99,7 +110,10 @@ describe("cafe connect --invite", () => {
       }
     };
     try {
+      setConfigValue("token", "pending-root-token", root.home);
       const invite = await run(root.home, root.addr, "host", "invite", "--name", "invite-cli-child");
+      expect(invite.command).toContain("--token t0k");
+      expect(invite.command).not.toContain("pending-root-token");
       const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
       const { fingerprintOf } = await import("../packages/daemon/src/tls/certs.ts");
       // #247: the printed command runs as-is (real address, token, code and CA pin; no placeholders).

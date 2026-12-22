@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { tempDir, useCleanup } from "./helpers.ts";
+import { loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { runDaemon } from "../packages/daemon/src/index.ts";
 
 const cleanup = useCleanup();
 const cli = fileURLToPath(new URL("../packages/cli/bin/cafe.js", import.meta.url));
@@ -82,4 +84,39 @@ it("keeps token redaction, reveal, unset keys and missing homes read-only", asyn
   const result = await run(empty, "--json");
   expect(result.rc).toBe(1);
   expect(existsSync(join(empty, "config.yml"))).toBe(false);
+});
+
+it("initializes an existing standalone config's missing credential exactly once, not on reads", async () => {
+  const text = "host: fixture\nport: 0\nsecurity: {mode: plaintext}\n";
+  const { home, path } = fixture(text);
+  expect(loadConfig(home).token).toBeUndefined();
+  expect(loadConfig(home).token).toBeUndefined();
+  expect(readFileSync(path, "utf8")).toBe(text);
+
+  const start = () => runDaemon({ home, noSupervisor: true, log() {} });
+  const first = await start();
+  let token: string | undefined;
+  try {
+    token = JSON.parse((await run(home, "token", "--json")).stdout);
+    expect(token).toMatch(/^[a-f0-9]{32}$/);
+    expect(await (await fetch(`http://127.0.0.1:${first.server.port}/api/settings`)).json()).toMatchObject({ token });
+  } finally { await first.stop(); }
+  const second = await start();
+  try {
+    expect(await (await fetch(`http://127.0.0.1:${second.server.port}/api/settings`)).json()).toMatchObject({ token });
+  } finally { await second.stop(); }
+});
+
+it.each(["", "   "])("rejects an empty token edit without changing any config bytes", (token) => {
+  const text = "host: fixture\ntoken: keep-this-token\n";
+  const { home, path } = fixture(text);
+  expect(() => setConfigValue("token", token, home)).toThrow(expect.objectContaining({ code: "bad_config_value" }));
+  expect(readFileSync(path, "utf8")).toBe(text);
+});
+
+it("does not generate a replacement network credential in an enrolled Home", () => {
+  const text = "host: fixture\nroot: 127.0.0.1:4788\nsecurity: {tls: {rootHostId: 01MAEV5MZYSRVS2YY5PABDAD0Z}}\n";
+  const { home, path } = fixture(text);
+  expect(() => loadConfig(home, { persist: true })).toThrow(expect.objectContaining({ code: "bad_config" }));
+  expect(readFileSync(path, "utf8")).toBe(text);
 });

@@ -16,7 +16,7 @@ import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 import { channelWithoutHash } from "@cafe/protocol/names";
-import { joinCommandsFor } from "./net/addresses.ts";
+import { joinCommandsFor, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
@@ -54,6 +54,22 @@ const CSP = "default-src 'self'; img-src 'self' data:; connect-src 'self' ws: ws
 
 /** Round 91 (#319 v8 D2): the few daemon facts the host/origin checks need. */
 const hostFacts = (daemon: Daemon) => ({ id: daemon, host: daemon.config.host, advertise: daemon.config.advertise });
+
+/** After the caller's access check, take all invitation inputs from this running Root. */
+function mintJoinCommands(daemon: Daemon, input: { name?: string; replaceHost?: string }) {
+  if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
+  const join = daemon.joinHint();
+  if (!daemon.tlsContext?.issueHost || !join.caFingerprint || !join.rootHostId) {
+    throw new RpcError("tls_required", `a plaintext Root cannot issue Host invitations\nnext: ${TLS_INVITE_NEXT}`);
+  }
+  const token = daemon.config.token;
+  if (!token) throw new RpcError("bad_config", "the Root has no active network token\nnext: cafe daemon restart");
+  const addresses = join.addresses.flatMap((address) => parseRootAddress(address) ?? []);
+  if (!addresses.length) throw new RpcError("bad_config", "the Root has no usable join address\nnext: check advertise with cafe doctor");
+  const invite = daemon.createHostInvite(input);
+  const commands = joinCommandsFor({ addresses, token, inviteCode: invite.inviteCode, caFingerprint: join.caFingerprint });
+  return { invite, commands, addresses, join: { ...join, address: addresses[0]!, addresses } };
+}
 
 /**
  * A content-hashed asset name. Vite's hash is base64url-ish (`index-BZg5MLuf.js`,
@@ -325,7 +341,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         // GET /api/tls is public: the CA certificate and the TLS port are what a joining Host needs
         // *before* it may send its token anywhere, and neither is secret (v4-6 §10.3).
         const publicTls = req.method === "GET" && path === "/api/tls";
-        if (!publicTls && !isLoopback(req) && tokenOf(req) !== daemon.config.token) {
+        if (!publicTls && !isLoopback(req) && !daemon.acceptsNetworkToken(tokenOf(req))) {
           return send(res, 401, { error: "unauthorized", message: "token mismatch or wrong Root address; compare `cafe config get token` on both hosts" });
         }
         timed = httpMetricKey(req.method ?? "GET", path);
@@ -672,7 +688,7 @@ const ROUTES: Route[] = [
   // 100 ms must not pay for them. Same access as `/api/health`: loopback, or a caller presenting the
   // daemon token over the network (a remote `cafe status --json` keeps its numbers).
   { method: "GET", path: "/api/metrics", handler: async ({ daemon, req, res }) => {
-    if (!isLoopback(req) && tokenOf(req) !== daemon.config.token) throw new RpcError("unauthorized", "metrics require loopback access or the daemon token");
+    if (!isLoopback(req) && !daemon.acceptsNetworkToken(tokenOf(req))) throw new RpcError("unauthorized", "metrics require loopback access or the daemon token");
     return send(res, 200, { ...daemon.eventAuthorityMetrics(), ops: daemon.opsMetrics() });
   } },
   { method: "GET", path: "/api/router/models", handler: async ({ res, url }) => {
@@ -735,7 +751,7 @@ const ROUTES: Route[] = [
           // the token prompt can offer them before the person has a token.
           ...(daemon.webHttps() ? { web: daemon.webHttps() } : {}),
         })
-      : send(res, 200, { ca: null, fingerprint256: null, note: "TLS is off (security.mode: plaintext)" });
+      : send(res, 200, { ca: null, fingerprint256: null, mode: "plaintext", note: "TLS is off (security.mode: plaintext)" });
   } },
   { method: "POST", path: "/api/host/join-command", handler: async ({ daemon, req, res }) => {
     // #247: the Settings drawer used to print a template whose `<token>` and `CODE` placeholders
@@ -746,7 +762,6 @@ const ROUTES: Route[] = [
     const body = await readJsonObject(req);
     if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
     if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
-    const join = daemon.joinHint();
     // #249/#247: a loopback request may already read the token from /api/settings, and the token is
     // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
     // The command a person copies from the Web therefore runs as-is on the machine they are sitting at.
@@ -756,36 +771,24 @@ const ROUTES: Route[] = [
     if (typeof body.replaceHost === "string" && body.replaceHost && !daemon.removedHosts().some((r) => r.host === body.replaceHost)) {
       throw new RpcError("operator_required", `'${body.replaceHost}' was not removed from the network; to re-key a machine, run \`cafe host invite --replace ${body.replaceHost}\` on this Root`);
     }
-    const invite = daemon.createHostInvite(typeof body.replaceHost === "string" && body.replaceHost
+    const { invite, commands, join } = mintJoinCommands(daemon, body.replaceHost
       ? { replaceHost: body.replaceHost }
-      : { ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
-    const addresses = join.addresses?.length ? join.addresses : [join.address];
-    const token = daemon.config.token ?? "";
-    // #247: ONE one-use invite exists, so only ONE command may carry it. Repeating it on every
-    // address looked like "four commands to try", and a failed attempt with the wrong address can
-    // consume the redemption and strand the rest. The first address is the recommended one; the
-    // others are shown without a code and say how to mint a fresh one.
-    const commands = joinCommandsFor({ addresses, token, ...(invite ? { inviteCode: invite.inviteCode } : {}), ...(join.caFingerprint ? { caFingerprint: join.caFingerprint } : {}) });
+      : { name: body.name });
     return send(res, 200, {
-      commands,
-      ...(invite ? { inviteExpiresAt: invite.expiresAt, inviteHost: invite.host } : {}),
-      // A person without the operator credential still gets the exact shape; they only need to run
-      // `cafe host invite` first for the code.
-      needsInvite: !invite,
-      // Several addresses, one ticket: the UI must say so and offer to mint another.
-      inviteOneUse: !!invite && commands.length > 1,
-      join,
+      commands, inviteExpiresAt: invite.expiresAt, inviteHost: invite.host, needsInvite: false,
+      inviteOneUse: commands.length > 1, join,
     });
   } },
   { method: "POST", path: "/api/host/invites", operator: "run `cafe host invite` on this Root using its local operator credential", handler: async ({ daemon, req, res }) => {
     const body = await readJsonObject(req);
     if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
     if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
-    return send(res, 200, daemon.createHostInvite({ ...(body.name ? { name: body.name } : {}), ...(body.replaceHost ? { replaceHost: body.replaceHost } : {}) }));
+    const { invite, commands, addresses } = mintJoinCommands(daemon, { name: body.name, replaceHost: body.replaceHost });
+    return send(res, 200, { ...invite, command: commands[0]!, otherAddresses: addresses.slice(1) });
   } },
   { method: "POST", path: "/api/tls/challenge", handler: async ({ daemon, req, res }) => {
     if (!daemon.isRoot || (req.socket as { encrypted?: boolean }).encrypted !== true) return send(res, 403, { error: "tls_required", message: "renewal challenges are only issued over the Root's verified TLS port" });
-    if (tokenOf(req) !== daemon.config.token) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required" });
+    if (!daemon.acceptsNetworkToken(tokenOf(req))) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required" });
     const body = await readJsonObject(req);
     if (typeof body.hostId !== "string" || !body.hostId) throw new RpcError("bad_request", "hostId is required");
     return send(res, 200, daemon.issueHostChallenge(body.hostId));
@@ -795,7 +798,7 @@ const ROUTES: Route[] = [
     if ((req.socket as { encrypted?: boolean }).encrypted !== true) {
       return send(res, 403, { error: "tls_required", message: "Host enrollment requires the Root's verified TLS address" });
     }
-    if (tokenOf(req) !== daemon.config.token) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required for Host enrollment" });
+    if (!daemon.acceptsNetworkToken(tokenOf(req))) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required for Host enrollment" });
     const body = await readJsonObject(req);
     if (typeof body.hostId === "string" && typeof body.nonce === "string" && typeof body.signature === "string" && typeof body.publicKey === "string") {
       if (!Array.isArray(body.sans) || !body.sans.every((value: unknown) => typeof value === "string")) {
@@ -967,7 +970,17 @@ const ROUTES: Route[] = [
   { method: "POST", path: "/api/owner/pair-codes", handler: async ({ daemon, req, res }) => {
     requireOperator(daemon, req, "linking a browser requires the local operator credential (run `cafe web` on this machine)");
     const owner = req.headers["x-cafe-order-owner"];
-    return send(res, 200, daemon.mintPairCode(typeof owner === "string" ? owner : undefined));
+    const { remote } = await readJsonObject(req);
+    if (remote !== undefined && typeof remote !== "boolean") throw new RpcError("bad_request", "remote must be a boolean");
+    const https = remote ? daemon.webHttps()?.[0] : undefined;
+    const token = remote ? daemon.config.token : undefined;
+    if (remote && (!https || !token)) {
+      throw new RpcError("tls_required", "no encrypted address with an active network token: a link for another device requires HTTPS\nnext: cafe doctor");
+    }
+    const grant = daemon.mintPairCode(typeof owner === "string" ? owner : undefined);
+    const url = https && token ? new URL(https) : undefined;
+    if (url && token) url.hash = new URLSearchParams({ token, pair: grant.code }).toString();
+    return send(res, 200, { ...grant, ...(url ? { url: url.toString() } : {}) });
   } },
   { method: "POST", path: "/api/owner/pair", handler: async ({ daemon, req, res }) => {
     const key = ownerOverSafeTransport(req, "linking a browser remotely requires HTTPS");

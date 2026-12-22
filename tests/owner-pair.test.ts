@@ -97,6 +97,20 @@ it("expires codes after 5 minutes and keeps at most 16 live", async () => {
   expect(() => d.daemon.redeemPairCode(first.code, browser, t0 + 1)).toThrow(/expired/);
 });
 
+it("cafe web uses the serving instance's credential in encrypted links, not pending config", async () => {
+  const d = await startDaemon("pair-link", { config: { advertise: "desk.test", security: { mode: "tls", tls: { port: 0 } } } });
+  cleanup.push(d.stop);
+  const { setConfigValue } = await import("../packages/daemon/src/config.ts");
+  setConfigValue("token", "pending-pair-token", d.home);
+  const { stdout } = await promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), "--json", "web", "--link"], {
+    env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: `http://${d.addr}`, CAFE_TOKEN: "caller-pair-token", CAFE_DISCOVERY: "0" }, timeout: 15_000,
+  });
+  const url = new URL(JSON.parse(stdout).url);
+  expect(url.origin).toBe(`https://desk.test:${d.server.tlsPort}`);
+  expect(new URLSearchParams(url.hash.slice(1)).get("token")).toBe("t0k");
+  expect(new URLSearchParams(url.hash.slice(1)).get("pair")).toMatch(/^[A-Z2-7]{26}$/);
+});
+
 it("cafe web prints a pair link, refuses --link without an encrypted address, and unlinks every device", async () => {
   const { d, redeem } = await home();
   const cliRun = (...args: string[]) => promisify(execFile)(process.execPath, [join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js"), ...args], {

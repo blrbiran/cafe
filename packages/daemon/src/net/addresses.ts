@@ -77,6 +77,13 @@ function unreachableFromOthers(ip: string): boolean {
  * looked like "four commands to try", and the first failed attempt could consume the redemption and
  * strand the rest. The first address gets the ticket; later ones say how to mint a fresh one.
  */
+export const TLS_INVITE_NEXT = "enable TLS on the Root with `cafe config set security.mode tls`, restart it, then run `cafe host invite` there";
+
+/** Quote the values in a command intended for a POSIX shell. */
+function shellWord(value: string): string {
+  return /^[a-zA-Z0-9_.:\/-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export function joinCommandsFor(input: {
   addresses: string[];
   token: string;
@@ -87,7 +94,7 @@ export function joinCommandsFor(input: {
     const invite = input.inviteCode
       ? (i === 0 ? ` --invite ${input.inviteCode}` : "")
       : " --invite <code from cafe host invite>";
-    return `cafe connect ${address} --token ${input.token}${invite}${input.caFingerprint ? ` --ca-fingerprint ${input.caFingerprint}` : ""}`;
+    return `cafe connect ${shellWord(address)} --token ${shellWord(input.token)}${invite}${input.caFingerprint ? ` --ca-fingerprint ${shellWord(input.caFingerprint)}` : ""}`;
   });
 }
 

@@ -66,6 +66,16 @@ describe("cafe host invite makes the inviting machine the hub", () => {
     expect((await health(home)).pid).toBe(after.pid);
   }, 60_000);
 
+  it("rejects a plaintext invite before promoting or starting the Home", async () => {
+    const home = await scratch({ security: { mode: "plaintext" } });
+    const path = join(home, "config.yml");
+    const before = readFileSync(path, "utf8");
+    const result = cafe(home, "--json", "host", "invite", "--name", "laptop");
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ error: "tls_required", next: expect.stringContaining("security.mode tls") });
+    expect(readFileSync(path, "utf8")).toBe(before);
+  }, 30_000);
+
   it("starts the daemon as the Root when none is running", async () => {
     const home = await scratch();
     const r = cafe(home, "--json", "host", "invite", "--name", "laptop");

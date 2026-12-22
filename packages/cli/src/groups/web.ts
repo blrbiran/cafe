@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { Command } from "commander";
-import { loadConfig } from "../../../daemon/src/config.ts";
 import { api, base, ensureDaemon, localOperatorKey, orderOwnerKey, out, requireProtocol } from "../context.ts";
 
 /**
@@ -24,20 +23,13 @@ export function registerWeb(program: Command): void {
         const r = await api<{ removed: number }>("/api/owner/unlink-all", { method: "POST", headers, redirect: "error" });
         return out(r.removed ? `unlinked ${r.removed} browser${r.removed === 1 ? "" : "s"}/device${r.removed === 1 ? "" : "s"}; each must run through cafe web again` : "no browser or device was linked", r);
       }
-      let address = base().replace(/\/$/, "");
-      let token: string | undefined;
-      if (o.link) {
-        const settings = await api<{ web?: { https: string[] } }>("/api/settings");
-        const https = settings.web?.https?.[0];
-        if (!https) {
-          throw new Error("no encrypted address: a link for another device needs this machine on a TLS network (see docs/guides/network.md); owner credentials never travel over plain HTTP");
-        }
-        address = https.replace(/\/$/, "");
-        token = loadConfig().token;
+      const { code, expiresAt, url: remoteUrl } = await api<{ code: string; expiresAt: number; url?: string }>("/api/owner/pair-codes", {
+        method: "POST", headers, redirect: "error", ...(o.link ? { body: JSON.stringify({ remote: true }) } : {}),
+      });
+      if (o.link && !remoteUrl?.startsWith("https://")) {
+        throw new Error("the serving daemon did not confirm an encrypted link\nnext: run cafe daemon restart on the current release, then retry cafe web --link");
       }
-      const { code, expiresAt } = await api<{ code: string; expiresAt: number }>("/api/owner/pair-codes", { method: "POST", headers, redirect: "error" });
-      const fragment = token ? `#token=${encodeURIComponent(token)}&pair=${code}` : `#pair=${code}`;
-      const url = `${address}/${fragment}`;
+      const url = o.link ? remoteUrl! : `${base().replace(/\/$/, "")}/#pair=${code}`;
       const minutes = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       if (o.link) {
         return out(`open this on the other device (works once within ${minutes} minutes; it asks before linking):\n${url}`, { url, expiresAt });

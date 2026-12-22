@@ -7,6 +7,7 @@
  * saved, and a running daemon is restarted into it, the same way everywhere.
  */
 import { setConfigValue, usesHub } from "../../daemon/src/config.ts";
+import { TLS_INVITE_NEXT } from "../../daemon/src/net/addresses.ts";
 import { CliError } from "./errors.ts";
 import { api, base, ownDaemonRunning } from "./context.ts";
 import { captureHome, localStatusApi, type HomeManagement } from "./local-management.ts";
@@ -40,6 +41,9 @@ export async function becomeRoot(opts: { implicit: boolean; scope?: HomeManageme
   if (opts.implicit && usesHub(config)) {
     const at = config.root ? `the hub at ${config.root}` : "the hub it joined";
     throw new CliError("not_root", `this machine is set to use ${at}; invitations come from the hub\nnext: run cafe host invite on ${config.root ? `the machine at ${config.root}` : "that hub"}`);
+  }
+  if (opts.implicit && config.security.mode === "plaintext") {
+    throw new CliError("tls_required", `a plaintext Home cannot issue Host invitations\nnext: ${TLS_INVITE_NEXT}`);
   }
   const already = config.mode === "root";
   if (!already) setConfigValue("mode", "root", scope.home);

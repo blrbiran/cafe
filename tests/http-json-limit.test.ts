@@ -143,7 +143,7 @@ describe("HTTP management JSON objects", () => {
   });
 
   it("creates an invite with a valid operator credential and no body", async () => {
-    const d = await startDaemon("json-invite-empty", { mode: "root", bind: "127.0.0.1" });
+    const d = await startDaemon("json-invite-empty", { mode: "root", bind: "127.0.0.1", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
     const operatorKey = readFileSync(join(d.home, "operator.key"), "utf8");
     const res = await fetch(`http://${d.addr}/api/host/invites`, {
