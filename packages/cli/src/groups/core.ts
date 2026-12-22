@@ -6,6 +6,7 @@ import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startAgentNext } from "../start-next.ts";
 import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -28,6 +29,15 @@ import { integerOption } from "../numeric-options.ts";
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, stoppedAgents, time } from "../context.ts";
 
+
+/** Inspect one binding under the caller's Home writer lease without opening a writable Store. */
+function readLocalHostId(home: string, host: string): string | undefined {
+  const path = join(home, "cafe.db");
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { return readSavedHostId(db, host); }
+  finally { db.close(); }
+}
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 function pendingResultNote(threadId: string, orderId: string): string {
@@ -625,7 +635,7 @@ program
       if (cert && !existingRoot) {
       const previousLeaf = readLeaf(home, cert.host);
       const previousId = previousLeaf && hostIdFromCertificate(previousLeaf.cert);
-      const storedId = readSavedHostId(home, cert.host);
+      const storedId = readLocalHostId(home, cert.host);
       if ((previousId && previousId !== cert.hostId) || (storedId && storedId !== cert.hostId)) {
         // #519: an existing local leaf can also own this slug in cafe.db. Installing the new pair
         // first can leave the Home unable to start. Leave the prepared redemption for an exact retry.

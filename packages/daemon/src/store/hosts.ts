@@ -1,19 +1,11 @@
 import type { HostIdentity } from "@cafe/protocol";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type { SqliteDb } from "./core.ts";
 
-/** Inspect one binding in a closed Home; never initialise a store in the CLI. */
-export function readSavedHostId(home: string, host: string): string | undefined {
-  const path = join(home, "cafe.db");
-  if (!existsSync(path)) return;
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'host_identities'").get()) return;
-    const row = db.prepare("SELECT host_id FROM host_identities WHERE host = ?").get(host);
-    return typeof row?.host_id === "string" ? row.host_id : undefined;
-  } finally { db.close(); }
+/** Old Homes may not have an identity table; inspect without initializing it. */
+export function readSavedHostId(db: SqliteDb, host: string): string | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'host_identities'").get()) return;
+  const row = db.prepare("SELECT host_id FROM host_identities WHERE host = ?").get(host);
+  return typeof row?.host_id === "string" ? row.host_id : undefined;
 }
 
 /**
