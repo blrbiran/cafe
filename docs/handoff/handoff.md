@@ -335,7 +335,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **未完成 / 未处理。** #519 未启用任何已用 Home 的成功切换或自动交接。下一步先实现凭据代际准备和 durable 选择点、已验证历史命名空间、旧写者/回退栅栏，再启用同一发布的原地交接，不能仅靠 slug 推断归属或按名字覆盖。#516 已落地 HTTP 上传背压和 CLI 提交前的附件清单预检（使用 SQLite 聚合现存大小，真实提交仍校验）；没有持久预约、总暂存上限和过期/孤儿报告回收的统一保障。并发或传输中断仍可能留下暂存，不能凭失败回包删文件。其余未处理：#499 剩余路由诊断、#503、#505、#506、#507、#508、#509、#511、#514、#520、#522、#523、#524、#525。其余低优先级入口不要顺手扩大范围。
 
-**验证。** 最初整套的帮助快照、端口竞争夹具及显式 API 路由清单已按新增行为更新。后续一轮的 `release-route` 报运行期间文件发生变化，单文件重跑通过；最终源码的全量测试 3210 通过、3 跳过、0 失败。附件审查补了一条可读特殊文件兼容用例，定向 36/36；类型检查、Web 构建和规则路由 74/74 通过。写页门禁 182.642 页/单、无增长；多主机三轮各 211 例，两侧均零失败；隔离安装包冒烟通过，实际验证 Pi 1.7.0、OMP 19.4.1 只读注册。以上均无付费模型。远端 CI 的 verify（Node 22/24）、Ubuntu 原生服务、hub-follow、claude-plugin 均通过；两个 macOS 原生服务 job 两次均未分配到 runner 而取消（GitHub 注解：`The job was not acquired by Runner of type hosted even after multiple attempts`，另有 macos arm64 容量不足提示），没有执行任何步骤，不是本批代码失败。
+**验证。** 最初整套的帮助快照、端口竞争夹具及显式 API 路由清单已按新增行为更新。后续一轮的 `release-route` 报运行期间文件发生变化，单文件重跑通过；最终源码的全量测试 3210 通过、3 跳过、0 失败。附件审查补了一条可读特殊文件兼容用例，定向 36/36；类型检查、Web 构建和规则路由 74/74 通过。写页门禁 182.642 页/单、无增长；多主机三轮各 211 例，两侧均零失败；隔离安装包冒烟通过，实际验证 Pi 1.7.0、OMP 19.4.1 只读注册。以上均无付费模型。远端 CI 的 verify（Node 22/24）、Ubuntu 原生服务、hub-follow、claude-plugin 均通过；两个 macOS 原生服务 job 起初因 GitHub 托管 `macos-latest` arm64 runner 容量不足一直未分配到机器而取消（GitHub 注解：`The job was not acquired by Runner of type hosted even after multiple attempts`，没有执行任何步骤，不是本批代码失败）。已把 macOS 原生服务矩阵固定到 `macos-15-intel`，修正后的完整 CI 全绿，包括两个 macOS 原生服务 job。
 
 **继续等现场。** #376/#474 等双端闭库副本、读取授权和原 Thread/Order ID：先含取消的一单，再核其余三单的原路由和终态；诊断和游标不能替代事件实存。#473 等获准的隔离 Linux systemd 用同一包和空 Home 验证真实 Pi/OMP、MainPID、health 与精确注册实例。#457 随维护者发布后做干净安装及两机复验。
 
