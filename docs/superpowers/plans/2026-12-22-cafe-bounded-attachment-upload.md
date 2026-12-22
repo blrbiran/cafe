@@ -22,17 +22,19 @@ A size change after preflight stays subject to actual byte limits. Writer failur
 
 **Files:** `packages/daemon/src/server.ts` (only upload helper/route), optional narrow `packages/daemon/src/api/artifact-upload.ts`, `tests/attachments.test.ts` or focused test.
 
-- [ ] Red: use slow writable and assert queue remains bounded independently of upload size. Check remaining bytes stop being written when over limit, preserve `attachment_too_large`, abort and writer-error cleanup.
-- [ ] Implement a bounded streaming helper using Node's existing flow control, observing write errors from start; enforce byte maximum before each write. Keep structured rejection available to the HTTP caller. Ensure per-request file cleanup never unlinks a committed attachment.
-- [ ] Run scoped tests and normal existing attachment/download tests.
+**Round 180 status:** The common HTTP push route uses a bounded Node streaming pipeline isolated from the HTTP response socket. Tests cover slow output, structural per-file limit errors and ordinary downloads; add process interruption and failed-unlink cases with Task 3. CLI ask/reply preflight known file sizes and count using the serving instance and an indexed SQLite sum. Old daemons missing the route and readable sources with no stat size retain their original upload behavior. No quota is reserved and no daemon reaping policy changed.
+
+- [x] Verify slow writer queue stays bounded and byte limit yields `attachment_too_large` both as an internal rejection and from actual HTTP.
+- [x] Implement the streaming helper with errors observed from start and an independent response socket.
+- [x] Run upload and existing local/remote download tests.
 
 ### Task 2: Order attachment manifests
 
 **Files:** `packages/cli/src/groups/orders.ts` (use same helper for ask/reply), dedicated CLI helper, `packages/daemon/src/{artifacts,server}.ts`, `packages/daemon/src/store/artifacts.ts`, CLI process regression.
 
-- [ ] Red: ask/reply with too many files and existing Thread total over configured limit do not change staging or create an Order. In-range requests and text-only requests continue as before.
-- [ ] Add one bounded preflight of file sizes before upload with a daemon endpoint, use store `SUM(size)` for the local known Thread bytes. Existing submit-and-commit again validates references and actual totals. Do not mint a second source of quota truth or change other upload clients' wire semantics.
-- [ ] Verify in disposable Homes, typecheck, independently review, then commit first slice.
+- [x] Red: CLI ask with too many files returned an error only after staging. The regression checks both the staged rows and the staging directory. A separate Thread-total test covers equality and over-limit; reply uses the same CLI helper.
+- [x] Add one bounded preflight of file sizes before upload with a daemon endpoint, use store `SUM(size)` for the local known Thread bytes. Existing submit-and-commit again validates references and actual totals. Do not mint a second source of quota truth or change other upload clients' wire semantics.
+- [x] Verify in disposable Homes, typecheck, independently review, and commit first slice.
 
 ### Task 3: Scope and reap persistent reservations (follow-on)
 

@@ -22,10 +22,12 @@ An invitation with a different name cannot bypass first-join admission. Test sto
 
 **Files:** `packages/cli/src/groups/core.ts`, `packages/daemon/src/store/hosts.ts`, `tests/tls-cli.test.ts`.
 
-- [ ] Red: add renamed used TLS and used plaintext-with-history CLI invite cases; expect `join_requires_local_transition` and unchanged config and existing credentials. Start with persisted config directly and confirm original history reads. Retain fresh and already-enrolled coverage.
-- [ ] Verify expected red with `./node_modules/.bin/vitest run tests/tls-cli.test.ts --maxWorkers=1 -t 'used standalone'`.
-- [ ] Implement a read-only, keyed/existence-only predicate for prior local authority and history; in first join run it while holding the writer lease, before publishing or replacing assets; reject a live writer without relying on the invited name. Do not select a new identity or alter the active Store in this slice.
-- [ ] Run TLS CLI/enrollment tests and typecheck; independently review, then commit safety slice if green.
+**Round 180 status:** The first-join guard is implemented and independently reviewed. Isolated CLI cases cover same and different names, a missing leaf, plaintext history including a deleted Thread, a fresh Home and authenticated re-enrollment. The TLS cases restart from the saved config and check the old identity. No automatic activation or archive reader is implemented. Continue with Task 2, and do not enable activation before Task 3.
+
+- [x] Red: add renamed used TLS and used plaintext-with-history CLI invite cases; expect `join_requires_local_transition` and unchanged config and existing credentials. Retain fresh and already-enrolled coverage.
+- [x] Verify expected red for a renamed used Home with `./node_modules/.bin/vitest run tests/tls-cli.test.ts --maxWorkers=1 -t 'used standalone'`.
+- [x] Implement a read-only, existence-only predicate for prior local authority and history; in first join run it while holding the writer lease before redeeming and before publishing assets. Do not select a new identity or alter the active Store in this slice.
+- [x] Run TLS CLI/enrollment tests and typecheck; independently review, then commit the guard.
 
 ### Task 2: Authoritative selection and writer fence
 
