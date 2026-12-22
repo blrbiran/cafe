@@ -13,6 +13,8 @@ import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
+import { readSavedHostId } from "../../../daemon/src/store/hosts.ts";
+import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { normalizeFingerprint, parseCaFingerprint } from "../../../daemon/src/tls/trust.ts";
@@ -617,13 +619,14 @@ program
     const saveJoin = (home: string, cert?: { host: string; hostId: string; rootHostId: string; fingerprint: string; publish: () => void }, expectedRoot?: string) => patchConfig(home, (raw) => {
       if (raw.mode === "root") throw new CliError("bad_config", "this Home is now configured as a Root; no join settings were saved");
       const existingRoot = raw.security?.tls?.rootHostId;
-      if ((cert && existingRoot && existingRoot !== cert.rootHostId) || (expectedRoot && existingRoot !== expectedRoot)) {
-        throw new CliError("bad_config", "this Home is now configured for a different Root; no join settings were saved");
+      if ((cert || expectedRoot) && existingRoot !== expectedRoot) {
+        throw new CliError("bad_config", "this Home's Root binding changed while preparing the join; no join settings were saved");
       }
       if (cert && !existingRoot) {
       const previousLeaf = readLeaf(home, cert.host);
       const previousId = previousLeaf && hostIdFromCertificate(previousLeaf.cert);
-      if (previousId && previousId !== cert.hostId) {
+      const storedId = readSavedHostId(home, cert.host);
+      if ((previousId && previousId !== cert.hostId) || (storedId && storedId !== cert.hostId)) {
         // #519: an existing local leaf can also own this slug in cafe.db. Installing the new pair
         // first can leave the Home unable to start. Leave the prepared redemption for an exact retry.
         throw new CliError("join_requires_local_transition", "this Home already has a local identity with the invited name; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
@@ -722,11 +725,17 @@ program
           { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
         return;
       }
-      saveJoin(home, { host: enrolled.host, hostId: enrolled.hostId, rootHostId: saved.rootHostId, fingerprint, publish: () => {
-        writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
-        const caFile = loadConfig(home).security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
-        writeFileSync(caFile, rootCa, { mode: 0o644 });
-      } });
+      const release = !enrolledRoot ? acquireWriterLease(home) : undefined;
+      if (!enrolledRoot && !release) {
+        throw new CliError("join_requires_local_transition", "this Home is still running; its active settings were not changed\nnext: finish current work, stop this Home, then retry the same invitation");
+      }
+      try {
+        saveJoin(home, { host: enrolled.host, hostId: enrolled.hostId, rootHostId: saved.rootHostId, fingerprint, publish: () => {
+          writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
+          const caFile = loadConfig(home).security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
+          writeFileSync(caFile, rootCa, { mode: 0o644 });
+        } }, enrolledRoot);
+      } finally { release?.(); }
       pin = fingerprint;
       enrolledHostId = enrolled.hostId;
       enrolledRootId = saved.rootHostId;

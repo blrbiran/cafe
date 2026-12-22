@@ -74,6 +74,13 @@ describe("Root Host enrollment identity", () => {
     });
     expect(denied.status).toBe(403);
 
+    const malformedName = await fetch(`http://${root.addr}/api/host/invites`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-operator-key": key },
+      body: JSON.stringify({ name: "desk-" }),
+    });
+    expect(malformedName.status).toBe(400);
+    expect(await malformedName.json()).toMatchObject({ error: "bad_request" });
+
     const accepted = await fetch(`http://${root.addr}/api/host/invites`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-cafe-operator-key": key },

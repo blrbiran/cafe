@@ -1080,7 +1080,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         replacement = { replaceHostSlug: host };
       }
     } else {
-      if (input.name && (!isAddressLabel(input.name) || input.name.length > 64)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
+      if (input.name && (!isAddressLabel(input.name) || input.name.length > 64 || !validSanName(input.name))) {
+        throw new RpcError("bad_request", "Host name must be a valid address label and certificate name (letters, numbers, dot, underscore, or dash)");
+      }
       host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
       if (this.store.hosts.getHostIdentityByHost(host)?.state === "revoked") {
         throw new RpcError("conflict", `'${host}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${host}`);

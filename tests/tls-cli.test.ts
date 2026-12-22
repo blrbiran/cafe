@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -82,7 +82,7 @@ describe("cafe root show", () => {
 });
 
 describe("cafe connect --invite", () => {
-  it("keeps a used standalone Home bootable when a same-name invitation cannot be activated", async () => {
+  it.each([false, true])("keeps a used standalone Home bootable when a same-name invitation cannot be activated (leaf missing: %s)", async (missingLeaf) => {
     const root = await startDaemon("used-home-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     const original = await startDaemon("used-desk", { home: home(), config: { security: { mode: "tls", tls: { port: 0 } } } });
     const h = original.home;
@@ -91,6 +91,10 @@ describe("cafe connect --invite", () => {
       const { hostId: oldHostId } = original.daemon;
       await original.stop();
       const files = [join(h, "config.yml"), join(h, "tls", "used-desk.crt"), join(h, "tls", "used-desk.key"), join(h, "tls", "ca.crt")];
+      if (missingLeaf) {
+        const leaf = files.splice(1, 1)[0]!;
+        renameSync(leaf, `${leaf}.saved`);
+      }
       const before = files.map((file) => readFileSync(file));
       const response = await fetch(`http://${root.addr}/api/host/invites`, { method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") }, body: JSON.stringify({ name: "used-desk" }) });
       expect(response.status).toBe(200);
