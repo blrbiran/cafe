@@ -29,29 +29,35 @@
 
 Files: `packages/protocol/src/views.ts`, `packages/daemon/src/supervisor.ts`, `packages/daemon/src/daemon.ts`, `scripts/readonly-runtime-probe.mjs`, `packages/daemon/src/proc/runtime-probe.ts`; tests `tests/team-worker-permissions.test.ts`, `tests/runtime-probe.test.ts` and a registration integration test.
 
-- [ ] Assert `worker.startup.phase` is `checking`, then `retrying` with `retryAt`, and `starting` after a guard starts without a registration. Assert an in-flight probe is cancelled on removal and cannot create a guard; assert other workers still start.
-- [ ] Add registration checks for current local managed peer in the exact worker group, stale close and unknown group. Run the targeted test files for the red results.
-- [ ] Add `WorkerStartup` (`checking | retrying | starting | online | needs_attention` discriminated by `phase`) and shared `SupervisedWorker` read type. Add volatile `instanceId`, a single retry scheduler and worker-scoped `AbortController`; preserve legacy fields. Supersession uses retirement. `observeRegistration(record, isCurrent)` binds only to an earlier exact live guard, with no OS reads in `list()`.
-- [ ] Report timeout child facts as observed before cleanup. Re-run targeted tests and typecheck. Inspect diff; commit the verified stage.
+- [x] Verify `checking`, then `retrying` with `retryAt`, and `starting` after a guard starts without a registration. Verify removal kills an in-flight probe before its budget and does not spawn a worker.
+- [x] Verify managed registration in the exact guard and ordinary disconnect; a standalone registration in the same directory does not count. Run the targeted red and green cases.
+- [x] Add `WorkerStartup` (`checking | retrying | starting | online | needs_attention` discriminated by `phase`) and shared `SupervisedWorker` read type. Add volatile `instanceId`, a single retry scheduler and worker-scoped `AbortController`; preserve legacy fields. Supersession uses retirement. `observeRegistration(record, current, online)` binds only to an earlier exact live guard, with no OS reads in `list()`.
+- [x] Report timeout child facts as observed before cleanup. Re-run targeted tests and typecheck. Inspect diff; commit the verified stage.
 
 ### Task 2: CLI and Web consume the same facts
 
 Files: `packages/daemon/src/server.ts`, `packages/cli/src/{context.ts,groups/barista.ts,groups/team.ts}`, `packages/web/src/{api.ts,i18n.ts,ui/SettingsDrawer.tsx}`, a focused Web refresh hook; tests `tests/cli.test.ts`, `tests/web-settings-sections.test.tsx`.
 
-- [ ] Assert CLI observes only the member/instance from its receipt, ends bounded waits honestly on read error/replacement, and never deletes based on observation. Assert Web renders retry and allows Stop, ignores delayed old GETs, and reports POST/DELETE success independently of failed refresh.
-- [ ] Run targeted red tests. Filter the HTTP single-member start reply by requested member. Use the exact response ID with a bounded observation and old-daemon fallback. `team start` progress reads the shared `startup` phase.
-- [ ] Reuse the exact DELETE. Scope one abortable GET to member-section/document visibility, with a bounded timer and a mutation generation so GET cannot overwrite a newer action. Use stable row keys and localized plain-language phase messages.
-- [ ] Run CLI/Web tests and both typechecks. Inspect diff; commit the verified stage.
+- [x] Assert CLI observes only the member/instance from its receipt, ends bounded waits honestly on read error/replacement, and never deletes based on observation. Assert Web renders retry and allows Stop, ignores delayed old GETs, and reports POST/DELETE success independently of failed refresh.
+- [x] Run targeted red tests. Filter the HTTP single-member start reply by requested member. Use the exact response ID with a bounded observation and old-daemon fallback. `team start` progress reads the shared `startup` phase from the POST receipt.
+- [x] Reuse the exact DELETE. Scope one abortable GET to member-section/document visibility, with a bounded timer and a request identity so GET cannot overwrite a newer action. Use stable row keys and localized plain-language phase messages.
+- [x] Run CLI/Web tests and both typechecks. Inspect diff; commit the verified stage.
 
 ### Task 3: Order and task stop presentation
 
 Files: `packages/cli/src/{thread-row.ts,groups/core.ts}`, `packages/daemon/src/server.ts`, `packages/web/src/pages/Conversation.tsx`; tests `tests/cli.test.ts`, `tests/web-task-stop.test.tsx`, `tests/task-stop.test.ts`.
 
-- [ ] Assert a `done` row stays `done` with a distinct `task: stopped` or unconfirmed label. Assert exact Order responses don't borrow later stops. Check immediate Web receipt without another Order event. Run targeted red tests.
-- [ ] Preserve the base Order status. Project exact stop metadata via `taskStopOf` on the exact read. Display Web's receipt while waiting for queried state. Don't change the stop operation or the task completion test.
-- [ ] Run targeted tests; inspect diff and commit the verified stage.
+- [x] Assert a `done` row stays `done` with a distinct unconfirmed label. Assert exact Order results isolate the stopped and unstopped turn. Check immediate Web receipt without another Order event. Run targeted red tests.
+- [x] Preserve the base Order status. Project exact stop metadata via `taskStopOf` on the exact read. Display Web's receipt while waiting for queried state. Don't change the stop operation or the task completion test.
+- [x] Run targeted tests; inspect diff and commit the verified stage.
+
+## Review result and progress
+
+Tasks 1–3 implemented and verified in separate commits. The independent branch review added three red-to-green regressions: the CLI deadline now covers the health/protocol wait, team start uses the POST receipt instead of a second directory lookup, and Web reconciles its stop receipt by exact Order instead of letting an older detail take precedence. Legacy (pre-projection) CLI readiness remains advisory. Follow-up verification added deterministic coverage for a stale registration lookup, replacement guard generation, and the reverse historical stop direction. Task 4 records final integration and access-dependent evidence in the handoff.
 
 ### Task 4: Evidence and integration
 
-- [ ] Use `npm run gate:release`, real Pi/OMP in isolated Homes (native launchd where available), final package and runtime/UI smoke. Report any failure or skipped verification with evidence. Do not use existing VM or snapshots without access authorization.
-- [ ] Obtain independent code review, address verified issues and rerun relevant gates; complete handoff and archive previous round. Show diffs before committing. Merge locally to main, check remote, typecheck, push once authorized gates permit and verify CI; restart existing daemon only with the applicable authorization, and verify PID/protocol/schema/Web/doctor/logs.
+- [x] Run release gates and validate with installed Pi/OMP in an isolated Home under launchd. Seven non-suite gates passed; final full suite passed after updating two old expectations. Browser package execution was blocked; DOM tests and packaged HTTP smoke ran. No existing VM or snapshots accessed.
+- [x] Complete independent branch review, fix the important findings, archive previous round and verify the local main fast-forward.
+- [x] Review and record the authorized, summarized handoff, archive and progress update. Do not include the original external issue ledger or field records.
+- [ ] Verify CI on the integrated main revision, deploy after it is green, and recheck local PID, protocol, schema, Web, doctor and logs.
