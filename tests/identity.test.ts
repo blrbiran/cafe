@@ -212,6 +212,9 @@ describe("name conflicts", () => {
     expect(() => root.daemon.renameAgent(a.rec.agentId, "gadgets")).toThrow(/already used/);
     expect(() => root.daemon.renameAgent(a.rec.agentId, "gadgets#1")).toThrow(/must not contain/);
     expect(() => root.daemon.aliasAgent(a.rec.agentId, "gadgets")).toThrow(/already used/);
+    expect(() => root.daemon.renameAgent(a.rec.agentId, "bad name")).toThrow(expect.objectContaining({ code: "bad_request" }));
+    expect(() => root.daemon.aliasAgent(a.rec.agentId, "bad alias")).toThrow(expect.objectContaining({ code: "bad_request" }));
+    expect(root.daemon.registry.get(a.rec.agentId)).not.toHaveProperty("displayName", "bad name");
   });
 
   it("allows the same Agent display name on different Hosts", async () => {

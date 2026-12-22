@@ -118,6 +118,21 @@ describe("a running Daemon keeps its leaf in step with its addresses", () => {
 });
 
 describe("cafe daemon renew-cert --san", () => {
+  it("rejects invalid SANs before saving settings or renewing", async () => {
+    const d = await startDaemon("invalid-san", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(d.stop);
+    const path = join(d.home, "config.yml");
+    const old = readFileSync(path, "utf8");
+    const cert = d.daemon.tlsContext!.current().cert;
+    for (const body of [{ sans: ["fe80::1%eth0"] }, { extra: ["bad name"] }, { sans: "x" }, { sans: [""] }]) {
+      const res = await fetch(`http://${d.addr}/api/tls/renew`, { method: "POST", body: JSON.stringify(body) });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "bad_request" });
+    }
+    expect(d.daemon.tlsContext!.current().cert).toBe(cert);
+    expect(readFileSync(path, "utf8")).toBe(old);
+  });
+
   it("records the extra name in security.tls.sans and puts it into the leaf", async () => {
     const h = tempDir(cleanup, "cafe-sans-cli-");
     writeFileSync(join(h, "config.yml"), `host: desk\nport: 47831\ntoken: t0k\nmode: root\nsecurity:\n  mode: tls\n  tls:\n    port: 47832\n`);

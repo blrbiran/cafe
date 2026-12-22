@@ -16,7 +16,8 @@ import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 import { channelWithoutHash } from "@cafe/protocol/names";
-import { joinCommandsFor, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
+import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
+import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
@@ -725,13 +726,19 @@ const ROUTES: Route[] = [
     const ca = daemon.tlsContext;
     if (!ca?.renew) return send(res, 400, { error: "tls_off", message: "TLS is off (security.mode: plaintext)" });
     const body = await readJsonObject(req);
-    const sans = Array.isArray(body.sans) ? body.sans.filter((s: unknown): s is string => typeof s === "string" && !!s) : [];
-    // `cafe daemon renew-cert --san` saved these to config.yml; the running daemon adopts them so its
-    // own renewal check and `cafe doctor` keep naming them.
-    if (Array.isArray(body.extra)) daemon.config.security.tls.sans = body.extra.filter((s: unknown): s is string => typeof s === "string" && !!s);
-    // `renew` keeps the existing key and writes through to disk: a swap that only changed memory
-    // would be undone by the next restart, which then serves the stale (possibly expiring) leaf.
-    await ca.renew(sans.length ? sans : undefined);
+    const names = (key: "sans" | "extra"): string[] | undefined => {
+      const value = body[key];
+      if (value === undefined) return;
+      if (!Array.isArray(value) || !value.every((v) => typeof v === "string" && validSanName(v))) {
+        throw new RpcError("bad_request", `${key}: ${SAN_REQUIREMENT}`);
+      }
+      return value.map((v: string) => v.trim());
+    };
+    const sans = names("sans"), extra = names("extra");
+    // The CLI saved extra names to config.yml before this request. Only adopt them in memory
+    // after the corresponding leaf can actually be served.
+    await ca.renew(sans?.length ? sans : extra?.length ? [...new Set([...daemon.desiredSans(), ...extra])] : undefined);
+    if (extra) daemon.config.security.tls.sans = extra;
     const current = ca.current();
     // Report the certificate's own fingerprint, the value `cafe daemon renew-cert` prints.
     const fp = new (await import("node:crypto")).X509Certificate(current.cert).fingerprint256;
@@ -899,10 +906,11 @@ const ROUTES: Route[] = [
   { method: "POST", path: "/api/config", handler: async ({ daemon, req, res }) => {
     // A small whitelist: these are restart-required values the Web Settings may edit.
     const { advertise, retentionDays } = await readJsonObject(req);
-    if (advertise !== undefined && advertise !== null && (typeof advertise !== "string" || !advertise.trim())) throw new RpcError("bad_request", "advertise must be a non-empty string or null");
+    const address = typeof advertise === "string" ? parseAdvertiseAddress(advertise) : undefined;
+    if (advertise !== undefined && advertise !== null && !address) throw new RpcError("bad_request", ADVERTISE_REQUIREMENT);
     if (retentionDays !== undefined && retentionDays !== null && (typeof retentionDays !== "number" || !Number.isInteger(retentionDays) || retentionDays < 1)) throw new RpcError("bad_request", "retentionDays must be a positive integer or null");
     patchConfig(daemon.store.home, [
-      ...(advertise === undefined ? [] : [[["advertise"], advertise?.trim()]] as const),
+      ...(advertise === undefined ? [] : [[["advertise"], address]] as const),
       ...(retentionDays === undefined ? [] : [[["retention", "days"], retentionDays ?? undefined]] as const),
     ]);
     try { return send(res, 200, { ok: true, restartRequired: true, pending: daemon.runtimeConfig().pending }); }

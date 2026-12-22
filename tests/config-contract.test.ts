@@ -23,8 +23,8 @@ describe("config apply modes", () => {
     expect(configApplyMode("retention.days")).toBe("restart-required");
   });
 
-  it("treats TLS pins as hot and the TLS port/CA/mode as restart-required (v4-6)", () => {
-    expect(configApplyMode("security.tls.caFingerprint")).toBe("hot");
+  it("requires a restart for changes to the active CA, including its configured pin", () => {
+    expect(configApplyMode("security.tls.caFingerprint")).toBe("restart-required");
     expect(configApplyMode("security.tls.pins.desk")).toBe("hot");
     expect(configApplyMode("security.tls.port")).toBe("restart-required");
     expect(configApplyMode("security.tls.ca")).toBe("restart-required");

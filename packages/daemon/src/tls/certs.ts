@@ -7,6 +7,7 @@
  */
 import { X509Certificate, createHash, createPublicKey, createSign, createVerify } from "node:crypto";
 import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
 
 export interface CertPair {
@@ -152,6 +153,17 @@ export function localAddresses(ifaces: ReturnType<typeof networkInterfaces> = ne
     for (const ni of list ?? []) if (ni.family === "IPv4" && !ni.internal && !out.includes(ni.address)) out.push(ni.address);
   }
   return out;
+}
+
+export const SAN_REQUIREMENT = "certificate names must be DNS names or IPv4/IPv6 addresses without a port or zone";
+
+/** Validate literal certificate names; a scoped IPv6 address is not encodable as a SAN. */
+export function validSanName(input: string): boolean {
+  const name = input.trim();
+  if (name.includes("%")) return false;
+  if (isIP(name)) return true;
+  const bare = name.replace(/\.$/, "");
+  return bare.length > 0 && bare.length <= 253 && bare.split(".").every((label) => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(label));
 }
 
 /**

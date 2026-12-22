@@ -15,7 +15,7 @@ import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
-import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
+import { normalizeFingerprint, parseCaFingerprint } from "../../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT, TLS_INVITE_NEXT } from "../../../daemon/src/net/addresses.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
@@ -608,8 +608,8 @@ program
     // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
     let pin: string | undefined;
     if (o.caFingerprint !== undefined) {
-      pin = normalizeFingerprint(String(o.caFingerprint));
-      if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(pin)) {
+      pin = parseCaFingerprint(o.caFingerprint);
+      if (!pin) {
         throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
       }
     }

@@ -6,7 +6,8 @@ import { secondsOption } from "../numeric-options.ts";
 import { installVersion } from "../launch.ts";
 import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, patchConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { authorizeDaemonStart } from "../../../daemon/src/daemon-stop.ts";
-import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
+import { fingerprintOf, issueLeaf, localAddresses, SAN_REQUIREMENT, sanList, validSanName } from "../../../daemon/src/tls/certs.ts";
+import { CliError } from "../errors.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
@@ -145,7 +146,8 @@ daemon
     const tls = readTlsConfig(cfg);
     if (tls.mode !== "tls") throw new Error("TLS is off (security.mode: plaintext); set security.mode: tls and restart first");
     // Extra names are remembered, so the next automatic renewal keeps them (#91).
-    const added = o.san.map((s) => s.trim()).filter((s) => s && !cfg.security.tls.sans.includes(s));
+    if (!o.san.every(validSanName)) throw new CliError("bad_request", `${SAN_REQUIREMENT}\nnext: cafe daemon renew-cert --help`);
+    const added = o.san.map((s) => s.trim()).filter((s) => !cfg.security.tls.sans.includes(s));
     if (added.length) {
       patchConfig(cafeHome(), () => {
         const current = loadConfig().security.tls.sans;

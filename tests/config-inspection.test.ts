@@ -114,6 +114,35 @@ it.each(["", "   "])("rejects an empty token edit without changing any config by
   expect(readFileSync(path, "utf8")).toBe(text);
 });
 
+it.each([
+  ["host", "bad host"], ["host", "a@b"], ["host", ""],
+  ["advertise", "bad address"], ["advertise", "https://desk"], ["advertise", "desk:99999"],
+  ["security.tls.caFingerprint", "bad fingerprint"], ["security.tls.rootHostId", "not-an-id"],
+  ["security.tls.sans", '["fe80::1%eth0"]'],
+])("rejects %s = %s before saving the config", (key, value) => {
+  const text = "host: fixture\ntoken: keep-this-token\n";
+  const { home, path } = fixture(text);
+  expect(() => setConfigValue(key, value, home)).toThrow(expect.objectContaining({ code: "bad_config_value" }));
+  expect(readFileSync(path, "utf8")).toBe(text);
+});
+
+it("accepts TLS configuration that can actually be used", () => {
+  const { home } = fixture("host: fixture\ntoken: keep-this-token\n");
+  expect(setConfigValue("advertise", "[2001:db8::7]:4810", home).advertise).toBe("[2001:db8::7]:4810");
+  expect(setConfigValue("security.tls.sans", '["desk.example.com", "192.0.2.10", "2001:db8::7"]', home).security.tls.sans)
+    .toEqual(["desk.example.com", "192.0.2.10", "2001:db8::7"]);
+});
+
+it("names the unusable custom CA field without printing the filesystem error", async () => {
+  const h = tempDir(cleanup, "cafe-ca-diagnostic-");
+  const privatePath = join(h, "fixture-opaque-path");
+  writeFileSync(privatePath, "not a directory");
+  writeFileSync(join(h, "config.yml"), JSON.stringify({ host: "fixture", mode: "root", port: 0, token: "t0k", security: { tls: { port: 0, ca: join(privatePath, "ca.crt") } } }));
+  await expect(runDaemon({ home: h, noSupervisor: true, log() {} }).then(async (d) => { await d.stop(); })).rejects.toMatchObject({
+    code: "bad_config", message: expect.stringMatching(/^security\.tls\.ca: [^\n]+\nnext:/),
+  });
+});
+
 it("does not generate a replacement network credential in an enrolled Home", () => {
   const text = "host: fixture\nroot: 127.0.0.1:4788\nsecurity: {tls: {rootHostId: 01MAEV5MZYSRVS2YY5PABDAD0Z}}\n";
   const { home, path } = fixture(text);

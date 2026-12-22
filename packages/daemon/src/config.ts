@@ -10,7 +10,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
-import { assertRootAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
+import { ADVERTISE_REQUIREMENT, assertRootAddress, parseAdvertiseAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
+import { isAddressLabel } from "@cafe/protocol/names";
+import { parseCaFingerprint } from "./tls/trust.ts";
+import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 
 const ListenerPort = z.number().int().min(0).max(65535);
 const SetPlaintextPort = ListenerPort.min(1);
@@ -30,7 +33,7 @@ const RouterSettings = RouterFields.default({});
 
 export const CafeConfig = z.object({
   mode: z.enum(["daemon", "root"]).default("daemon"),
-  host: z.string().default(() => hostname().replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-")),
+  host: z.string().refine(isAddressLabel, "host must use letters, digits, dot, underscore or dash").default(() => hostname().replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-") || "localhost"),
   port: ListenerPort.default(DEFAULT_PORT),
   /** User-visible name for this Host (defaults to `host`). Renaming does not change Addresses. */
   displayName: z.string().optional(),
@@ -39,7 +42,7 @@ export const CafeConfig = z.object({
   /** Old names kept for routing only (automatic on rename); not shown as the current label. */
   legacyAliases: z.array(z.string()).default([]),
   /** Address other Daemons should use to reach this one; defaults to first LAN IPv4. */
-  advertise: z.string().optional(),
+  advertise: z.string().refine((v) => parseAdvertiseAddress(v) !== undefined, ADVERTISE_REQUIREMENT).optional(),
   token: z.string().refine((value) => value.trim().length > 0, "token must not be empty").optional(),
   /** host:port of the Root Daemon (mode=daemon). */
   root: z.string().optional(),
@@ -82,7 +85,7 @@ export const CafeConfig = z.object({
           /** TOFU pin for the CA (`cafe connect --ca-fingerprint`). */
           caFingerprint: z.string().optional(),
           /** Stable Root Host ID pinned together with the CA at enrollment. */
-          rootHostId: z.string().optional(),
+          rootHostId: z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/, "expected a Root Host ID (26 character ULID)").optional(),
           /**
            * Ignored since Round 94 (#319 v10 B2): the per-peer leaf pin was removed. Still accepted so
            * an older config.yml loads; the per-peer check is the enrolled Host ID + key binding.
@@ -92,7 +95,7 @@ export const CafeConfig = z.object({
            * Extra names other machines dial this Host by (a VPN address, a DNS name), added to the
            * leaf next to every local IPv4 address (#91). `cafe daemon renew-cert --san` appends here.
            */
-          sans: z.array(z.string()).default([]),
+          sans: z.array(z.string().trim().refine(validSanName, SAN_REQUIREMENT)).default([]),
         })
         .default({}),
     })
@@ -202,9 +205,8 @@ export function cafeHome(): string {
  * schema so CLI and Web describe the same contract.
  */
 export function configApplyMode(key: string): "hot" | "restart-required" {
-  // The CA pin changes nothing the listener owns: it is checked per connection, so it can change live.
-  // `security.tls.pins.*` is ignored (#319 v10 B2); changing it needs no restart either.
-  if (key === "security.tls.caFingerprint" || key.startsWith("security.tls.pins.")) return "hot";
+  // The running listener and bootstrap do not reload the CA pin. Retired leaf pins are ignored.
+  if (key.startsWith("security.tls.pins.")) return "hot";
   return key === "root" || key.startsWith("router.") ? "hot" : "restart-required";
 }
 
@@ -527,7 +529,16 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
     while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
     const port = key === "port" || key === "security.tls.port";
-    let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port && key !== "token" ? undefined : value;
+    let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port && key !== "token" && key !== "host" ? undefined : value;
+    if (input !== undefined && key === "security.tls.caFingerprint") {
+      input = parseCaFingerprint(value);
+      if (!input) throw new ConfigValidationError("bad_config_value", "security.tls.caFingerprint: expected 64 hex digits (optional sha256: prefix and colon separators)", "copy the CA fingerprint shown by cafe root show on the Root");
+    }
+    if (input !== undefined && key === "security.tls.sans") {
+      try { input = JSON.parse(value); }
+      catch { throw new ConfigValidationError("bad_config_value", "security.tls.sans: expected a JSON array of certificate names", "cafe daemon renew-cert --san <name>"); }
+    }
+    if (input !== undefined && key === "advertise") input = parseAdvertiseAddress(value) ?? value;
     if (field instanceof z.ZodNumber && numericInput.test(value)) input = Number(value);
     if (field instanceof z.ZodBoolean && (value === "true" || value === "false")) input = value === "true";
     setRaw(obj, last, input);

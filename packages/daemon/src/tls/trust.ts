@@ -56,6 +56,11 @@ export function normalizeFingerprint(raw: string): string {
   return stripped.match(/.{1,2}/g)!.join(":");
 }
 
+export function parseCaFingerprint(raw: string): string | undefined {
+  const value = raw.trim().replace(/^sha256:/i, "");
+  return /^(?:[0-9a-f]{64}|(?:[0-9a-f]{2}:){31}[0-9a-f]{2})$/i.test(value) ? normalizeFingerprint(value) : undefined;
+}
+
 const same = (a: string, b: string) => normalizeFingerprint(a) === normalizeFingerprint(b) && normalizeFingerprint(a) !== "";
 
 export interface EnrollResult {

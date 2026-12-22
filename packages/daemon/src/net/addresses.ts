@@ -1,4 +1,5 @@
 import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import { RpcError } from "@cafe/protocol/peer";
 
 /**
@@ -23,7 +24,7 @@ function hasPort(addr: string): boolean {
  * `ws://127.0.0.1:4801:4801`, which was then persisted as a child's `root:` and killed it on boot (#76).
  */
 export function hostWithPort(addr: string, port: number): string {
-  return hasPort(addr) ? addr : `${addr}:${port}`;
+  return hasPort(addr) ? addr : `${isIP(addr) === 6 ? `[${addr}]` : addr}:${port}`;
 }
 
 /** `advertise` without any port it carries (the TLS address uses the TLS port instead). */
@@ -70,20 +71,14 @@ function unreachableFromOthers(ip: string): boolean {
   return (a === 169 && b === 254) || (a === 198 && (b === 18 || b === 19));
 }
 
-/**
- * #247: build the `cafe connect` commands shown in the Web's "join another machine" block.
- *
- * One one-use invite exists, so at most ONE command may carry it: repeating it on every address
- * looked like "four commands to try", and the first failed attempt could consume the redemption and
- * strand the rest. The first address gets the ticket; later ones say how to mint a fresh one.
- */
 export const TLS_INVITE_NEXT = "enable TLS on the Root with `cafe config set security.mode tls`, restart it, then run `cafe host invite` there";
 
 /** Quote the values in a command intended for a POSIX shell. */
 function shellWord(value: string): string {
-  return /^[a-zA-Z0-9_.:\/-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+  return /^[a-zA-Z0-9_.:/-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+/** #247: only the first of the Root's addresses carries the one-use invitation. */
 export function joinCommandsFor(input: {
   addresses: string[];
   token: string;
@@ -113,6 +108,17 @@ export function parseRootAddress(input: string): string | undefined {
 /** Historical join commands accepted one trailing slash. Never persist that spelling again. */
 export function parseSavedRootAddress(input: string): string | undefined {
   return parseRootAddress(input.trim().replace(/\/$/, ""));
+}
+
+export const ADVERTISE_REQUIREMENT = "advertise must be a hostname or IP address, optionally with a port (1–65535), without a scheme or path";
+
+/** Use the same authority parser as connect, also allowing omission of the port. */
+export function parseAdvertiseAddress(input: string): string | undefined {
+  const value = input.trim();
+  if (!value) return;
+  if (hasPort(value)) return parseRootAddress(value);
+  const address = parseRootAddress(hostWithPort(value, 1));
+  return address?.slice(0, -2);
 }
 
 export const ROOT_ADDRESS_REQUIREMENT = "Root address must be host:port, without a scheme or path";

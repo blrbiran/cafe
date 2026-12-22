@@ -135,7 +135,7 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
-import { hostUsesLabel, resolveHostLabel } from "@cafe/protocol/names";
+import { hostUsesLabel, isAddressLabel, resolveHostLabel } from "@cafe/protocol/names";
 import { editHostNames } from "./host-names.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
@@ -3653,6 +3653,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const n = name.trim();
     if (!n) throw new RpcError("bad_request", `${what} must not be empty`);
     if (/[@#]/.test(n)) throw new RpcError("bad_request", `${what} must not contain '@' or '#'`);
+    if (!isAddressLabel(n)) throw new RpcError("bad_request", `${what} must use letters, digits, dot, underscore or dash`);
     return n;
   }
 

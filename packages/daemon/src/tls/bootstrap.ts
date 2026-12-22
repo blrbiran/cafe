@@ -6,6 +6,7 @@ import { setDefaultCACertificates, getCACertificates } from "node:tls";
 import { ensureCaAsync, tlsPaths } from "./store.ts";
 import { enrollFingerprint, type TlsConfig } from "./trust.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../net/addresses.ts";
+import { RpcError } from "@cafe/protocol/peer";
 import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, pinnedServerIdentity, type CertPair } from "./certs.ts";
 
 /**
@@ -60,10 +61,13 @@ export interface CaBootstrapResult {
 export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrapResult> {
   const p = tlsPaths(opts.home, "unused");
   const caPath = opts.security.ca ?? p.caPath;
-  const caOpts = { create: false, ...(opts.security.ca ? { caPath: opts.security.ca } : {}) };
+  const caFailure = (error: unknown) => opts.security.ca
+    ? new RpcError("bad_config", "security.tls.ca: the configured CA cannot be read or saved\nnext: check the path and file permissions, then run cafe daemon start")
+    : error;
+  const readCa = (create: boolean) => ensureCaAsync(opts.home, { create, caPath: opts.security.ca }).catch((error) => { throw caFailure(error); });
 
   // A CA already on disk was enrolled earlier; respect it and (re)apply the configured pin.
-  const existing = await ensureCaAsync(opts.home, caOpts);
+  const existing = await readCa(false);
   if (existing) {
     const check = enrollFingerprint(existing.fingerprint256, opts.security.caFingerprint);
     if (!check.ok) throw new Error(check.reason);
@@ -73,7 +77,7 @@ export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrap
   }
 
   if (opts.isRoot) {
-    const ca = (await ensureCaAsync(opts.home, { ...caOpts, create: true }))!;
+    const ca = (await readCa(true))!;
     // A pin was configured but no CA existed: a freshly created one cannot be the pinned CA.
     const check = enrollFingerprint(ca.fingerprint256, opts.security.caFingerprint);
     if (!check.ok) throw new Error(check.reason);
@@ -88,10 +92,13 @@ export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrap
     }
     try {
       const ca = await fetchRootCa(address, opts.security.caFingerprint, opts.token);
-      mkdirSync(join(caPath, ".."), { recursive: true });
-      writeFileSync(caPath, ca.cert, { mode: 0o644 });
+      try {
+        mkdirSync(join(caPath, ".."), { recursive: true });
+        writeFileSync(caPath, ca.cert, { mode: 0o644 });
+      } catch (error) { throw caFailure(error); }
       return { ca, fetchedFromRoot: true, enroll: ca.fingerprint256 };
     } catch (err) {
+      if (err instanceof RpcError && err.code === "bad_config") throw err;
       const reason = (err as Error).message;
       // A configured pin that does not match is a refusal, not a transient outage: fail closed.
       if (/fingerprint mismatch/i.test(reason)) throw err;
@@ -107,7 +114,7 @@ export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrap
 
   // Standalone Daemon: its own trust anchor. One machine is a complete network.
   opts.log("no Root configured: creating a local CA for TLS");
-  const ca = (await ensureCaAsync(opts.home, { ...caOpts, create: true }))!;
+  const ca = (await readCa(true))!;
   return { ca, fetchedFromRoot: false, enroll: ca.fingerprint256 };
 }
 

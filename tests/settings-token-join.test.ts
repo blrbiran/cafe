@@ -43,6 +43,17 @@ describe("settings token and join command (#249, #247)", () => {
     }
   });
 
+  it("uses the same address syntax for the Web editor and connect", async () => {
+    const d = await startDaemon("advertise-root", { mode: "root" });
+    try {
+      const post = (advertise: string) => fetch(`http://${d.addr}/api/config`, { method: "POST", body: JSON.stringify({ advertise }) });
+      const invalid = await post("desk:99999");
+      expect(invalid.ok).toBe(false);
+      expect(await invalid.json()).toMatchObject({ error: "bad_request" });
+      expect((await post("[2001:db8::7]:4788")).ok).toBe(true);
+    } finally { await d.stop(); }
+  });
+
   it("refuses to issue a join command on a plaintext Root", async () => {
     const d = await startDaemon("plain-root", { mode: "root" });
     try {
