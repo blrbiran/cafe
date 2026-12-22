@@ -279,7 +279,9 @@ if (process.env.CAFE_PROBE_OUT) {
 } else setInterval(() => {}, 1000);
 `);
     const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: PROBE });
-    sup.start({ dir });
+    const initial = sup.start({ dir })[0]!;
+    expect(initial.startup).toEqual({ phase: "checking" });
+    expect(initial.instanceId).toEqual(expect.any(String));
     // #242: while it retries, the worker says so — `restarts` stays 0 (no process ever ran), so
     // without this a person sees "waiting restarts=0" and cannot tell the daemon is retrying.
     let retrying: ReturnType<Supervisor["list"]>[number] | undefined;
@@ -290,7 +292,9 @@ if (process.env.CAFE_PROBE_OUT) {
     }
     expect(retrying).toMatchObject({ state: "waiting", restarts: 0, probeRetries: 1, probeRetryLimit: 2 });
     expect(retrying!.lastError).toMatch(/probe_timeout.*retrying/);
+    expect(retrying).toMatchObject({ instanceId: initial.instanceId, startup: { phase: "retrying", retryAt: expect.any(Number) } });
     await waitForWorker(sup, dir, "running");
+    expect(sup.list()[0]).toMatchObject({ instanceId: initial.instanceId, startup: { phase: "starting" } });
     expect(sup.list()[0]!.probeCode).toBeUndefined();
     expect(sup.list()[0]!.probeRetries).toBeUndefined();
     expect(sup.list()[0]!.lastError).toBeUndefined();
@@ -334,6 +338,8 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     expect(failed!.lastError).toMatch(/did not finish in time after 3 tries/);
     expect(failed!.lastError).toMatch(/cafe team start|cafe barista start/);
     expect(failed!.lastError).toMatch(/tries again by itself/);
+    expect(failed!.lastError).toContain("runtime still running at deadline");
+    expect(failed!.startup).toMatchObject({ phase: "retrying", retryAt: expect.any(Number) });
     await sup.shutdown();
   });
 
@@ -366,6 +372,40 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     expect(attempts()).toBeGreaterThanOrEqual(4);
     await sup.shutdown();
   }, 60_000);
+
+  it("releases a stopped worker's in-flight probe before its natural deadline", async () => {
+    const dir = join(root, "stop-check-work");
+    mkdirSync(dir);
+    writeFileSync(join(dir, ".cafe"), "name: stop-check\n");
+    const extension = join(root, "stop-check-ext.mjs");
+    const pidFile = join(root, "stop-check-pid");
+    writeFileSync(extension, "export default () => {};");
+    mkdirSync(join(root, "stop-check-bin"));
+    const bin = fakeRuntime(join("stop-check-bin", "pi"), `
+if (process.argv.includes("--version")) { console.log("1.6.0"); process.exit(0); }
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid) + "\\n", { flag: "a" });
+setInterval(() => {}, 1000);
+`);
+    const sup = new Supervisor({ home: join(root, "stop-check-home"), daemonAddr: "127.0.0.1:1", piBin: bin, extension, probeScript: PROBE, probeDeadlineMs: 15_000 });
+    try {
+      sup.start({ dir });
+      await waitForArgv(pidFile, 1);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(sup.stop(dir)).toBe(1);
+      const until = Date.now() + 3000;
+      let gone = false;
+      while (Date.now() < until) {
+        try { process.kill(pid, 0); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          gone = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(gone).toBe(true);
+      expect(sup.list()).toEqual([]);
+    } finally { await sup.shutdown(); }
+  });
 
   it("refuses a probe HOME planted as a symlink", async () => {
     const home = join(root, "symlink-home");

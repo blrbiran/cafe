@@ -73,6 +73,39 @@ export interface ViewerFacts {
   stopHost?: string;
 }
 
+/** Lifecycle of a requested background member. `online` means registered, not necessarily idle. */
+export type WorkerStartup =
+  | { phase: "checking" | "starting" | "needs_attention" }
+  | { phase: "retrying"; retryAt: number }
+  | { phase: "online"; address: string };
+
+/** `/api/baristas`; phase and instance identify new daemons without changing the legacy fields. */
+export interface SupervisedWorker {
+  dir: string;
+  cwd?: string;
+  member?: string;
+  rosterDir?: string;
+  joinedThread?: string;
+  agent: string;
+  access?: "workspace-write";
+  slot: number;
+  pid?: number;
+  restarts: number;
+  startedAt?: number;
+  running: boolean;
+  state?: "running" | "waiting" | "failed";
+  instanceId?: string;
+  startup?: WorkerStartup;
+  warning?: string;
+  lastError?: string;
+  probeCode?: string;
+  probeRetries?: number;
+  probeRetryLimit?: number;
+  log: string;
+  logRotated?: boolean;
+  dialogCancellations?: { at: number; count: number };
+}
+
 /** `/api/channels`. */
 export interface ChannelInfoView {
   name: string;

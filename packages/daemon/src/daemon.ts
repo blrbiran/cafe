@@ -1924,6 +1924,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         peer.meta.rosterMember = !!teamRec?.authoritative && !teamRec.removed && isTeamMember(record, teamRec, true);
         this.agents.set(record.agentId, peer);
         this.local.set(record.agentId, record);
+        if (local && this.supervisor && record.supervisedSession) {
+          const current = () => !this.stopped && !peer.isClosed && this.agents.get(record.agentId) === peer;
+          void this.supervisor.observeRegistration(record, current, () => current() && this.local.get(record.agentId)?.status !== "offline");
+        }
         if (takeover) {
           const key = this.terminalClaimKey(takeover, identity.member ?? identity.name);
           const claim = this.terminalClaims.get(key)!;

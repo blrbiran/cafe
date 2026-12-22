@@ -6,14 +6,15 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findCafeFile, loadAgentIdentity, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
-import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
+import { sameJson, TeamLaunchSpec, type AgentRecord, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
+import type { SupervisedWorker, WorkerStartup } from "@cafe/protocol/views";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
 import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
-import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
+import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
@@ -52,6 +53,9 @@ export interface BaristaSpec {
 
 export interface Worker {
   spec: BaristaSpec;
+  instanceId: string;
+  guardGeneration?: number;
+  registration?: { address: string; online: () => boolean };
   slot: number;
   /** Roster member this worker runs (team specs only). */
   member?: string;
@@ -69,8 +73,9 @@ export interface Worker {
   restarts: number;
   launchedAt?: number;
   runtimeLaunch?: RuntimeLaunch;
-  timer?: ReturnType<typeof setTimeout>;
+  retry?: { timer: ReturnType<typeof setTimeout>; at: number };
   pendingProbe?: Promise<void>;
+  probeController?: AbortController;
   stopping: boolean;
   /** Consecutive exits soon after launch; resets after a healthy run. */
   quickFailures: number;
@@ -96,37 +101,10 @@ export interface Worker {
   cafe?: string;
 }
 
-export interface WorkerInfo {
-  dir: string;
-  /** The member's working directory (team specs); `dir` is the roster directory. */
-  cwd?: string;
-  member?: string;
-  /** Set for supervised team workers. */
-  rosterDir?: string;
-  /** Round 162: the Codex session (thread) that joined and started this worker. */
-  joinedThread?: string;
-  /** pi, omp, codex or claude. */
-  agent: string;
-  /** Set when the worker may edit files. */
-  access?: "workspace-write";
-  slot: number;
-  pid?: number;
-  restarts: number;
-  startedAt?: number;
-  running: boolean;
-  /** running, waiting (between restarts) or failed (gave up; see lastError). */
+export interface WorkerInfo extends SupervisedWorker {
   state: "running" | "waiting" | "failed";
-  warning?: string;
-  /** Why the worker last exited, in its own words (e.g. "cafe: … / next: …"). */
-  lastError?: string;
-  /** Read-only preflight failure class (`unsupported_runtime`, `tool_leak`, …). */
-  probeCode?: string;
-  /** Transient probe failures retried so far while the worker waits (#242); absent once it runs. */
-  probeRetries?: number;
-  /** How many transient probe failures are retried before the worker fails (#242). */
-  probeRetryLimit?: number;
-  /** The per-worker log with the full output. */
-  log: string;
+  instanceId: string;
+  startup: WorkerStartup;
   /** The live log rotated at its cap at least once (#125); older lines are in `<log>.1`. */
   logRotated?: boolean;
   /** Last observed response, and count for this process launch; not an Order outcome. */
@@ -840,6 +818,7 @@ export class Supervisor {
     const active = writeScope ? this.workers.find((worker) => !existing.includes(worker) && worker.writeScope && writeScopesOverlap(writeScope, worker.writeScope)) : undefined;
     if (active) throw new Error(`${dir} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
     const { cafe } = loadIdentity(writeScope?.path ?? dir);
+    for (const w of existing) this.kill(w);
     if (existing.length) this.workers = this.workers.filter((w) => !existing.includes(w));
     const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? "barista";
     // The leaf name alone collided for /a/work and /b/work (#102): keep it for readability and add a
@@ -851,7 +830,7 @@ export class Supervisor {
     if (warning) this.log(warning);
     // One process owns one Cafe identity and one serial session. Distinct workers need distinct identities and directories.
     for (let slot = 1; slot <= 1; slot++) {
-      const w: Worker = { spec: { ...spec, dir }, ...(cafeFile ? { cafe: cafeFile } : {}), writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
+      const w: Worker = { instanceId: randomUUID(), spec: { ...spec, dir }, ...(cafeFile ? { cafe: cafeFile } : {}), writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
       this.workers.push(w);
       this.launch(w);
     }
@@ -1077,9 +1056,12 @@ export class Supervisor {
     for (const member of team.members) {
       if (member.mode === "tui") continue;
       skipped?.delete(member.name);
-      const already = this.workers.find((w) => w.rosterDir === dir && w.member === member.name && !w.failed);
-      if (already) continue;
-      this.workers = this.workers.filter((w) => !(w.rosterDir === dir && w.member === member.name));
+      const already = this.workers.find((w) => w.rosterDir === dir && w.member === member.name);
+      if (already && !already.failed) continue;
+      if (already) {
+        this.kill(already);
+        this.workers = this.workers.filter((w) => w !== already);
+      }
       const memberDir = validatedPaths.get(member.name)!;
       const runner = member.agent ?? team.agent ?? "pi";
       const native = runner === "codex" || runner === "claude";
@@ -1091,6 +1073,7 @@ export class Supervisor {
         access: accessOf(member) === "write" ? "workspace-write" : "read-only",
       };
       const w: Worker = {
+        instanceId: randomUUID(),
         spec: base,
         slot: 1,
         member: member.name,
@@ -1814,8 +1797,38 @@ export class Supervisor {
     });
   }
 
+  private guardGeneration = 0;
+  private readonly guards = new Map<number, Worker>();
+
+  /** Local registration evidence, for display only. No process lookups on a list read. */
+  async observeRegistration(record: AgentRecord, current: () => boolean, online: () => boolean): Promise<void> {
+    if (!record.supervisedSession || !record.pid || !record.agent || this.guards.size === 0) return;
+    const before = this.guardGeneration;
+    const pgid = await readProcessGroup(record.pid);
+    const w = pgid === undefined ? undefined : this.guards.get(pgid);
+    const team = w?.spec.team?.spec;
+    if (!w || !w.guardGeneration || w.guardGeneration > before || w.stopping || !this.live(w) || !current()) return;
+    if (record.agent !== (w.spec.agent ?? w.runtimeLaunch?.agent ?? this.runtimeKind(w)) ||
+        record.team !== team?.name || record.teamChannel !== team?.channel || (team && (record.member ?? record.name) !== w.member)) return;
+    w.registration = { address: record.address, online };
+  }
+
+  private live(w: Worker): boolean {
+    return !!w.child && w.child.exitCode === null && w.child.signalCode === null;
+  }
+
+  private startup(w: Worker): WorkerStartup {
+    if (w.retry) return { phase: "retrying", retryAt: w.retry.at };
+    if (w.failed) return { phase: "needs_attention" };
+    if (w.probeController) return { phase: "checking" };
+    if (this.live(w) && w.registration?.online()) return { phase: "online", address: w.registration.address };
+    return { phase: "starting" };
+  }
+
   list(): WorkerInfo[] {
     return this.workers.map((w) => ({
+      instanceId: w.instanceId,
+      startup: this.startup(w),
       dir: w.spec.dir,
       ...(w.cwd || w.writeScope ? { cwd: w.cwd ?? w.writeScope?.path } : {}),
       ...(w.member ? { member: w.member } : {}),
@@ -1874,13 +1887,25 @@ export class Supervisor {
 
   // ---------------------------------------------------------------------------
 
+  private scheduleLaunch(w: Worker, delay: number, prepare?: () => void): void {
+    clearTimeout(w.retry?.timer);
+    const timer = setTimeout(() => {
+      delete w.retry;
+      if (w.stopping || this.shuttingDown) return;
+      prepare?.();
+      this.launch(w);
+    }, delay);
+    timer.unref?.();
+    w.retry = { timer, at: Date.now() + delay };
+  }
+
   private launch(w: Worker): void {
     if (this.shuttingDown || w.stopping) return;
     if (w.writeScope) {
       const scope = w.writeScope;
       const retiring = this.reservedWriter(scope);
       if (retiring) {
-        w.timer = setTimeout(() => { if (!w.stopping) this.launch(w); }, EXIT_DRAIN_MS);
+        this.scheduleLaunch(w, EXIT_DRAIN_MS);
         return;
       }
       try {
@@ -1912,14 +1937,17 @@ export class Supervisor {
         return;
       }
       const extension = isAbsolute(this.extension) ? this.extension : resolve(this.extension);
+      const controller = w.probeController = new AbortController();
       w.pendingProbe = probeReadonlyRuntime(bin, agent, extension, {
-        home: this.home, probeScript: this.probeScript, path: this.env.PATH ?? "", signal: this.probeAbort.signal, args: this.runtimeArgs(w, agent, extension),
+        home: this.home, probeScript: this.probeScript, path: this.env.PATH ?? "", signal: AbortSignal.any([controller.signal, this.probeAbort.signal]), args: this.runtimeArgs(w, agent, extension),
         // r48: a retry after a timeout gets twice the time; the first attempt keeps the default.
         deadlineMs: Math.min(30_000, this.probeDeadlineMs * 2 ** (w.probeAttempts ?? 0)),
       }).catch((error: unknown): ProbeResult => ({
         supported: false, code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
       })).then((probe) => {
-        if (this.shuttingDown || w.stopping || w.child || w.failed || !this.workers.includes(w)) return;
+        if (w.probeController !== controller) return;
+        delete w.probeController;
+        if (this.shuttingDown || w.stopping || w.child || w.failed) return;
         const launch = probe.launch;
         if (probe.supported && launch) {
           const changed = launch.changedInput();
@@ -1940,7 +1968,7 @@ export class Supervisor {
           w.lastError = `read-only ${agent} isolation probe failed (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
           this.log(`worker ${bin}: transient probe failure (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
           const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
-          w.timer = setTimeout(() => this.launch(w), delay);
+          this.scheduleLaunch(w, delay);
           this.save();
           return;
         }
@@ -1951,15 +1979,12 @@ export class Supervisor {
           const failure = probe.code === "probe_timeout" ? "did not finish in time" : "could not run";
           w.lastError = `read-only ${agent} check ${failure} after ${w.probeAttempts} tries (${detail}). cafe tries again by itself every ${minutes || 1} min; \`cafe team start\` (team member) or \`cafe barista start\` tries now.`;
           // A replaced or explicitly stopped worker must not return on the slow retry.
-          w.timer = setTimeout(() => {
-            if (w.stopping || !w.failed || !this.workers.includes(w)) return;
+          this.scheduleLaunch(w, this.probeSlowRetryMs, () => {
             w.failed = false;
             w.probeAttempts = 0;
             w.probeCode = undefined;
             this.log(`worker ${bin}: trying the read-only ${agent} check again`);
-            this.launch(w);
-          }, this.probeSlowRetryMs);
-          w.timer.unref?.();
+          });
         } else {
           w.lastError = probe.code === "not_found" ? `${agent} was not found: ${reason}` : `read-only ${agent} runtime is unsupported (${detail})`;
         }
@@ -2037,6 +2062,8 @@ export class Supervisor {
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
     w.child = child;
+    w.guardGeneration = ++this.guardGeneration;
+    if (child.pid) this.guards.set(child.pid, w);
     w.launchedAt = Date.now();
     w.startedAt = undefined;
     // #125: each stream gets its own line buffer. Sharing one filter let interleaved stderr corrupt
@@ -2122,6 +2149,8 @@ export class Supervisor {
         } catch { /* log already gone */ }
         log?.close();
       }, EXIT_DRAIN_MS + 100).unref?.();
+      if (pgid && this.guards.get(pgid) === w) this.guards.delete(pgid);
+      delete w.registration;
       w.child = undefined;
       delete w.runtimeLaunch;
       delete w.dialogCancellations;
@@ -2145,7 +2174,7 @@ export class Supervisor {
       // Reset backoff after a healthy minute; never hot-loop (a missing binary backs off like any crash).
       if (w.launchedAt && Date.now() - w.launchedAt > 60_000) w.restarts = 0;
       const delay = Math.min(60_000, this.backoffBaseMs * 2 ** w.restarts++);
-      w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
+      this.scheduleLaunch(w, delay);
     };
     // A spawn error (missing binary, bad cwd) has no `exit`; without this path the record stayed
     // "waiting" forever and later `team start` calls considered the member present (v4-11 review).
@@ -2155,7 +2184,11 @@ export class Supervisor {
 
   private kill(w: Worker): void {
     w.stopping = true;
-    clearTimeout(w.timer);
+    clearTimeout(w.retry?.timer);
+    delete w.retry;
+    w.probeController?.abort();
+    delete w.probeController;
+    delete w.registration;
     const child = w.child;
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     const pgid = child.pid;

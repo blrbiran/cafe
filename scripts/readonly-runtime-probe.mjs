@@ -105,7 +105,12 @@ child.on("exit", (code, signal) => {
 });
 try { child.stdin.write(`${JSON.stringify({ id: 1, type: "get_state" })}\n`); } catch { /* the exit path reports it */ }
 
-timer = setTimeout(() => finish({ supported: false, code: "probe_timeout", reason: `RPC probe ${stage} (elapsed ${Math.round(performance.now() - startedAt)} ms, budget ${deadlineMs} ms)` }), deadlineMs);
+timer = setTimeout(() => {
+  // Snapshot before finish sends a cleanup signal. That signal is not an observed runtime failure.
+  const childState = child.signalCode ? `runtime signal ${child.signalCode}` : child.exitCode !== null ? `runtime exit ${child.exitCode}`
+    : child.pid ? "runtime still running at deadline" : "runtime spawn pending at deadline";
+  finish({ supported: false, code: "probe_timeout", reason: `RPC probe ${stage} (elapsed ${Math.round(performance.now() - startedAt)} ms, budget ${deadlineMs} ms; ${childState})` });
+}, deadlineMs);
 poll = setInterval(() => {
   // A runtime that fails to load the extension reports it on stdout; fail closed with the reason.
   const loadError = stdout.split(/\r?\n/).filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return undefined; } })
