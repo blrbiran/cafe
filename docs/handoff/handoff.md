@@ -17,7 +17,7 @@ cafe is an agent network. A message (an **Order**) is routed to the agent or age
   - An explicit address skips routing (`--to`). A **Follow-up** goes to whoever already answered in that Thread.
 - While the Root is online, every Order goes through it (ADR-0001), so the Root's web UI shows all traffic. **While the Root is offline, cross-host Orders go over a direct Daemon-to-Daemon link** and are backfilled to the Root when it returns (ADR-0004).
 - On a LAN a Daemon without `root` finds the Root over mDNS. `cafe daemon install` gives autostart (launchd / systemd --user).
-- Daemons exchange their cafe version in `initialize`: a different `PROTOCOL_VERSION` (2 since Round 94, #319 v10 B1) is refused with `protocol_mismatch` and an upgrade hint; a different cafe version on the same protocol only warns (`cafe daemon status`, Network page). `/api/health` reports `protocolVersion`; the CLI checks it once before a write and the MCP server before each ask (this replaced the per-feature checks for `teams`/`channels`/`escalate`/`collect`/`team-sessions`; `requireFeature` stays for `caller-auth-v1`). `cafe update` refuses a release on another protocol and prints the manual upgrade steps (README, "Upgrading to protocol 2"). Published as the npm package `@blrbiran/cafe` (command `cafe`).
+- Daemons exchange their protocol version in `initialize` (`PROTOCOL_VERSION` in `packages/protocol/src/version.ts`). A different one is refused with `protocol_mismatch`; all machines of a network upgrade together, and a child follows its hub's release by itself. Rules: [`rules/core.md`](rules/core.md) and [`rules/lifecycle.md`](rules/lifecycle.md). Published as the npm package `@blrbiran/cafe` (command `cafe`).
 - **Transport security (v4-6 #61).** `security.mode: tls` is the default. A Root generates a CA once (`~/.cafe/tls/ca.crt` + `ca.key` 0600) and each Daemon presents a leaf signed by it on `security.tls.port` (default **4778**); plaintext **4777** keeps serving the Web UI and loopback. Verification is fail-closed (no plaintext fallback); the CA fingerprint is the trust anchor, and every Daemon link checks the **exact SAN** plus the per-peer **Host ID + key fingerprint binding recorded at enrolment** (`linkOptions`). The address-keyed leaf TOFU pin (`security.tls.pins`, `cafe host pin`, `/api/tls/pins`) was removed in Round 94 (#319 v10 B2); an old config.yml still loads and the key is ignored; **`root:` is the Root's main address** — a child learns the TLS port from public `GET /api/tls`, does not dial the Root at all until it has joined (enrolment retries 5 s→5 min), and on a TLS network every Daemon address is `wss://<host>:<tls port>` (v4-6 §10.3); `caFingerprint` authenticates the trust anchor at enrolment (TOFU, `cafe connect --ca-fingerprint`). `cafe root show` prints the fingerprint; `cafe daemon renew-cert` reissues a leaf on demand, and a leaf is also renewed automatically before expiry (inside 21 days, checked every 5 min while running, which also reissues when a local address is missing from the SAN — #91).
 - Ways to be a Barista: pi with the cafe extension (TUI or headless `pi --mode rpc`, supervised by the Daemon); the same extension inside **oh-my-pi** (`--agent omp`); **native Codex / Claude Code** (`cafe barista start --agent codex|claude`, a **Bridge** process supervised by the Daemon, read-only by default, follow-ups continue the same Codex thread / Claude session; ADR-0005); `cafe serve --exec/--preset claude|codex` for any prompt-in / answer-out command (no session); **a running Claude Code session** (the cafe Claude Code plugin, a mod, installed with `cafe claude install`; ADR-0006; the plugin's `/cafe-barista off|on` pauses/resumes, while `/cafe` is the Customer command) and **a running Codex session** (`cafe barista start --agent codex --tui`, Orders go into the session's queue; ADR-0006).
 - Ways to be a Customer: any agent, the `cafe` CLI plus the cafe skill (`cafe skill install` also writes Codex's sandbox rule; **`cafe mcp` was retired in Round 160 and removed in Round 161**), the web UI, or **`cafe connector`** (out-of-process platform connectors; the SDK, supervisor and a mock connector are implemented, Discord is the first real platform).
@@ -37,13 +37,11 @@ cafe is an agent network. A message (an **Order**) is routed to the agent or age
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; baseline ~1298 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
-npm run routing:eval       # offline rules eval: 67 scored cases, 3 blocked team cases, no model cost
+npm test                   # vitest; about 3,250 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
+npm run routing:eval       # offline rules eval: 74 cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
 npm run test:release       # only when packaging/paths changed; ~1 min, no model
-node packages/cli/bin/cafe.js daemon start --root     # or `npm link --workspace @cafe/cli` then `cafe ...`
-open http://127.0.0.1:4777/
 ```
 
 The same gate runs in CI (`.github/workflows/ci.yml`) on every push/PR: typecheck, the full test
@@ -85,7 +83,13 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 ### Round 183 — 预验全部待复验条目，路由模型独立线程，发布改为工作流
 
-**接续入口。** 没有遗留的开发项。下一步：测试者抽查，然后按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布 0.2.0；发布后一次性删除旧数据迁移代码（§7 第一条）。协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
+**接续入口。** 选定的开发项都已完成并推送到 `main`；开工前用 `git log --oneline -5` 和 `gh run list -L 3` 看当前提交和 CI。按顺序：
+
+1. 测试者抽查下面的台账建议；有新问题先修。
+2. 所有者完成一次性发布设置（见“需要人处理”），再按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布 0.2.0。
+3. 确认 npm 上已有 0.2.0 后，删除旧数据迁移代码（§7 第一条），并关闭 #457。
+
+协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
 
 **维护者的决定（2026-12-23）。** 旧数据迁移代码等 0.2.0 发布后再删。#376/#474 按隔离证据结案。npm 由 CI 发布，维护者点批准。
 
@@ -109,6 +113,16 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **需要人处理。** 发布前由所有者做一次设置：GitHub 新建 `npm` 环境并指定审批人，npmjs.com 登记可信发布（步骤见 `CONTRIBUTING_zh.md`）。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
 
+主目录里有两个未跟踪的测试残留：`att.txt`，以及名字是两个空格的文件夹（里面只有一个 `att.txt`），内容都是 “hello”，由本轮子任务误建。删除需要用户同意，已经问过，还没有答复；在此之前不要在主目录执行 `git add -A`。
+
+**已知但没有修的小问题**（预验时看到，影响小，未记入台账）：
+
+- `cafe host invite --name "Lab Box"` 这样带空格的显示名，不能用在 `--to agent@Lab Box` 里；网络指南说显示名可以用作地址。
+- 目录里没有 `.cafe` 时，`cafe team relocate` 只返回 `failed`，没有下一步。
+- daemon 停止时，`cafe doctor` 不提示配置文件里的未知键。
+- 配置有误时，`cafe daemon start --json` 返回 `failed`，而 `cafe daemon run` 返回 `bad_config`。
+- 明文模式的 Hub 使用 IPv6 `advertise` 时没有相应提示。
+
 **给台账维护者（只读，以下是建议，取代前两轮的建议）。**
 
 ```text
@@ -130,8 +144,8 @@ Earlier rounds (Round 182 and before) are in [`history.md`](history.md), newest 
 
 A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker child); it produced dogfooding #25/#29, both fixed in 0.1.3. Re-run this checklist after the fixes when convenient.
 
-1. **Root A**: `cafe daemon start --root`; `cafe config get token`; port 4777 reachable on the LAN/tailnet.
-2. **B**: `npm i -g @blrbiran/cafe` (same version as A; or clone + `npm install && npm run build:web`); `cafe config set token <A's token>`; then either `cafe root set <A-ip>:4777` or, on the same LAN, just `cafe daemon start` and check `cafe root discover` / the log line `discovered root`.
+1. **Root A**: `cafe daemon start --root`; ports 4777 and 4778 reachable on the LAN/tailnet.
+2. **B**: install the same version as A (from source until 0.2.0 is on npm). On A run `cafe host invite`, then run the `cafe connect` command it prints on B. Steps: [`docs/guides/network.md`](../guides/network.md).
 3. On B start a Barista in a dir with `.cafe`: `cafe serve --preset claude --dir <dir>`, `cafe barista start --dir <dir>` or `--agent omp`.
 4. On A's UI (`http://<A-ip>:4777/`, remote browsers need `?token=`): Network shows B online with its version (no banner if both run the same release); Agents shows B's Barista with "近 7 天" counts; `cafe ask` from A is answered by B and shows on both UIs; a follow-up goes back to the same Barista.
 5. Failure cases:
@@ -168,4 +182,4 @@ They are in the subject files listed in §4. Shell, test and tooling traps are i
 - Restart their daemon yourself after daemon / web changes (section 8). Publishing to npm and changing their Claude / Codex config stay with them.
 - UI prototypes are Claude artifacts: v1 https://claude.ai/artifact/JQDywMh5YuYWsT7yaMXtSK, routing-history display https://claude.ai/artifact/JJit3GCxiQZUypYVWZFxFg (approved: Q51–Q53 as recommended), older threads + search https://claude.ai/artifact/ARjRg8XRAdsx44YSdYehvZ (approved: Q67–Q68 as recommended), versions https://claude.ai/artifact/SVLEJhirFrxq7ugMipjeiZ (Q71 A, implemented), agent kinds https://claude.ai/artifact/X3F3dx2PtBQf3R5HwsiRL5 (Q81–Q83 as recommended, implemented). Artifacts are unavailable under `ANTHROPIC_AUTH_TOKEN`; the v3-3 workbench used a local prototype instead: [`docs/prototypes/web-workbench-2026-11-19.html`](../prototypes/web-workbench-2026-11-19.html) (Q101–Q107, implemented).
 
-**Suggested skills for the next agent** (call via Skill): TLS (#61) and per-target questions (#39) are implemented; use `superpowers:brainstorming` for #71 team/channel design and TLS phase 2, `superpowers:writing-plans` once a spec is approved, and `superpowers:systematic-debugging` plus `superpowers:test-driven-development` for the regressions listed in §5. Use `cafe` for live network diagnosis and `playwright` for browser regressions. For UI design, use `artifact-design` when the artifact tool is available. A local HTML prototype works when it is unavailable.
+**Suggested skills for the next agent** (call via Skill): `superpowers:systematic-debugging` and `superpowers:test-driven-development` for anything the tester reopens; `superpowers:using-git-worktrees` before a round of changes; `superpowers:verification-before-completion` before a merge or a release; `issuemd` to read the external ledger (read-only); `cafe` for live network diagnosis; `playwright` for browser regressions; `superpowers:brainstorming` for a new feature area.
