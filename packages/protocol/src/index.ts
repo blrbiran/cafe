@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE } from "./names.ts";
+import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
@@ -1812,18 +1812,21 @@ export const InitializeParams = z.object({
 });
 export type InitializeParams = z.infer<typeof InitializeParams>;
 
-export const CreateOrderParams = z.object({
+const NotBlank = z.string().refine((value) => !!value.trim(), "must not be blank");
+
+/** What a caller may send to create an Order, over HTTP and agent RPC alike: an unknown field is refused. */
+export const CreateOrderParams = z.strictObject({
   /** Blank text is refused where the Order is created (`empty_body`), with a next step. */
   body: z.string(),
   kind: OrderKind.default("order"),
-  /** Message scope (v4-11). Explicit wins for a fresh Order; follow-ups/sub-Threads inherit. */
-  channel: ChannelName.optional(),
+  /** Message scope (v4-11). Explicit wins for a fresh Order; follow-ups/sub-Threads inherit. A leading `#`, as lists print it, is dropped. */
+  channel: z.string().transform(channelWithoutHash).pipe(ChannelName).optional(),
   /** any (default): first final answer wins; all: wait for every target or the deadline. */
   collect: z.enum(["any", "all"]).optional(),
-  to: z.string().optional(),
-  parentOrderId: z.string().optional(),
+  to: NotBlank.optional(),
+  parentOrderId: NotBlank.optional(),
   /** The Thread holding the parent Order (v4-11); used when it is no longer in the daemon's memory. */
-  parentThreadId: z.string().optional(),
+  parentThreadId: NotBlank.optional(),
   /**
    * Explicit escalation (v4-11): requires parentOrderId and creates a sub-Thread whose target is
    * the parent Order's sender. Without this flag, parentOrderId keeps its provenance meaning.
@@ -1834,15 +1837,15 @@ export const CreateOrderParams = z.object({
    * for task affiliation (never routing, depth or context), and only when the authenticated Agent
    * was delivered that Order.
    */
-  taskProvenance: z.object({ threadId: z.string().min(1), orderId: z.string().min(1) }).optional(),
+  taskProvenance: z.strictObject({ threadId: z.string().min(1), orderId: z.string().min(1) }).optional(),
   /** Follow-up: continue this Thread (default targets: Baristas that replied in it). */
-  threadId: z.string().optional(),
+  threadId: NotBlank.optional(),
   deadlineMs: z.number().int().min(1).max(2_147_483_647).optional(),
   /** Customer identity for callers that are not registered Agents (CLI, web). */
   as: z.string().optional(),
   /** `agent` when an Agent relays the person's request; defaults to `human`. */
   origin: OrderOrigin.optional(),
-  via: OrderVia.optional(),
+  via: OrderVia.extend({ address: NotBlank }).strict().optional(),
   /** Already-uploaded files to attach (ids from POST /api/artifacts on the same daemon). */
   attachments: z.array(Attachment).optional(),
   /** Ask every eligible Barista, bypassing routing (only when the customer explicitly wants it). */

@@ -44,6 +44,12 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(root.daemon.thread(childB)?.meta.parentThreadId).toBe(parent.threadId);
     expect(root.daemon.thread(childB)?.meta.parentOrderId).toBe(parent.orderId);
 
+    // Models fill unused parameters with "": a blank id is no id, a blank recipient is a mistake.
+    const plain = await pi.tools.get("cafe_ask").execute("d3", { body: "unrelated", to: "worker", threadId: "", parentThreadId: "", parentOrderId: " " });
+    const own = /threadId ([A-Z0-9]+)/.exec(plain.content[0].text)?.[1]!;
+    expect(root.daemon.thread(own)?.meta.parentThreadId).toBeUndefined();
+    await expect(pi.tools.get("cafe_ask").execute("d4", { body: "unrelated", to: "" })).rejects.toThrow(/omit it to let the router decide/);
+
     // The final step reports through the explicit path (still no `current`).
     await untilClosed(c, childB);
     await waitFor(() => pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${childB}`)).length === 1);

@@ -2032,7 +2032,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.orderCreate, (raw) => {
       const parsed = CreateOrderParams.safeParse(raw);
-      if (!parsed.success) throw invalidInput(parsed.error.issues);
+      if (!parsed.success) throw invalidInput(parsed.error.issues, CreateOrderParams);
       return this.createOrder(parsed.data, peer);
     });
     peer.on(Methods.orderReceive, (p: { orderId: string; threadId: string; assignmentId: string }) => this.acceptRecipientAssignment(peer, p));
@@ -4342,11 +4342,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return successor ? { id: successor.agentId, address: successor.address, host: successor.host } : undefined;
   }
 
-  async answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: unknown; text: unknown }, ownerKey?: string): Promise<CreatedOrder> {
-    const text = typeof input.text === "string" ? input.text.trim() : "";
+  async answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId?: string; text?: string }, ownerKey?: string): Promise<CreatedOrder> {
+    const text = input.text?.trim();
     if (!text || text.length > 12_000) throw new RpcError("bad_request", "answer text must be 1–12000 characters");
     const { clarificationOrderId } = input;
-    if (typeof clarificationOrderId !== "string" || !clarificationOrderId) {
+    if (!clarificationOrderId) {
       throw new RpcError("not_found", "no matching clarification in this conversation");
     }
     // Do not fetch or materialize remote evidence for an input that could never be answered.
@@ -6304,10 +6304,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** §4.2: link the browser holding `ownerKey` to the person who minted `code` (one use). */
-  redeemPairCode(code: unknown, ownerKey: string | undefined, now = Date.now()): { linked: true } {
+  redeemPairCode(code: string, ownerKey: string | undefined, now = Date.now()): { linked: true } {
     const key = OwnershipKey.safeParse(ownerKey);
     if (!key.success) throw new RpcError("caller_identity_required", "send this browser's owner credential to link it");
-    const digest = typeof code === "string" && code ? ownershipDigest(code.trim().toUpperCase()) : "";
+    const digest = ownershipDigest(code.trim().toUpperCase());
     const entry = this.pairCodes.get(digest);
     if (!entry || entry.expiresAt <= now) {
       if (entry) this.pairCodes.delete(digest);

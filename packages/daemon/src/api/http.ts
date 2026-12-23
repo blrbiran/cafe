@@ -1,8 +1,9 @@
+import type { z } from "zod";
 import { gzipSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import { DEFAULT_CHANNEL, MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
-import { RpcError } from "@cafe/protocol/peer";
+import { invalidInput, RpcError } from "@cafe/protocol/peer";
 
 /**
  * Round 91 (#319 v8 D2): the request/response primitives, lifted out of `server.ts`.
@@ -122,7 +123,7 @@ export function tokenOf(req: IncomingMessage): string | undefined {
 }
 
 // Large content belongs in the separately bounded artifact upload endpoint.
-export async function readJson(req: IncomingMessage): Promise<any> {
+async function readJson(req: IncomingMessage): Promise<unknown> {
   const tooLarge = () => new RpcError("body_too_large", "JSON body exceeds 1 MiB; upload large content as an attachment");
   if (Number(req.headers["content-length"]) > MAX_HTTP_JSON_BYTES) throw tooLarge();
   const chunks: Buffer[] = [];
@@ -144,10 +145,17 @@ export async function readJson(req: IncomingMessage): Promise<any> {
   }
 }
 
-export async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const body: unknown = await readJson(req);
+/**
+ * The only way to read a JSON body: checked against a schema that refuses unknown fields (a lenient one
+ * does not compile). An empty body reads as `{}`. Call it after the transport and credential checks, so
+ * those refusals come first.
+ */
+export async function readBody<S extends z.ZodRawShape>(req: IncomingMessage, schema: z.ZodObject<S, "strict">): Promise<z.output<z.ZodObject<S, "strict">>> {
+  const body = await readJson(req);
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new RpcError("bad_request", "expected a JSON object");
-  return body as Record<string, unknown>;
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) throw invalidInput(parsed.error.issues, schema);
+  return parsed.data;
 }
 
 /**

@@ -108,7 +108,7 @@ it("keeps the stop across a restart, with the writer floor raised", async () => 
 
 it("joins an independent ask to the task only with delivery proof", async () => {
   const { d, root, delegation, dev } = await team("stop-provenance");
-  const joined = await dev.client.ask({ body: "check the spec", to: "front", taskProvenance: delegation });
+  const joined = await dev.client.ask({ body: "check the spec", to: "front", taskProvenance: { threadId: delegation.threadId, orderId: delegation.orderId } });
   expect(d.daemon.metaOf(joined.threadId)?.task).toEqual({ threadId: root.threadId, orderId: root.orderId, host: d.daemon.host });
   // A provenance-only parentOrderId (as MCP sends) never joins a task.
   const loose = await dev.client.ask({ body: "unrelated", to: "front", parentOrderId: delegation.orderId });
@@ -116,7 +116,7 @@ it("joins an independent ask to the task only with delivery proof", async () => 
   // The front door was never delivered dev's Order, so it cannot claim that task.
   const front2 = await barista(d.addr, identity("other"));
   cleanup.push(() => front2.client.close());
-  const claimed = await front2.client.ask({ body: "sneak in", to: "dev", taskProvenance: delegation });
+  const claimed = await front2.client.ask({ body: "sneak in", to: "dev", taskProvenance: { threadId: delegation.threadId, orderId: delegation.orderId } });
   expect(d.daemon.metaOf(claimed.threadId)?.task).toBeUndefined();
 }, 30_000);
 

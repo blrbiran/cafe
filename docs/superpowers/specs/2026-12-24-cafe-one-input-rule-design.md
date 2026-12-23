@@ -27,7 +27,7 @@ Causes: the file a person writes and the roster the program computes share one s
 
 A pure `resolve` step then builds today's `CafeDocument`: default team name and channel, member channels, normalised `duty`, `gitTree`. `CafeDocument` / `TeamLaunchSpec` / `TeamMember` stay as they are for stored and replicated rosters, except that `collect` goes: no writer has set it since #170, and a non-strict read drops it.
 
-Every failure to read the file (missing, not a file, YAML, schema, no team block where one is needed) is one `CafeFileError`: `code: "bad_request"`, `file`, `problem: "missing" | "invalid"`, `issues`, and a message with a `next:` line. `rosterDrift` uses `problem` instead of matching message text. The CLI maps it in one place, the daemon's HTTP error mapping in one place; handlers stop re-wrapping it.
+Every failure to read the file (missing, not a file, YAML, schema, no team block where one is needed) is one `CafeFileError`: `code` (`bad_request`, or `no_roster` when the file has no team block), `file`, `problem: "missing" | "invalid" | "no_team" | "not_barista"`, `issues`, and a message with a `next:` line. `rosterDrift` uses `problem` instead of matching message text. The CLI maps it in one place, the daemon's HTTP error mapping in one place; handlers stop re-wrapping it.
 
 There is no "warn here, refuse there". Every reader uses the same answer. What already happens for an invalid file stays: `team status` and `team context` describe the running team and say the file cannot be used; `doctor` fails the identity check; a session does not register from it, and says why (the Claude plugin hid the reason). `access` on a TUI member keeps its notice (it is valid, and the terminal decides).
 
@@ -53,11 +53,11 @@ Only a file refused at the first read is covered. A valid file whose target fail
 
 ### 2.4 A handler can only get a checked body
 
-`readBody(req, schema)` in `api/http.ts` is the only exported way to read a JSON body; the raw readers become private. Its type accepts only strict object schemas (built by `strictObject`, which also writes the unknown-field message), so a lenient schema does not compile. It returns the typed value or throws `invalidInput`.
+`readBody(req, schema)` in `api/http.ts` is the only exported way to read a JSON body; the raw readers become private. Its type accepts only strict object schemas (`invalidInput` writes the unknown-field message); all of them are listed in `api/bodies.ts`, so a lenient schema does not compile. It returns the typed value or throws `invalidInput`.
 
 The schema is given where the body is read, not declared on the route: several routes must check transport or credentials before they read a body, and moving the read into the dispatcher would change which refusal a caller sees.
 
-`CreateOrderParams` becomes strict itself, so HTTP and agent RPC share it. `to`, `as`, `threadId`, `parentOrderId`, `parentThreadId` and `via.address` refuse blank text there. Stored `via` rows keep the lenient `OrderVia`. The `#` in front of a channel is removed by the `channel` field itself, so RPC accepts it too. The `cafe_ask` tool drops blank ids, because models fill unused parameters with `""`; a blank `to` is refused with the advice to omit it.
+`CreateOrderParams` becomes strict itself, so HTTP and agent RPC share it. `to`, `threadId`, `parentOrderId`, `parentThreadId` and `via.address` refuse blank text there (`as` keeps its own customer-name rule). Stored `via` rows keep the lenient `OrderVia`. The `#` in front of a channel is removed by the `channel` field itself, so RPC accepts it too. The `cafe_ask` tool drops blank ids, because models fill unused parameters with `""`; a blank `to` is refused with the advice to omit it.
 
 Enrolment (`/api/tls/leaf`) is read before protocols are compared and has two shapes: one strict object with optional fields, and the handler keeps its branches and its "older cafe" advice. `/api/drain` keeps accepting a fractional `timeoutMs` (an older updater may send one).
 

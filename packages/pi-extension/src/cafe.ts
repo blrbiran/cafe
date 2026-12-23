@@ -2106,15 +2106,19 @@ export default function cafe(pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal) {
       const c = requireClient();
+      // Models fill parameters they do not use with "". A blank id means "none"; a blank recipient
+      // could mean anything, so it is never turned into "ask whoever fits".
+      if (params.to !== undefined && !params.to.trim()) throw new Error("`to` is blank: name a recipient, or omit it to let the router decide.");
+      const followUp = params.threadId?.trim() || undefined;
       // #120/#197 rev.4: delegation needs one explicit recipient and a parent binding — either the
       // active Order, or explicit parent IDs carried by a delegation wake (so a second step runs
       // after the parent Order closed).
-      if (params.delegate && (!params.to || params.threadId || params.escalate || params.broadcast)) {
+      if (params.delegate && (!params.to || followUp || params.escalate || params.broadcast)) {
         throw new Error("Delegation requires one explicit recipient, without threadId, escalate, or broadcast.");
       }
       const parent = params.escalate || params.delegate ? current?.handle.order : undefined;
-      const parentOrderId = params.parentOrderId ?? parent?.orderId;
-      const parentThreadId = params.parentThreadId ?? parent?.threadId;
+      const parentOrderId = params.parentOrderId?.trim() || parent?.orderId;
+      const parentThreadId = params.parentThreadId?.trim() || parent?.threadId;
       if (params.delegate && (!parentOrderId || !parentThreadId)) {
         throw new Error("Delegation requires the parent Thread and Order: pass parentThreadId and parentOrderId from the wake, or delegate from inside an active Order.");
       }
@@ -2123,7 +2127,7 @@ export default function cafe(pi: ExtensionAPI) {
           const res = await c.ask({
             body: params.body,
             to: params.to,
-            threadId: params.escalate ? undefined : params.threadId,
+            threadId: params.escalate ? undefined : followUp,
             parentOrderId,
             parentThreadId,
             escalate: params.escalate || undefined,
@@ -2140,7 +2144,7 @@ export default function cafe(pi: ExtensionAPI) {
         } catch (err) {
           const code = (err as { code?: string })?.code;
           if (code === "thread_busy") {
-            throw new Error(`Thread ${params.threadId} still has an open Order; wait for its replies (cafe-reply messages) before following up.`);
+            throw new Error(`Thread ${followUp} still has an open Order; wait for its replies (cafe-reply messages) before following up.`);
           }
           if (code && err instanceof Error && !("orderId" in err)) {
             throw Object.assign(new Error(`${code}: ${err.message}`, { cause: err }), { code });

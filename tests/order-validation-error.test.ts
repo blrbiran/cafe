@@ -100,9 +100,9 @@ describe("POST /api/orders validation errors are one line with bounded issues (#
     const d = await startDaemon("validation-other", { mode: "root", bind: "127.0.0.1" });
     cleanup.push(d.stop);
 
-    const res = await fetch(`http://${d.addr}/api/channels/default/hidden`, { method: "POST", body: "{}" });
+    const res = await fetch(`http://${d.addr}/api/agents/rename`, { method: "POST", body: JSON.stringify({ address: "a@b" }) });
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: "bad_request", message: "hidden (true or false) required" });
+    expect(await res.json()).toEqual({ error: "bad_request", message: "displayName, alias or removeAlias is required" });
   });
 });
 

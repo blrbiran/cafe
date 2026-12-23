@@ -125,7 +125,7 @@ describe("HTTP management JSON objects", () => {
         body: JSON.stringify({ clarificationOrderId: "published", text: 42 }),
       });
       expect(res.status).toBe(400);
-      expect(await res.json()).toEqual({ error: "bad_request", message: "answer text must be 1–12000 characters" });
+      expect(await res.json()).toMatchObject({ error: "bad_request", message: "text: Expected string, received number" });
       expect(catchUp).not.toHaveBeenCalled();
     } finally {
       catchUp.mockRestore();
@@ -160,16 +160,16 @@ describe("HTTP management JSON objects", () => {
       method: "POST", headers: { "content-type": "application/json" }, body: "{}",
     });
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: "bad_request", message: "olderThanDays (>= 1) required" });
+    expect(await res.json()).toMatchObject({ error: "bad_request", message: "olderThanDays: Required" });
   });
 
-  it("preserves an Order schema issue for a JSON null body", async () => {
+  it("answers a JSON null Order as every other body that is not an object", async () => {
     const d = await startDaemon("json-order-shape", { mode: "root", bind: "127.0.0.1" });
     cleanup.push(d.stop);
     const res = await fetch(`http://${d.addr}/api/orders`, {
       method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "a".repeat(64) }, body: "null",
     });
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error: "bad_request", issues: [{ path: "(root)", code: "invalid_type" }] });
+    expect(await res.json()).toEqual({ error: "bad_request", message: "expected a JSON object" });
   });
 });

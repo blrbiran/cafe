@@ -11,13 +11,12 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { readCafeFile, readTeamRoster } from "@cafe/protocol/cafe-file";
-import { invalidInput, RpcError } from "@cafe/protocol/peer";
+import { RpcError } from "@cafe/protocol/peer";
 import { channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
-import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions, syncRequired } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
@@ -31,8 +30,9 @@ import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { existingDirectory } from "./path-errors.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
+import { Body } from "./api/bodies.ts";
 import { receiveUpload } from "./api/artifact-upload.ts";
-import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
+import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readBody, send, tokenOf } from "./api/http.ts";
 import { updateHealth, type UpdateHealth } from "./release/health.ts";
 import { applyFile, followNow, rollbackNow } from "./release/commands.ts";
 
@@ -45,9 +45,6 @@ async function routerModels(search?: string): Promise<string[]> {
   const q = search?.toLowerCase();
   return q ? modelCache.models.filter((m) => m.toLowerCase().includes(q)) : modelCache.models;
 }
-
-/** Barista kinds `cafe barista start --agent` accepts; anything else (a raw `bin`) is refused (#65). */
-const AGENT_NAMES = ["pi", "omp", "codex", "claude"] as const;
 
 /**
  * The UI is a local app: nothing loads from elsewhere, styles are Tailwind classes plus a few inline
@@ -626,33 +623,18 @@ interface Route {
   handler: (c: ApiContext, match: RegExpExecArray) => unknown;
 }
 
-function assertSettingInstance(daemon: Daemon, instance: unknown): void {
-  if (instance === undefined) return; // an explicitly selected daemon
-  const expected = instance as { homeId?: unknown; pid?: unknown; startedAt?: unknown } | null;
-  if (!expected || typeof expected !== "object" || expected.homeId !== homeId(daemon.store.home) ||
-      expected.pid !== process.pid || expected.startedAt !== daemon.startedAt) {
+function assertSettingInstance(daemon: Daemon, expected?: { homeId: string; pid: number; startedAt: number }): void {
+  if (!expected) return; // an explicitly selected daemon
+  if (expected.homeId !== homeId(daemon.store.home) || expected.pid !== process.pid || expected.startedAt !== daemon.startedAt) {
     throw new RpcError("conflict", "the selected daemon changed; no setting was saved");
   }
 }
 
 function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise<unknown>): Route {
   return { method: "POST", path, handler: async ({ daemon, req, res }) => {
-    const { host } = await readJsonObject(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
+    const { host } = await readBody(req, Body.hostAction);
     return send(res, 200, await run(daemon, host));
   } };
-}
-
-function hostNameEdit({ displayName, aliases, removeAliases }: Record<string, unknown>) {
-  if (displayName !== undefined && typeof displayName !== "string") throw new RpcError("bad_request", "displayName must be a string");
-  const list = (value: unknown, field: string): string[] | undefined => {
-    if (value === undefined) return undefined;
-    if (!Array.isArray(value) || !value.every((item): item is string => typeof item === "string")) {
-      throw new RpcError("bad_request", `${field} must be a string array`);
-    }
-    return value;
-  };
-  return { displayName, aliases: list(aliases, "aliases"), removeAliases: list(removeAliases, "removeAliases") };
 }
 
 /** Use only after the HTTP read gate; Agent and Observer have separate, narrower scopes. */
@@ -709,14 +691,11 @@ const ROUTES: Route[] = [
     return send(res, 200, { models: await routerModels(url.searchParams.get("search") ?? undefined) });
   } },
   { method: "POST", path: "/api/router", handler: async ({ daemon, req, res }) => {
-    const body = await readJsonObject(req);
-    if (Object.keys(body).length !== 1 || (body.model !== null && typeof body.model !== "string")) {
-      throw new RpcError("bad_request", "expected only model, a string or null");
-    }
-    return send(res, 200, await daemon.setRouterModel(body.model));
+    const { model } = await readBody(req, Body.router);
+    return send(res, 200, await daemon.setRouterModel(model));
   } },
   { method: "POST", path: "/api/router/settings", handler: async ({ daemon, req, res }) => {
-    const { key, value, instance } = await readJsonObject(req);
+    const { key, value, instance } = await readBody(req, Body.routerSettings);
     assertSettingInstance(daemon, instance);
     return send(res, 200, await daemon.setRouterSetting(parseRouterEdit(key, value)));
   } },
@@ -738,16 +717,7 @@ const ROUTES: Route[] = [
     // its Root for a leaf over TLS (#91: adding a VPN address must not need a restart on either side).
     const ca = daemon.tlsContext;
     if (!ca?.renew) return send(res, 400, { error: "tls_off", message: "TLS is off (security.mode: plaintext)" });
-    const body = await readJsonObject(req);
-    const names = (key: "sans" | "extra"): string[] | undefined => {
-      const value = body[key];
-      if (value === undefined) return;
-      if (!Array.isArray(value) || !value.every((v) => typeof v === "string" && validSanName(v))) {
-        throw new RpcError("bad_request", `${key}: ${SAN_REQUIREMENT}`);
-      }
-      return value.map((v: string) => v.trim());
-    };
-    const sans = names("sans"), extra = names("extra");
+    const { sans, extra } = await readBody(req, Body.tlsRenew);
     // The CLI saved extra names to config.yml before this request. Only adopt them in memory
     // after the corresponding leaf can actually be served.
     await ca.renew(sans?.length ? sans : extra?.length ? [...new Set([...daemon.desiredSans(), ...extra])] : undefined);
@@ -779,16 +749,14 @@ const ROUTES: Route[] = [
     // so hand back a command that works; another device gets the same template, never the token.
     if (!isLoopback(req)) throw new RpcError("forbidden", "join commands are generated on the Root itself");
     if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
-    const body = await readJsonObject(req);
-    if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
-    if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
+    const body = await readBody(req, Body.joinCommand);
     // #249/#247: a loopback request may already read the token from /api/settings, and the token is
     // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
     // The command a person copies from the Web therefore runs as-is on the machine they are sitting at.
     // A removed machine is invited back with `--replace` (its revoked binding's revision is pinned).
     // Only a revoked one: replacing an enrolled machine that is merely offline hands its Host ID and
     // name to a new key, which is the operator credential's to authorize (`/api/host/invites`).
-    if (typeof body.replaceHost === "string" && body.replaceHost && !daemon.removedHosts().some((r) => r.host === body.replaceHost)) {
+    if (body.replaceHost && !daemon.removedHosts().some((r) => r.host === body.replaceHost)) {
       throw new RpcError("operator_required", `'${body.replaceHost}' was not removed from the network; to re-key a machine, run \`cafe host invite --replace ${body.replaceHost}\` on this Root`);
     }
     const { invite, commands, join } = mintJoinCommands(daemon, body.replaceHost
@@ -800,17 +768,14 @@ const ROUTES: Route[] = [
     });
   } },
   { method: "POST", path: "/api/host/invites", operator: "run `cafe host invite` on this Root using its local operator credential", handler: async ({ daemon, req, res }) => {
-    const body = await readJsonObject(req);
-    if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
-    if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
+    const body = await readBody(req, Body.hostInvite);
     const { invite, commands, addresses } = mintJoinCommands(daemon, { name: body.name, replaceHost: body.replaceHost });
     return send(res, 200, { ...invite, command: commands[0]!, otherAddresses: addresses.slice(1) });
   } },
   { method: "POST", path: "/api/tls/challenge", handler: async ({ daemon, req, res }) => {
     if (!daemon.isRoot || (req.socket as { encrypted?: boolean }).encrypted !== true) return send(res, 403, { error: "tls_required", message: "renewal challenges are only issued over the Root's verified TLS port" });
     if (!daemon.acceptsNetworkToken(tokenOf(req))) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required" });
-    const body = await readJsonObject(req);
-    if (typeof body.hostId !== "string" || !body.hostId) throw new RpcError("bad_request", "hostId is required");
+    const body = await readBody(req, Body.tlsChallenge);
     return send(res, 200, daemon.issueHostChallenge(body.hostId));
   } },
   { method: "POST", path: "/api/tls/leaf", handler: async ({ daemon, req, res }) => {
@@ -819,20 +784,16 @@ const ROUTES: Route[] = [
       return send(res, 403, { error: "tls_required", message: "Host enrollment requires the Root's verified TLS address" });
     }
     if (!daemon.acceptsNetworkToken(tokenOf(req))) return send(res, 401, { error: "unauthorized", message: "a matching Root token is required for Host enrollment" });
-    const body = await readJsonObject(req);
+    const body = await readBody(req, Body.tlsLeaf);
     if (typeof body.hostId === "string" && typeof body.nonce === "string" && typeof body.signature === "string" && typeof body.publicKey === "string") {
-      if (!Array.isArray(body.sans) || !body.sans.every((value: unknown) => typeof value === "string")) {
-        throw new RpcError("bad_request", "sans must be a string array");
-      }
+      if (!body.sans) throw new RpcError("bad_request", "sans must be a string array");
       const renewed = await daemon.renewHostLeaf({ hostId: body.hostId, nonce: body.nonce, signature: body.signature, publicKey: body.publicKey, sans: body.sans });
       return send(res, 200, renewed);
     }
     if (typeof body.inviteCode !== "string" || typeof body.requestId !== "string" || typeof body.publicKey !== "string") {
       return send(res, 403, { error: "invite_required", message: "redeem a one-use invite from `cafe host invite`" });
     }
-    if (!Array.isArray(body.sans) || body.sans.length === 0 || !body.sans.every((value: unknown) => typeof value === "string" && value.trim())) {
-      throw new RpcError("bad_request", "sans must be a non-empty string array");
-    }
+    if (!body.sans?.length) throw new RpcError("bad_request", "sans must be a non-empty string array");
     if (typeof body.hostId !== "string" || typeof body.host !== "string" || typeof body.settled !== "boolean" || typeof body.signature !== "string") {
       throw new RpcError("bad_request", "the joining machine runs an older cafe that does not send its identity; update cafe on this machine, then run the command again");
     }
@@ -847,19 +808,15 @@ const ROUTES: Route[] = [
     return send(res, 200, daemon.agentsView());
   } },
   { method: "POST", path: "/api/host", handler: async ({ daemon, req, res }) => {
-    const { displayName, aliases, removeAliases } = hostNameEdit(await readJsonObject(req));
+    const { displayName, aliases, removeAliases } = await readBody(req, Body.host);
     return send(res, 200, daemon.setHostIdentity(displayName, aliases, removeAliases));
   } },
   { method: "POST", path: "/api/hosts/rename", handler: async ({ daemon, req, res }) => {
-    const body = await readJsonObject(req);
-    if (typeof body.host !== "string" || !body.host) throw new RpcError("bad_request", "host is required");
-    const { displayName, ...edit } = hostNameEdit(body);
-    return send(res, 200, daemon.renameHost(body.host, displayName, edit));
+    const { host, displayName, ...edit } = await readBody(req, Body.hostRename);
+    return send(res, 200, daemon.renameHost(host, displayName, edit));
   } },
   { method: "POST", path: "/api/hosts/address", handler: async ({ daemon, req, res }) => {
-    const { host, url } = await readJsonObject(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
-    if (url !== null && (typeof url !== "string" || !url.trim())) throw new RpcError("bad_request", "url must be a host:port string or null");
+    const { host, url } = await readBody(req, Body.hostAddress);
     return send(res, 200, await daemon.setHostAddress(host, url === null ? null : url.trim()));
   } },
   hostAction("/api/hosts/forget", (daemon, host) => daemon.forgetHost(host)),
@@ -867,11 +824,10 @@ const ROUTES: Route[] = [
   hostAction("/api/hosts/test", (daemon, host) => daemon.testHost(host)),
   hostAction("/api/hosts/reconnect", (daemon, host) => daemon.reconnectHost(host)),
   { method: "POST", path: "/api/agents/rename", handler: async ({ daemon, req, res }) => {
-    const { address, displayName, alias, removeAlias } = await readJsonObject(req);
-    if (typeof address !== "string" || !address) throw new RpcError("bad_request", "address is required");
-    if (typeof displayName === "string" && displayName.trim()) return send(res, 200, await daemon.renameAgentAny(address, displayName.trim()));
-    if (typeof alias === "string" && alias.trim()) return send(res, 200, await daemon.aliasAgentAny(address, alias.trim()));
-    if (typeof removeAlias === "string" && removeAlias.trim()) return send(res, 200, await daemon.removeAgentAliasAny(address, removeAlias.trim()));
+    const { address, displayName, alias, removeAlias } = await readBody(req, Body.agentRename);
+    if (displayName?.trim()) return send(res, 200, await daemon.renameAgentAny(address, displayName.trim()));
+    if (alias?.trim()) return send(res, 200, await daemon.aliasAgentAny(address, alias.trim()));
+    if (removeAlias?.trim()) return send(res, 200, await daemon.removeAgentAliasAny(address, removeAlias.trim()));
     throw new RpcError("bad_request", "displayName, alias or removeAlias is required");
   } },
   { method: "GET", path: "/api/routing/hints", handler: async ({ daemon, res }) => {
@@ -924,10 +880,9 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/config", handler: async ({ daemon, req, res }) => {
     // A small whitelist: these are restart-required values the Web Settings may edit.
-    const { advertise, retentionDays } = await readJsonObject(req);
+    const { advertise, retentionDays } = await readBody(req, Body.config);
     const address = typeof advertise === "string" ? parseAdvertiseAddress(advertise) : undefined;
     if (advertise !== undefined && advertise !== null && !address) throw new RpcError("bad_request", ADVERTISE_REQUIREMENT);
-    if (retentionDays !== undefined && retentionDays !== null && (typeof retentionDays !== "number" || !Number.isInteger(retentionDays) || retentionDays < 1)) throw new RpcError("bad_request", "retentionDays must be a positive integer or null");
     patchConfig(daemon.store.home, [
       ...(advertise === undefined ? [] : [[["advertise"], address]] as const),
       ...(retentionDays === undefined ? [] : [[["retention", "days"], retentionDays ?? undefined]] as const),
@@ -942,13 +897,8 @@ const ROUTES: Route[] = [
     return send(res, 200, daemon.doctor(webStale(), buildBehind()));
   } },
   { method: "POST", path: "/api/artifacts/preflight", handler: async ({ daemon, req, res }) => {
-    const body = await readJsonObject(req);
-    const sizes = body.sizes;
-    if (!Array.isArray(sizes) || !sizes.every((size): size is number => typeof size === "number" && Number.isSafeInteger(size) && size >= 0)) {
-      throw new RpcError("bad_request", "sizes must be an array of non-negative integers");
-    }
-    if (body.threadId !== undefined && typeof body.threadId !== "string") throw new RpcError("bad_request", "threadId must be a string");
-    daemon.artifacts.checkSizes(sizes, body.threadId);
+    const { sizes, threadId } = await readBody(req, Body.artifactPreflight);
+    daemon.artifacts.checkSizes(sizes, threadId);
     return send(res, 200, { ok: true });
   } },
   { method: "POST", path: "/api/artifacts", handler: async ({ daemon, req, res, url }) => {
@@ -1005,8 +955,7 @@ const ROUTES: Route[] = [
   { method: "POST", path: "/api/owner/pair-codes", handler: async ({ daemon, req, res }) => {
     requireOperator(daemon, req, "linking a browser requires the local operator credential (run `cafe web` on this machine)");
     const owner = req.headers["x-cafe-order-owner"];
-    const { remote } = await readJsonObject(req);
-    if (remote !== undefined && typeof remote !== "boolean") throw new RpcError("bad_request", "remote must be a boolean");
+    const { remote } = await readBody(req, Body.pairCode);
     const https = remote ? daemon.webHttps()?.[0] : undefined;
     const token = remote ? daemon.config.token : undefined;
     if (remote && (!https || !token)) {
@@ -1019,7 +968,7 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/owner/pair", handler: async ({ daemon, req, res }) => {
     const key = ownerOverSafeTransport(req, "linking a browser remotely requires HTTPS");
-    const { code } = await readJsonObject(req);
+    const { code } = await readBody(req, Body.pair);
     return send(res, 200, daemon.redeemPairCode(code, key));
   } },
   { method: "DELETE", path: "/api/owner/pair", handler: async ({ daemon, req, res }) => {
@@ -1103,9 +1052,8 @@ const ROUTES: Route[] = [
     return send(res, 200, results.map((result) => ({ ...result, meta: byId.get(result.meta.threadId) ?? result.meta })));
   } },
   { method: "POST", path: "/api/prune", handler: async ({ daemon, req, res }) => {
-    const { olderThanDays, dryRun } = await readJsonObject(req);
-    if (typeof olderThanDays !== "number" || olderThanDays < 1) throw new RpcError("bad_request", "olderThanDays (>= 1) required");
-    return send(res, 200, daemon.prune(olderThanDays, dryRun !== false));
+    const { olderThanDays, dryRun } = await readBody(req, Body.prune);
+    return send(res, 200, daemon.prune(olderThanDays, dryRun));
   } },
   { method: "GET", path: "/api/channels", handler: async ({ daemon, res, url }) => {
     return send(res, 200, daemon.channels({ all: url.searchParams.get("all") === "1" }));
@@ -1113,9 +1061,8 @@ const ROUTES: Route[] = [
   // #119: hide a channel from the lists (never renames or deletes); new activity or a team brings it back.
   { method: "POST", path: /^\/api\/channels\/([^/]+)\/hidden$/, handler: async ({ daemon, req, res }, match) => {
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "hiding a channel requires loopback access or HTTPS");
-    const body = await readJsonObject(req);
-    if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
-    return send(res, 200, daemon.setChannelHidden(channelArg(decodeURIComponent(match[1]!))!, body.hidden));
+    const { hidden } = await readBody(req, Body.channelHidden);
+    return send(res, 200, daemon.setChannelHidden(channelArg(decodeURIComponent(match[1]!))!, hidden));
   } },
   { method: "GET", path: /^\/api\/channels\/([^/]+)\/threads$/, handler: async ({ daemon, res, url }, match) => {
     const timestamp = (name: "after" | "before"): number | undefined => {
@@ -1167,9 +1114,8 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/mirrors/abandon", handler: async ({ daemon, req, res }) => {
     if (!isLoopback(req)) throw new RpcError("unauthorized", "setting copies aside is local only");
-    const body = await readJsonObject(req);
-    if (typeof body.host !== "string" || !body.host) throw new RpcError("bad_request", "host required");
-    return send(res, 200, daemon.abandonCopies(body.host, body.yes === true));
+    const { host, yes } = await readBody(req, Body.abandonCopies);
+    return send(res, 200, daemon.abandonCopies(host, yes));
   } },
   { method: "DELETE", path: /^\/api\/threads\/([^/]+)$/, handler: async ({ daemon, req, res }, match) => {
     if (!isLoopback(req)) throw new RpcError("unauthorized", "deleting a Thread is local only");
@@ -1194,12 +1140,7 @@ const ROUTES: Route[] = [
     if (!isLoopback(req) && (req.socket as { encrypted?: boolean }).encrypted !== true) {
       throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");
     }
-    const raw = await readJson(req) as Record<string, unknown> | undefined;
-    // #415: `channel` reads as every other channel argument does (`#name` or `name`).
-    // The Order schema validates it, so a bad name is reported with the other field issues (#383).
-    if (raw && typeof raw === "object" && typeof raw.channel === "string") raw.channel = channelWithoutHash(raw.channel);
-    const parsed = CreateOrderParams.safeParse(raw);
-    if (!parsed.success) throw invalidInput(parsed.error.issues);
+    const order = await readBody(req, Body.order);
     const ownerKey = req.headers["x-cafe-order-owner"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if (typeof ownerKey !== "string" && typeof connectorKey !== "string") {
@@ -1210,7 +1151,7 @@ const ROUTES: Route[] = [
     }
     const hint = req.headers["x-cafe-roster-hint"];
     return send(res, 200, await daemon.createOrder(
-      parsed.data,
+      order,
       undefined,
       typeof ownerKey === "string" ? ownerKey : undefined,
       typeof connectorKey === "string" ? { kind: "connector", credential: connectorKey } : undefined,
@@ -1219,7 +1160,7 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/clarifications\/([^/]+)\/answer$/, handler: async ({ daemon, req, res }, match) => {
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote clarification answers require HTTPS");
-    const { clarificationOrderId, text } = await readJsonObject(req);
+    const { clarificationOrderId, text } = await readBody(req, Body.clarificationAnswer);
     const ownerKey = req.headers["x-cafe-order-owner"];
     return send(res, 200, await daemon.answerClarification(match[1]!, match[2]!, { clarificationOrderId, text }, typeof ownerKey === "string" ? ownerKey : undefined));
   } },
@@ -1232,28 +1173,27 @@ const ROUTES: Route[] = [
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/report$/, handler: async ({ daemon, req, res }, match) => {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote reports require HTTPS");
-    const body = await readJson(req);
+    const { text, as: asMember } = await readBody(req, Body.report);
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
     if (operatorKey !== undefined) requireOperator(daemon, req, "operator reports require the local operator credential on the Order's Host");
     const wrong = wrongOrderInThread(daemon, match[1]!, match[2]!);
     if (wrong) return send(res, 400, wrong);
-    return send(res, 200, await daemon.reportAsOwner(match[1]!, match[2]!, String(body?.text ?? ""), {
+    return send(res, 200, await daemon.reportAsOwner(match[1]!, match[2]!, text, {
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       operator: typeof operatorKey === "string",
-      asMember: typeof body?.as === "string" ? body.as : undefined,
+      asMember,
     }));
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/cancel$/, handler: async ({ daemon, req, res }, match) => {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote cancellation requires HTTPS");
-    const input = match[2] ? undefined : await readJson(req);
-    const orderId = match[2] ?? input?.orderId;
+    const orderId = match[2] ?? (await readBody(req, Body.cancel)).orderId;
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
-    if (typeof orderId === "string" && orderId) {
+    if (orderId) {
       const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
       if (wrong) return send(res, 400, wrong);
     }
@@ -1295,9 +1235,9 @@ const ROUTES: Route[] = [
     }));
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, operator: "operator replies require the local operator credential on the Order-owning Host", handler: async ({ daemon, req, res }, match) => {
-    const p = await readJson(req);
-    const orderId = match[2] ?? p?.orderId;
-    if (typeof orderId !== "string" || !orderId || typeof p?.agent !== "string" || !p.agent || typeof p.text !== "string") throw new RpcError("bad_request", "orderId, agent and text are required");
+    const p = await readBody(req, Body.reply);
+    const orderId = match[2] ?? p.orderId;
+    if (!orderId) throw new RpcError("bad_request", "orderId is required");
     const wrong = wrongOrderInThread(daemon, match[1]!, orderId);
     if (wrong) return send(res, 400, wrong);
     return send(res, 200, daemon.replyAs(match[1]!, { ...p, orderId }));
@@ -1307,10 +1247,7 @@ const ROUTES: Route[] = [
     return send(res, 200, { ok: true });
   } },
   { method: "POST", path: "/api/team-relocate", operator: "team relocation requires the local operator credential", handler: async ({ daemon, req, res }) => {
-    const input = await readJsonObject(req);
-    if (typeof input.oldRosterDir !== "string" || !input.oldRosterDir || typeof input.newRosterDir !== "string" || !input.newRosterDir) {
-      throw new RpcError("bad_request", "oldRosterDir and newRosterDir are required");
-    }
+    const input = await readBody(req, Body.teamRelocate);
     try {
       const oldRoot = existingDirectory(resolve(input.oldRosterDir));
       const newRoot = existingDirectory(resolve(input.newRosterDir));
@@ -1341,9 +1278,7 @@ const ROUTES: Route[] = [
   // is refused before any effect, so a running team keeps its last applied roster (Round 186).
   { method: "POST", path: "/api/team-sync", handler: async ({ daemon, req, res }) => {
     if (!isLoopback(req)) throw new RpcError("operator_required", "sync a team from its own Host");
-    const input = await readJsonObject(req);
-    if (typeof input.rosterDir !== "string" || !input.rosterDir) throw new RpcError("bad_request", "rosterDir is required");
-    if (input.dryRun !== undefined && typeof input.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
+    const input = await readBody(req, Body.teamSync);
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = resolve(input.rosterDir);
@@ -1365,19 +1300,15 @@ const ROUTES: Route[] = [
   // Starts members of the applied roster by NAME. The roster is read from disk, so a network caller
   // cannot choose which executable this Host runs (#65, #189).
   { method: "POST", path: "/api/team-start", handler: async ({ daemon, req, res }) => {
-    const input = await readJsonObject(req);
-    if (typeof input.rosterDir !== "string" || !input.rosterDir) throw new RpcError("bad_request", "rosterDir is required");
+    const input = await readBody(req, Body.teamStart);
     const names = input.members;
-    if (!Array.isArray(names) || !names.length || !names.every((name: unknown) => typeof name === "string" && name)) {
-      throw new RpcError("bad_request", "members must be a non-empty list of roster names");
-    }
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = resolve(input.rosterDir);
     return sup.withRosterOperation(rosterDir, () => {
       const { team } = readTeamRoster(rosterDir);
       const selected = team.members.filter((member) => names.includes(member.name));
-      const unknown = names.filter((name: string) => !selected.some((member) => member.name === name));
+      const unknown = names.filter((name) => !selected.some((member) => member.name === name));
       if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${team.members.map((member) => member.name).join(", ")}`);
       // v4-31: only sync applies a changed file; a start also respects safety holds.
       const synced = sup.syncedSpec?.(rosterDir);
@@ -1435,43 +1366,29 @@ const ROUTES: Route[] = [
     // #264: a deliberate person action clears tombstones nothing still refers to. Dry run by default
     // would be safer, but the route is only reachable with the token and the CLI defaults to dry run.
     if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "team prune requires loopback access or HTTPS");
-    const body = await readJsonObject(req);
-    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
-    return send(res, 200, daemon.pruneTeams({ dryRun: body.dryRun === true }));
+    return send(res, 200, daemon.pruneTeams(await readBody(req, Body.teamsPrune)));
   } },
   { method: "*", path: "/api/baristas", handler: async ({ daemon, req, res, url, m }) => {
     const sup = daemon.supervisor;
     if (m !== "POST" && !sup) throw new RpcError("unavailable", "barista supervisor disabled");
     if (m === "GET") return send(res, 200, sup!.list());
     if (m === "POST") {
-      const body = await readJsonObject(req);
-      // Unknown fields are refused, not ignored: `bin`/`args` used to start any local executable,
-      // and silently ignoring them would start the default pi instead (#65).
-      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread"]);
-      const extra = Object.keys(body).filter((k) => !allowed.has(k));
-      if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
+      const body = await readBody(req, Body.barista);
       const { dir, thread } = body;
-      // Only cafe's own agents (#65). A free-form `bin`/`args` meant any local executable could be
-      // started with any argv by any page that reached this API; `cafe barista start --agent` is the
-      // supported path and it never needed more than these fields.
-      if (typeof dir !== "string" || !dir) throw new RpcError("bad_request", "dir is required");
       // #461/#469 (specs 2026-12-20 remembered agents §7.6, one agent per .cafe §2.2): the runtime
       // defaults to the one this agent last ran with; with no option at all it starts exactly as last
       // time, where it last ran. Then the one validation below. No await from here to sup.start: a stop
       // cannot interleave with the lookup.
       const remembered = sup?.remembered(dir);
-      const { dir: runDir, agent, access, model, tui } = resumeOptions({ dir, agent: body.agent, access: body.access, model: body.model, tui: body.tui, thread }, remembered);
-      if (agent !== undefined && !AGENT_NAMES.some((name) => name === agent)) throw new RpcError("bad_request", `agent must be one of ${AGENT_NAMES.join(", ")}`);
-      if (access !== undefined && access !== "read-only" && access !== "workspace-write") throw new RpcError("bad_request", "access must be read-only or workspace-write");
+      const { dir: runDir, agent, access, model, tui } = resumeOptions(body, remembered);
       if (access === "workspace-write" && !isLoopback(req)) {
         throw new RpcError("operator_required", body.access === undefined
           ? "this agent last ran with write access: start it from its own Host, or pass --agent to start it read-only"
           : "start a write-enabled worker from the local Host");
       }
-      if (model !== undefined && (typeof model !== "string" || !/^[\w./:@-]+$/.test(model))) throw new RpcError("bad_request", "bad model name");
       if (model !== undefined && agent !== "codex" && agent !== "claude") throw new RpcError("bad_request", "model is for agent codex or claude");
       if (tui !== undefined && (tui !== true || agent !== "codex")) throw new RpcError("bad_request", "tui is for agent codex");
-      if (thread !== undefined && (!tui || typeof thread !== "string" || !/^[\w-]+$/.test(thread))) throw new RpcError("bad_request", "bad thread id (needs tui)");
+      if (thread !== undefined && !tui) throw new RpcError("bad_request", "thread needs tui");
       // pi and omp are the local extension binaries the supervisor already knows how to run.
       const native = agent === "codex" || agent === "claude" ? { agent } as const : agent === "omp" ? { bin: "omp" } : {};
       if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
@@ -1532,27 +1449,19 @@ const ROUTES: Route[] = [
     if (!isLoopback(req)) throw new RpcError("forbidden", "Codex sessions join from their own Host");
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
-    const { event, thread, dir, at, parent } = await readJsonObject(req) as { event?: unknown; thread?: unknown; dir?: unknown; at?: unknown; parent?: { pid?: unknown; lstart?: unknown } };
-    if (event !== "start" && event !== "end") throw new RpcError("bad_request", "event must be start or end");
-    if (typeof thread !== "string" || !/^[\w-]+$/.test(thread)) throw new RpcError("bad_request", "bad thread id");
-    if (typeof dir !== "string" || !dir.startsWith("/")) throw new RpcError("bad_request", "dir must be an absolute path");
-    if (typeof at !== "number" || !Number.isFinite(at)) throw new RpcError("bad_request", "at must be a time in ms");
-    if (parent !== undefined && (typeof parent?.pid !== "number" || typeof parent?.lstart !== "string" || !parent.lstart)) throw new RpcError("bad_request", "parent must be {pid, lstart}");
-    return send(res, 200, sup.codexSession({ event, thread, dir, at, ...(parent ? { parent: { pid: parent.pid as number, lstart: parent.lstart as string } } : {}) }));
+    return send(res, 200, sup.codexSession(await readBody(req, Body.codexSession)));
   } },
   { method: "POST", path: "/api/root", handler: async ({ daemon, req, res }) => {
-    const { root } = await readJsonObject(req);
-    if (typeof root !== "string" || !root) throw new RpcError("bad_request", "root required");
+    const { root } = await readBody(req, Body.root);
     return send(res, 200, { root: daemon.setRoot(root) });
   } },
   { method: "POST", path: "/api/root/settings", handler: async ({ daemon, req, res }) => {
-    const { root, instance } = await readJsonObject(req);
+    const { root, instance } = await readBody(req, Body.rootSettings);
     assertSettingInstance(daemon, instance);
-    if (typeof root !== "string") throw new RpcError("bad_request", "root is required");
     return send(res, 200, { root: daemon.setRoot(root), applied: true });
   } },
   { method: "POST", path: "/api/reload", handler: async ({ daemon, req, res }) => {
-    const { key } = await readJsonObject(req);
+    const { key } = await readBody(req, Body.reload);
     // Apply the saved Root synchronously; an unrelated model load cannot postpone it.
     let rootApplied = false;
     if ((key === undefined || key === "root") && !daemon.isRoot) {
@@ -1564,7 +1473,7 @@ const ROUTES: Route[] = [
         rootApplied = true;
       }
     }
-    if (typeof key === "string" && key !== "router" && !key.startsWith("router.")) return send(res, 200, { ok: true, ...daemon.routerStatus(), ...(rootApplied ? { rootApplied } : {}) });
+    if (key !== undefined && key !== "router" && !key.startsWith("router.")) return send(res, 200, { ok: true, ...daemon.routerStatus(), ...(rootApplied ? { rootApplied } : {}) });
     return send(res, 200, { ...await daemon.applySavedRouter(), ...(rootApplied ? { rootApplied } : {}) });
   } },
   { method: "POST", path: "/api/shutdown", handler: async ({ daemon, req, res }) => {
@@ -1588,21 +1497,15 @@ const ROUTES: Route[] = [
   } },
   { method: "POST", path: "/api/update/apply", handler: async ({ daemon, req, res }) => {
     requireOperator(daemon, req, "updating this machine requires the local operator credential");
-    const body = await readJsonObject(req);
-    if (typeof body.file !== "string" || !body.file) throw new RpcError("bad_request", "file is required");
-    if (body.sha256 !== undefined && (typeof body.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(body.sha256))) throw new RpcError("bad_request", "sha256 must be 64 hex characters");
-    return send(res, 202, await applyFile(updateHost(daemon), body.file, body.sha256 as string | undefined));
+    const { file, sha256 } = await readBody(req, Body.updateApply);
+    return send(res, 202, await applyFile(updateHost(daemon), file, sha256));
   } },
   { method: "POST", path: "/api/update/rollback", handler: async ({ daemon, req, res }) => {
     requireOperator(daemon, req, "updating this machine requires the local operator credential");
     return send(res, 202, await rollbackNow(updateHost(daemon)));
   } },
   { method: "POST", path: "/api/drain", handler: async ({ daemon, req, res }) => {
-    const body = await readJsonObject(req);
-    const timeoutMs = "timeoutMs" in body ? body.timeoutMs : 30_000;
-    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_DRAIN_MS) {
-      throw new RpcError("bad_request", `timeoutMs must be a finite duration from 0 to ${MAX_DRAIN_MS} milliseconds`);
-    }
+    const { timeoutMs } = await readBody(req, Body.drain);
     // Older clients multiplied decimal seconds directly. Ceil preserves their integer-clock wait.
     return send(res, 200, await daemon.drain(Math.ceil(timeoutMs)));
   } },
@@ -1633,10 +1536,7 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
       const root = dir ? existingDirectory(resolve(dir)) : undefined;
       return send(res, 200, daemon.localTeamPathGrants().filter((grant) => !root || grant.rosterRoot === root));
     }
-    const input = await readJsonObject(req);
-    if (typeof input.rosterDir !== "string" || !input.rosterDir || typeof input.member !== "string" || !input.member || typeof input.path !== "string" || !input.path) {
-      throw new RpcError("bad_request", "rosterDir, member and path are required");
-    }
+    const input = await readBody(req, Body.teamPath);
     const root = existingDirectory(resolve(input.rosterDir));
     const { team } = readTeamRoster(root);
     const target = existingDirectory(resolve(root, input.path));
