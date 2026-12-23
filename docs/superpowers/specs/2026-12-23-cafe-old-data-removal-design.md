@@ -56,7 +56,7 @@
 
 ### 3. 删除的代码
 
-- `store.ts`：`schemaV1`–`schemaV12`、`ensureEventColumns` 的补列部分、`rebuildEventTotalsIfNeeded`、`buildOriginAppliedIfNeeded`、`pruneOrphanParticipantsOnce`、`repairRows`、`withFinalReport`、`upgradeRepairs`、`startJournal` 的导入部分、`importJournal`、`journal_export` 的回退读取、`finishFollowupProjection`、`dropRegistryCache`、`rebuildWithoutRowid`。后三项在 0.2.0 启动时同步完成；实施时要先逐个确认这一点，不能确认的留下，或在 `finishBridge()` 里执行一次。
+- `store.ts`：`schemaV1`–`schemaV12`、`ensureEventColumns` 的补列部分、`rebuildEventTotalsIfNeeded`、`buildOriginAppliedIfNeeded`、`pruneOrphanParticipantsOnce`、`repairRows`、`withFinalReport`、`upgradeRepairs`、`startJournal` 的导入部分、`importJournal`、`journal_export` 的回退读取、`finishFollowupProjection`、`rebuildWithoutRowid`。后两项在 daemon 启动时同步完成，且排在 `startJournal` 前后（`daemon.ts` 里紧挨着），0.2.0 启动过一次就已做完。
 - `journal-import.ts`、`state-files.ts` 整个文件；`DaemonState.check` 里的 `corrupt:` 分支。
 - `/api/health` 的 `finalReplyAtBackfilled`、`finalReportBackfilled`、`upgradeRepairFailed`。
 - 只测这些步骤的测试；测试里拿 `importJournal` 造数据的，改用正常写入。
@@ -65,6 +65,7 @@
 
 - `prepareThreadHosts` 和 `backfillThreadHosts`：子机转为中心节点时仍要用，不是旧数据代码。
 - 搜索索引和参与者索引的后台补全：没有可靠办法证明做完了，删掉会让旧对话悄悄搜不到。代码不多，也能修复缺失的索引。
+- `dropRegistryCache`：子机转为中心节点时仍要用，不是旧数据代码。
 - `prepareChannelStats`：频道统计是可重建的派生数据，这是它的重建入口。
 - `legacyHistoryReplay376` 和 `bootstrapRosterWriteScopes`：前者关系到还没结案的 #376，后者是运行中的规则，都不在这次范围内。
 - 读旧事件和旧配置键的宽容处理：历史事件会一直存在，不属于这次范围。

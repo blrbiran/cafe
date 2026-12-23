@@ -86,7 +86,7 @@ The rules live in one file per subject, each with its decisions and the traps al
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
 1. 如果 npm 上还不是 0.2.0：打开 `v0.2.0` 的 release 运行，看停在哪一步（等审批，或有失败任务）。缺少 runner 或 npm 较慢时重跑失败任务，不用新 tag。
-2. npm 上已是 0.2.0：确认运行里的 `verify` 和 `announce` 通过，然后删除旧数据迁移代码（§7 第一条），并建议关闭 #457。
+2. npm 上已是 0.2.0：确认运行里的 `verify` 和 `announce` 通过，建议关闭 #457，然后按[计划](../superpowers/plans/2026-12-23-cafe-old-data-removal.md)删除旧数据代码。设计已评审并修订，可以直接开工。
 3. 测试者抽查下面的台账建议；有新问题先修。
 
 协议 10、schema v14 不变；未修改外部台账，未调用付费模型。
@@ -107,11 +107,13 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **验证。** 本机全量 3290 条通过、3 条跳过；类型检查、路由评测 74/74、发布冒烟（含可选依赖，并在没有 `node_modules` 的目录里跑过发布后验证）通过。用隔离的 TLS 双机把台账的复现命令全部重跑了一遍；记录流量的代理在明文端口上没有看到任何内容。`test:release --with-optional` 的路由检查从 Round 183 起就过时了（它读日志时路由还在加载，而平时没人带这个参数），已改为看 daemon 自己报告的结果。没有实测：两台真实机器，以及从 npm 下载后的那一步（要等第一次发布）。
 
-**第一次推 `v0.2.0` tag 失败，没有上传任何东西。** 运行 51337991449 的 `gate` 失败：按 tag 检出的仓库没有本地 `main`，压力测试和页面检查找不到基准。已修（`mergeBase` 会改用 `origin/main`）。旧 tag 指向 `fcdba4b3`，不含修复，重跑没有用；移动 tag 需要维护者同意。在 `main` 上演练发现不了这类问题。
+**第一次推 `v0.2.0` tag 失败，没有上传任何东西。** 运行 51337991449 的 `gate` 失败：按 tag 检出的仓库没有本地 `main`，压力测试和页面检查找不到基准。已修（`mergeBase` 会改用 `origin/main`）。旧 tag 指向 `fcdba4b3`，不含修复，重跑没有用；维护者同意后，tag 已移到 `87f2b5f3`，新的运行是 51346452765。在 `main` 上演练发现不了这类问题。
 
-**已知但没有修。** 在 `main` 上跑 `gate:release` 时，压力测试和页面检查只和上一个提交比较，所以最后一个提交只改文档或测试时会直接跳过；合并前要用 `--base <本轮开始前的提交>` 跑（本轮页面检查已这样跑过，写入量不变）。带空格的显示名不能用在 `--to agent@显示名` 里；明文模式的中心节点使用 IPv6 `advertise` 时没有提示。
+**tag 之后又修了三处，不在 0.2.0 里，随 0.2.1 发布。** `cafe update rollback --restore` 会恢复第一次尝试留下的旧备份，丢掉两次尝试之间写入的内容，现在取旧版打得开的最新一份（`restorableBackup`）；一个读不出的 Thread 会让参与者索引每次启动都从头失败，现在跳过并记日志；发布检查的页面写入量改为与上一个发布版比较，之前只比较上一个提交，常常什么也没测。压力测试仍与上一个提交比较。
 
-**需要人处理。** 外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。首次发布成功后，建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有这个工作流能发布。
+**已知但没有修。** 明文模式的中心节点使用 IPv6 `advertise` 时没有提示；要手动关掉加密才会遇到，不值得加代码。带空格的显示名不能用在 `--to agent@显示名` 里，这是既定规则：显示名随意取，地址用别名。
+
+**需要人处理。** 批准 `v0.2.0` 的发布：打开运行 51346452765，点 Review deployments，勾选 `npm`，点 Approve and deploy。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。首次发布成功后，建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有这个工作流能发布。
 
 **给台账维护者（只读，以下是建议；Round 183 的建议除下列各条外仍有效，见 [`history.md`](history.md)）。**
 
@@ -151,7 +153,7 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 
 Each line was checked against the code in Round 183; what is finished is described in [`code-map.md`](code-map.md) and the rule files, not here. Nothing below is planned until someone needs it.
 
-- **After 0.2.0 is on npm: delete the old-data code** (the schema v1–v13 ladder, the JSONL journal import, one-time backfills). The owner decided this on 2026-12-23: 0.2.0 is the bridge release, so an older Home goes through it. Update the release gate's upgrade check at the same time.
+- **After 0.2.0 is on npm: delete the old-data code** (the schema v1–v13 ladder, the JSONL journal import, one-time backfills). The owner decided this on 2026-12-23: 0.2.0 is the bridge release, so an older Home goes through it. Update the release gate's upgrade check at the same time. Design and plan: [`2026-12-23-cafe-old-data-removal-design.md`](../superpowers/specs/2026-12-23-cafe-old-data-removal-design.md).
 - **Web list virtualization and snapshot paging**: measured and deliberately not done (2026-12-21; `scripts/perf-read.ts`). At 20,000 Threads the first screen takes 0.87 s with no long task. Do it when a real Home shows a long task over ~100 ms or a person reports lag.
 - **A real Discord end-to-end run** needs the owner's bot token and the Message Content intent; the connector itself (attachments, nonce dedup, supervisor) is done and tested with a fake platform.
 - **Update**: canary or staged roll-out and Windows are not supported; `cafe daemon restart` still stops and starts instead of using `execve`.
