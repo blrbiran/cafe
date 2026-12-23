@@ -81,39 +81,33 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 184 — 台账新条目全部处理，机器名单落盘，发布后自动验证
+### Round 185 — 0.2.0 已发布，旧数据代码已删除
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
-1. 如果 npm 上还不是 0.2.0：打开 `v0.2.0` 的 release 运行，看停在哪一步（等审批，或有失败任务）。缺少 runner 或 npm 较慢时重跑失败任务，不用新 tag。
-2. npm 上已是 0.2.0：确认运行里的 `verify` 和 `announce` 通过，建议关闭 #457，然后按[计划](../superpowers/plans/2026-12-23-cafe-old-data-removal.md)删除旧数据代码。设计已评审并修订，可以直接开工。
-3. 测试者抽查下面的台账建议；有新问题先修。
+1. 测试者按下面的台账建议复验；有新问题先修。
+2. 维护者决定下一版的版本号（建议 0.3.0，见“需要人处理”），再按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布。说明草稿在 [`docs/releases/next.md`](../releases/next.md)。
 
-协议 10、schema v14 不变；未修改外部台账，未调用付费模型。
+0.2.0 已在 npm 上（运行 51346452765 全部通过，含发布后验证和 GitHub Release）。`main` 上协议仍是 10，schema 是 **15**。未修改外部台账，未调用付费模型。
 
-**维护者的决定（2026-12-23）。** 按新方案处理全部条目；`cafe daemon status` 在 daemon 未运行时返回 1（改掉 Round 183 对 #492 的决定）；全部通过后由 agent 推送 `v0.2.0` tag，维护者只点批准。
+**数据库结构只写在一处。** `store/schema.ts` 一次建成最终结构；v1–v13 的逐级迁移、JSONL 导入、状态文件导入和一次性修补都已删除。更旧的 Home 必须先经过 0.2.0，否则被拒绝，内容不变，并给出下一步。0.2.0 的 Home 第一次启动时先备份，再在一个事务里升级。规则见 [`rules/core.md`](rules/core.md)，设计与实现的差异写在[设计文档](../superpowers/specs/2026-12-23-cafe-old-data-removal-design.md)开头。
 
-**#535 比台账写的严重。** 子机把中心节点的地址记成 `ws://`，下载附件时自己拼 `http://`。连 TLS 端口时失败；如果 `root` 写的是主端口，网络令牌和文件会以明文发出（用记录流量的代理证实）。现在所有发往其他机器的请求都走 `daemon.hostRequest(机器名, 路径)`，地址、加密和令牌只在这一处决定。附件改为边收边写盘，不再整个放进内存。
+**回退补上了 npm 这条路。** 中心节点通常用 `npm install -g` 升级，旧程序会被覆盖，原来的 `cafe update rollback --restore` 在这种情况下只会报“没有更早的版本”。现在它会放回数据库副本，并写明装回哪个版本。要在装回旧版本**之前**执行，因为已发布的 0.2.0 没有这项能力。
 
-**#533 机器名单。** 中心节点重启后，离线的机器会从状态、doctor 和改名里消失。原因是名单只在内存里，别处各自用配置拼凑。现在中心节点把名单存进数据库的键值表，启动时读回；五处拼凑的代码删掉了。设计见 [`2026-12-23-cafe-machine-list-design.md`](../superpowers/specs/2026-12-23-cafe-machine-list-design.md)。代价：不再使用的机器会一直列为离线，直到执行 `cafe host forget`。
+**连接器。** `connector install/remove` 先确认数据库能打开，再替换或停止。
 
-**#530/#531 命令行参数。** 互斥和依赖的选项改为在选项上声明，命令执行前统一检查；命令组里不再有不带错误码的报错，有测试守住。
+**评审。** 独立评审查出 7 处：6 处已修（回退、备份位置没记日志、多行错误丢掉下一步、漏查一个 0.2.0 标记、发布检查的竞态、并发新建时可能误拒）；1 处只写进设计文档：被拒绝的库若带着崩溃留下的 WAL，文件字节会变，内容不变。
 
-**其余小修。** #534 空白消息由 daemon 拒绝；#536 删除没人用的接口；#537 机器地址只能用 `cafe host address` 设置，配置文件里写错会指出键名；#538 `channel list --all` 列出所有存在的频道；daemon 停止时 doctor 也提示未知配置键；`team relocate` 找不到名册时给出下一步。
+**验证。** 类型检查通过；全量测试只有 `cross-home-stop` 失败一次（向明文端口发了 TLS，推测是并行测试抢到同一端口，未查实；单独连跑 4 次通过）；压力测试通过；页面写入量与 0.2.0 相比 -0.01%。用 npm 上的真实版本跑过：0.1.5 被拒绝、经 0.2.0 后可用；TLS 双机从 0.2.0 升级，子机自动跟随，对话、附件、搜索都在；两种升级方式都能回退到 0.2.0。没有实测：两台真实机器；真实 0.2.0 里带团队的升级（只有构造数据的测试）。
 
-**发布工作流。** 新增两步：上传后从 npm 重新下载，确认与测试过的包逐字节一致，再在全新的机器上安装并冒烟；然后用 `docs/releases/v<版本>.md` 创建 GitHub Release。手动运行仍是演练，不上传，也不建 Release。五处“0.2.0 还没发布”的说明已删除。
+**Round 184 在 tag 之后修的四处也不在 0.2.0 里**，随下一版发布，见 [`history.md`](history.md)。
 
-**评审。** 独立评审查出四处，均已修：发布后验证在没有依赖的机器上必然失败；中心节点会用从未连通的固定地址去下载；配置检查可能拒绝旧版本存下的地址，导致 daemon 起不来；下载中断留下的文件不会被清理。
+**需要人处理。**
 
-**验证。** 本机全量 3290 条通过、3 条跳过；类型检查、路由评测 74/74、发布冒烟（含可选依赖，并在没有 `node_modules` 的目录里跑过发布后验证）通过。用隔离的 TLS 双机把台账的复现命令全部重跑了一遍；记录流量的代理在明文端口上没有看到任何内容。`test:release --with-optional` 的路由检查从 Round 183 起就过时了（它读日志时路由还在加载，而平时没人带这个参数），已改为看 daemon 自己报告的结果。没有实测：两台真实机器，以及从 npm 下载后的那一步（要等第一次发布）。
-
-**第一次推 `v0.2.0` tag 失败，没有上传任何东西。** 运行 51337991449 的 `gate` 失败：按 tag 检出的仓库没有本地 `main`，压力测试和页面检查找不到基准。已修（`mergeBase` 会改用 `origin/main`）。旧 tag 指向 `fcdba4b3`，不含修复，重跑没有用；维护者同意后，tag 已移到 `87f2b5f3`，新的运行是 51346452765。在 `main` 上演练发现不了这类问题。
-
-**tag 之后又修了四处，不在 0.2.0 里，随 0.2.1 发布。** 路由模型还在加载时，`cafe doctor` 误报“正在用规则路由”，现在两处判断合成一个 `routerCheck`； `cafe update rollback --restore` 会恢复第一次尝试留下的旧备份，丢掉两次尝试之间写入的内容，现在取旧版打得开的最新一份（`restorableBackup`）；一个读不出的 Thread 会让参与者索引每次启动都从头失败，现在跳过并记日志；发布检查的页面写入量改为与上一个发布版比较，之前只比较上一个提交，常常什么也没测。压力测试仍与上一个提交比较。
-
-**已知但没有修。** 明文模式的中心节点使用 IPv6 `advertise` 时没有提示；要手动关掉加密才会遇到，不值得加代码。带空格的显示名不能用在 `--to agent@显示名` 里，这是既定规则：显示名随意取，地址用别名。
-
-**需要人处理。** 批准 `v0.2.0` 的发布：打开运行 51346452765，点 Review deployments，勾选 `npm`，点 Approve and deploy。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。首次发布成功后，建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有这个工作流能发布。
+- 下一版的版本号和 tag。建议 0.3.0：它拒绝 0.1.x 的 Home，数据库也不能直接退回 0.2.0。如果想先单独发 0.2.0 的修补，从删除旧数据代码之前的 `c17d782d` 发 0.2.1。
+- 建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有发布工作流能发布。
+- 外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
+- 是否删除已合并的本地分支 `round-184`、`round-185` 和工作目录 `cafe-round-184`。
 
 **给台账维护者（只读，以下是建议；Round 183 的建议除下列各条外仍有效，见 [`history.md`](history.md)）。**
 
@@ -127,18 +121,20 @@ The rules live in one file per subject, each with its decisions and the traps al
 #537｜建议改判据后关闭：config set knownDaemons.* / pinnedDaemons.* 一律拒绝（合法地址也拒绝），改用 cafe host address，它会核对地址。手写的错误值会指出键名。
 #538｜建议复验后关闭。list --all 列出所有存在的频道，含只有隐藏标记的和 agent 声明的；unhide 之后，没有对话也没有 agent 使用的频道不再列出，因为它已不存在。
 #492｜建议改判据后关闭：daemon 未运行时 cafe daemon status 返回 1，JSON 仍有 running:false。
-#457｜npm 上有 0.2.0 后关闭。
+#457｜建议现在关闭：0.2.0 已在 npm 上，发布工作流从 npm 重新下载并冒烟通过，GitHub Release 已建。
+#495 #473｜建议复验后关闭。
+#376 #474｜ssh1 连不上，建议由维护者按隔离环境的证据关闭。
 #482｜决定不改，约 12-25 之后复验。
 ```
 
-Earlier rounds (Round 183 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 184 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
 A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker child); it produced dogfooding #25/#29, both fixed in 0.1.3. Re-run this checklist after the fixes when convenient.
 
 1. **Root A**: `cafe daemon start --root`; ports 4777 and 4778 reachable on the LAN/tailnet.
-2. **B**: install the same version as A (from source until 0.2.0 is on npm). On A run `cafe host invite`, then run the `cafe connect` command it prints on B. Steps: [`docs/guides/network.md`](../guides/network.md).
+2. **B**: install the same version as A. On A run `cafe host invite`, then run the `cafe connect` command it prints on B. Steps: [`docs/guides/network.md`](../guides/network.md).
 3. On B start a Barista in a dir with `.cafe`: `cafe serve --preset claude --dir <dir>`, `cafe barista start --dir <dir>` or `--agent omp`.
 4. On A's UI (`http://<A-ip>:4777/`, remote browsers need `?token=`): Network shows B online with its version (no banner if both run the same release); Agents shows B's Barista with "近 7 天" counts; `cafe ask` from A is answered by B and shows on both UIs; a follow-up goes back to the same Barista.
 5. Failure cases:
@@ -153,7 +149,6 @@ A real two-machine run already happened on 2026-11-19 (Mac Root + ssh1 Docker ch
 
 Each line was checked against the code in Round 183; what is finished is described in [`code-map.md`](code-map.md) and the rule files, not here. Nothing below is planned until someone needs it.
 
-- **After 0.2.0 is on npm: delete the old-data code** (the schema v1–v13 ladder, the JSONL journal import, one-time backfills). The owner decided this on 2026-12-23: 0.2.0 is the bridge release, so an older Home goes through it. Update the release gate's upgrade check at the same time. Design and plan: [`2026-12-23-cafe-old-data-removal-design.md`](../superpowers/specs/2026-12-23-cafe-old-data-removal-design.md).
 - **Web list virtualization and snapshot paging**: measured and deliberately not done (2026-12-21; `scripts/perf-read.ts`). At 20,000 Threads the first screen takes 0.87 s with no long task. Do it when a real Home shows a long task over ~100 ms or a person reports lag.
 - **A real Discord end-to-end run** needs the owner's bot token and the Message Content intent; the connector itself (attachments, nonce dedup, supervisor) is done and tested with a fake platform.
 - **Update**: canary or staged roll-out and Windows are not supported; `cafe daemon restart` still stops and starts instead of using `execve`.
