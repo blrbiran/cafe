@@ -87,7 +87,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - run: npm install -g @earendil-works/pi-coding-agent@1.7.0 @oh-my-pi/pi-coding-agent@19.4.1 && pi --version && omp --version
+      - run: npm install -g @earendil-works/pi-coding-agent@1.11.0 @oh-my-pi/pi-coding-agent@19.8.11 && pi --version && omp --version
       # A person's own OMP profile knows a model (OMP does not start without one). Nothing calls it.
       - run: |
           mkdir -p ~/.omp/agent

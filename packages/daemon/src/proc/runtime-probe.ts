@@ -36,16 +36,16 @@ export const retryableProbe = (code?: string): boolean => code === "probe_timeou
 
 /** One table drives the launch flags and the probe's expected tool set. */
 export const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: RegExp; tested: string }> = {
-  pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.7" },
+  pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.11" },
   // #230: omp registers `report_issue` by default. It is read-only (it files a bug report; it does
   // not touch the workspace), so it is in the allowlist rather than a leak. Without it a real
   // omp 19.1 can never pass the probe and every headless observer stays offline.
-  omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.4" },
+  omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.8" },
 };
 
 /**
  * #344: every headless Pi/OMP worker loads Cafe and the runtime's built-in tools, never the machine's
- * ambient extensions; Pi also connects no MCP server. Installed Pi 1.7 and OMP 19.4 were probed with
+ * ambient extensions; Pi also connects no MCP server. Pi 1.7 and OMP 19.4 were probed with
  * canaries: OMP has no flag that stops MCP while keeping an explicit extension, so its MCP remains.
  */
 export function isolationArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
