@@ -1,5 +1,7 @@
 # Recoverable Home enrollment
 
+> Superseded in Round 181 by [2026-12-23-cafe-permanent-host-identity-design.md](2026-12-23-cafe-permanent-host-identity-design.md): a Home keeps its identity when it joins, so none of the cutover or archive below is built. Kept as the record of the rejected approach.
+
 ## Outcome
 
 One invitation lets an already-used standalone Home join without abandoning its local history. The person issues `connect` once. Cafe reports prepared/waiting, adopting, connected, or an actionable refusal; it does not report connected until the running Home is authenticated to the intended hub. Existing local conversations and attachments keep their exact IDs, results and provenance. They remain browseable on that Home and do not enter shared-token or peer views. No automatic migration across an already-enrolled Root, promotion of a child, or rewriting a historical event's owner.
