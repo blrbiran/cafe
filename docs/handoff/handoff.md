@@ -101,11 +101,11 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **依赖。** Pi SDK 从 1.5.2 升到 1.11.0，其余只取补丁。真实 Pi 1.11.0 和 OMP 19.8.11 通过只读检查，并各跑通一次对话框上限的订单（脚本模型）。zod 4、vite 8 等大版本没有升级。
 
-**发布工作流。** `.github/workflows/release.yml`：推送 `v*` tag 后跑 CI 和 `gate:release`，维护者批准后上传测试过的那个包。手动运行是演练，不上传。@@R@@
+**发布工作流。** `.github/workflows/release.yml`：推送 `v*` tag 后跑 CI 和 `gate:release`，维护者批准后上传测试过的那个包。手动运行是演练，不上传。第一次演练发现，发布冒烟依赖本机的 Ollama 才能启动 OMP，已改为测试自带模型配置；第二次演练全部通过（run 51308029712）。真正的上传和可信发布登记还没有试过，只有第一次发布时才能验证。写入量检查（page gate）只比较上一个提交，发布提交没改 `packages/` 时会跳过。
 
 **文档。** §7 逐条对照代码核实，删掉已完成的，只留真正没做的。
 
-**验证。** @@V@@
+**验证。** 本机全量 3249 条通过，唯一失败是本轮新测试的写法错误，改正后该文件 24/24。类型检查、路由评测 74/74、发布冒烟通过；`92f29103` 的主 CI 8 个任务和发布演练全绿，演练里又在 Linux 上跑了全量、多 Host 压力和从 npm 旧版升级。本机 daemon 已换成 `e5b7af92` 并重启，doctor 全部通过；之后只改了测试和文档。没有实测：加入途中崩溃、复制的 Home、两台机器的 IPv6。
 
 **需要人处理。** 发布前由所有者做一次设置：GitHub 新建 `npm` 环境并指定审批人，npmjs.com 登记可信发布（步骤见 `CONTRIBUTING_zh.md`）。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
 
