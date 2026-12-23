@@ -22,6 +22,16 @@ const snap = (over: Partial<DoctorSnapshot> = {}): DoctorSnapshot => ({
 const names = (checks: ReturnType<typeof machineChecks>) => checks.map((c) => c.name);
 
 describe("health view (#319 v6 P1.4)", () => {
+  it("says a router still loading is loading, not failed or left unapplied", () => {
+    const pending = [{ key: "router.model", mode: "hot" }];
+    const loading = machineChecks(snap({ router: { configured: "p/m", loading: true, runningName: "rules" }, pending }));
+    expect(loading.find((c) => c.name === "router")).toMatchObject({ level: "warn", detail: "loading p/m; Orders wait for it" });
+    expect(loading.find((c) => c.name === "config")?.level).toBe("ok");
+    const failed = machineChecks(snap({ router: { configured: "p/m", loading: false, runningName: "rules", lastError: "unknown model p/m" }, pending }));
+    expect(failed.find((c) => c.name === "router")).toMatchObject({ level: "fail", detail: "configured p/m, running rules (unknown model p/m)" });
+    expect(failed.find((c) => c.name === "config")?.level).toBe("warn");
+  });
+
   it("renders the check order a person reads", () => {
     // The web check only exists when something is stale; its position is still fixed.
     expect(names(machineChecks(snap()))).toEqual(["daemon", "router", "root", "config", "tls", "host-auth", "tls-links", "machines"]);

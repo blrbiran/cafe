@@ -11,7 +11,7 @@ import { describeFetchError } from "../../daemon/src/net-errors.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../../daemon/src/net/addresses.ts";
 import { codexHookState } from "./codex-hook.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
-import { configKeysCheck, rootCheck } from "../../daemon/src/health.ts";
+import { configKeysCheck, rootCheck, routerCheck } from "../../daemon/src/health.ts";
 import { CLOSED_HISTORY, type RefusalSummary } from "../../daemon/src/replication-refusals.ts";
 import type { ClosedHistoryStatus } from "../../daemon/src/closed-history.ts";
 import { drainAdvice, updateCheck } from "./update-line.ts";
@@ -288,20 +288,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   const cfg = loadConfig(opts.home);
   // A running daemon reports these itself.
   if (!daemonInfo) checks.push(...configKeysCheck(unknownConfigKeys(opts.home)));
-  if (cfg.router.model && daemonInfo) {
-    if (daemonInfo.router !== "llm") {
-      checks.push({ name: "router", level: "fail", detail: `configured ${cfg.router.model}, but the daemon is using rules${daemonInfo.error ? ` (${daemonInfo.error})` : ""}`, next: `cafe router set ${cfg.router.model}` });
-    } else if (daemonInfo.model !== cfg.router.model) {
-      checks.push({ name: "router", level: "fail", detail: `configured ${cfg.router.model}, running ${daemonInfo.model}`, next: `cafe router set ${cfg.router.model}` });
-    } else {
-      checks.push({ name: "router", level: "ok", detail: `llm (${daemonInfo.model})` });
-    }
+  if (daemonInfo) {
+    checks.push(routerCheck({ configured: cfg.router.model, loading: daemonInfo.routerLoading === true, runningName: daemonInfo.router, runningModel: daemonInfo.model, lastError: daemonInfo.error }));
   } else {
-    checks.push(
-      cfg.router.model
-        ? { name: "router", level: "ok", detail: `llm (${cfg.router.model} configured; daemon not running)` }
-        : { name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" },
-    );
+    checks.push(cfg.router.model
+      ? { name: "router", level: "ok", detail: `llm (${cfg.router.model} configured; daemon not running)` }
+      : routerCheck({ loading: false, runningName: "rules" }));
   }
 
   const configuredRoot = !daemonInfo && cfg.root ? parseSavedRootAddress(cfg.root) : undefined;

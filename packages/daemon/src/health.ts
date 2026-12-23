@@ -160,20 +160,14 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   const checks: Check[] = [];
   checks.push({ name: "daemon", level: "ok", detail: `${snap.host}${snap.isRoot ? " (hub)" : ""}, ${snap.knownMachines} machine(s) known` });
 
-  const configured = snap.router.configured;
-  if (configured && snap.router.loading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
-  else if (!configured && snap.router.runningModel) {
-    checks.push({ name: "router", level: "warn", detail: `llm (${snap.router.runningModel}); switching to rules is not applied`, next: "cafe router apply" });
-  } else if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
-  else if (snap.router.runningName !== "llm" || snap.router.runningModel !== configured) {
-    checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${snap.router.runningModel ?? snap.router.runningName}${snap.router.lastError ? ` (${snap.router.lastError})` : ""}`, next: `cafe router set ${configured}` });
-  } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
+  checks.push(routerCheck(snap.router));
 
   checks.push(rootCheck(hubLink({ isRoot: snap.isRoot, root: snap.configuredRoot, rootConnected: snap.rootConnected, rootOnline: snap.rootOnline, rootRefusal: snap.rootRefusal, rootExpected: snap.rootExpected }),
     { ...(snap.configuredRoot ? { offline: "cafe root test" } : {}), configError: snap.rootConfigError }));
 
   const restart = snap.pending.filter((p) => p.mode === "restart-required");
-  const hot = snap.pending.filter((p) => p.mode === "hot");
+  // A router setting being loaded is under way, not left unapplied; the router check says so.
+  const hot = snap.pending.filter((p) => p.mode === "hot" && !(snap.router.loading && p.key.startsWith("router.")));
   if (restart.length) checks.push({ name: "config", level: "warn", detail: `restart required: ${restart.map((p) => p.key).join(", ")}`, next: "cafe daemon restart" });
   else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
   else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
@@ -283,6 +277,18 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   else checks.push({ name: "machines", level: "ok", detail: "every known machine is online" });
 
   return checks;
+}
+
+/** Whether the router that runs is the configured one; the daemon and `cafe doctor` say it the same way. */
+export function routerCheck(router: DoctorSnapshot["router"]): Check {
+  const { configured, runningModel, runningName, lastError } = router;
+  if (configured && router.loading) return { name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" };
+  if (!configured && runningModel) return { name: "router", level: "warn", detail: `llm (${runningModel}); switching to rules is not applied`, next: "cafe router apply" };
+  if (!configured) return { name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" };
+  if (runningName !== "llm" || runningModel !== configured) {
+    return { name: "router", level: "fail", detail: `configured ${configured}, running ${runningModel ?? runningName}${lastError ? ` (${lastError})` : ""}`, next: `cafe router set ${configured}` };
+  }
+  return { name: "router", level: "ok", detail: `llm (${configured})` };
 }
 
 /** Shared with a doctor that finds no daemon and reads config.yml itself. */
