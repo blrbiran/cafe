@@ -9,7 +9,7 @@
  * write-capable tool is registered. It never sends a prompt and never talks to a daemon.
  */
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -54,6 +54,19 @@ for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_S
   }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
+
+// #473: the profile has no login, so it knows none of the person's models. Without a model OMP exits
+// before it loads extensions (it passed only where it discovered a local Ollama), and both runtimes
+// refuse a worker's `--model` they do not know. The probe calls no model: it adds one of its own to the
+// profile and selects it last, which wins over the worker's choice. The worker itself keeps its argv.
+const MODEL = { provider: "cafe-probe", id: "none" };
+const modelFile = join(home, agent === "omp" ? ".omp" : ".pi", "agent", agent === "omp" ? "models.yml" : "models.json");
+mkdirSync(join(modelFile, ".."), { recursive: true, mode: 0o700 });
+writeFileSync(`${modelFile}.${process.pid}`, JSON.stringify({
+  providers: { [MODEL.provider]: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "none", models: [{ id: MODEL.id }] } },
+}), { mode: 0o600 });
+renameSync(`${modelFile}.${process.pid}`, modelFile);
+args.push("--provider", MODEL.provider, "--model", MODEL.id);
 
 // A deliberately small environment: no token, no daemon address, no NODE_OPTIONS injection.
 const env = {

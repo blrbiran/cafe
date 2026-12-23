@@ -35,7 +35,7 @@ function fakeRuntime(name: string, script: string): string {
 }
 
 /** Writes the probe document for the last `--tools` value; the marker file adds a leaked tool. */
-function runtime(name: string, version: string, options: { silent?: boolean; broken?: boolean; versionFails?: boolean } = {}): string {
+function runtime(name: string, version: string, options: { silent?: boolean; broken?: boolean; versionFails?: boolean; agent?: "pi" | "omp"; /** The profile file whose provider and model it must be started with, as real runtimes are. */ needsModel?: string } = {}): string {
   mkdirSync(join(root, name), { recursive: true });
   return fakeRuntime(join(name, "pi"), `
 const fs = require("node:fs");
@@ -44,10 +44,13 @@ if (a.includes("--version")) { ${options.versionFails ? "process.exit(1);" : ""}
 if (!process.env.CAFE_PROBE_OUT) { setInterval(() => {}, 1000); }
 else if (${options.silent ? "true" : "false"}) { process.stdin.resume(); setInterval(() => {}, 1000); }
 else {
+  ${options.needsModel ? `const last = (flag) => a[a.lastIndexOf(flag) + 1];
+  const known = JSON.parse(fs.readFileSync(process.env.HOME + ${JSON.stringify(`/${options.needsModel}`)}, "utf8")).providers[last("--provider")];
+  if (!known?.models.some((m) => m.id === last("--model"))) process.exit(1);` : ""}
   const at = a.lastIndexOf("--tools");
   const tools = at >= 0 ? a[at + 1].split(",") : [];
   if (fs.existsSync(${JSON.stringify(join(root, "leak-marker"))})) tools.push("mcp__fake__write");
-  fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", ${options.broken ? '"not json"' : 'JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })'}, { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", ${options.broken ? '"not json"' : `JSON.stringify({ protocol: 1, agent: ${JSON.stringify(options.agent ?? "pi")}, tools, all: tools })`}, { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
   process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
   setInterval(() => {}, 1000);
 }
@@ -282,6 +285,15 @@ setInterval(() => {}, 1000);
     expect(expectedReadonlyTools("omp")).toContain("cafe_result");
   });
 
+  it.each([["pi", ".pi/agent/models.json"], ["omp", ".omp/agent/models.yml"]] as const)(
+    "gives %s a model of its own in the empty profile and leaves the worker's own model choice alone (#473)", async (agent, file) => {
+      const bin = runtime(`model-${agent}`, agent === "pi" ? "1.7.0" : "19.4.1", { agent, needsModel: file });
+      const args = ["--mode", "rpc", "--no-session", ...readonlyToolArgs(agent, extension), "--provider", "mycorp", "--model", "foo"];
+      const result = await probeReadonlyRuntime(bin, agent, extension, { home: join(root, `model-home-${agent}`), probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS, args });
+      expect(result, JSON.stringify(result)).toMatchObject({ supported: true });
+      expect(result.launch?.args).toEqual(args);
+    });
+
   it.runIf(REAL_RUNTIMES)("passes the real Pi runtime when it is installed", async (ctx) => {
     // #232: npx/vitest put node_modules/.bin first on PATH, where an older pi (1.5.2) shadows the
     // installed one and made this a stable red. #273: the fix is to take node_modules out of the
@@ -303,6 +315,8 @@ setInterval(() => {}, 1000);
       expect(match?.[1]).toBeDefined();
       const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
         home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS, path: cleanPath,
+        // #473: a model only the person's own profile knows does not fail the isolated check.
+        args: ["--mode", "rpc", "--no-session", ...readonlyToolArgs("pi", SOURCE_EXTENSION), "--model", "mycorp/foo"],
       });
       expect(result, JSON.stringify(result)).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
       expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
@@ -325,6 +339,7 @@ setInterval(() => {}, 1000);
     if (version.status !== 0) return ctx.skip(`omp is not runnable (${version.error?.message ?? `exit ${version.status}`})`);
     const result = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
       home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS,
+      args: ["--mode", "rpc", "--no-session", ...readonlyToolArgs("omp", BUNDLED_EXTENSION), "--model", "mycorp/foo"],
     });
     if (result.supported) expect([...(result.tools ?? [])].sort()).toEqual([...expectedReadonlyTools("omp")].sort());
     else expect(result, JSON.stringify(result)).toMatchObject({ code: "tool_leak" });
