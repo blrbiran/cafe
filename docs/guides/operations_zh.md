@@ -101,4 +101,4 @@ open http://127.0.0.1:4777/
 
 ### 跨协议升级后的恢复
 
-`cafe update rollback` 切换前会检查上一个版本能否打开数据库。降级不会撤销数据库迁移：如果更新已把 schema 推进到上一个版本打不开的程度，先停 daemon，再执行 `cafe update rollback --restore`，它会放回更新前的副本（之后写入的内容会丢失）；否则向前修复。失败过或被回退的版本，在中心节点换成别的版本、或有人执行 `cafe update follow` 之前，不会再被自动跟随。即使本机安装的 cafe 比回退到的版本新，回退在重启后也仍然有效；重新安装别的版本、follow 或 apply 会结束它。[原地更新设计](../superpowers/specs/2026-12-21-cafe-in-place-handover-design.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
+`cafe update rollback` 切换前会检查上一个版本能否打开数据库。降级不会撤销数据库迁移：如果更新已把 schema 推进到上一个版本打不开的程度，先停 daemon，再执行 `cafe update rollback --restore`，它会放回更新前的副本（之后写入的内容会丢失）；否则向前修复。如果旧版本是被 npm 覆盖的，请在装回旧版本之前执行它：它会放回数据库副本，并告诉你要装哪个版本。失败过或被回退的版本，在中心节点换成别的版本、或有人执行 `cafe update follow` 之前，不会再被自动跟随。即使本机安装的 cafe 比回退到的版本新，回退在重启后也仍然有效；重新安装别的版本、follow 或 apply 会结束它。[原地更新设计](../superpowers/specs/2026-12-21-cafe-in-place-handover-design.md) · [协议 7 设计记录](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)

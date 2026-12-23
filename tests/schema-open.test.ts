@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -130,6 +132,21 @@ describe("a Home cafe 0.2.0 left", () => {
     expect(readdirSync(join(home, "backups"))).toEqual(copies);
   });
 
+  it("says where the copy is even when the start fails afterwards", async () => {
+    const { home } = homeWithThread("cafe-bridge-busy-");
+    const taken = createServer().listen(0, "127.0.0.1");
+    await once(taken, "listening");
+    try {
+      writeFileSync(join(home, "config.yml"), "host: h\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+      toBridgeHome(home);
+      const logs: string[] = [];
+      await expect(runDaemon({ home, bind: "127.0.0.1", port: (taken.address() as AddressInfo).port, noSupervisor: true, version: "0.3.0", log: (m) => logs.push(m) })).rejects.toThrow();
+      expect(logs.join("\n")).toContain(join(home, "backups", "0.3.0-pre-update"));
+    } finally {
+      taken.close();
+    }
+  });
+
   it("is left to the daemon by everything else, and changes nothing when the copy cannot be made", async () => {
     const { home } = homeWithThread("cafe-bridge-shared-");
     writeFileSync(join(home, "config.yml"), "host: h\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
@@ -145,6 +162,8 @@ describe("a Home cafe 0.2.0 left", () => {
   it.each([
     ["a state file it had not moved", "DELETE FROM kv WHERE key = 'stateFile:teams.json';", /not finished updating this Home \(teams\.json\)[^]*0\.2\.0/],
     ["a state file it could not read", `UPDATE kv SET value = '"corrupt:bad scopes"' WHERE key = 'stateFile:team-write-scopes.json';`, /could not read team-write-scopes\.json \(bad scopes\)[^]*next: correct/],
+    ["a state file whose fault takes several lines", `UPDATE kv SET value = '"corrupt:bad\\n{"' WHERE key = 'stateFile:teams.json';`, /^cafe 0\.2\.0 could not read teams\.json \(bad \{\).*\nnext: correct[^\n]*$/],
+    ["follow-up outcomes it had not corrected", "DELETE FROM kv WHERE key = 'followupAtClose';", /earlier conversations/],
     ["conversations it had not taken in", "DELETE FROM kv WHERE key = 'journalMirror';", /earlier conversations/],
   ])("is refused unchanged when 0.2.0 left %s", (_what, sql, message) => {
     const { home } = homeWithThread("cafe-bridge-unfinished-");

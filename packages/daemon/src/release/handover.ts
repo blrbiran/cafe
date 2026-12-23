@@ -110,7 +110,7 @@ export class Handover {
       // no starter can take the Home between them and the exec (code review M1).
       await host.shutdownForHandover(() => {
         if (host.stopRequested()) return;
-        const backup = backUpDatabase(host.home, to);
+        const backup = backUpDatabase(host.home, to, host.version);
         updateState(host.home, (s) => ({
           ...s,
           trial: { to, from: host.version, fromBin: host.fromBin, fromSchema: host.schema, pid: process.pid, reason: opts.reason, phase: "handover", at: Date.now(), ...(backup ? { backup } : {}), options: host.options },

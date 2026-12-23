@@ -7,6 +7,9 @@
 - `createSchema()` 只写入 `logId`、`journalMirrorRowid`、`searchRowid`。`threadHostsComplete` 和 `channelStatsBuilt` 由 daemon 第一次打开时自己写，预先写入会跳过它该做的检查。
 - 检查和升级用同一个连接。只有要备份时才先关闭、复制、再打开：复制 SQLite 文件会丢掉本进程持有的锁。
 - 两份结构样本（新建的和从 0.1.5 升级的）按名字比较完全一样，只有 `threads` 的列顺序不同，代码不依赖它。
+- 被拒绝的库内容不变，但如果上次崩溃留下了 WAL，SQLite 关闭连接时会把它并入主文件，文件字节会变。没有为此多开一个只读连接。
+- 第 2 节的检查多一项 `followupAtClose = 1`：0.2.0 在 `journalMirror` 之后才做完它。
+- 用 `npm install -g` 升级后，旧程序已被覆盖。`cafe update rollback --restore` 现在会放回数据库副本，并写明要装回哪个版本。
 - `cafe connector install` 也改为先打开数据库，再替换已装的文件。
 
 ## 目标

@@ -76,7 +76,13 @@ function tombstoneOf(row: { deletedAt: number; reason: string; orders: string | 
 function openUsable(file: string, leased: boolean, beforeUpdate?: () => void): DatabaseSync {
   const open = () => {
     const db = new DatabaseSync(file, { timeout: 5000 });
-    try { return { db, ...assertUsable(db, leased) }; } catch (error) { db.close(); throw error; }
+    try {
+      // One read transaction: another process may be creating this database right now.
+      db.exec("BEGIN");
+      const usable = assertUsable(db, leased);
+      db.exec("COMMIT");
+      return { db, ...usable };
+    } catch (error) { db.close(); throw error; }
   };
   const first = open();
   if (!first.bridge || !beforeUpdate) return first.db;
@@ -217,7 +223,7 @@ export class Store {
    * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
    */
   readonly mirror: JournalMirror;
-  /** The mirror file of each Thread this process appended to or imported (memory only, Round 96 A6). */
+  /** The mirror file of each Thread this process appended to (memory only, Round 96 A6). */
   private readonly mirrorFiles = new Map<string, string>();
   private mirrorCursorDirty = false;
   /** A mirror kick is already queued for the open transaction's COMMIT. */
@@ -593,7 +599,7 @@ export class Store {
     this.originSeqCache.clear();
   }
 
-  /** Forget one Thread's cached append counters (its rows were imported, deleted or rebuilt). */
+  /** Forget one Thread's cached append counters (its rows were deleted or rebuilt). */
   private forgetAppendCache(threadId: string): void {
     this.seqCache.delete(threadId);
     const prefix = `${threadId}\u0000`;
@@ -1505,7 +1511,7 @@ export class Store {
     return dot > 0 ? base.slice(0, dot) : base || undefined;
   }
 
-  /** Threads whose rows cannot be served authoritatively (a creation line that never imported).
+  /** Threads whose rows cannot be served authoritatively (no creation event).
    * #319 v17 §3.C (schema v8): grouped from `events` on demand (a full scan, loopback health only). */
   quarantinedCount(): number {
     const row = this.db.prepare("SELECT COUNT(*) AS n FROM (SELECT thread_id, SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) AS c FROM events GROUP BY thread_id HAVING c = 0)").get() as { n: number };

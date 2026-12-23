@@ -201,10 +201,22 @@ try {
       return join(dir, "bin", "cafe");
     };
     const run = (bin, ...a) => spawnSync(bin, a, { cwd: work, env: { ...env, CAFE_HOME: earlyHome }, encoding: "utf8" });
+    // 0.1.5 answers `daemon stop` before it has closed: wait until the process is gone.
     const startAndStop = (bin) => {
       const started = run(bin, "daemon", "start");
-      assert(started.status === 0, `${bin}: ${started.stdout}${started.stderr}`);
-      assert(run(bin, "daemon", "stop").status === 0, `${bin} did not stop`);
+      try {
+        assert(started.status === 0, `${bin}: ${started.stdout}${started.stderr}`);
+        const { pid } = JSON.parse(execFileSync("curl", ["-sf", `http://127.0.0.1:${earlyPort}/api/health`], { encoding: "utf8" }));
+        assert(run(bin, "daemon", "stop").status === 0, `${bin} did not stop`);
+        for (let i = 0; i < 100; i++) {
+          try { process.kill(pid, 0); } catch { return; }
+          execFileSync("sleep", ["0.1"]);
+        }
+        throw new Error(`${bin}: the daemon was still there 10 s after cafe daemon stop`);
+      } catch (error) {
+        run(bin, "daemon", "stop");
+        throw error;
+      }
     };
     const digest = () => createHash("sha256").update(readFileSync(join(earlyHome, "cafe.db"))).digest("hex");
     check(`a ${early} Home is refused unchanged, and comes over through ${bridge}`, () => {

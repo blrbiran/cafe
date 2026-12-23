@@ -46,18 +46,22 @@ export async function applyFile(d: Host, file: string, sha256?: string): Promise
   return { ...started, ...(warning ? { warning } : {}) };
 }
 
-/** The release a rollback returns to: `lastGood` after a refused fallback, else `previousGood`. */
-export function rollbackTarget(s: UpdateState): string | undefined {
+/**
+ * The release a rollback returns to: `current` when a newer install has taken over from it (`running`),
+ * `lastGood` after a refused fallback, else `previousGood`.
+ */
+export function rollbackTarget(s: UpdateState, running: string | undefined): string | undefined {
+  if (s.current && s.current === s.lastGood && running && compareVersions(running, s.current) > 0) return s.current;
   return s.current && s.lastGood && s.current !== s.lastGood ? s.lastGood : s.previousGood;
 }
 
 /** `cafe update rollback` with a running daemon: a handover to the previous release (spec §3.7). */
 export async function rollbackNow(d: Host): Promise<{ to: string }> {
-  const to = rollbackTarget(readUpdateState(d.home));
+  const to = rollbackTarget(readUpdateState(d.home), d.handover?.version);
   const dir = to && join(releasesDir(d.home), to);
   if (!to || !dir || !existsSync(dir)) {
     if (readUpdateState(d.home).current) throw new RpcError("no_rollback", "the release before this one is the cafe installed on this machine\nnext: cafe daemon stop, then cafe update rollback (it switches back to the installed cafe and starts it)");
-    throw new RpcError("no_rollback", "there is no earlier release on this machine to roll back to");
+    throw new RpcError("no_rollback", "npm replaced the release before this one; only a copy of its database may be left\nnext: cafe daemon stop, then cafe update rollback --restore");
   }
   return handoverOf(d).start(() => describeRelease(dir, d.home), { reason: "rollback", waitQuiet: false });
 }

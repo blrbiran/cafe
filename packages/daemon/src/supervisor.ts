@@ -195,7 +195,7 @@ function rememberOf(spec: BaristaSpec): RememberedAgent {
   };
 }
 
-/** One live worker group as persisted in `baristas.runtime.json`. */
+/** One live worker group as persisted in the database (`barista_runtime`). */
 interface RuntimeEntry {
   dir: string;
   slot: number;
@@ -347,7 +347,7 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
  * Each worker runs as `node guard.mjs pi …` in its own process group. The guard watches an fd-3 pipe from
  * this process and stops the group when the daemon dies, so workers never outlive it (no duplicates after
  * a restart). As a second line of defence, live groups are recorded with their start time in
- * `baristas.runtime.json`, and `restore()` reaps any that survived (exact pid + start-time match only).
+ * the database, and `restore()` reaps any that survived (exact pid + start-time match only).
  */
 export class Supervisor {
   private workers: Worker[] = [];
@@ -497,7 +497,7 @@ export class Supervisor {
         const fenced = new Set(Object.values(savedStates).filter((state) => state.intent).map((state) => state.rosterDir));
         for (const spec of this.store.state.list<BaristaSpec>("barista_specs")) {
           if (spec.team && (skipRemoved?.(spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
-          // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
+          // v4-31: a synced roster is restored from its last sync below, whatever this spec says (#298).
           if (spec.team && savedStates[spec.team.rosterDir]) continue;
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
           // Round 162: a joined Codex session whose Codex process is gone (a reboot) is not brought back.
@@ -519,7 +519,7 @@ export class Supervisor {
       }
     }
     // v4-31 (#298): the running team is the last sync. Restore every synced roster's wanted members
-    // from team-sync.json; a file that differs is logged, not a reason to drop the team.
+    // from it; a `.cafe` that differs is logged, not a reason to drop the team.
     const synced = this.syncStates();
     for (const [dir, state] of Object.entries(synced)) {
       // An intent still set here did not finish (live groups, failed check): leave the roster fenced.
@@ -2178,7 +2178,7 @@ export class Supervisor {
         if (!entries.some((entry) => entry.pid === group.pid)) entries.push({ dir: state.intent!.fromPath, slot: 1, pid: group.pid, startedAt: group.startedAt, writeScope: group.scope });
       }
     } catch {
-      skipped.push(`${join(this.home, "team-sync.json")}: unreadable`);
+      skipped.push(`team sync states: unreadable`);
     }
     for (const entry of entries) {
       if (Number.isSafeInteger(entry.pid) && entry.pid > 0 && entry.writeScope &&

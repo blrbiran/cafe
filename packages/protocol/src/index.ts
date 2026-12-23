@@ -195,7 +195,7 @@ export const TeamRecord = z.object({
   authoritative: z.boolean().optional(),
   /** Hash of team/channel/members; an identical re-publish is a no-op (no revision bump, no push). */
   contentHash: z.string().optional(),
-  /** Tombstone (v4-13): the roster was removed; keep it in teams.json so a stale upsert loses. */
+  /** Tombstone (v4-13): the roster was removed; keep it so a stale upsert loses. */
   removed: z.boolean().optional(),
 });
 export type TeamRecord = z.infer<typeof TeamRecord>;

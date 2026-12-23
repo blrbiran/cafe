@@ -1,11 +1,12 @@
-<!-- Draft for the next release. Rename to v<version>.md when the version is chosen. -->
 # Cafe (next)
+
+<!-- Draft: rename to v<version>.md, set the title, and delete this line when the version is chosen. -->
 
 ## Upgrade
 
 - **From 0.2.0:** upgrade the hub (`npm install -g @blrbiran/cafe`, then `cafe daemon restart`); the other machines on an encrypted network follow by themselves. The first start copies the database to `backups/` in the Cafe Home, then updates it. Conversations, agents, teams and attachments carry over.
 - **From 0.1.x: go through 0.2.0 first.** Stop the daemon, run `npm install -g @blrbiran/cafe@0.2.0`, run `cafe daemon start` once, then upgrade. A Home from before 0.2.0 is refused with these steps, and its database is left as it was.
-- **Going back:** 0.2.0 cannot open an updated database. `cafe update rollback --restore` puts back the copy from before the update; what was written since is lost.
+- **Going back:** 0.2.0 cannot open an updated database. Before you install 0.2.0 again, run `cafe daemon stop` and `cafe update rollback --restore`: it puts back the copy from before the update (what was written since is lost) and names the version to install.
 
 ## Fixes
 

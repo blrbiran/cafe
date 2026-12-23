@@ -114,7 +114,7 @@ export function eventColumns(env: ThreadEnvelope): EventColumns {
   return base;
 }
 
-/** Order in which the columns are stored; used by the insert statements and the migration. */
+/** Order in which the columns are stored; used by the insert statements. */
 export const EVENT_COLUMN_NAMES = [
   "type", "agent_id", "assignment_id", "previous_order_id", "target_agent_id", "child_thread_id",
   "from_host", "clarification_recipient", "source", "text_hash", "needs_human", "final",

@@ -95,9 +95,9 @@ update
     const { ownDaemonRunning } = await import("../context.ts");
     const r = !o.restore && (await ownDaemonRunning())
       ? await updater.requestUpdate(cafeHome(), "rollback") as import("../update.ts").UpdateOutcome
-      : await updater.rollbackOffline(cafeHome(), { restore: !!o.restore, installBin: process.argv[1]! });
+      : await updater.rollbackOffline(cafeHome(), { restore: !!o.restore, installBin: realpathSync(process.argv[1]!) });
     const usesAHub = usesHub(loadConfig());
-    printOutcome(r, r.ok ? [
+    printOutcome(r, r.next ? `the database is back as it was before cafe ${r.from}\nnext: ${r.next}` : r.ok ? [
       ...(usesAHub ? [`cafe ${r.from ?? "the release you left"} is not installed again by itself; cafe update follow brings this machine back to its hub's release`] : []),
       await sessionsLine(cafeHome()),
     ].join("\n") : undefined);

@@ -188,6 +188,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     throw error;
   }
   const notes: string[] = [];
+  const before = readUpdateState(home);
   recordInstall(home, opts.install);
   if (decision.kind === "recover") {
     const recovery = recoverTrial(home, decision.trial, SCHEMA_VERSION, "it stopped before it could serve", alive);
@@ -234,8 +235,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     checkStartAllowed(home);
     // An in-place update copied the database before it handed over; any other first start of a release
     // that changes it copies it here.
-    const beforeDatabaseUpdate = decision.kind === "trial" && decision.trial.backup ? undefined : () => {
-      notes.push(`updating this Home's database; the copy from before is ${backUpDatabase(home, opts.version ?? "dev")}`);
+    const beforeDatabaseUpdate = decision.kind === "trial" && decision.trial.backup ? undefined : (log: (m: string) => void) => {
+      log(`updating this Home's database; the copy from before is ${backUpDatabase(home, opts.version ?? "dev", before.current ?? before.install?.version)}`);
     };
     const running = await startOwnedDaemon(home, opts, opened, stop, beforeDatabaseUpdate);
     checkStartAllowed(home);
@@ -380,7 +381,7 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
   return { promoted, fail, stopTrial, get settled() { return settled; } };
 }
 
-async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"], beforeDatabaseUpdate?: () => void): Promise<Running> {
+async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"], beforeDatabaseUpdate?: (log: (m: string) => void) => void): Promise<Running> {
   const config = loadConfig(home, { persist: true });
   const mode = opts.mode ?? config.mode;
   if (opts.port !== undefined) config.port = opts.port;
@@ -394,7 +395,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const daemon = opened.daemon = new Daemon({
     config, mode, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     recoveringOrders: true,
-    onFatal: opts.onFatal, beforeDatabaseUpdate,
+    onFatal: opts.onFatal, beforeDatabaseUpdate: beforeDatabaseUpdate && (() => beforeDatabaseUpdate(log)),
   });
   daemon.onHostLinked = () => opened.onHostLinked?.();
   const opening = performance.now();

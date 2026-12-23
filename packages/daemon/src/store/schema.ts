@@ -37,11 +37,12 @@ export function assertUsable(db: SqliteDb, leased: boolean): { bridge: boolean }
   for (const file of BRIDGE_FILES) {
     const state = mark(`stateFile:${file}`);
     if (typeof state === "string" && state.startsWith("corrupt:")) {
-      throw new InvariantError("bridge_unfinished", `cafe 0.2.0 could not read ${file} (${state.slice("corrupt:".length)}), so its content is not in the database; nothing was changed\nnext: correct ${file} or move it away, then ${THROUGH_BRIDGE.slice("next: ".length)}`);
+      throw new InvariantError("bridge_unfinished", `cafe 0.2.0 could not read ${file} (${state.slice("corrupt:".length).replace(/\s+/g, " ").trim()}), so its content is not in the database; nothing was changed\nnext: correct ${file} in the Cafe Home or move it away, then ${THROUGH_BRIDGE.slice("next: ".length)}`);
     }
     if (state !== "migrated") throw new InvariantError("bridge_unfinished", `cafe 0.2.0 has not finished updating this Home (${file}); nothing was changed\n${THROUGH_BRIDGE}`);
   }
-  if (mark("journalMirror") !== 1) throw new InvariantError("bridge_unfinished", `cafe 0.2.0 has not finished updating this Home (earlier conversations); nothing was changed\n${THROUGH_BRIDGE}`);
+  // The two it writes last: the old conversation files taken in, then their follow-up outcomes corrected.
+  if (mark("journalMirror") !== 1 || mark("followupAtClose") !== 1) throw new InvariantError("bridge_unfinished", `cafe 0.2.0 has not finished updating this Home (earlier conversations); nothing was changed\n${THROUGH_BRIDGE}`);
   return { bridge: true };
 }
 

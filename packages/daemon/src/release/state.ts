@@ -149,9 +149,9 @@ const DB_FILES = ["cafe.db", "cafe.db-wal", "cafe.db-shm"];
 /**
  * #319 v17 §3.E: copy `cafe.db`, its WAL and SHM while no daemon writes them, before new code touches
  * the schema. Returns the directory, or throws when the copy is incomplete (half a backup is worse than
- * none). A Home with no `cafe.db` yet needs none.
+ * none). A Home with no `cafe.db` yet needs none. `from`: the release that wrote it.
  */
-export function backUpDatabase(home: string, to: string): string | undefined {
+export function backUpDatabase(home: string, to: string, from?: string): string | undefined {
   const db = join(home, "cafe.db");
   if (!existsSync(db)) return undefined;
   const preferred = preUpdateBackup(home, to);
@@ -172,7 +172,7 @@ export function backUpDatabase(home: string, to: string): string | undefined {
     const from = join(home, name);
     if (existsSync(from) && statSync(join(dir, name)).size !== statSync(from).size) throw new Error(`backup_incomplete: ${name} was not copied whole to ${dir}`);
   }
-  writeFileSync(join(dir, "backup.json"), `${JSON.stringify({ at: Date.now(), release: to, home }, null, 2)}\n`);
+  writeFileSync(join(dir, "backup.json"), `${JSON.stringify({ at: Date.now(), release: to, ...(from && from !== to ? { from } : {}), home }, null, 2)}\n`);
   return dir;
 }
 
@@ -180,19 +180,19 @@ export function backUpDatabase(home: string, to: string): string | undefined {
  * The newest complete copy taken before an update to `to` that a release opening at most `ceiling` can use.
  * An update tried more than once left several; an older one would lose what was written between the tries.
  */
-export function restorableBackup(home: string, to: string, ceiling: number): string | undefined {
+export function restorableBackup(home: string, to: string, ceiling: number): { dir: string; from?: string } | undefined {
   const base = join(home, "backups");
   if (!existsSync(base)) return undefined;
-  let newest: { dir: string; at: number } | undefined;
+  let newest: { dir: string; at: number; from?: string } | undefined;
   for (const name of readdirSync(base)) {
     const dir = join(base, name);
     if (dir !== preUpdateBackup(home, to) && !dir.startsWith(`${preUpdateBackup(home, to)}-`)) continue;
     try {
-      const { at } = JSON.parse(readFileSync(join(dir, "backup.json"), "utf8")) as { at: number };
-      if ((!newest || at > newest.at) && (diskSchema(join(dir, "cafe.db")) ?? Infinity) <= ceiling) newest = { dir, at };
+      const { at, from } = JSON.parse(readFileSync(join(dir, "backup.json"), "utf8")) as { at: number; from?: string };
+      if ((!newest || at > newest.at) && (diskSchema(join(dir, "cafe.db")) ?? Infinity) <= ceiling) newest = { dir, at, ...(from ? { from } : {}) };
     } catch { /* not a complete copy */ }
   }
-  return newest?.dir;
+  return newest;
 }
 
 /** Put a backup's files back in place (the caller holds the writer lease). Files the backup lacks are removed. */

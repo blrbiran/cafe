@@ -11,6 +11,7 @@ import { describeInstall, describeRelease } from "../../daemon/src/release/stage
 import { currentTarget, diskSchema, logEntry, readUpdateState, releasesDir, restorableBackup, restoreDatabase, updateState, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
 import { promote } from "../../daemon/src/release/trial.ts";
 import { processAlive } from "@cafe/protocol/local-daemon";
+import { installVersion } from "./launch.ts";
 import { api, ensureDaemon, localOperatorKey, ownDaemonRunning } from "./context.ts";
 import { CliError } from "./errors.ts";
 import { holdLine, hubCheckFailure, updateProgressLine } from "./update-line.ts";
@@ -31,6 +32,8 @@ export interface UpdateOutcome {
   to: string;
   error?: string;
   warning?: string;
+  /** What a person has to do to finish it. */
+  next?: string;
   /** Still running after the wait (a person can check later with cafe update status). */
   pending?: boolean;
 }
@@ -184,8 +187,9 @@ export async function requestUpdate(home: string, action: UpdateOutcome["action"
  */
 export async function rollbackOffline(home: string, opts: { restore?: boolean; installBin: string }): Promise<UpdateOutcome> {
   if (await ownDaemonRunning()) throw new CliError("daemon_running", "the daemon is running: cafe update rollback (without --restore) rolls back through it\nnext: cafe daemon stop first to restore the database copy");
-  const outcome = await switchBack(home, opts);
-  const r = spawnSync(process.execPath, [outcome.bin, "daemon", "start"], { env: process.env, encoding: "utf8", timeout: 120_000 });
+  const { bin, ...outcome } = await switchBack(home, opts);
+  if (!bin) return outcome;
+  const r = spawnSync(process.execPath, [bin, "daemon", "start"], { env: process.env, encoding: "utf8", timeout: 120_000 });
   const started = r.status === 0;
   return { ok: true, action: "rollback", from: outcome.from, to: outcome.to, ...(started ? {} : { warning: `the daemon did not start: ${`${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").at(-1)}; next: cafe daemon start` }) };
 }
@@ -193,40 +197,69 @@ export async function rollbackOffline(home: string, opts: { restore?: boolean; i
 /**
  * The switch of an offline rollback (no daemon runs; the writer lease proves it). To the previous
  * managed release, or, after the first update, back to the installed cafe (`installBin`): `current` is
- * removed, so the launcher runs the install. Returns the `bin/cafe.js` to start.
+ * removed, so the launcher runs the install. Returns the `bin/cafe.js` to start; none when npm replaced
+ * the earlier release: only its database can be put back, and `next` says how to install it again.
  */
-export async function switchBack(home: string, opts: { restore?: boolean; installBin?: string } = {}): Promise<UpdateOutcome & { bin: string }> {
+export async function switchBack(home: string, opts: { restore?: boolean; installBin?: string } = {}): Promise<UpdateOutcome & { bin?: string }> {
   const state = readUpdateState(home);
-  const managed = rollbackTarget(state);
+  const installed = opts.installBin && installVersion(opts.installBin);
+  // The launcher's rule: a newer install runs instead of `current`, unless a person rolled back to that.
+  const pinned = state.pinned?.to === state.current && state.pinned?.install === installed;
+  const onInstall = !!installed && (!state.current || (!pinned && compareVersions(installed, state.current) > 0));
+  const from = onInstall ? installed : state.current ?? state.lastGood ?? "?";
+  const managed = rollbackTarget(state, from);
   const dir = managed && join(releasesDir(home), managed);
   const toManaged = !!dir && existsSync(dir);
+  if (!toManaged && onInstall) return restoreReplaced(home, from, !!opts.restore);
   if (!toManaged && !(state.current && opts.installBin)) throw new CliError("no_rollback", "there is no earlier release on this machine to roll back to");
   const target = toManaged ? await describeRelease(dir!, home) : await describeInstall(opts.installBin!, home);
   const to = toManaged ? managed! : target.version;
-  const from = state.current ?? state.lastGood ?? "?";
   const releaseLease = acquireDaemonLease(home);
   try {
     const schema = diskSchema(join(home, "cafe.db"));
     if (schema !== undefined && schema > target.schema) {
-      const usable = state.current ? restorableBackup(home, state.current, target.schema) : undefined;
+      const usable = restorableBackup(home, from, target.schema);
       if (!opts.restore || !usable) {
         throw new CliError("schema_too_new", `this database is at schema ${schema} and cafe ${to} opens at most ${target.schema}` +
-          (usable ? `\nnext: cafe update rollback --restore puts back the copy taken before ${from} (${usable}); what was written since is lost` : "\nno compatible copy from before the update was found; keep this release and recover forward"));
+          (usable ? `\nnext: cafe update rollback --restore puts back the copy taken before ${from} (${usable.dir}); what was written since is lost` : "\nno compatible copy from before the update was found; keep this release and recover forward"));
       }
-      restoreDatabase(home, usable);
+      restoreDatabase(home, usable.dir);
     }
     if (toManaged) {
       promote(home, { to, from, fromBin: "", fromSchema: target.schema, pid: process.pid, reason: "rollback", phase: "running", at: Date.now(), options: [] });
     } else {
-      rmSync(join(home, "current"), { force: true });
-      updateState(home, (s) => ({
-        ...s, current: undefined, lastGood: undefined, previousGood: undefined, followed: undefined,
-        hold: { version: from, reason: "rolled_back", at: Date.now() },
-        log: logEntry(s, { at: Date.now(), action: "rollback", ok: true, from, to }),
-      }));
+      leaveManaged(home, from, to);
     }
   } finally {
     releaseLease();
   }
   return { ok: true, action: "rollback", from, to, bin: toManaged ? join(home, "current", "bin", "cafe.js") : opts.installBin! };
+}
+
+/** No managed release runs from here on: the installed cafe does, and `from` is not followed again by itself. */
+function leaveManaged(home: string, from: string, to: string): void {
+  rmSync(join(home, "current"), { force: true });
+  updateState(home, (s) => ({
+    ...s, current: undefined, lastGood: undefined, previousGood: undefined, followed: undefined,
+    hold: { version: from, reason: "rolled_back", at: Date.now() },
+    log: logEntry(s, { at: Date.now(), action: "rollback", ok: true, from, to }),
+  }));
+}
+
+/** `npm install -g` replaced the earlier release in place: put its database back; a person installs it again. */
+function restoreReplaced(home: string, from: string, restore: boolean): UpdateOutcome {
+  const releaseLease = acquireDaemonLease(home);
+  try {
+    const schema = diskSchema(join(home, "cafe.db"));
+    const copy = schema === undefined ? undefined : restorableBackup(home, from, schema - 1);
+    const to = copy?.from ?? "<the earlier version>";
+    const install = `npm install -g @blrbiran/cafe@${to}, then cafe daemon start`;
+    if (!copy) throw new CliError("no_rollback", `there is no earlier release on this machine to roll back to, and cafe ${from} did not change the database\nnext: ${install}`);
+    if (!restore) throw new CliError("no_rollback", `npm replaced the release before ${from}, which cannot open the database as it is now\nnext: cafe update rollback --restore puts back the copy taken before ${from} (${copy.dir}); what was written since is lost`);
+    restoreDatabase(home, copy.dir);
+    leaveManaged(home, from, to);
+    return { ok: true, action: "rollback", from, to, next: install };
+  } finally {
+    releaseLease();
+  }
 }

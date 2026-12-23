@@ -90,6 +90,37 @@ describe("offline rollback", () => {
     expect(s.hold).toMatchObject({ version: "0.2.1", reason: "rolled_back" });
   });
 
+  const installAt = async (version: string, schemaVersion: number) => join((await stageRelease(temp("cafe-npm-"), { file: fakeRelease(temp("cafe-npm-work-"), version, { schema: schemaVersion }), ...own })).dir, "bin", "cafe.js");
+
+  it("after npm replaced the earlier release, puts its database back and says what to install", async () => {
+    const h = temp("cafe-rollback-npm-");
+    const db = join(h, "cafe.db");
+    schema(db, 14);
+    const copy = backUpDatabase(h, "0.3.0", "0.2.0")!;
+    schema(db, 15);
+    const installBin = await installAt("0.3.0", 15);
+    await expect(switchBack(h, { installBin })).rejects.toThrow(copy);
+    expect(diskSchema(db)).toBe(15);
+    const r = await switchBack(h, { installBin, restore: true });
+    expect(r).toMatchObject({ ok: true, from: "0.3.0", to: "0.2.0", next: expect.stringContaining("npm install -g @blrbiran/cafe@0.2.0") });
+    expect(r.bin).toBeUndefined();
+    expect(diskSchema(db)).toBe(14);
+    expect(readUpdateState(h).hold).toMatchObject({ version: "0.3.0", reason: "rolled_back" });
+    await expect(switchBack(h, { installBin, restore: true })).rejects.toThrow(/no earlier release/);
+  });
+
+  it("returns from a newer install to the managed release it took over from, with that release's database", async () => {
+    const h = await home({ previous: 14, current: 14 });
+    const db = join(h, "cafe.db");
+    schema(db, 14);
+    backUpDatabase(h, "0.3.0", "0.2.1");
+    schema(db, 15);
+    const installBin = await installAt("0.3.0", 15);
+    await expect(switchBack(h, { installBin, restore: true })).resolves.toMatchObject({ ok: true, from: "0.3.0", to: "0.2.1" });
+    expect(diskSchema(db)).toBe(14);
+    expect(readUpdateState(h)).toMatchObject({ current: "0.2.1", hold: { version: "0.3.0" } });
+  });
+
   it("refuses while a daemon holds this Home", async () => {
     const h = await home({ previous: 14, current: 14 });
     const lease = acquireWriterLease(h)!;

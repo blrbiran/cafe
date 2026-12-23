@@ -616,7 +616,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Tombstoned rosters already explained in the log (one line per roster, not per reconnect). */
   private teamRemovedLogged = new Set<string>();
   /**
-   * v4-11 rosters by `<host>/<team>/<channel>` and teams.json (#319 v9 Teams). The Root is
+   * v4-11 rosters by `<host>/<team>/<channel>` (#319 v9 Teams). The Root is
    * authoritative and children replicate; rosters survive a restart and the Root replays them.
    */
   readonly rosterBook: RosterBook;

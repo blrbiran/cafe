@@ -212,7 +212,7 @@ export class JournalMirror {
     }
   }
 
-  /** Re-read a Thread from the last seq its file holds (after a failure, a gap, or the migration). */
+  /** Re-read a Thread from the last seq its file holds (after a failure, or a gap). */
   private async heal(threadId: string): Promise<void> {
     const file = this.read(() => this.source.fileOf(threadId));
     if (!file) { this.retry.delete(threadId); return; }
