@@ -384,15 +384,17 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // which cannot add timestamps or stop the file growing.
   const logFile = opened.log = opts.log ? undefined : daemonLog(config.host, home, { version: opts.version ?? "dev", pid: process.pid, mode });
   const log = opts.log ?? ((m: string) => logFile!(m));
+  const began = performance.now();
   const daemon = opened.daemon = new Daemon({
     config, mode, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     recoveringOrders: true,
     onFatal: opts.onFatal,
   });
   daemon.onHostLinked = () => opened.onHostLinked?.();
+  const opening = performance.now();
   daemon.setSupervisorBooting(!opts.noSupervisor);
-  // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the
-  // Web, the Agents and the CLI must not wait for it. An Order that arrives meanwhile waits for it.
+  // Load the router in the background (its own thread, pi-models.ts): the Web, the Agents and the CLI
+  // must not wait for it. An Order that arrives meanwhile waits for it.
   daemon.startRouter();
   // Transport security (v4-6 #61). The Root owns the CA; every Daemon presents a leaf signed by it.
   const security = readTlsConfig(config);
@@ -560,6 +562,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
         })()
       : undefined;
   checkStartAllowed(home);
+  const secured = performance.now();
   // A partially committed cancellation must be terminal before the first actor can reconnect.
   daemon.repairInterruptedCancellations();
   const server = opened.server = await startServer(daemon, { port: config.port, bind: opts.bind, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
@@ -572,6 +575,12 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   }
   config.port = server.port;
   daemon.log(`listening on :${server.port} as ${mode} (${daemon.url()})`);
+  // Daemon.log has shown starts of 20–72 s; the next one says where the time went.
+  const ready = performance.now();
+  if (ready - began > 5_000) {
+    const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+    daemon.log(`slow start: ${seconds(ready - began)} (data ${seconds(opening - began)}, certificates ${seconds(secured - opening)}, server ${seconds(ready - secured)})`);
+  }
   if (tls) daemon.log(`tls on :${tls.tlsPort} (ca ${daemon.tlsContext?.caFingerprint})`);
   else daemon.log("tls disabled (security.mode: plaintext)");
   // A leaf nearing expiry is renewed while the Daemon keeps running, not only at the next start

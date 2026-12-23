@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
 import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
 import { noOwnerDecision } from "./orders/routing.ts";
+import { piModels } from "./pi-models.ts";
 
 export interface RouteInput {
   order: Order;
@@ -487,60 +488,16 @@ export class LlmRouter implements Router {
 }
 
 /**
- * Build a CompleteFn on top of the pi SDK (reuses pi's auth.json).
- * `model` is `provider/modelId`, e.g. `anthropic/claude-haiku-4-5`.
+ * A CompleteFn on top of the pi SDK (reuses pi's auth.json), run in the model thread
+ * (`pi-models.ts`). `model` is `provider/modelId`, e.g. `anthropic/claude-haiku-4-5`.
  */
 export async function piComplete(model: string): Promise<CompleteFn> {
-  const [provider, ...rest] = model.split("/");
-  const modelId = rest.join("/");
-  const pi: any = await import("@earendil-works/pi-coding-agent" as string);
-  const runtime = await pi.ModelRuntime.create();
-  const m = runtime.getModel(provider, modelId);
-  if (!m) throw new Error(`unknown model ${model}`);
-  // The loader (skills/context scanning) is the expensive part; keep it for every Order.
-  const loader = new pi.DefaultResourceLoader({
-    cwd: process.cwd(),
-    agentDir: pi.getAgentDir(),
-    systemPromptOverride: () => SYSTEM_PROMPT,
-    appendSystemPromptOverride: () => [],
-    noExtensions: true,
-    noSkills: true,
-    noContextFiles: true,
-  });
-  await loader.reload();
-  return async (_system, prompt, signal) => {
-    const { session } = await pi.createAgentSession({
-      model: m,
-      modelRuntime: runtime,
-      thinkingLevel: "off",
-      resourceLoader: loader,
-      sessionManager: pi.SessionManager.inMemory(),
-      noTools: "all",
-    });
-    const onAbort = () => void session.abort().catch(() => {});
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const aborted = new Promise<never>((_, reject) => {
-      if (signal?.aborted) reject(new Error("aborted"));
-      signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-    });
-    try {
-      await Promise.race([session.prompt(prompt), aborted]);
-      return session.getLastAssistantText() ?? "";
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      session.dispose();
-    }
-  };
+  await piModels("prepare", { model });
+  return (system, prompt, signal) => piModels("complete", { model, system, prompt }, signal);
 }
 
 /** Every `provider/model` the pi runtime knows, for `cafe router models`. */
 export async function listRouterModels(search?: string): Promise<string[]> {
-  const pi: any = await import("@earendil-works/pi-coding-agent" as string);
-  const runtime = await pi.ModelRuntime.create();
   const q = search?.toLowerCase();
-  return runtime
-    .getModels()
-    .map((m: any) => `${m.provider}/${m.id}`)
-    .filter((id: string) => !q || id.toLowerCase().includes(q))
-    .sort();
+  return (await piModels("list")).filter((id) => !q || id.toLowerCase().includes(q));
 }
