@@ -46,7 +46,21 @@ cafe ask "who knows about this?"
 open http://127.0.0.1:4777/
 ```
 
-Publishing is a maintainer step. If the package version still needs changing, use `npm version <x.y.z>`. If the version is already set, make sure `v<x.y.z>` tags the reviewed release commit that contains the guides; create the tag there if it is missing. Run `npm run gate:release`: among its steps, `test:release` packs, installs into a temporary prefix and smoke-tests without model calls, once on a fresh Home and once on a Home the newest older npm release made (this step downloads it, so it needs the network), so the upgrade a person runs is checked too. The README on `main` describes `main` and installs the latest published package, so publish when a round changes what people see; the docs never describe two versions at once. While `main` is ahead of npm, the README, the network guides and the site carry a short note between `<!-- until-published -->` markers (the package never ships it). Delete every such note in the release commit itself, before tagging it: the packaged README links to the guides at that tag, so a note left there would say the version is unpublished forever (`git grep -n until-published` finds them). The packaged README links to that tag: push it and check those links before `npm publish ./release`. See [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md).
+### Release
+
+`.github/workflows/release.yml` publishes; nobody runs `npm publish`.
+
+1. In the release commit: set the version (`npm version <x.y.z> --no-git-tag-version`), write `docs/releases/v<x.y.z>.md`, and delete every note between `<!-- until-published -->` markers (`git grep -n until-published`). Those notes mark what `main` has and npm does not yet; the package never ships them.
+2. Merge it to `main`, then push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`. The packaged README links to that tag.
+3. The workflow refuses a tag that does not match, is not on `main` or still has those notes. It runs the CI gate and `npm run gate:release`, which packs, installs and smoke-tests the package on a fresh Home and on a Home the newest older npm release made.
+4. Approve the `npm` environment in the run. The tarball that was tested is uploaded, with provenance.
+
+**Run workflow** on the Actions page rehearses all of it without uploading. The docs on `main` describe `main`, never two versions at once, so publish when a round changes what people see.
+
+One-time setup, by the owner:
+
+- GitHub, Settings → Environments: create `npm`, add yourself under *Required reviewers*. Without a reviewer the workflow refuses to publish.
+- npmjs.com, package `@blrbiran/cafe` → Settings → Trusted publisher: GitHub Actions, repository `blrbiran/cafe`, workflow `release.yml`, environment `npm`, and allow `npm publish`. No token is needed.
 
 ### Upgrade an existing source install
 

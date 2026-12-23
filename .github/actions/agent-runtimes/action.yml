@@ -1,0 +1,16 @@
+name: agent runtimes
+description: The Pi and OMP versions Cafe's read-only table is tested with (READONLY_RUNTIMES); no model, no login.
+runs:
+  using: composite
+  steps:
+    # OMP runs on Bun.
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.4
+    - shell: bash
+      run: npm install -g @earendil-works/pi-coding-agent@1.11.0 @oh-my-pi/pi-coding-agent@19.8.11 && pi --version && omp --version
+    # A person's own OMP profile knows a model (OMP does not start without one). Nothing calls it.
+    - shell: bash
+      run: |
+        mkdir -p ~/.omp/agent
+        echo '{"providers":{"ci":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"none","models":[{"id":"none"}]}}}' > ~/.omp/agent/models.yml

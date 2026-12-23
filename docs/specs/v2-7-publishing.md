@@ -10,7 +10,7 @@
 | Q61 | 只发一个包：cli + daemon + protocol + pi 扩展 + 构建好的 web + skill |
 | Q62 | esbuild 打包；仓库内开发仍直接跑 `.ts` |
 | Q63 | `skills/cafe/` 打进包里，`cafe skill install` 链接包内路径 |
-| Q64 | 手动发布：`npm version` + `npm publish`，不做 CI |
+| Q64 | ~~手动发布，不做 CI~~ Round 183 起由 `.github/workflows/release.yml` 发布，维护者只批准；步骤见 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) |
 
 ## 包内布局
 
@@ -43,11 +43,7 @@
 
 ## 发布流程
 
-```bash
-npm version 0.1.2           # 改根 package.json 并打 tag
-npm run test:release        # 构建 + 打包 + 装到临时 prefix 冒烟测试（v2-8）
-npm publish ./release       # 需要已 npm login
-```
+见 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布)。
 
 已发布：0.1.0、0.1.1（用户自己发布，2026-11-19）。
 

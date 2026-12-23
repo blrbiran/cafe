@@ -51,7 +51,21 @@ cafe doctor
 
 换 Node 版本（或移动仓库）后，`cafe daemon install`、`cafe skill install`、`cafe claude install` 记录的绝对路径会失效，需要重跑。容器或 NAT 里要把 `advertise` 设成 Root 能访问的地址。正在运行的 pi / omp 会话要重启宿主才会加载新扩展。
 
-发布由维护者操作。需要改版本号时运行 `npm version <x.y.z>`。如果版本号已经设置，确认 `v<x.y.z>` 指向已审核的发布提交，且该提交包含指南；缺少 tag 时在该提交上创建。运行 `npm run gate:release`：其中 `test:release` 打包、装进临时目录并做无模型冒烟测试，一次在全新 Home 上，一次在 npm 上更早的最新版本建好的 Home 上（这一步要从 npm 下载，需要联网），用户实际做的升级也一并验证。`main` 的 README 描述 `main`，安装的是 npm 上的最新版本，所以哪一轮改了用户看得到的行为，就在那一轮发布；文档不同时描述两个版本。`main` 领先 npm 期间，README、网络指南和站点在 `<!-- until-published -->` 标记之间放一句说明（发布包里不会带上）。要在发布提交本身里、打标签之前删掉所有这类说明：发布包里的 README 链接到该标签下的指南，留在那里的说明会一直说这个版本还没发布（用 `git grep -n until-published` 找）。发布包里的 README 指向该 tag；推送 tag 并确认链接可打开后，再执行 `npm publish ./release`。见 [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md)。
+### 发布
+
+发布由 `.github/workflows/release.yml` 完成，不需要任何人执行 `npm publish`。
+
+1. 在发布提交里：设置版本号（`npm version <x.y.z> --no-git-tag-version`），写好 `docs/releases/v<x.y.z>.md`，并删除所有 `<!-- until-published -->` 标记之间的说明（用 `git grep -n until-published` 查找）。这些说明标出 `main` 已有、npm 还没有的内容，不会进入发布包。
+2. 合并到 `main`，然后推送 tag：`git tag v<x.y.z> && git push origin v<x.y.z>`。包内 README 的链接指向这个 tag。
+3. 如果 tag 与版本号不符、不在 `main` 上，或者还留有上述说明，工作流会拒绝发布。通过后，它运行 CI 的全部检查和 `npm run gate:release`：打包、安装并冒烟测试，分别使用全新的 Home 和由上一个 npm 版本创建的 Home。
+4. 在该次运行页面批准 `npm` 环境。上传的就是刚才测试过的那个包，并附带来源证明。
+
+在 Actions 页面点 **Run workflow** 可以演练整个过程，但不会上传。`main` 上的文档只描述 `main`，不会同时描述两个版本，所以当一轮改动影响用户看到的内容时就应发布。
+
+所有者需要做一次的设置：
+
+- GitHub 的 Settings → Environments：新建 `npm`，在 *Required reviewers* 里加上自己。没有审批人时，工作流拒绝发布。
+- npmjs.com 上 `@blrbiran/cafe` 的 Settings → Trusted publisher：选择 GitHub Actions，仓库 `blrbiran/cafe`，工作流 `release.yml`，环境 `npm`，并允许 `npm publish`。不需要令牌。
 
 ## 包结构
 

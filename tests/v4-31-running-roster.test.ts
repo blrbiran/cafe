@@ -287,7 +287,7 @@ describe("v4-31 daemon API and team start", () => {
 
   it("a refused write directory keeps its code through a team start (#506)", async () => {
     const { d, roster } = await daemonWithTeam();
-    const team = TeamSpec.parse({ name: "lab", channel: "lab", members: five.concat([{ name: "dev3", dir: "dev2/inner", access: "write" }]) });
+    const team = TeamLaunchSpec.parse({ name: "lab", channel: "lab", members: five.concat([{ name: "dev3", dir: "dev2/inner", access: "write" }]) });
     mkdirSync(join(roster, "dev2", "inner"), { recursive: true });
     expect(() => d.daemon.publishRoster(roster, team)).toThrow(expect.objectContaining({ code: "write_scope_overlap", message: expect.stringContaining("\nnext: ") }));
   });

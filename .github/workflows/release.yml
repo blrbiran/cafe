@@ -1,0 +1,93 @@
+name: release
+
+# Publishes @blrbiran/cafe. Push the tag `v<version>` of a commit on main; when every check has passed,
+# a maintainer approves the `npm` environment and the checked tarball is uploaded. npm trusts this
+# workflow (OIDC), so there is no token to store or rotate, and it attaches provenance by itself.
+# Running it by hand (workflow_dispatch) is a rehearsal: everything except the upload.
+#
+# One-time setup is in CONTRIBUTING.md ("Release").
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  ready:
+    # What a person used to check by eye, before any long job starts.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          version=$(node -p 'require("./package.json").version')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || fail "tag $GITHUB_REF_NAME does not match package.json version $version"
+          git merge-base --is-ancestor HEAD origin/main || fail "$GITHUB_REF_NAME is not on main"
+          [ -f "docs/releases/v$version.md" ] || fail "docs/releases/v$version.md is missing"
+          # A note left here would tell readers of the published guides that this version is unpublished.
+          notes=$(git grep -l -e '<!-- until-published -->' -- README.md README_zh.md docs/guides docs/index.html || true)
+          [ -z "$notes" ] || fail "delete the until-published notes first: $(echo $notes)"
+          # GitHub creates a missing environment without any protection; never upload past that.
+          gh api "repos/$GITHUB_REPOSITORY/environments/npm" --jq '.protection_rules[].type' | grep -qx required_reviewers \
+            || fail "the npm environment has no required reviewer (repository Settings, Environments)"
+
+  ci:
+    needs: ready
+    uses: ./.github/workflows/ci.yml
+
+  gate:
+    # The checks CI leaves to a release: stress, write cost, the drill, and the upgrade from npm.
+    needs: ready
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - uses: ./.github/actions/agent-runtimes
+      - run: npm run gate:release
+      # The gate left the tree it tested in release/; that exact package is what gets uploaded.
+      - run: npm pack ./release --pack-destination "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: [ci, gate]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          registry-url: https://registry.npmjs.org
+      - run: npm publish ./*.tgz --access public

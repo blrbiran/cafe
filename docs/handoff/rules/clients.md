@@ -34,6 +34,8 @@ Part of the [handoff](../handoff.md). Read this before changing this area.
   uninstall account for both settings arrays; `cafe extension install --agent pi --dry-run` previews
   migration of the legacy `src/index.ts` entry.
 - **The read-only check brings its own model (Round 182, #473).** The probe's profile is empty on purpose, so it knows neither the person's login nor their custom models. OMP exits without a model and both runtimes refuse an unknown `--model`; the probe therefore writes a placeholder provider into its own profile and selects it last. The worker's real argv is not changed and nothing calls the model. It used to pass on the owner's Mac only because OMP discovered the local Ollama: a check that passes here is not proof for a clean machine, CI is.
+- **Only the model thread loads pi's SDK (Round 183).** `pi-models.ts` owns one worker thread for routing by model and `cafe router models`. Evaluating the SDK never yields: 0.4–0.9 s warm, and it is the likely cause of the 20–72 s starts seen in the owner's log, because it ran before the port opened. Never `import("@earendil-works/pi-coding-agent")` on the daemon's main thread. A start over 5 s logs `slow start:` with where the time went.
+- **An empty value is an error, not "not given" (Round 183).** `assertNothingBlank` in `program.ts` checks every argument and option once, before any request; only a config value and an identity's description, tags and scope may be empty. `ask --to ""` used to go to whoever the router chose. A new free-text option that may be empty goes into `MAY_BE_EMPTY`.
 
 ## Traps already found
 
