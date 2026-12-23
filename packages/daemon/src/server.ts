@@ -874,10 +874,6 @@ const ROUTES: Route[] = [
     if (typeof removeAlias === "string" && removeAlias.trim()) return send(res, 200, await daemon.removeAgentAliasAny(address, removeAlias.trim()));
     throw new RpcError("bad_request", "displayName, alias or removeAlias is required");
   } },
-  { method: "GET", path: "/api/agents/stats", handler: async ({ daemon, res, url }) => {
-    const since = Number(url.searchParams.get("since") ?? Date.now() - 24 * 3600_000);
-    return send(res, 200, daemon.store.agents.stats(since));
-  } },
   { method: "GET", path: "/api/routing/hints", handler: async ({ daemon, res }) => {
     return send(res, 200, { learn: daemon.config.router.learn, hints: daemon.hints.current() });
   } },

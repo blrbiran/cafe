@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { configApplyMode, describeConfigChange, diffConfig, loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { configApplyMode, describeConfigChange, diffConfig, loadConfig, patchConfig, setConfigValue } from "../packages/daemon/src/config.ts";
 import { runDaemon } from "../packages/daemon/src/index.ts";
 import { LlmRouter } from "../packages/daemon/src/router.ts";
 import { startDaemon, useCleanup } from "./helpers.ts";
@@ -263,7 +263,7 @@ it("changes only the requested branch when YAML maps share an anchor", () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-config-alias-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   writeFileSync(join(home, "config.yml"), "knownDaemons: &directory\n  child: 127.0.0.1:4001\npinnedDaemons: *directory\n");
-  setConfigValue("knownDaemons.child", "127.0.0.1:4002", home);
+  patchConfig(home, [[["knownDaemons", "child"], "127.0.0.1:4002"]]);
   expect(loadConfig(home)).toMatchObject({ knownDaemons: { child: "127.0.0.1:4002" }, pinnedDaemons: { child: "127.0.0.1:4001" } });
 });
 

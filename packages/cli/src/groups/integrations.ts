@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, sep } from "node:path";
-import { Command } from "commander";
+import { Argument, Command, Option } from "commander";
 import { MAX_TIMER_MS, type AgentRecord } from "@cafe/protocol";
 import { cafeHome } from "../../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
@@ -17,6 +17,7 @@ import {
 import { COMMAND_AGENTS, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
 import { CliError, PlainCliError } from "../errors.ts";
+import { DependentOption, usageError } from "../usage.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
@@ -127,7 +128,7 @@ claudeCmd
     for (const cmd of plan.commands) {
       const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
       const msg = (r.stderr || r.stdout || "").trim().split("\n").at(-1) ?? "";
-      if (r.error) throw new Error(`${cmd[0]} not found; install Claude Code first`);
+      if (r.error) throw new PlainCliError("claude_not_found", `${cmd[0]} not found\nnext: install Claude Code, then run this again`);
       const ok = r.status === 0 || /already/i.test(msg);
       if (!ok) failed++;
       results.push(`${ok ? (r.status === 0 ? "ok" : "ok (already)") : `failed: ${msg}`}  ${cmd.join(" ")}`);
@@ -199,14 +200,13 @@ codexCmd
 codexCmd
   .command("session", { hidden: true })
   .description("a Codex session started or ended (run by the Codex hook)")
-  .argument("<event>", "start or end")
+  .addArgument(new Argument("<event>").choices(["start", "end"]))
   .requiredOption("--thread <id>", "the Codex thread")
   .requiredOption("--dir <dir>", "the session's working directory")
   .requiredOption("--at <ms>", "when the hook ran", integerOption(0))
   .option("--parent <pid:lstart>", "the Codex process that ran the hook")
   .action(async (event: string, o) => {
     const say = (m: string) => console.log(`[${new Date().toISOString()}] ${event} ${o.thread}: ${m}`);
-    if (event !== "start" && event !== "end") throw new Error("event must be start or end");
     if (event === "start") {
       // Only a person's TUI session joins: `codex exec` and cafe's own threads fire the same hook.
       const { CodexTuiEngine } = await import("../bridge/codex-tui.ts");
@@ -227,15 +227,14 @@ codexCmd
 program
   .command("serve")
   .description("be a Barista by running a command per question (prompt on stdin, answer on stdout)")
-  .option("--exec <cmd>", "shell command; use {prompt_file} to get the prompt as a file instead of stdin")
+  .addOption(new Option("--exec <cmd>", "shell command; use {prompt_file} to get the prompt as a file instead of stdin").conflicts("preset"))
   .option("--preset <name>", `ready-made command: ${Object.keys(PRESETS).join(", ")} (read-only unless --write)`)
   .option("--dir <dir>", "directory whose .cafe gives the identity (and where the command runs)", process.cwd())
-  .option("--write", "with --preset: let the agent edit files in --dir (default: read-only)")
+  .addOption(new DependentOption("--write", "with --preset: let the agent edit files in --dir (default: read-only)").needs("preset"))
   .option("--timeout <ms>", "kill the command after this long (0 or not given: no limit)", integerOption(0, MAX_TIMER_MS))
-  .action(async (o) => {
-    if (o.write && !o.preset) throw new Error("--write is for --preset; a custom --exec command defines its own access");
+  .action(async (o, command: Command) => {
     const cmd = o.exec ?? (o.preset ? presetCommand(o.preset, !!o.write) : undefined);
-    if (!cmd) throw new Error(`pass --exec "<cmd>" or --preset ${Object.keys(PRESETS).join("|")}`);
+    if (!cmd) throw usageError(command, `give --exec "<cmd>" or --preset ${Object.keys(PRESETS).join("|")}`);
     await ensureDaemon();
     const { stop } = await serve({ exec: cmd, dir: o.dir, daemon: base().replace(/^https?:\/\//, ""), token: process.env.CAFE_TOKEN, timeoutMs: o.timeout });
     const quit = () => {

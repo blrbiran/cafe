@@ -79,6 +79,6 @@ it("root test on a stopped child that knows its hub only by Host ID says to star
   const r = await rootTestJson({ CAFE_HOME: childHome });
   expect(r.code).toBe(1);
   expect(r.json.message).not.toContain("no root configured");
-  expect(r.json).toMatchObject({ error: "failed", next: "cafe daemon start, then cafe root test" });
+  expect(r.json).toMatchObject({ error: "daemon_stopped", next: "cafe daemon start, then cafe root test" });
 });
 

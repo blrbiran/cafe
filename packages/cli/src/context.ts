@@ -190,11 +190,24 @@ export function isLocalDaemon(): boolean {
   return isLoopbackHost(new URL(base()).hostname);
 }
 
+/** For a command that reads or changes the running daemon and must not start one. */
+export async function requireRunning(): Promise<void> {
+  if (await healthy()) return;
+  if (process.env.CAFE_DAEMON) throw new PlainCliError("daemon_unreachable", `cannot reach the cafe daemon at ${process.env.CAFE_DAEMON}\nnext: check that address, or unset CAFE_DAEMON to use this machine's own`);
+  throw new PlainCliError("daemon_stopped", "cafe daemon is not running\nnext: cafe daemon start");
+}
+
+/** The Order a command acts on: the one named, or else the Thread's current one. */
+export async function orderOf(threadId: string, orderId?: string): Promise<string> {
+  const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`)).meta.orderId;
+  if (!target) throw new PlainCliError("not_found", `Thread ${threadId} has no Order\nnext: cafe thread ${threadId}`);
+  return target;
+}
+
 export async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult & { threadId: string; orderId: string; cancelled: true }> {
-  if (!isLocalDaemon()) throw new Error("run cafe cancel on the Host that owns this Order");
+  if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "an Order is cancelled on the machine that holds it\nnext: run cafe cancel there");
   const thread = encodeURIComponent(threadId);
-  const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
-  if (!target) throw new Error("an exact Order ID is required");
+  const target = await orderOf(threadId, orderId);
   const headers: Record<string, string> = operator ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
   const result = await api<CancelResult>(`/api/threads/${thread}/orders/${encodeURIComponent(target)}/cancel`, { method: "POST", headers, redirect: "error" });
   return { ...result, threadId, orderId: target, cancelled: true };
@@ -202,10 +215,9 @@ export async function cancelOrder(threadId: string, orderId: string | undefined,
 
 /** #410: stop the whole task an Order belongs to, then wait briefly for the stop to be confirmed. */
 export async function stopTask(threadId: string, orderId: string | undefined, operator = false, waitMs = 10_000): Promise<TaskStopView> {
-  if (!isLocalDaemon()) throw new Error("run cafe stop on the Host where the task started");
+  if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "a task is stopped on the machine where it started\nnext: run cafe stop there");
   const thread = encodeURIComponent(threadId);
-  const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
-  if (!target) throw new Error("an exact Order ID is required");
+  const target = await orderOf(threadId, orderId);
   const headers: Record<string, string> = operator ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
   const path = `/api/threads/${thread}/orders/${encodeURIComponent(target)}/stop`;
   let view = await api<TaskStopView>(path, { method: "POST", headers, redirect: "error" });
@@ -563,7 +575,7 @@ export async function uploadAttachment(file: string) {
 export function assertConfigKey(key: string): void {
   if (isConfigKey(key)) return;
   const suggestions = similar(key, [...CONFIG_KEYS]).slice(0, 3);
-  throw new Error(`unknown config key '${key}'${suggestions.length ? `; did you mean ${suggestions.join(", ")}?` : ""}`);
+  throw new PlainCliError("bad_request", `unknown config key '${key}'${suggestions.length ? `; did you mean ${suggestions.join(", ")}?` : ""}\nnext: cafe config get lists the settings`);
 }
 
 type LiveSettingsWriter = { endpoint: URL; instance?: { homeId: string; pid: number; startedAt: number } };

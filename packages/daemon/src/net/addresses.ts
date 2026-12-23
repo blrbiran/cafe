@@ -163,6 +163,11 @@ export function assertRootAddress(input: string): string {
   return address;
 }
 
+/** What the hub saves for another machine: `host:port`, or the URL that machine announced. */
+export function isDialableAddress(addr: string): boolean {
+  return /:\d+\/?$/.test(addr) && URL.canParse(/^wss?:\/\//.test(addr) ? addr : `ws://${addr}`);
+}
+
 /** A peer address is accepted only when it can become a WebSocket URL. */
 export function assertDaemonAddress(addr: string): string {
   const trimmed = addr.trim();

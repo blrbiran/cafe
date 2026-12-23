@@ -37,11 +37,9 @@ describe("POST /api/orders validation errors are one line with bounded issues (#
 
     const { status, body } = await reject(d.addr, { body: "" });
     expect(status).toBe(400);
-    expect(body.error).toBe("bad_request");
-    expect(body.message).toContain("body");
-    expect(body.message).toContain("at least 1 character");
-    expect(body.message).not.toContain("\n");
-    expect(body.issues).toEqual([expect.objectContaining({ path: "body", code: "too_small" })]);
+    // #534: the same code as `cafe ask ""`, and the same answer for a body of blanks.
+    expect(body.error).toBe("empty_body");
+    expect(body.message).toMatch(/^the message is empty\nnext: /);
 
     expect(await (await fetch(`http://${d.addr}/api/threads`)).json()).toEqual([]);
   });

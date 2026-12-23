@@ -1815,7 +1815,8 @@ export const InitializeParams = z.object({
 export type InitializeParams = z.infer<typeof InitializeParams>;
 
 export const CreateOrderParams = z.object({
-  body: z.string().min(1),
+  /** Blank text is refused where the Order is created (`empty_body`), with a next step. */
+  body: z.string(),
   kind: OrderKind.default("order"),
   /** Message scope (v4-11). Explicit wins for a fresh Order; follow-ups/sub-Threads inherit. */
   channel: ChannelName.optional(),

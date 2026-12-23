@@ -11,7 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
-import { ADVERTISE_REQUIREMENT, assertRootAddress, parseAdvertiseAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
+import { ADVERTISE_REQUIREMENT, assertRootAddress, isDialableAddress, parseAdvertiseAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
 import { hostSlug, isAddressLabel } from "@cafe/protocol/names";
 import { parseCaFingerprint } from "./tls/trust.ts";
 import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
@@ -41,6 +41,8 @@ const RouterFields = z.object({
   concurrency: z.number().int().min(1).default(2),
 });
 const RouterSettings = RouterFields.default({});
+
+const DaemonAddress = z.string().refine(isDialableAddress, "expected the address of a machine: host:port, ws://host:port or wss://host:port");
 
 export const CafeConfig = z.object({
   mode: z.enum(["daemon", "root"]).default("daemon"),
@@ -75,12 +77,12 @@ export const CafeConfig = z.object({
   /** LAN discovery over mDNS: the Root answers, a Daemon without `root` looks for one. */
   discovery: z.boolean().default(true),
   /** Root only: last known URLs of Daemons, for dial-back after the Root moves. */
-  knownDaemons: z.record(z.string(), z.string()).default({}),
+  knownDaemons: z.record(z.string(), DaemonAddress).default({}),
   /**
    * Root only: addresses a person set by hand. They win over whatever a child reports about itself,
    * because a child behind Docker/NAT only knows an address that is useless to everyone else (#75).
    */
-  pinnedDaemons: z.record(z.string(), z.string()).default({}),
+  pinnedDaemons: z.record(z.string(), DaemonAddress).default({}),
   /** Root only: display-name overrides for Daemons that may be offline when renamed. */
   hostNames: z.record(z.string(), z.object({ displayName: z.string().optional(), aliases: z.array(z.string()).default([]), legacyAliases: z.array(z.string()).default([]) })).default({}),
   /**
@@ -400,7 +402,8 @@ export function configuredListenerPort(home: string): number | undefined {
 function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
   const field = issue.path.join(".") || editing || "config";
   const record = RECORD_KEYS.find((name) => field.startsWith(`${name}.`));
-  const key = record ? `${record}.<entry>` : field;
+  // An entry's name can be sensitive; a machine's is not, and is needed to find the line.
+  const key = record && !["knownDaemons", "pinnedDaemons"].includes(record) ? `${record}.<entry>` : field;
   const port = key === "port" || key === "security.tls.port";
   const value = issue.code === "too_small" || issue.code === "too_big" || issue.code === "not_finite" ? leaf(raw, key) : undefined;
   // A malformed string can be a secret pasted into the wrong field; only show safe scalars.
@@ -560,6 +563,9 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
   if (!isConfigKey(key)) throw new Error(`unknown config key '${key}'`);
   if (["displayName", "aliases", "legacyAliases", "hostNames"].includes(configKeyPath(key)[0]!)) {
     throw new RpcError("bad_request", "use cafe host rename, alias or unalias to change Host names");
+  }
+  if (["knownDaemons", "pinnedDaemons"].includes(configKeyPath(key)[0]!)) {
+    throw new RpcError("bad_request", "cafe learns and checks the addresses of other machines itself\nnext: cafe host address <host> <host:port> sets one, --clear forgets it");
   }
   return editConfig(home, (raw) => {
     const newHome = !configInitialized(home);

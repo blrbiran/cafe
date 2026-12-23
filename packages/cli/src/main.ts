@@ -63,6 +63,9 @@ if (WANTS_JSON) {
   quiet(program);
 }
 
+/** Codes scripts already know from cafe itself; every other parse error keeps Commander's own. */
+const PARSE_CODES: Record<string, string> = { "commander.unknownCommand": "unknown_command", "commander.conflictingOption": "conflicting_options" };
+
 /** `cafe barista` for `barista lsit …`: the deepest known command the arguments name. */
 function commandPath(args: string[]): string {
   const path = ["cafe"];
@@ -87,7 +90,7 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
     // #460: a parse error's next step is the help of the command that was being parsed.
     const message = `${raw.split("\n")[0]}\nnext: ${commandPath(argv)} --help`;
     const suggestions = [...raw.matchAll(/Did you mean (?:one of )?([^?]+)\?/g)].flatMap((m) => m[1].split(",").map((x) => x.trim()));
-    return fail(err.code === "commander.unknownCommand" ? "unknown_command" : err.code.replace(/^commander\./, ""), message, {
+    return fail(PARSE_CODES[err.code] ?? err.code.replace(/^commander\./, ""), message, {
       ...(suggestions.length ? { suggestions } : {}),
       ...(err.code === "commander.conflictingArgument" ? { exitCode: err.exitCode } : {}),
     });

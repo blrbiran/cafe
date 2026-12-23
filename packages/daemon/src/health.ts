@@ -178,7 +178,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
   else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
 
-  if (snap.unknownConfig.length) checks.push({ name: "config-keys", level: "warn", detail: snap.unknownConfig.join("; "), next: "correct or remove them in config.yml" });
+  checks.push(...configKeysCheck(snap.unknownConfig));
 
   // The source check first: its next step (build, then restart) also covers a stale served build.
   if (snap.webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });
@@ -289,6 +289,11 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
  * Round 171 (walkthrough P2-2): offline machines, and for one this machine refused for running another
  * protocol, why and what to do (`refusedMachineNext`, the shared protocol wording).
  */
+/** Shared with a doctor that finds no daemon and reads config.yml itself. */
+export function configKeysCheck(unknown: string[]): Check[] {
+  return unknown.length ? [{ name: "config-keys", level: "warn", detail: unknown.join("; "), next: "correct or remove them in config.yml" }] : [];
+}
+
 function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: boolean): Check {
   const name = (d: DoctorSnapshot["offlineMachines"][number]) => d.displayName ?? d.host;
   const refused = offline.filter((d) => d.refused);

@@ -7,7 +7,7 @@ import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { makeDirectory } from "../../daemon/src/path-errors.ts";
-import { CliError } from "./errors.ts";
+import { CliError, PlainCliError } from "./errors.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 
 export interface InitOptions {
@@ -100,7 +100,7 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
       gitignoreOnly: true,
     };
   }
-  if (existing && !opts.force) throw new Error(`${file} already exists; edit it in place, or pass --force to replace a standalone identity`);
+  if (existing && !opts.force) throw new PlainCliError("file_exists", `${file} already exists\nnext: edit it in place, or pass --force to replace a standalone identity`);
   if (existing && !existing.isFile()) throw new Error(`${file} is not a regular file; edit it in place`);
 
   let original: Buffer | undefined;

@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { cafeHome, configKeyPath, type ConfigDiff, describeConfigChange, loadConfig, readConfigForDisplay, unknownConfigKeys } from "../../../daemon/src/config.ts";
 
-import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
+import { api, assertConfigKey, healthy, notInitialized, out, requireRunning, setAndApply } from "../context.ts";
 import { CliError } from "../errors.ts";
 
 /** Round 92 (#319 v9 E2): the `config` commands, registered by main.ts in their original order. */
@@ -76,7 +76,7 @@ config
   .command("apply")
   .description("apply hot changes (router/root) to the running daemon and list what still needs a restart")
   .action(async () => {
-    if (!process.env.CAFE_DAEMON && !(await healthy())) throw new Error("daemon is not running; start it with `cafe daemon start`");
+    await requireRunning();
     const res = await api<any>("/api/reload", { method: "POST" });
     const { pending } = await api<{ pending: ConfigDiff[] }>("/api/config");
     const restart = pending.filter((r) => r.mode === "restart-required");

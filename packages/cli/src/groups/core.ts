@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { startAgentNext } from "../start-next.ts";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
@@ -16,6 +16,7 @@ import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routi
 import { connectToHub } from "../join.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
 import { apiErrorFields, CliError, PlainCliError, cancelLinkedWorkLines } from "../errors.ts";
+import { DependentOption, usageError } from "../usage.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
@@ -46,9 +47,9 @@ operator
   .command("rotate")
   .description("replace the local operator key; the previous key stops working immediately")
   .option("--reset", "recover when the current key is lost; abandons the old operator authority")
-  .option("-y, --yes", "confirm the reset")
+  .addOption(new DependentOption("-y, --yes", "confirm the reset").needs("reset"))
   .action(async (o: { reset?: boolean; yes?: boolean }) => {
-    if (o.reset && !o.yes) throw new Error("--reset abandons the current operator authority; rerun with --yes");
+    if (o.reset && !o.yes) throw new PlainCliError("confirmation_required", "--reset abandons the current operator authority\nnext: cafe operator rotate --reset --yes");
     await ensureDaemon();
     const headers: Record<string, string> = { "x-cafe-operator-reset": o.reset ? "1" : "0" };
     if (!o.reset) headers["x-cafe-operator-key"] = localOperatorKey();
@@ -118,9 +119,8 @@ program
   .description("cancel an active thread you started")
   .argument("<threadId>")
   .option("--order <orderId>", "cancel this exact Order")
-  .option("--operator", "cancel as the local operator (requires --order)")
+  .addOption(new DependentOption("--operator", "cancel as the local operator (requires --order)").needs("order"))
   .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
-    if (flags.operator && !flags.order) throw new Error("--operator requires --order <orderId>");
     const result = await cancelOrder(id, flags.order, flags.operator);
     if (jsonOut()) return out("", result);
     const advice = cancelLinkedWorkLines(result.linkedWork);
@@ -348,7 +348,7 @@ program
     // #397: "mine" is this client's owner credential (what `cafe cancel`/`stop`/`answer` prove),
     // selected by the daemon; --as only narrows by the customer name shown to others.
     const res = await api<InboxView>(`/api/inbox?${q}`, { headers: { "x-cafe-order-owner": orderOwnerKey() } }).catch((err: unknown) => {
-      if ((err as { code?: string }).code === "not_found") throw new Error("the running daemon is older than this cafe and has no inbox; run cafe daemon restart");
+      if ((err as { code?: string }).code === "not_found") throw new PlainCliError("protocol_mismatch", "the running daemon is older than this cafe and has no inbox\nnext: cafe daemon restart");
       throw err;
     });
     const { questions, threads } = res;
@@ -377,14 +377,11 @@ program
   .option("--limit <n>", "events per page", integerOption(1))
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
-  .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
-  .option("--order <orderId>", "show this exact Order's replies and task result")
-  .option("--out <dir>", "download directory; an existing file is never replaced", ".")
+  .addOption(new DependentOption("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks").needs("children"))
+  .addOption(new Option("--order <orderId>", "show this exact Order's replies and task result").conflicts(["download", "children", "before", "limit", "heartbeat"]))
+  .addOption(new DependentOption("--out <dir>", "download directory; an existing file is never replaced").default(".").needs("download"))
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
   .action(async (id: string, o) => {
-    if (o.order && (o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
-      throw new Error("--order cannot be combined with --download, --children, --before, --limit, or --heartbeat");
-    }
     if (o.download) {
       const headers: Record<string, string> = {};
       if (process.env.CAFE_TOKEN) headers.authorization = `Bearer ${process.env.CAFE_TOKEN}`;
@@ -396,7 +393,7 @@ program
       }
       const bytes = Buffer.from(await res.arrayBuffer());
       const sha = res.headers.get("x-cafe-sha256");
-      if (sha && createHash("sha256").update(bytes).digest("hex") !== sha) throw new Error("downloaded file failed its sha256 check");
+      if (sha && createHash("sha256").update(bytes).digest("hex") !== sha) throw new PlainCliError("download_failed", "the downloaded file failed its sha256 check\nnext: download it again");
       const cd = res.headers.get("content-disposition") ?? "";
       const name = (/filename="([^"]+)"/.exec(cd)?.[1] ?? `${o.download}.bin`).replace(/[/\\]/g, "_");
       const dir = resolve(o.out);
@@ -560,10 +557,9 @@ program
   .description("set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)")
   .argument("[threadId]", "one copy")
   .option("--owned-by <host>", "instead: every copy of this Host's open Orders that waits on it (dry run unless --yes)")
-  .option("--yes", "with --owned-by: apply")
-  .action(async (id: string | undefined, o: { ownedBy?: string; yes?: boolean }) => {
-    if (!id === !o.ownedBy) throw new Error("give a <threadId>, or --owned-by <host>");
-    if (o.yes && !o.ownedBy) throw new Error("--yes goes with --owned-by");
+  .addOption(new DependentOption("--yes", "with --owned-by: apply").needs("ownedBy"))
+  .action(async (id: string | undefined, o: { ownedBy?: string; yes?: boolean }, command: Command) => {
+    if (!id === !o.ownedBy) throw usageError(command, "give either a <threadId> or --owned-by <host>");
     await ensureDaemon();
     if (id) {
       const r = await api<{ threadId: string; owner: string; at: number }>(`/api/threads/${encodeURIComponent(id)}/abandon-copy`, { method: "POST", body: "{}" });

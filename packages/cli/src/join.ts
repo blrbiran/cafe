@@ -12,7 +12,7 @@ import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, ke
 import { caKeyPathOf, ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
 import { normalizeFingerprint, parseCaFingerprint } from "../../daemon/src/tls/trust.ts";
 import { lockHolder, out, ownDaemonRunning } from "./context.ts";
-import { CliError } from "./errors.ts";
+import { CliError, PlainCliError } from "./errors.ts";
 import { restartDaemon } from "./hub.ts";
 import { captureHome, type LocalInstance } from "./local-management.ts";
 
@@ -31,11 +31,11 @@ const applyNext = async () => (await running())
 
 export async function connectToHub(addr: string, o: { token?: string; caFingerprint?: string; invite?: string }): Promise<void> {
   const token = o.token;
-  if (!token) throw new Error("--token is required (cafe config get token on the Root)");
+  if (!token) throw new PlainCliError("bad_request", "--token is required\nnext: run cafe config get token on the hub, then cafe connect with that token");
   // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
   // any write, or the Host records a token that can never authenticate.
   if (isTokenPlaceholder(token)) {
-    throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
+    throw new PlainCliError("bad_request", "--token still contains the placeholder (TOKEN)\nnext: run cafe config get token on the hub, then pass the real value");
   }
   if (!isNetworkToken(token)) throw new CliError("bad_request", TOKEN_REQUIREMENT);
   const address = parseSavedRootAddress(addr);
@@ -45,12 +45,12 @@ export async function connectToHub(addr: string, o: { token?: string; caFingerpr
   // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
   // write so the config cannot drift into "mode: daemon pointing at this machine".
   if (config.mode === "root") {
-    throw new Error("this machine is a Root (config mode: root); cafe connect would demote it to a daemon pointed at another Root. To join another Root, change mode first (cafe config set mode daemon) on a machine that is not the Root.");
+    throw new PlainCliError("is_root", "this machine is a Root (config mode: root); cafe connect would demote it to a daemon pointed at another Root\nnext: if it should leave its own network, run cafe config set mode daemon first, then cafe connect again");
   }
   // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
   const pin = o.caFingerprint === undefined ? undefined : parseCaFingerprint(o.caFingerprint);
   if (o.caFingerprint !== undefined && !pin) {
-    throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
+    throw new PlainCliError("bad_request", "--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits)\nnext: run cafe root show on the hub");
   }
   const hub: Hub = { address, token, ...(pin ? { pin } : {}) };
   if (o.invite) return joinWithInvitation(home, config, hub, o.invite.trim());
@@ -60,7 +60,7 @@ export async function connectToHub(addr: string, o: { token?: string; caFingerpr
   // rootHostId would leave a config that looks configured but can never connect (no cert, no CA).
   const member = config.security.tls.rootHostId;
   if (!member || !readLeaf(home, config.host)) {
-    throw new Error("this machine has not joined a Root yet: run `cafe host invite` on the Root, then re-run cafe connect with --invite <code>. Without an invitation there is no certificate to connect with, so nothing was written.");
+    throw new PlainCliError("not_enrolled", "this machine has not joined a Root yet. Without an invitation there is no certificate to connect with, so nothing was written.\nnext: run cafe host invite on the hub, then cafe connect with --invite <code>");
   }
   saveHub(home, hub, member);
   out(`saved root ${address}${pin ? ` with CA pin ${pin}` : ""}\n${await applyNext()}`,
@@ -91,7 +91,7 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   if (pin && member) {
     const localCa = await ensureCaAsync(home, { create: false, ...(config.security.tls.ca ? { caPath: config.security.tls.ca } : {}) });
     if (localCa && normalizeFingerprint(localCa.fingerprint256) !== normalizeFingerprint(pin)) {
-      throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
+      throw new PlainCliError("ca_mismatch", `CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
     }
   }
   // #247/#427: whether this machine may (re)join is the hub's decision, so a real code is always
@@ -104,18 +104,18 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   };
   if (/^<[^>]*>$/.test(invite) || /^(TOKEN|CODE)$/i.test(invite)) {
     if (member && config.mode === "daemon" && config.root === address) return repoint("the invitation is still the placeholder (CODE)");
-    throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
+    throw new PlainCliError("bad_request", "--invite still contains the placeholder (CODE)\nnext: run cafe host invite on the hub, then pass the real code");
   }
-  if (!/^[0-9a-f]{64}$/.test(invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
+  if (!/^[0-9a-f]{64}$/.test(invite)) throw new PlainCliError("bad_request", "--invite must be the 64-hex code that cafe host invite printed\nnext: run cafe host invite on the hub, then pass the real code");
 
   const discovered = await discoverTls(address, { timeoutMs: 10_000 });
   if (discovered.plaintext) throw new CliError("tls_required", `the Root at ${address} uses plaintext; Host invitations require TLS\nnext: ${TLS_INVITE_NEXT}`);
   if (!discovered.ca || !discovered.rootHostId) throw new CliError("enrollment_unavailable", `the server at ${address} did not provide the Root's TLS enrollment identity\nnext: check cafe doctor on the Root, then request a new invitation`);
   const { ca: rootCa, rootHostId } = discovered;
   const fingerprint = fingerprintOf(rootCa);
-  if (member && member !== rootHostId) throw new Error("this Host is configured for a different Root Host identity");
+  if (member && member !== rootHostId) throw new PlainCliError("ca_mismatch", "this Host is configured for a different Root Host identity");
   const expectedPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
-  if (expectedPin && fingerprint !== normalizeFingerprint(expectedPin)) throw new Error(`CA fingerprint mismatch: expected ${expectedPin}, got ${fingerprint}`);
+  if (expectedPin && fingerprint !== normalizeFingerprint(expectedPin)) throw new PlainCliError("ca_mismatch", `CA fingerprint mismatch: expected ${expectedPin}, got ${fingerprint}`);
   const rootTls = await tlsAddressOf(address, { ca: rootCa });
 
   const leaf = readLeaf(home, config.host);
@@ -138,7 +138,7 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   if (!isAddressLabel(answer.host) || answer.host.length > 64 || !answer.cert || !answer.hostId ||
       hostIdFromCertificate(answer.cert) !== answer.hostId || !issuedBy(rootCa, answer.cert) ||
       keyFingerprintOf(answer.cert) !== keyFingerprintOfPublicKey(request.publicKey)) {
-    throw new Error("the Root returned a certificate without the matching Host identity or public key");
+    throw new PlainCliError("enrollment_failed", "the Root returned a certificate without the matching Host identity or public key");
   }
   // A repeated answer may be older than the certificate renewed since.
   const cert = answer.retry && leaf && issuedBy(rootCa, leaf.cert) && hostIdFromCertificate(leaf.cert) === answer.hostId &&
@@ -208,7 +208,7 @@ async function pendingJoin(home: string, config: CafeConfig, now: {
   const read = () => JSON.parse(readFileSync(path, "utf8")) as PendingJoin;
   if (existsSync(path)) {
     const saved = read();
-    if (saved.fingerprint !== now.fingerprint || saved.rootHostId !== now.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
+    if (saved.fingerprint !== now.fingerprint || saved.rootHostId !== now.rootHostId) throw new PlainCliError("ca_mismatch", "the previous enrollment attempt pinned a different Root");
     const sameKey = !now.leaf || keyFingerprintOf(now.leaf.cert) === keyFingerprintOfPublicKey(saved.publicKey);
     // A member may have been registered under another ID or slug than it asked for; its key tells.
     const sameIdentity = now.member || (saved.host === now.host && (!now.ownId || saved.hostId === now.ownId));

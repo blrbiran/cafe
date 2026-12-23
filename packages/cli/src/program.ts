@@ -6,7 +6,7 @@ import { Command, Help, Option } from "commander";
 // the help tree can be rendered in-process (main.ts parses; the test only renders).
 import { addConnectorCommands } from "./connector.ts";
 import { base, cafeVersion, out, setJsonOut } from "./context.ts";
-import { CliError } from "./errors.ts";
+import { assertOptionsComplete, commandLine, usageError } from "./usage.ts";
 import { registerSetup } from "./groups/setup.ts";
 import { registerUpdate } from "./groups/update.ts";
 import { registerDaemon } from "./groups/daemon.ts";
@@ -33,11 +33,7 @@ const MESSAGE = new Set(["body", "text"]);
  * went to whoever the router chose. One check for every command, before it does anything.
  */
 function assertNothingBlank(action: Command): void {
-  const refuse = (what: string) => {
-    const path = [];
-    for (let at: Command | null = action; at; at = at.parent) path.unshift(at.name());
-    throw new CliError("bad_request", `${what} must not be empty\nnext: ${path.join(" ")} --help`);
-  };
+  const refuse = (what: string) => { throw usageError(action, `${what} must not be empty`); };
   const blank = (value: unknown): boolean => typeof value === "string" ? !value.trim() : Array.isArray(value) && value.some(blank);
   action.registeredArguments.forEach((argument, i) => {
     if (!MAY_BE_EMPTY.has(argument.name()) && !MESSAGE.has(argument.name()) && blank(action.processedArgs[i])) refuse(`<${argument.name()}>`);
@@ -63,6 +59,7 @@ export function buildProgram(): Command {
     .hook("preAction", (_root, action) => {
       setJsonOut(!!action.optsWithGlobals().json);
       assertNothingBlank(action);
+      assertOptionsComplete(action);
     });
 
   program.addHelpText(
@@ -107,5 +104,11 @@ Quick start:
     }
   }
   shareJsonFlag(program);
+  // A parse error ends with the same next step as every other error.
+  const nameNextStep = (command: Command): void => {
+    command.showHelpAfterError(`next: ${commandLine(command)} --help`);
+    command.commands.forEach(nameNextStep);
+  };
+  nameNextStep(program);
   return program;
 }

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Command, InvalidArgumentError } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { cafeHome, loadConfig, usesHub } from "../../../daemon/src/config.ts";
 
@@ -45,7 +45,7 @@ update
 update
   .command("apply")
   .description("update this machine in place to a release of the same protocol; falls back by itself on failure")
-  .option("--file <tgz>", "local release tarball (offline)")
+  .addOption(new Option("--file <tgz>", "local release tarball (offline)").conflicts("version"))
   .option("--version <version>", "download this version from npm, then apply it", (value: string) => {
     if (!value || value.startsWith("-")) throw new InvalidArgumentError("give a release version after --version");
     return value;

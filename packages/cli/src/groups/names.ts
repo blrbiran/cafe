@@ -4,9 +4,10 @@ import { cafeHome, loadConfig, patchConfig } from "../../../daemon/src/config.ts
 import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
 import { editHostNames, type HostNameEdit } from "../../../daemon/src/host-names.ts";
 import { CliError } from "../errors.ts";
+import { usageError } from "../usage.ts";
 import { inviteText } from "../join-text.ts";
 
-import { api, base, healthy, localOperatorKey, lockHolder, out } from "../context.ts";
+import { api, base, healthy, localOperatorKey, lockHolder, out, requireRunning } from "../context.ts";
 
 export async function editCurrentHost(edit: HostNameEdit, localOnly = false) {
   const target = process.env.CAFE_DAEMON;
@@ -81,7 +82,7 @@ host
   .command("identity")
   .description("show this Host's stable Host ID and pinned Root Host ID")
   .action(async () => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
+    await requireRunning();
     const h = await api<{ host: string; hostId?: string; rootHostId?: string; isRoot: boolean }>("/api/health");
     out(`${h.host}\nHost ID: ${h.hostId ?? "(legacy)"}\nRoot Host ID: ${h.rootHostId ?? "(not pinned)"}`, h);
   });
@@ -112,9 +113,9 @@ host
   .argument("[url]")
   .description("Root only: set (or with --clear, forget) the host:port other Hosts use to reach <host>")
   .option("--clear", "forget the pinned address and go back to what the Host reports")
-  .action(async (hostName: string, url: string | undefined, o: { clear?: boolean }) => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
-    if (!o.clear && !url) throw new Error("give a host:port address, or pass --clear");
+  .action(async (hostName: string, url: string | undefined, o: { clear?: boolean }, command: Command) => {
+    if (!o.clear === !url) throw usageError(command, "give either a host:port address or --clear");
+    await requireRunning();
     const rec = await api<DaemonRecord & { verified?: boolean; error?: string }>("/api/hosts/address", { method: "POST", body: JSON.stringify({ host: hostName, url: o.clear ? null : url }) });
     const now = `${rec.host}: ${rec.url || "(no address)"}`;
     if (o.clear || rec.verified) return out(now, rec);
@@ -130,7 +131,7 @@ host
   .argument("<host>")
   .description("Root only: remove an offline machine and its agents from the network (conversations are kept). On a TLS network its certificate is revoked; elsewhere it reappears if it connects again")
   .action(async (hostName: string) => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
+    await requireRunning();
     const r = await api<{ host: string; agents: number; config: string[]; openCopies?: number; revoked?: boolean }>("/api/hosts/forget", { method: "POST", body: JSON.stringify({ host: hostName }) });
     out(
       `removed ${r.host} (${r.agents} agent${r.agents === 1 ? "" : "s"}); conversations are kept` +
@@ -147,7 +148,7 @@ host
   .command("removed")
   .description("Root only: machines removed from a TLS network (certificate revoked), and how to invite one back")
   .action(async () => {
-    if (!(await healthy())) throw new Error("cafe daemon is not running");
+    await requireRunning();
     const rows = await api<Array<{ host: string; hostId: string }>>("/api/hosts/removed");
     out(
       rows.length

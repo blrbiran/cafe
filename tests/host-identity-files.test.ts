@@ -40,6 +40,6 @@ it("lets a machine known only by its saved names back in with --replace", async 
   const root = await startDaemon("hub", { mode: "root", config: { hostNames: { old: { displayName: "Studio", aliases: [], legacyAliases: [] } } } });
   cleanup.push(root.stop);
   expect(root.daemon.createHostInvite({ replaceHost: "old" })).toMatchObject({ replaceHost: "old" });
-  expect(() => root.daemon.createHostInvite({ replaceHost: "Studio" })).toThrow("unknown Host");
+  expect(() => root.daemon.createHostInvite({ replaceHost: "Studio" })).toThrow("no machine 'Studio'");
   expect(() => root.daemon.createHostInvite({ name: "old" })).toThrow("already used");
 });

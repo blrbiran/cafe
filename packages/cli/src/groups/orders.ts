@@ -6,8 +6,9 @@ import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOf, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
 import { displayNameNext, startAgentNext } from "../start-next.ts";
+import { DependentOption, usageError } from "../usage.ts";
 import { AskSubmittedError, CliError, PlainCliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
@@ -22,15 +23,15 @@ program
   .argument("[body...]", "the question or task (or use --body-file)")
   .option("--body-file <path>", "read a UTF-8 Markdown brief without shell expansion (- for stdin)")
   .option("--to <address>", "explicit Address (name, name@host, name#n@host); skips routing")
-  .option("--broadcast", "ask every eligible Barista (skips routing; only when you mean it)")
+  .addOption(new Option("--broadcast", "ask every eligible Barista (skips routing; only when you mean it)").conflicts("to"))
   .option("--thread <threadId>", "follow-up in an existing thread (goes to whoever answered there)")
   .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
   .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
   .option("--escalate", "clarification needs the registered Barista runtime's cafe_ask tool")
-  .option("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)")
+  .addOption(new DependentOption("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)").conflicts(["thread", "broadcast", "escalate"]).needs("to", "parentThread"))
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
-  .option("--replace", "with --thread: cancel the thread's still-open question and ask this one instead")
+  .addOption(new DependentOption("--replace", "with --thread: cancel the thread's still-open question and ask this one instead").needs("thread"))
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")
   .option("--deadline <ms>", "broadcast collection deadline", integerOption(1, MAX_TIMER_MS))
@@ -43,9 +44,6 @@ program
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
-    if (o.broadcast && o.to !== undefined) {
-      throw new PlainCliError("conflicting_options", "choose either --broadcast to ask everyone or --to to name one target\nnext: cafe ask --help");
-    }
     const bodyFile = o.bodyFile as string | undefined;
     if (bodyFile !== undefined && words.length) {
       command.error("error: choose either --body-file or a positional body, not both", { exitCode: 2, code: "commander.conflictingArgument" });
@@ -54,12 +52,12 @@ program
       // Walkthrough P3-4: the question is optional in the usage line because it may come from a file or stdin.
       throw new PlainCliError("missing_body", "no question to send: write it after the command (cafe ask \"what does this repo do?\"), or pass --body-file <file> (- reads it from stdin)\nnext: cafe ask --help");
     }
-    if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
+    if (o.timeout > 0 && o.waitTimeout !== undefined) throw usageError(command, "choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)", "conflicting_options");
     // Round 160: an agent host's shell asks as that agent and hands back before the host's timeout.
     const caller = callerDefaults();
     o.origin ??= caller.origin;
     o.as ??= caller.as;
-    if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
+    if (o.origin !== "human" && o.origin !== "agent") throw usageError(command, "--origin must be human or agent");
     const waitTimeoutMs = o.waitTimeout ?? (o.timeout > 0 ? undefined : caller.waitTimeoutMs);
     const body = bodyFile === undefined ? words.join(" ") : await readAskBodyFile(bodyFile);
     if (!body.trim()) throw new PlainCliError("empty_body", "the message is empty; provide text as an argument or with --body-file\nnext: cafe ask --help");
@@ -85,9 +83,8 @@ program
     const health = await requireProtocol();
     let replaceOrderId: string | undefined;
     if (o.replace) {
-      if (!o.thread) throw new Error("--replace requires --thread");
       // Replacing needs exact Order authorization, which only the daemon holding the Thread has.
-      if (!isLocalDaemon()) throw new Error("replacing an Order works only on the machine that holds its Thread: run cafe ask --replace there");
+      if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "replacing an Order works only on the machine that holds its Thread\nnext: run cafe ask --replace there");
       replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
     }
     // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,
@@ -107,11 +104,7 @@ program
       }
     }
     if (o.delegate) {
-      if (!o.to) throw new Error("--delegate requires --to <address>");
-      if (o.thread) throw new Error("--delegate creates a new sub-Thread; it cannot be combined with --thread");
-      if (o.broadcast || o.escalate) throw new Error("--delegate cannot be combined with --broadcast or --escalate");
-      if (!parentThreadId) throw new Error("--delegate requires --parent-thread <threadId>");
-      if (!parentOrderId) parentOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(parentThreadId)}`)).meta.orderId;
+      parentOrderId ??= await orderOf(parentThreadId!);
     } else if (parentOrderId && !parentThreadId) {
       // #198: a --parent without --parent-thread is provenance-only and links nothing; never silent.
       warnings.push(`--parent without --parent-thread records provenance only: this Order will not appear as a linked task. Use --delegate, or pass --parent-thread.`);
@@ -234,8 +227,7 @@ program
     await ensureDaemon();
     const operatorKey = localOperatorKey();
     const thread = encodeURIComponent(id);
-    const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
-    if (!orderId) throw new Error("an exact Order ID is required");
+    const orderId = await orderOf(id, o.order);
     const attachments = [];
     await preflightAttachments(o.attach as string[], id);
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
@@ -268,8 +260,7 @@ program
   .action(async (id: string, words: string[], o) => {
     await ensureDaemon();
     const thread = encodeURIComponent(id);
-    const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
-    if (!orderId) throw new Error("an exact Order ID is required");
+    const orderId = await orderOf(id, o.order);
     // Owner key by default; --as needs the local operator credential and must run on the Order's Host.
     const headers: Record<string, string> = o.as ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
     const res = await api<ReportReceipt>(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/report`, {

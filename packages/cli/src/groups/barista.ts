@@ -1,11 +1,20 @@
 import { basename, resolve } from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { SupervisedWorker } from "@cafe/protocol/views";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
 import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time, workerStartupText } from "../context.ts";
+import { PlainCliError } from "../errors.ts";
+import { DependentOption, usageError } from "../usage.ts";
 import { cafeOf, resumeCommand, startFailureStep } from "../start-next.ts";
+
+// A TUI session keeps its own model and permissions.
+const tuiOption = () => new Option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)").conflicts(["write", "model"]);
+const tuiThreadOption = () => new DependentOption("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)").needs("tui");
+const assertTuiAgent = (command: Command, o: { tui?: boolean; agent?: string }) => {
+  if (o.tui && o.agent && o.agent !== "codex") throw usageError(command, "--tui is for --agent codex; for Claude Code run `cafe claude install`");
+};
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
 export function registerBarista(program: Command): void {
@@ -20,15 +29,13 @@ barista
   .option("--agent <name>", "pi, omp (oh-my-pi), codex (codex app-server) or claude (claude -p); default: what this agent last ran with, else pi")
   .option("--write", "allow editing files in --dir (default: read-only; with no option at all, as last time)")
   .option("--model <model>", "codex / claude only: model to use")
-  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
-  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
-  .action(async (o) => {
+  .addOption(tuiOption())
+  .addOption(tuiThreadOption())
+  .action(async (o, command: Command) => {
     // #461: without --agent the daemon uses the runtime this agent last ran with (it checks --model/--tui then).
     const native = BRIDGED_AGENTS.includes(o.agent);
-    if (o.model && o.agent && !native) throw new Error("--model is for --agent codex or claude");
-    if (o.tui && o.agent && o.agent !== "codex") throw new Error("--tui is for --agent codex; for Claude Code run `cafe claude install`");
-    if (o.thread && !o.tui) throw new Error("--thread needs --tui");
-    if (o.tui && (o.write || o.model)) throw new Error("--tui uses the session's own model and permissions; drop --write / --model");
+    if (o.model && o.agent && !native) throw usageError(command, "--model is for --agent codex or claude");
+    assertTuiAgent(command, o);
     // Starting an agent is a person asking for cafe to run, even after a `cafe daemon stop`.
     await ensureDaemon({ explicit: true });
     const dir = resolve(o.dir);
@@ -39,7 +46,7 @@ barista
       const engine = new (await import("../bridge/codex-tui.ts")).CodexTuiEngine({ dir, thread: o.thread, access: "read-only" });
       const probe = await engine.probe();
       await engine.close().catch(() => {});
-      if (!probe.ok) throw new Error(`cannot start a Codex TUI barista: ${probe.error}\nnext: start codex in ${dir} (or pass --thread <id>) and run this command again`);
+      if (!probe.ok) throw new PlainCliError("no_codex_session", `cannot start a Codex TUI barista: ${probe.error}\nnext: start codex in ${dir} (or pass --thread <id>) and run this command again`);
     }
     // The daemon accepts only cafe's own agents (#65), so the agent name is what it gets — never a
     // free-form executable path.
@@ -55,7 +62,7 @@ barista
     if (o.member) await requireProtocol();
     const target = await api<SupervisedWorker[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
     const initial = target.find((worker) => worker.member === (o.member || undefined));
-    if (!initial) throw new Error("no background worker was requested for this member\nnext: cafe team status or cafe barista list");
+    if (!initial) throw new PlainCliError("not_found", "no background worker was requested for this member\nnext: cafe team status or cafe barista list");
     const runtime = initial.agent ?? o.agent ?? "pi";
     const how = o.tui ? " (answers in the running Codex session)" : initial.access === "workspace-write" || o.write ? " (may edit files)" : " (read-only)";
     const ranIn = initial.cwd ?? initial.dir;
@@ -66,7 +73,7 @@ barista
       const next = o.member ? `cafe team status` : resumeCommand({ dir: ranIn, cafe: cafeOf(ranIn) ?? "" }, cafeOf());
       const step = startFailureStep(runtime, { reason: lastError, ...(worker.probeCode ? { code: worker.probeCode } : {}) }, next);
       const said = lastError.split("\n").filter((line) => !line.startsWith("next: ")).join("\n");
-      throw new Error(`the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${worker.log}\nnext: ${step.next}`);
+      throw new PlainCliError(worker.probeCode ?? "start_failed", `the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${worker.log}\nnext: ${step.next}`);
     }
     const status = observation === "online" ? `registered as ${address}`
       : observation === "retrying" ? "Cafe will try again automatically"
@@ -127,12 +134,13 @@ barista
   .option("--dir <dir>", "directory whose .cafe gives the identity (and where the agent works)", process.cwd())
   .option("--write", "allow editing files in --dir (default: read-only)")
   .option("--model <model>", "model to use")
-  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
-  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
+  .addOption(tuiOption())
+  .addOption(tuiThreadOption())
   .option("--member <name>", "register as this roster member")
   .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
-  .action(async (o) => {
-    if (!BRIDGED_AGENTS.includes(o.agent)) throw new Error(`--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
+  .action(async (o, command: Command) => {
+    if (!BRIDGED_AGENTS.includes(o.agent)) throw usageError(command, `--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
+    assertTuiAgent(command, o);
     if (!process.env.CAFE_DAEMON) await ensureDaemon();
     if (o.member) process.env.CAFE_TEAM_MEMBER = o.member;
     if (o.teamDir) process.env.CAFE_TEAM_DIR = resolve(o.teamDir);

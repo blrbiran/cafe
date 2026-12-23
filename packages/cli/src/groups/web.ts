@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { Command } from "commander";
+import { Command, Option } from "commander";
+import { PlainCliError } from "../errors.ts";
 import { api, base, ensureDaemon, localOperatorKey, orderOwnerKey, out, requireProtocol } from "../context.ts";
 
 /**
@@ -12,8 +13,8 @@ export function registerWeb(program: Command): void {
     .command("web")
     .description("open the web UI linked to you (the same person as this cafe), or print a link for another device")
     .option("--print", "print the address instead of opening a browser")
-    .option("--link", "print a one-use encrypted link for another device (a phone): works once within 5 minutes")
-    .option("--unlink-all", "unlink every browser and device linked to you (a lost phone)")
+    .addOption(new Option("--link", "print a one-use encrypted link for another device (a phone): works once within 5 minutes").conflicts("print"))
+    .addOption(new Option("--unlink-all", "unlink every browser and device linked to you (a lost phone)").conflicts(["print", "link"]))
     .action(async (o: { print?: boolean; link?: boolean; unlinkAll?: boolean }) => {
       // Opening the Web is a person asking for cafe to run, even after a `cafe daemon stop`.
       await ensureDaemon({ explicit: true });
@@ -27,7 +28,7 @@ export function registerWeb(program: Command): void {
         method: "POST", headers, redirect: "error", ...(o.link ? { body: JSON.stringify({ remote: true }) } : {}),
       });
       if (o.link && !remoteUrl?.startsWith("https://")) {
-        throw new Error("the serving daemon did not confirm an encrypted link\nnext: run cafe daemon restart on the current release, then retry cafe web --link");
+        throw new PlainCliError("link_unconfirmed", "the serving daemon did not confirm an encrypted link\nnext: run cafe daemon restart on the current release, then retry cafe web --link");
       }
       const url = o.link ? remoteUrl! : `${base().replace(/\/$/, "")}/#pair=${code}`;
       const minutes = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));

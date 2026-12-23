@@ -10,7 +10,7 @@ import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstra
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { hubLink, MAX_TIMER_MS, type HubLinkInput } from "@cafe/protocol";
 import { joinAddresses, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
-import { CliError } from "../errors.ts";
+import { CliError, PlainCliError } from "../errors.ts";
 import { joinText } from "../join-text.ts";
 import { integerOption } from "../numeric-options.ts";
 
@@ -118,7 +118,7 @@ root
     // daemon the configuration says what this machine is meant to be; only a configured hub is probed.
     const link = hubLink(own ? own : { isRoot: c.mode === "root", root: c.root, rootHostId: tls.rootHostId, rootExpected: usesHub(c) });
     if (link.kind === "refused") {
-      throw new Error(`root ${link.hub ?? c.root ?? "(the hub)"} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
+      throw new PlainCliError(link.refusal.code, `root ${link.hub ?? c.root ?? "(the hub)"} refused this machine (${link.refusal.code}): ${link.refusal.message}${link.refusal.next ? `\nnext: ${link.refusal.next}` : ""}`);
     }
     if (link.kind === "online") {
       const hub = link.hub ?? c.root ?? "(the hub)";
@@ -135,7 +135,7 @@ root
     }
     if (!address) {
       // An encrypted child may know its hub only by the pinned Host ID: its daemon finds the address.
-      throw new Error(own
+      throw new PlainCliError(own ? "root_unreachable" : "daemon_stopped", own
         ? `${rootCheck(link).detail}; this machine knows its hub only by Host ID ${tls.rootHostId ?? "(unknown)"}\nnext: cafe doctor`
         : `this Home's daemon is not running, and its hub is known only by Host ID ${tls.rootHostId ?? "(unknown)"}; the daemon finds its address\nnext: cafe daemon start, then cafe root test`);
     }
@@ -153,17 +153,18 @@ root
         headers: { authorization: `Bearer ${c.token}` },
         signal: AbortSignal.timeout(2000),
       });
-      if (res.status === 401) throw new Error("unauthorized: the token differs from the Root's (`cafe config get token` on both hosts)");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) throw new PlainCliError("unauthorized", `root ${address}: unauthorized: the token differs from the Root's\nnext: compare cafe config get token on both machines`);
+      if (!res.ok) throw new PlainCliError("root_unreachable", `root ${address}: HTTP ${res.status}`);
       const info: any = await res.json();
       out(`root ${address} online (${info.host}${info.isRoot ? ", root" : ""}${info.version ? `, cafe ${info.version}` : ""})`, info);
     } catch (err) {
+      if (err instanceof PlainCliError) throw err;
       // Round 164: undici's "fetch failed" hid whether the Root is stopped, asleep or unreachable.
       const why = describeFetchError(err, address);
       const next = why.code === "ECONNREFUSED" ? "\nnext: the Root machine is reachable, but no cafe daemon listens on that port: start it there (cafe daemon start); `cafe root show` on the Root prints the address to use"
         : why.code === "ETIMEDOUT" || why.code === "EHOSTUNREACH" || why.code === "ENETUNREACH" ? "\nnext: check that the Root machine is on, awake and on a network this machine can reach"
         : "";
-      throw new Error(`root ${address}: ${why.error}${next}`);
+      throw new PlainCliError("root_unreachable", `root ${address}: ${why.error}${next}`);
     }
   });
 }

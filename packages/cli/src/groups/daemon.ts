@@ -7,7 +7,7 @@ import { installVersion } from "../launch.ts";
 import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, patchConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { authorizeDaemonStart } from "../../../daemon/src/daemon-stop.ts";
 import { fingerprintOf, issueLeaf, localAddresses, SAN_REQUIREMENT, sanList, validSanName } from "../../../daemon/src/tls/certs.ts";
-import { CliError } from "../errors.ts";
+import { CliError, PlainCliError } from "../errors.ts";
 import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
@@ -43,7 +43,7 @@ daemon
           fromBin: join(here, "..", "bin", "cafe.js"),
           options: at >= 0 ? process.argv.slice(at + 2) : [],
           execve: (file, args, env = process.env) => {
-            if (!execve) throw new Error("this Node cannot replace the process (process.execve)");
+            if (!execve) throw new PlainCliError("node_unsupported", "this Node cannot replace the process (process.execve)");
             return execve(file, args, env);
           },
           exit: (code) => process.exit(code),
@@ -144,7 +144,7 @@ daemon
   .action(async (o: { san: string[] }) => {
     const cfg = loadConfig();
     const tls = readTlsConfig(cfg);
-    if (tls.mode !== "tls") throw new Error("TLS is off (security.mode: plaintext); set security.mode: tls and restart first");
+    if (tls.mode !== "tls") throw new PlainCliError("tls_required", "TLS is off (security.mode: plaintext), so there is no certificate\nnext: cafe config set security.mode tls, then cafe daemon restart");
     // Extra names are remembered, so the next automatic renewal keeps them (#91).
     if (!o.san.every(validSanName)) throw new CliError("bad_request", `${SAN_REQUIREMENT}\nnext: cafe daemon renew-cert --help`);
     const added = o.san.map((s) => s.trim()).filter((s) => !cfg.security.tls.sans.includes(s));
@@ -165,11 +165,11 @@ daemon
     }
     const caPath = tls.ca ?? tlsPaths(cafeHome(), cfg.host).caPath;
     const caKeyPath = caPath.endsWith(".crt") ? `${caPath.slice(0, -4)}.key` : `${caPath}.key`;
-    if (!existsSync(caPath)) throw new Error(`no CA at ${caPath}; copy the Root's ca.crt here (\`cafe root show\` on the Root prints it) and start the daemon once`);
+    if (!existsSync(caPath)) throw new PlainCliError("no_ca", `no CA at ${caPath}\nnext: copy the Root's ca.crt here (\`cafe root show\` on the Root prints it) and start the daemon once`);
     const ca = { cert: readFileSync(caPath, "utf8"), key: existsSync(caKeyPath) ? readFileSync(caKeyPath, "utf8") : "", fingerprint256: fingerprintOf(readFileSync(caPath, "utf8")) };
     if (!ca.key) {
-      throw new Error(
-        `this Host has no CA key (only the Root signs certificates) and its daemon is not running; start it (cafe daemon start) — it asks the Root for a leaf naming ${sans.join(", ")}`,
+      throw new PlainCliError("daemon_stopped",
+        `this Host has no CA key (only the Root signs certificates) and its daemon is not running\nnext: cafe daemon start (it asks the Root for a leaf naming ${sans.join(", ")})`,
       );
     }
     // Re-sign the key that is already on disk. A fresh key would change this Host's identity: the key
@@ -245,7 +245,7 @@ daemon
         verifyRunning: runningHere,
         shutdown: async () => {
           const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
-          if (!response.ok) throw new Error(`could not stop the local daemon: HTTP ${response.status}`);
+          if (!response.ok) throw new PlainCliError("shutdown_rejected", `could not stop the local daemon: HTTP ${response.status}`);
         },
         waitStopped: async () => {
           for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
@@ -291,7 +291,11 @@ daemon
       if (!issue) throw error;
       return out(`${(error as Error).message}\n${issue.message}`, { running: null, configError: issue.message });
     }
-    if (!instance) return out(`cafe daemon is not running${issue ? `\n${issue.message}` : ""}`, { running: false, ...(issue ? { configError: issue.message } : {}) });
+    if (!instance) {
+      // #492: like `cafe status`; nothing to report on is a failure a script can test.
+      process.exitCode = 1;
+      return out(`cafe daemon is not running\n${issue?.message ?? "next: cafe daemon start"}`, { running: false, ...(issue ? { configError: issue.message } : {}) });
+    }
     const { url, health: h } = instance;
     if (issue) return out(`cafe daemon running on ${url} (pid ${h.pid})\n${issue.message}`, { running: true, url, pid: h.pid, configError: issue.message });
     const { version, protocolVersion, schema, tls, update } = h;

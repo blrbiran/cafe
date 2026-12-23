@@ -646,7 +646,7 @@ describe("thread child results", () => {
 
     const conflict = await cafeAsync(d.home, d.addr, "thread", first.threadId, "--order", first.orderId, "--children");
     expect(conflict.status).toBe(1);
-    expect(conflict.stderr).toContain("--order cannot be combined");
+    expect(conflict.stderr).toMatch(/'--order <orderId>' cannot be used with option '--children'\nnext: cafe thread --help/);
   }, 25_000);
 
   it("shows the exact Order's close count and the Thread's current task status (#336)", async () => {
@@ -1851,7 +1851,7 @@ describe("unknown commands suggest and honour --json (#87)", () => {
     const r = cafe(home(), "config", "get", "no.such.key", "--json");
     expect(r.status).toBe(1);
     expect(r.stderr).toBe("");
-    expect(JSON.parse(r.stdout)).toMatchObject({ error: "failed", message: expect.stringContaining("no.such.key") });
+    expect(JSON.parse(r.stdout)).toMatchObject({ error: "bad_request", message: expect.stringContaining("no.such.key"), next: expect.stringMatching(/^cafe config get/) });
   });
 
   it("still fails a typo with --help (#7)", () => {

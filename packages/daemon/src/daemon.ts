@@ -1074,7 +1074,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   createHostInvite(input: { name?: string; replaceHost?: string }): { inviteCode: string; expiresAt: number; name?: string; replaceHost?: string } {
     if (!this.isRoot) throw new RpcError("not_root", "Host invitations can only be created on the Root");
-    if (input.name && input.replaceHost) throw new RpcError("bad_request", "a machine that comes back keeps its name; use either --name or --replace");
+    if (input.name && input.replaceHost) throw new RpcError("bad_request", "a machine that comes back keeps its name; use either --name or --replace\nnext: cafe host invite --help");
     const now = Date.now();
     const expiresAt = now + 30 * 60_000;
     let named: Pick<HostInviteRecord, "name" | "replaceHost"> = {};
@@ -1083,17 +1083,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const current = this.daemonRecords.get(input.replaceHost);
       const identity = this.store.hosts.getHostIdentityByHost(input.replaceHost);
       const holder = this.hostNameHolder(input.replaceHost);
-      if (input.replaceHost === this.host || !holder || holder.kind === "label") throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
-      if (current?.online) throw new RpcError("host_online", `Host '${input.replaceHost}' must be offline before re-enrollment`);
+      if (input.replaceHost === this.host || !holder || holder.kind === "label") throw new RpcError("not_found", `no machine '${input.replaceHost}'\nnext: cafe host removed lists the machines that can be let back in`);
+      if (current?.online) throw new RpcError("host_online", `'${input.replaceHost}' is connected; it must be offline before it joins again\nnext: run cafe daemon stop on it, then create the invitation`);
       named = { replaceHost: input.replaceHost };
       if (identity) expected = { expectedHostRevision: identity.revision ?? 1, expectedKeyFingerprint: identity.keyFingerprint };
     } else if (input.name !== undefined) {
       const name = normalizeHostDisplayName(input.name);
       if (this.store.hosts.getHostIdentityByHost(name)?.state === "revoked") {
-        throw new RpcError("conflict", `'${name}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${name}`);
+        throw new RpcError("conflict", `'${name}' was removed from the network\nnext: to let that machine back in, run cafe host invite --replace ${name}`);
       }
       const holder = this.hostNameHolder(name);
-      if (holder) throw new RpcError("conflict", `the name '${name}' is already used by ${holder.host}; choose another name${holder.kind === "label" ? "" : " or use --replace"}`);
+      if (holder) throw new RpcError("conflict", `the name '${name}' is already used by ${holder.host}\nnext: choose another name${holder.kind === "label" ? "" : `, or let that machine join again: cafe host invite --replace ${holder.host}`}`);
       named = { name };
     }
     const inviteCode = randomBytes(32).toString("hex");
@@ -2535,6 +2535,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const teams = teamsByChannel.get(channel) ?? [];
       teams.push({ team, host });
       teamsByChannel.set(channel, teams);
+    }
+    // Without `all`: the channels in use. With it: every channel that exists.
+    for (const channel of opts.all ? this.channelsWithoutThreads() : teamsByChannel.keys()) {
       if (!stats.has(channel)) stats.set(channel, { channel, threads: 0, lastActivityAt: 0, contentActivityAt: 0 });
     }
     return [...stats.values()]
@@ -2561,11 +2564,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * mark, or a registered Agent (offline records included) lists it.
    */
   private channelExists(name: string): boolean {
-    if (name === DEFAULT_CHANNEL || this.store.threads.channelHasAny(name)) return true;
-    if (this.liveRosters().some((t) => t.channel === name)) return true;
-    const hidden = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
-    if (hidden[name] !== undefined) return true;
-    return this.registry.all().some((r) => channelsOf(r).includes(name));
+    return this.store.threads.channelHasAny(name) || this.channelsWithoutThreads().has(name);
+  }
+
+  /** The channels that exist whether or not they hold a Thread. */
+  private channelsWithoutThreads(): Set<string> {
+    return new Set([DEFAULT_CHANNEL, ...this.liveRosters().map((t) => t.channel),
+      ...Object.keys(this.store.getKv<Record<string, number>>("hiddenChannels") ?? {}),
+      ...this.registry.all().flatMap((r) => channelsOf(r))]);
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
@@ -2580,7 +2586,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threads: all.slice(0, limit),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
-      exists: all.length > 0 || this.store.threads.listIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
+      exists: all.length > 0 || this.channelExists(channel),
     };
   }
   /**
@@ -3816,6 +3822,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
     this.assertOrderAdmission();
+    if (!p.body.trim()) throw new RpcError("empty_body", "the message is empty\nnext: write the question or the notice, then send it again");
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
     // (`name#n@host`), so a label can never be shaped like one.
     if (!peer && p.as !== undefined && !isCustomerName(p.as)) throw new RpcError("bad_request", `as: ${CUSTOMER_NAME_RULE}`);
@@ -3977,8 +3984,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let preRouted: RoutingDecision | undefined;
     if (!p.escalate && !prior && !effectiveParentThreadId && p.channel && !this.channelExists(p.channel)) {
       const refuse = (decision: { failure?: string; reason: string }) => {
-        // The same sources as channelExists(): listed channels plus the ones registered Agents name.
-        const known = new Set([...this.channels({ all: true }).map((c) => c.name), ...this.registry.all().flatMap((r) => channelsOf(r))]);
+        const known = new Set(this.channels({ all: true }).map((c) => c.name));
         const close = closeNames(p.channel!, known);
         throw new RpcError(decision.failure ?? "no_channel_members",
           `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);

@@ -12,6 +12,7 @@ import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccess
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 import { PlainCliError } from "../errors.ts";
+import { usageError } from "../usage.ts";
 
 import type { SupervisedWorker } from "@cafe/protocol/views";
 import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time, workerStartupText } from "../context.ts";
@@ -22,9 +23,10 @@ export function registerTeam(program: Command): void {
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
   const file = join(rosterDir, ".cafe");
+  if (!existsSync(file)) throw new PlainCliError("no_roster", `no team roster at ${file}\nnext: name the directory that holds the team's .cafe`);
   const ignored: string[] = [];
   const doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
-  if (!doc.team) throw new Error(`${file} has no team block; add one (see README)`);
+  if (!doc.team) throw new PlainCliError("no_roster", `${file} has no team block\nnext: add one (see README), or name the directory that holds the team roster`);
   return { rosterDir, team: doc.team, ignored };
 };
 const rosterAtFromCwd = (dir: string) => {
@@ -69,7 +71,7 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
   const root = found.rosterDir ? copyOfSyncedRoot({ rosterDir: found.rosterDir, team: found.team }, synced) : undefined;
   if (root) {
     const copy = join(found.rosterDir!, ".cafe");
-    if (purpose === "change") throw new Error(`${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
+    if (purpose === "change") throw new PlainCliError("roster_copy", `${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
     console.error(`note: ${copy} is a copy (for example a git worktree); using the team roster at ${root.rosterDir}`);
     return fromFile(root.rosterDir);
   }
@@ -122,10 +124,10 @@ team
   .command("paths [rosterDir]")
   .description("list this Host's external team directory grants")
   .option("--stale", "list stale terminal directory reservations")
-  .action(async (rosterDir: string | undefined, options: { stale?: boolean }) => {
+  .action(async (rosterDir: string | undefined, options: { stale?: boolean }, command: Command) => {
+    if (options.stale && rosterDir) throw usageError(command, "--stale lists every directory; drop <rosterDir>");
     const key = localOperatorKey();
     if (options.stale) {
-      if (rosterDir) throw new Error("use cafe team paths --stale without a directory");
       const reservations = await api<Array<{ reservationId: string; member: string; path: string }>>("/api/team-tui-reservations", {
         headers: { "x-cafe-operator-key": key },
       });
@@ -154,7 +156,7 @@ team
     const accessNotice = defaultAccessNotice(spec.members, rosterDir);
     if (accessNotice) console.error(accessNotice);
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
-    if (unknown.length) throw new Error(`unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
+    if (unknown.length) throw new PlainCliError("not_found", `unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
     const selected = names.length ? spec.members.filter((m) => names.includes(m.name)) : spec.members;
     const health = await api<{ host: string }>("/api/health");
     const agents = await api<AgentRecord[]>("/api/agents");
@@ -225,14 +227,14 @@ team
   .option("--channel <channel>", "narrow the lookup to this channel (requires <team>)")
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
-  .action(async (name: string | undefined, o) => {
+  .action(async (name: string | undefined, o, command: Command) => {
     const explicitDir = o.teamDir ?? o.dir;
     if (!name && (o.host || o.channel)) {
       const requirement = o.host && o.channel ? "--host and --channel require" : `${o.host ? "--host" : "--channel"} requires`;
       throw new PlainCliError("missing_team", `${requirement} <team>; these options narrow a named team lookup.\nnext: run cafe team status --all to find the team name`);
     }
     if ((name && (o.all || explicitDir)) || (o.all && explicitDir)) {
-      throw new Error("use team status <team> [--host <host>] [--channel <channel>], team status --all, or team status [--dir <dir>]");
+      throw usageError(command, "use team status <team> [--host <host>] [--channel <channel>], team status --all, or team status [--dir <dir>]", "conflicting_options");
     }
     await ensureDaemon();
     await requireProtocol();
@@ -257,11 +259,11 @@ team
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
         const known = [...new Set(published.map((entry) => entry.team))].sort();
-        throw new Error(`team '${name}' is not published${o.host ? ` on ${o.host}` : ""}${known.length ? `; known teams: ${known.join(", ")}` : ""}. See cafe team status --all.`);
+        throw new PlainCliError("not_found", `team '${name}' is not published${o.host ? ` on ${o.host}` : ""}${known.length ? `; known teams: ${known.join(", ")}` : ""}\nnext: cafe team status --all`);
       }
       if (matches.length > 1) {
         const choices = matches.map((entry) => `${entry.host} (#${entry.channel})`).join(", ");
-        throw new Error(`team '${name}' matches ${choices}. Narrow the lookup with --host or --channel, or use --dir for a local roster.`);
+        throw new PlainCliError("ambiguous_team", `team '${name}' matches ${choices}\nnext: narrow the lookup with --host or --channel, or use --dir for a local roster`);
       }
       t = matches[0];
       // v4-31 (#301): a team that runs on this Host says how its file differs here too.
@@ -402,7 +404,7 @@ team
       rosterDir = resolve(explicit);
       const members = local?.members ?? (names.length && existsSync(join(rosterDir, ".cafe")) ? rosterAt(rosterDir).team.members : undefined);
       // Explicit single-member stops also work after the roster file is gone.
-      if (!members && names.length > 1) throw new Error("cannot validate member names without a saved roster; stop one member at a time or stop the whole team");
+      if (!members && names.length > 1) throw new PlainCliError("no_roster", "cannot validate member names without a saved roster\nnext: stop one member at a time, or stop the whole team");
       known = members?.map((member) => member.name) ?? names;
     } else {
       const found = await locateRoster(o, "change").catch((error: Error) => {
@@ -417,7 +419,8 @@ team
         const matches = names.length === 1 ? synced.filter((roster) => roster.team === names[0]) : [];
         if (matches.length !== 1) {
           const choices = matches.map((roster) => `--dir ${quoteShellArg(roster.rosterDir)}`).join(", ");
-          throw new Error(choices ? `team ${names[0]} matches several rosters: ${choices}` : "no team roster found here; pass --dir or give a local team name");
+          throw choices ? new PlainCliError("ambiguous_team", `team ${names[0]} matches several rosters\nnext: name one with ${choices}`)
+            : new PlainCliError("no_roster", "no team roster found here\nnext: pass --dir, or give a local team name");
         }
         rosterDir = matches[0]!.rosterDir;
         known = [];
@@ -429,7 +432,7 @@ team
     if (unknown.length) {
       const hints = synced.filter((roster) => roster.team && unknown.includes(roster.team))
         .map((roster) => `cafe team stop --dir ${quoteShellArg(roster.rosterDir)}`);
-      throw new Error(`unknown team member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}${hints.length ? `. To stop the whole team: ${hints.join(" or ")}` : ""}`);
+      throw new PlainCliError("not_found", `unknown team member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}${hints.length ? `\nnext: to stop the whole team: ${hints.join(" or ")}` : ""}`);
     }
     let stopped = 0;
     if (names.length) {
@@ -505,10 +508,10 @@ team
   .action(async (oldRosterDir: string, newRosterDir: string, options: { yes?: boolean }) => {
     const source = existingDirectory(resolve(oldRosterDir));
     const destination = existingDirectory(resolve(newRosterDir));
-    if (!options.yes) throw new Error(`relocation stops managed workers and moves local ownership from ${source} to ${destination}; repeat with --yes to confirm`);
+    if (!options.yes) throw new PlainCliError("confirmation_required", `relocation stops managed workers and moves local ownership from ${source} to ${destination}\nnext: repeat with --yes to confirm`);
     const oldSpec = rosterAt(source).team;
     const newSpec = rosterAt(destination).team;
-    if (oldSpec.name !== newSpec.name || oldSpec.channel !== newSpec.channel) throw new Error("destination must keep the same saved team name and channel");
+    if (oldSpec.name !== newSpec.name || oldSpec.channel !== newSpec.channel) throw new PlainCliError("bad_request", `the roster in ${destination} is for ${newSpec.name} (#${newSpec.channel}), not ${oldSpec.name} (#${oldSpec.channel})\nnext: give it the same team name and channel, then relocate again`);
     await ensureDaemon();
     await requireProtocol();
     const result = await api<{ relocated: boolean; pending: string[]; publishPending: boolean; staleTuiReservations: Array<{ reservationId: string; member: string; path: string }> }>("/api/team-relocate", {
@@ -538,7 +541,7 @@ team
     const name = memberArg ?? process.env.CAFE_TEAM_MEMBER;
     const self = name ? spec.members.find((m) => m.name === name) : undefined;
     if (!self) {
-      throw new Error(`${name ? `unknown member '${name}'` : "member is required (or set CAFE_TEAM_MEMBER)"}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
+      throw new PlainCliError(name ? "not_found" : "bad_request", `${name ? `unknown member '${name}'` : "member is required (or set CAFE_TEAM_MEMBER)"}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
     }
     const all = await api<any[]>("/api/teams");
     const local = (await api<{ host: string }>("/api/health")).host;
@@ -558,7 +561,7 @@ team
       ...accessOf(m.name),
     }));
     const orch = roster.find((m: any) => isOrchestratorDuty(m.duty));
-    if (!orch) throw new Error(`team ${spec.name} has no orchestrator`);
+    if (!orch) throw new PlainCliError("no_orchestrator", `team ${spec.name} has no orchestrator\nnext: give one member of the roster duty: orchestrator, then cafe team sync`);
     const selfEntry = roster.find((m: any) => m.name === self.name);
     const text = renderTeamPlaybook({
       team: spec.name!,
