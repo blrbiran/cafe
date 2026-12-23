@@ -12,7 +12,6 @@ const cleanup = useCleanup();
 interface Authority {
   threads: number; events: number; bytes: number;
   exportLagSeq: number; exportFailures: number;
-  imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
   quarantined: number;
 }
 
@@ -61,7 +60,7 @@ describe("health metrics", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-metrics-noindex-"));
     const store = openStore(home);
     try {
-      expect(store.eventsMetrics()).toMatchObject({ threads: 0, events: 0, exportLagSeq: 0, importSkipped: 0 });
+      expect(store.eventsMetrics()).toMatchObject({ threads: 0, events: 0, exportLagSeq: 0 });
     } finally {
       store.close();
       rmSync(home, { recursive: true, force: true });
@@ -90,14 +89,11 @@ describe("health metrics", () => {
     expect(stats.truncated).toBe(false);
   });
 
-  it("reports the event authority's import and export state", async () => {
+  it("reports the event authority's mirror state", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
     const body = await authority(d.addr);
     const a = body;
-    // A fresh daemon imports on first touch; nothing is skipped and nothing is lagging yet.
-    expect(a.importSkipped).toBeGreaterThanOrEqual(0);
-    expect(a.importConflicts).toBeGreaterThanOrEqual(0);
     expect(a.exportLagSeq).toBeGreaterThanOrEqual(0);
     expect(a.exportFailures).toBe(0);
   });

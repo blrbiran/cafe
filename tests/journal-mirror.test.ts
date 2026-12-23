@@ -13,8 +13,7 @@ import { openStore } from "./harness/store.ts";
  * Round 95 (#319 v11 §3): SQLite is the only authority and the JSONL files are a one-way, asynchronous
  * mirror. These are the mirror's gates: no synchronous file I/O on the append path, every committed
  * row reaches its file exactly once and in seq order (also after a crash with the cursor behind and
- * a torn tail), a failed write heals, deletion and recreation under one Thread id, and the one-time
- * import of a home written by an older version.
+ * a torn tail), a failed write heals and deletion and recreation under one Thread id.
  */
 const cleanup = useCleanup();
 afterEach(() => vi.restoreAllMocks());
@@ -192,52 +191,7 @@ describe("JSONL one-way mirror (Round 95)", () => {
   });
 });
 
-describe("one-time import of a home written before the mirror (Round 95 §3.3)", () => {
-  /** A home as the previous version left it: a Thread row, its file, no mirror marker yet. */
-  const legacyHome = (lines: ThreadEnvelope[]) => {
-    const home = tempDir(cleanup, "cafe-mirror-legacy-");
-    const store = openStore(home);
-    const file = store.threadFile("t1", at);
-    store.putThread(meta("t1", file));
-    store.close();
-    writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    return { home, file };
-  };
-
-  it("imports a changed legacy file once at daemon start and then never reads files again", async () => {
-    const { home, file } = legacyHome([created(), replied(1)]);
-    const { store } = open(home);
-    expect(store.readEvents(file)).toEqual([]); // opening a Store (a CLI) never imports
-    store.startJournal();
-    expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["t1-o-created", "t1-o-r1"]);
-    expect(store.eventsMetrics().imported).toBe(1);
-    appendFileSync(file, `${JSON.stringify(replied(2))}\n`);
-    store.close();
-    const again = openStore(home);
-    cleanup.push(() => again.close());
-    again.startJournal();
-    expect(again.readEvents(file)).toHaveLength(2);
-    expect(again.eventsMetrics().imported).toBe(0);
-  });
-
-  it("continues a legacy file after its last line without duplicates", async () => {
-    const { home, file } = legacyHome([created(), replied(1)]);
-    const { store } = open(home);
-    store.startJournal();
-    store.appendEvent(file, replied(2));
-    await store.drainJournal();
-    expect(ids(file)).toEqual(["t1-o-created", "t1-o-r1", "t1-o-r2"]);
-  });
-
-  it("keeps the stored event when an imported line disagrees with it", () => {
-    const { store } = open();
-    const file = store.threadFile("t1", at);
-    store.appendEvent(file, created());
-    writeFileSync(file, `${JSON.stringify({ ...created(), host: "h9" })}\n`);
-    expect(store.importJournal(file)).toMatchObject({ imported: 0, conflicts: 1 });
-    expect(store.readEvents(file)[0]!.host).toBe("h1");
-  });
-
+describe("a file the authority does not know", () => {
   it("keeps a file naming events the authority does not hold aside instead of appending after it", async () => {
     const { store } = open();
     const file = store.threadFile("t1", at);

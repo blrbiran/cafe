@@ -36,7 +36,7 @@ const meta = (i: number, status: ThreadMeta["status"], file: string): ThreadMeta
 }) as unknown as ThreadMeta;
 
 describe("startup passes stay index-bounded (#319 v9 P1)", () => {
-  it("pages open, terminal and reported Threads with an index seek, never a sort", () => {
+  it("pages open Threads with an index seek, never a sort", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-startup-scan-"));
     const store = openStore(home);
     cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
@@ -57,24 +57,19 @@ describe("startup passes stay index-bounded (#319 v9 P1)", () => {
       }
     };
     const open = walk((n, a) => store.threads.openPage(n, a));
-    const terminal = walk((n, a) => store.threads.terminalPage(n, a));
-    const reported = walk((n, a) => store.threads.reportedWithoutFinalReportPage(n, a));
     restore();
 
     // The keyset pages return exactly the rows the old status-list filter selected, in order.
     const all = Array.from({ length: 60 }, (_, i) => meta(i, statuses[i % statuses.length]!, file));
     const isOpen = (m: ThreadMeta) => m.status === "routing" || m.status === "delivering" || m.status === "working";
     expect(open).toEqual(all.filter(isOpen).map((m) => m.threadId));
-    expect(terminal).toEqual(all.filter((m) => !isOpen(m)).map((m) => m.threadId));
-    expect(reported).toEqual(all.filter((m) => !isOpen(m) && m.reportedOrderId).map((m) => m.threadId));
 
-    const pageQueries = [...new Set(statements.filter((sql) => /FROM threads WHERE terminal = [01]/.test(sql)))];
-    expect(pageQueries.length).toBeGreaterThanOrEqual(6);
+    const pageQueries = [...new Set(statements.filter((sql) => /FROM threads WHERE terminal = 0/.test(sql)))];
+    expect(pageQueries.length).toBeGreaterThanOrEqual(2);
     for (const sql of pageQueries) {
       const text = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => r.detail).join(" | ");
-      // Round 96 (#319 v12 A3): open pages walk the partial open-Thread index, closed pages walk
-      // (created_at, thread_id) and filter; neither sorts.
-      expect(text, sql).toContain(sql.includes("terminal = 0") ? "threads_open_created" : "threads_created_id");
+      // Round 96 (#319 v12 A3): the partial open-Thread index, never a sort.
+      expect(text, sql).toContain("threads_open_created");
       expect(text, sql).not.toContain("TEMP B-TREE");
     }
   });

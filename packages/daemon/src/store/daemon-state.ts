@@ -3,8 +3,7 @@ import type { SqliteDb } from "./core.ts";
 /**
  * Round 96 (#319 v12 §3): the daemon's own state — Barista specs and live process groups, team sync
  * states, write scopes, relocations, rosters and member-path grants — one table per kind, in
- * `cafe.db`, which is its only copy. These used to be eight JSON files, each with its own read,
- * validation and atomic write, and no transaction across them.
+ * `cafe.db`, which is its only copy.
  *
  * Two shapes, chosen by what the code actually keys on (review C1):
  *   - a list (`pos` key): ordered, may hold entries that share any field; rewritten whole;
@@ -25,9 +24,6 @@ export function stateSchema(): string {
     "CREATE TABLE IF NOT EXISTS state_team_sync_dropped (at INTEGER NOT NULL, value TEXT NOT NULL);",
   ].join("\n");
 }
-
-/** The state files a home may still hold, migrated once by `state-files.ts`. */
-export type StateFile = "baristas.json" | "baristas.runtime.json" | "team-write-scopes.json" | "team-sync.json" | "team-sync.dropped.json" | "team-relocations.json" | "teams.json" | "team-path-grants.json";
 
 const utf8 = new TextDecoder();
 
@@ -77,16 +73,6 @@ export class DaemonState {
     const value = read();
     this.cache.set(key, { epoch: this.epoch, version, value });
     return value;
-  }
-
-  /**
-   * Review C2 (§3.8): a state file that could not be migrated keeps failing exactly where reading it
-   * failed before, with its own message, until it is fixed and the daemon restarts.
-   */
-  check(file: StateFile): void {
-    const row = this.db.prepare("SELECT value FROM kv WHERE key = ?").get(`stateFile:${file}`) as { value: string } | undefined;
-    const mark = row ? JSON.parse(row.value) as string : undefined;
-    if (mark?.startsWith("corrupt:")) throw new Error(mark.slice("corrupt:".length));
   }
 
   list<T>(table: StateList): T[] {

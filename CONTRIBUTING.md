@@ -33,7 +33,7 @@ npm run test:stress          # Tier 3, when the diff touches replication/storage
                              #   fails only on failures the base does not have (--force to run anyway)
 npm run gate:release         # Tier 4, before a release: full suite, stress, page gate, routing:eval,
                              #   authority drill, test:release on a fresh Home and on a Home the newest
-                             #   older npm release made (--upgrade-from published). Docs-only changes
+                             #   npm release made (--upgrade-from published). Docs-only changes
                              #   need no test run.
 CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/runtime-probe.test.ts   # also probe the installed pi/omp (test:release does)
 npm run build:web            # build the web UI → packages/web/dist
@@ -52,7 +52,7 @@ open http://127.0.0.1:4777/
 
 1. In the release commit: set the version (`npm version <x.y.z> --no-git-tag-version`), write `docs/releases/v<x.y.z>.md`, and delete every note between `<!-- until-published -->` markers (`git grep -n until-published`). Those notes mark what `main` has and npm does not yet; the package never ships them.
 2. Merge it to `main`, then push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`. The packaged README links to that tag.
-3. The workflow refuses a tag that does not match, is not on `main` or still has those notes. It runs the CI gate and `npm run gate:release`, which packs, installs and smoke-tests the package on a fresh Home and on a Home the newest older npm release made.
+3. The workflow refuses a tag that does not match, is not on `main` or still has those notes. It runs the CI gate and `npm run gate:release`, which packs, installs and smoke-tests the package on a fresh Home and on a Home the newest npm release made.
 4. Approve the `npm` environment: open the run, **Review deployments**, tick `npm`, **Approve and deploy**. The tarball that was tested is uploaded, with provenance.
 5. The workflow then downloads the package from npm, checks that it is the tested one, installs and smoke-tests it on a clean machine, and creates the GitHub Release from `docs/releases/v<x.y.z>.md`. If npm was slow or a runner was missing, rerun the failed jobs; no new tag is needed.
 

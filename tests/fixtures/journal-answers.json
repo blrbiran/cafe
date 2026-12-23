@@ -3793,7 +3793,7 @@
       "$undefined": true
     }
   },
-  "malformed": {
+  "multi-close": {
     "readEvents": [
       {
         "eventId": "order.created-o1-73",
@@ -3822,27 +3822,38 @@
         }
       },
       {
-        "eventId": "order.replied-o1-74",
+        "eventId": "order.closed-o1-74",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
         "at": 1735689600074,
         "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
+          "type": "order.closed",
+          "status": "done"
         }
       },
       {
-        "eventId": "order.closed-o1-75",
+        "eventId": "order.replied-o1-75",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
         "at": 1735689600075,
         "event": {
+          "type": "order.replied",
+          "agentId": "worker",
+          "text": "late",
+          "final": true
+        }
+      },
+      {
+        "eventId": "order.closed-o1-76",
+        "threadId": "t1",
+        "orderId": "o1",
+        "host": "h1",
+        "at": 1735689600076,
+        "event": {
           "type": "order.closed",
-          "status": "done"
+          "status": "failed"
         }
       }
     ],
@@ -3874,100 +3885,96 @@
         }
       },
       {
-        "eventId": "order.replied-o1-74",
+        "eventId": "order.closed-o1-74",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
         "at": 1735689600074,
         "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
+          "type": "order.closed",
+          "status": "done"
         }
       },
       {
-        "eventId": "order.closed-o1-75",
+        "eventId": "order.replied-o1-75",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
         "at": 1735689600075,
         "event": {
+          "type": "order.replied",
+          "agentId": "worker",
+          "text": "late",
+          "final": true
+        }
+      },
+      {
+        "eventId": "order.closed-o1-76",
+        "threadId": "t1",
+        "orderId": "o1",
+        "host": "h1",
+        "at": 1735689600076,
+        "event": {
           "type": "order.closed",
-          "status": "done"
+          "status": "failed"
         }
       }
     ],
     "readOrderEventsO2": [],
     "readOrderCloseO1": {
-      "eventId": "order.closed-o1-75",
+      "eventId": "order.closed-o1-76",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
-      "at": 1735689600075,
+      "at": 1735689600076,
       "event": {
         "type": "order.closed",
-        "status": "done"
+        "status": "failed"
       }
     },
     "readOrderResultMarkersO1": {
       "reported": false,
-      "finalReplyAt": 1735689600074
+      "finalReplyAt": 1735689600075
     },
     "readEventsPage3": {
       "events": [
         {
-          "eventId": "order.created-o1-73",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600073,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        },
-        {
-          "eventId": "order.replied-o1-74",
+          "eventId": "order.closed-o1-74",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
           "at": 1735689600074,
           "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "answer",
-            "final": true
+            "type": "order.closed",
+            "status": "done"
           }
         },
         {
-          "eventId": "order.closed-o1-75",
+          "eventId": "order.replied-o1-75",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
           "at": 1735689600075,
           "event": {
+            "type": "order.replied",
+            "agentId": "worker",
+            "text": "late",
+            "final": true
+          }
+        },
+        {
+          "eventId": "order.closed-o1-76",
+          "threadId": "t1",
+          "orderId": "o1",
+          "host": "h1",
+          "at": 1735689600076,
+          "event": {
             "type": "order.closed",
-            "status": "done"
+            "status": "failed"
           }
         }
       ],
-      "hasMore": false,
+      "hasMore": true,
       "hiddenHeartbeats": 0
     },
     "readEventsPage3Before": {
@@ -3997,6 +4004,17 @@
               "history": []
             }
           }
+        },
+        {
+          "eventId": "order.closed-o1-74",
+          "threadId": "t1",
+          "orderId": "o1",
+          "host": "h1",
+          "at": 1735689600074,
+          "event": {
+            "type": "order.closed",
+            "status": "done"
+          }
         }
       ],
       "hasMore": false,
@@ -4005,96 +4023,81 @@
     "readEventsPage3Heartbeats": {
       "events": [
         {
-          "eventId": "order.created-o1-73",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600073,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        },
-        {
-          "eventId": "order.replied-o1-74",
+          "eventId": "order.closed-o1-74",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
           "at": 1735689600074,
           "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "answer",
-            "final": true
+            "type": "order.closed",
+            "status": "done"
           }
         },
         {
-          "eventId": "order.closed-o1-75",
+          "eventId": "order.replied-o1-75",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
           "at": 1735689600075,
           "event": {
+            "type": "order.replied",
+            "agentId": "worker",
+            "text": "late",
+            "final": true
+          }
+        },
+        {
+          "eventId": "order.closed-o1-76",
+          "threadId": "t1",
+          "orderId": "o1",
+          "host": "h1",
+          "at": 1735689600076,
+          "event": {
             "type": "order.closed",
-            "status": "done"
+            "status": "failed"
           }
         }
       ],
-      "hasMore": false,
+      "hasMore": true,
       "hiddenHeartbeats": 0
     },
     "readEventsSinceMid": [
       {
-        "eventId": "order.replied-o1-74",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600074,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-75",
+        "eventId": "order.replied-o1-75",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
         "at": 1735689600075,
         "event": {
+          "type": "order.replied",
+          "agentId": "worker",
+          "text": "late",
+          "final": true
+        }
+      },
+      {
+        "eventId": "order.closed-o1-76",
+        "threadId": "t1",
+        "orderId": "o1",
+        "host": "h1",
+        "at": 1735689600076,
+        "event": {
           "type": "order.closed",
-          "status": "done"
+          "status": "failed"
         }
       }
     ],
     "readEventsAfterMid": {
       "events": [
         {
-          "eventId": "order.closed-o1-75",
+          "eventId": "order.closed-o1-76",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600075,
+          "at": 1735689600076,
           "event": {
             "type": "order.closed",
-            "status": "done"
+            "status": "failed"
           }
         }
       ],
@@ -4106,29 +4109,29 @@
     },
     "readMatchingEvents": [
       {
-        "eventId": "order.replied-o1-74",
+        "eventId": "order.replied-o1-75",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600074,
+        "at": 1735689600075,
         "event": {
           "type": "order.replied",
           "agentId": "worker",
-          "text": "answer",
+          "text": "late",
           "final": true
         }
       }
     ],
     "findEventByIdHit": {
-      "eventId": "order.replied-o1-74",
+      "eventId": "order.replied-o1-75",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
-      "at": 1735689600074,
+      "at": 1735689600075,
       "event": {
         "type": "order.replied",
         "agentId": "worker",
-        "text": "answer",
+        "text": "late",
         "final": true
       }
     },
@@ -4174,897 +4177,28 @@
       "$undefined": true
     },
     "factsFinalReply": {
-      "eventId": "order.replied-o1-74",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600074,
-      "event": {
-        "type": "order.replied",
-        "agentId": "worker",
-        "text": "answer",
-        "final": true
-      }
-    },
-    "factsResultMarkers": {
-      "reported": false,
-      "finalReplyAt": 1735689600074
-    },
-    "factsClose": {
-      "eventId": "order.closed-o1-75",
+      "eventId": "order.replied-o1-75",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
       "at": 1735689600075,
       "event": {
-        "type": "order.closed",
-        "status": "done"
-      }
-    },
-    "factsDelivery": {
-      "$undefined": true
-    },
-    "factsDeliveryProtected": {
-      "$undefined": true
-    },
-    "factsDeliveryEvidence": {
-      "$undefined": true
-    },
-    "factsClarificationAnswer": {
-      "$undefined": true
-    },
-    "factsClarificationQuestion": {
-      "$undefined": true
-    },
-    "factsReportExists": {
-      "$undefined": true
-    },
-    "factsOverridden": {
-      "$undefined": true
-    },
-    "factsChildClosed": {
-      "$undefined": true
-    }
-  },
-  "torn-tail": {
-    "readEvents": [
-      {
-        "eventId": "order.created-o1-76",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600076,
-        "event": {
-          "type": "order.created",
-          "order": {
-            "orderId": "o1",
-            "threadId": "t1",
-            "kind": "order",
-            "from": {
-              "id": "cli:owner",
-              "address": "cli@h1",
-              "host": "h1"
-            },
-            "body": "body-o1",
-            "createdAt": 1735689600000,
-            "turn": 1,
-            "chain": [],
-            "depth": 0,
-            "history": []
-          }
-        }
-      },
-      {
-        "eventId": "order.replied-o1-77",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600077,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-78",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600078,
-        "event": {
-          "type": "order.closed",
-          "status": "done"
-        }
-      }
-    ],
-    "readOrderEventsO1": [
-      {
-        "eventId": "order.created-o1-76",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600076,
-        "event": {
-          "type": "order.created",
-          "order": {
-            "orderId": "o1",
-            "threadId": "t1",
-            "kind": "order",
-            "from": {
-              "id": "cli:owner",
-              "address": "cli@h1",
-              "host": "h1"
-            },
-            "body": "body-o1",
-            "createdAt": 1735689600000,
-            "turn": 1,
-            "chain": [],
-            "depth": 0,
-            "history": []
-          }
-        }
-      },
-      {
-        "eventId": "order.replied-o1-77",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600077,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-78",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600078,
-        "event": {
-          "type": "order.closed",
-          "status": "done"
-        }
-      }
-    ],
-    "readOrderEventsO2": [],
-    "readOrderCloseO1": {
-      "eventId": "order.closed-o1-78",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600078,
-      "event": {
-        "type": "order.closed",
-        "status": "done"
-      }
-    },
-    "readOrderResultMarkersO1": {
-      "reported": false,
-      "finalReplyAt": 1735689600077
-    },
-    "readEventsPage3": {
-      "events": [
-        {
-          "eventId": "order.created-o1-76",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600076,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        },
-        {
-          "eventId": "order.replied-o1-77",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600077,
-          "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "answer",
-            "final": true
-          }
-        },
-        {
-          "eventId": "order.closed-o1-78",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600078,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        }
-      ],
-      "hasMore": false,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsPage3Before": {
-      "events": [
-        {
-          "eventId": "order.created-o1-76",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600076,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        }
-      ],
-      "hasMore": false,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsPage3Heartbeats": {
-      "events": [
-        {
-          "eventId": "order.created-o1-76",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600076,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        },
-        {
-          "eventId": "order.replied-o1-77",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600077,
-          "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "answer",
-            "final": true
-          }
-        },
-        {
-          "eventId": "order.closed-o1-78",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600078,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        }
-      ],
-      "hasMore": false,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsSinceMid": [
-      {
-        "eventId": "order.replied-o1-77",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600077,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-78",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600078,
-        "event": {
-          "type": "order.closed",
-          "status": "done"
-        }
-      }
-    ],
-    "readEventsAfterMid": {
-      "events": [
-        {
-          "eventId": "order.closed-o1-78",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600078,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        }
-      ],
-      "found": true
-    },
-    "readEventsAfterMissing": {
-      "events": [],
-      "found": false
-    },
-    "readMatchingEvents": [
-      {
-        "eventId": "order.replied-o1-77",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600077,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "answer",
-          "final": true
-        }
-      }
-    ],
-    "findEventByIdHit": {
-      "eventId": "order.replied-o1-77",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600077,
-      "event": {
         "type": "order.replied",
         "agentId": "worker",
-        "text": "answer",
+        "text": "late",
         "final": true
       }
     },
-    "findEventByIdMiss": {
-      "$undefined": true
+    "factsResultMarkers": {
+      "reported": false,
+      "finalReplyAt": 1735689600075
     },
-    "getOrderAssignmentAs1": {
-      "$undefined": true
-    },
-    "getOrderAssignmentSameId": {
-      "$undefined": true
-    },
-    "getOrderAssignmentMiss": {
-      "$undefined": true
-    },
-    "factsCreation": {
-      "eventId": "order.created-o1-76",
+    "factsClose": {
+      "eventId": "order.closed-o1-76",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
       "at": 1735689600076,
-      "event": {
-        "type": "order.created",
-        "order": {
-          "orderId": "o1",
-          "threadId": "t1",
-          "kind": "order",
-          "from": {
-            "id": "cli:owner",
-            "address": "cli@h1",
-            "host": "h1"
-          },
-          "body": "body-o1",
-          "createdAt": 1735689600000,
-          "turn": 1,
-          "chain": [],
-          "depth": 0,
-          "history": []
-        }
-      }
-    },
-    "factsReplacementOf": {
-      "$undefined": true
-    },
-    "factsFinalReply": {
-      "eventId": "order.replied-o1-77",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600077,
-      "event": {
-        "type": "order.replied",
-        "agentId": "worker",
-        "text": "answer",
-        "final": true
-      }
-    },
-    "factsResultMarkers": {
-      "reported": false,
-      "finalReplyAt": 1735689600077
-    },
-    "factsClose": {
-      "eventId": "order.closed-o1-78",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600078,
-      "event": {
-        "type": "order.closed",
-        "status": "done"
-      }
-    },
-    "factsDelivery": {
-      "$undefined": true
-    },
-    "factsDeliveryProtected": {
-      "$undefined": true
-    },
-    "factsDeliveryEvidence": {
-      "$undefined": true
-    },
-    "factsClarificationAnswer": {
-      "$undefined": true
-    },
-    "factsClarificationQuestion": {
-      "$undefined": true
-    },
-    "factsReportExists": {
-      "$undefined": true
-    },
-    "factsOverridden": {
-      "$undefined": true
-    },
-    "factsChildClosed": {
-      "$undefined": true
-    }
-  },
-  "multi-close": {
-    "readEvents": [
-      {
-        "eventId": "order.created-o1-79",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600079,
-        "event": {
-          "type": "order.created",
-          "order": {
-            "orderId": "o1",
-            "threadId": "t1",
-            "kind": "order",
-            "from": {
-              "id": "cli:owner",
-              "address": "cli@h1",
-              "host": "h1"
-            },
-            "body": "body-o1",
-            "createdAt": 1735689600000,
-            "turn": 1,
-            "chain": [],
-            "depth": 0,
-            "history": []
-          }
-        }
-      },
-      {
-        "eventId": "order.closed-o1-80",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600080,
-        "event": {
-          "type": "order.closed",
-          "status": "done"
-        }
-      },
-      {
-        "eventId": "order.replied-o1-81",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600081,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "late",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-82",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600082,
-        "event": {
-          "type": "order.closed",
-          "status": "failed"
-        }
-      }
-    ],
-    "readOrderEventsO1": [
-      {
-        "eventId": "order.created-o1-79",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600079,
-        "event": {
-          "type": "order.created",
-          "order": {
-            "orderId": "o1",
-            "threadId": "t1",
-            "kind": "order",
-            "from": {
-              "id": "cli:owner",
-              "address": "cli@h1",
-              "host": "h1"
-            },
-            "body": "body-o1",
-            "createdAt": 1735689600000,
-            "turn": 1,
-            "chain": [],
-            "depth": 0,
-            "history": []
-          }
-        }
-      },
-      {
-        "eventId": "order.closed-o1-80",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600080,
-        "event": {
-          "type": "order.closed",
-          "status": "done"
-        }
-      },
-      {
-        "eventId": "order.replied-o1-81",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600081,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "late",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-82",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600082,
-        "event": {
-          "type": "order.closed",
-          "status": "failed"
-        }
-      }
-    ],
-    "readOrderEventsO2": [],
-    "readOrderCloseO1": {
-      "eventId": "order.closed-o1-82",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600082,
-      "event": {
-        "type": "order.closed",
-        "status": "failed"
-      }
-    },
-    "readOrderResultMarkersO1": {
-      "reported": false,
-      "finalReplyAt": 1735689600081
-    },
-    "readEventsPage3": {
-      "events": [
-        {
-          "eventId": "order.closed-o1-80",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600080,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        },
-        {
-          "eventId": "order.replied-o1-81",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600081,
-          "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "late",
-            "final": true
-          }
-        },
-        {
-          "eventId": "order.closed-o1-82",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600082,
-          "event": {
-            "type": "order.closed",
-            "status": "failed"
-          }
-        }
-      ],
-      "hasMore": true,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsPage3Before": {
-      "events": [
-        {
-          "eventId": "order.created-o1-79",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600079,
-          "event": {
-            "type": "order.created",
-            "order": {
-              "orderId": "o1",
-              "threadId": "t1",
-              "kind": "order",
-              "from": {
-                "id": "cli:owner",
-                "address": "cli@h1",
-                "host": "h1"
-              },
-              "body": "body-o1",
-              "createdAt": 1735689600000,
-              "turn": 1,
-              "chain": [],
-              "depth": 0,
-              "history": []
-            }
-          }
-        },
-        {
-          "eventId": "order.closed-o1-80",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600080,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        }
-      ],
-      "hasMore": false,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsPage3Heartbeats": {
-      "events": [
-        {
-          "eventId": "order.closed-o1-80",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600080,
-          "event": {
-            "type": "order.closed",
-            "status": "done"
-          }
-        },
-        {
-          "eventId": "order.replied-o1-81",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600081,
-          "event": {
-            "type": "order.replied",
-            "agentId": "worker",
-            "text": "late",
-            "final": true
-          }
-        },
-        {
-          "eventId": "order.closed-o1-82",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600082,
-          "event": {
-            "type": "order.closed",
-            "status": "failed"
-          }
-        }
-      ],
-      "hasMore": true,
-      "hiddenHeartbeats": 0
-    },
-    "readEventsSinceMid": [
-      {
-        "eventId": "order.replied-o1-81",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600081,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "late",
-          "final": true
-        }
-      },
-      {
-        "eventId": "order.closed-o1-82",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600082,
-        "event": {
-          "type": "order.closed",
-          "status": "failed"
-        }
-      }
-    ],
-    "readEventsAfterMid": {
-      "events": [
-        {
-          "eventId": "order.closed-o1-82",
-          "threadId": "t1",
-          "orderId": "o1",
-          "host": "h1",
-          "at": 1735689600082,
-          "event": {
-            "type": "order.closed",
-            "status": "failed"
-          }
-        }
-      ],
-      "found": true
-    },
-    "readEventsAfterMissing": {
-      "events": [],
-      "found": false
-    },
-    "readMatchingEvents": [
-      {
-        "eventId": "order.replied-o1-81",
-        "threadId": "t1",
-        "orderId": "o1",
-        "host": "h1",
-        "at": 1735689600081,
-        "event": {
-          "type": "order.replied",
-          "agentId": "worker",
-          "text": "late",
-          "final": true
-        }
-      }
-    ],
-    "findEventByIdHit": {
-      "eventId": "order.replied-o1-81",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600081,
-      "event": {
-        "type": "order.replied",
-        "agentId": "worker",
-        "text": "late",
-        "final": true
-      }
-    },
-    "findEventByIdMiss": {
-      "$undefined": true
-    },
-    "getOrderAssignmentAs1": {
-      "$undefined": true
-    },
-    "getOrderAssignmentSameId": {
-      "$undefined": true
-    },
-    "getOrderAssignmentMiss": {
-      "$undefined": true
-    },
-    "factsCreation": {
-      "eventId": "order.created-o1-79",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600079,
-      "event": {
-        "type": "order.created",
-        "order": {
-          "orderId": "o1",
-          "threadId": "t1",
-          "kind": "order",
-          "from": {
-            "id": "cli:owner",
-            "address": "cli@h1",
-            "host": "h1"
-          },
-          "body": "body-o1",
-          "createdAt": 1735689600000,
-          "turn": 1,
-          "chain": [],
-          "depth": 0,
-          "history": []
-        }
-      }
-    },
-    "factsReplacementOf": {
-      "$undefined": true
-    },
-    "factsFinalReply": {
-      "eventId": "order.replied-o1-81",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600081,
-      "event": {
-        "type": "order.replied",
-        "agentId": "worker",
-        "text": "late",
-        "final": true
-      }
-    },
-    "factsResultMarkers": {
-      "reported": false,
-      "finalReplyAt": 1735689600081
-    },
-    "factsClose": {
-      "eventId": "order.closed-o1-82",
-      "threadId": "t1",
-      "orderId": "o1",
-      "host": "h1",
-      "at": 1735689600082,
       "event": {
         "type": "order.closed",
         "status": "failed"
@@ -5098,11 +4232,11 @@
   "ambiguity": {
     "readEvents": [
       {
-        "eventId": "order.created-o1-83",
+        "eventId": "order.created-o1-77",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600083,
+        "at": 1735689600077,
         "event": {
           "type": "order.created",
           "order": {
@@ -5124,11 +4258,11 @@
         }
       },
       {
-        "eventId": "order.assigned-o1-84",
+        "eventId": "order.assigned-o1-78",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600084,
+        "at": 1735689600078,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5140,11 +4274,11 @@
         }
       },
       {
-        "eventId": "order.assigned-o1-85",
+        "eventId": "order.assigned-o1-79",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600085,
+        "at": 1735689600079,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5158,11 +4292,11 @@
     ],
     "readOrderEventsO1": [
       {
-        "eventId": "order.created-o1-83",
+        "eventId": "order.created-o1-77",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600083,
+        "at": 1735689600077,
         "event": {
           "type": "order.created",
           "order": {
@@ -5184,11 +4318,11 @@
         }
       },
       {
-        "eventId": "order.assigned-o1-84",
+        "eventId": "order.assigned-o1-78",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600084,
+        "at": 1735689600078,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5200,11 +4334,11 @@
         }
       },
       {
-        "eventId": "order.assigned-o1-85",
+        "eventId": "order.assigned-o1-79",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600085,
+        "at": 1735689600079,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5226,11 +4360,11 @@
     "readEventsPage3": {
       "events": [
         {
-          "eventId": "order.created-o1-83",
+          "eventId": "order.created-o1-77",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600083,
+          "at": 1735689600077,
           "event": {
             "type": "order.created",
             "order": {
@@ -5252,11 +4386,11 @@
           }
         },
         {
-          "eventId": "order.assigned-o1-84",
+          "eventId": "order.assigned-o1-78",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600084,
+          "at": 1735689600078,
           "event": {
             "type": "order.assigned",
             "assignment": {
@@ -5268,11 +4402,11 @@
           }
         },
         {
-          "eventId": "order.assigned-o1-85",
+          "eventId": "order.assigned-o1-79",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600085,
+          "at": 1735689600079,
           "event": {
             "type": "order.assigned",
             "assignment": {
@@ -5290,11 +4424,11 @@
     "readEventsPage3Before": {
       "events": [
         {
-          "eventId": "order.created-o1-83",
+          "eventId": "order.created-o1-77",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600083,
+          "at": 1735689600077,
           "event": {
             "type": "order.created",
             "order": {
@@ -5322,11 +4456,11 @@
     "readEventsPage3Heartbeats": {
       "events": [
         {
-          "eventId": "order.created-o1-83",
+          "eventId": "order.created-o1-77",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600083,
+          "at": 1735689600077,
           "event": {
             "type": "order.created",
             "order": {
@@ -5348,11 +4482,11 @@
           }
         },
         {
-          "eventId": "order.assigned-o1-84",
+          "eventId": "order.assigned-o1-78",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600084,
+          "at": 1735689600078,
           "event": {
             "type": "order.assigned",
             "assignment": {
@@ -5364,11 +4498,11 @@
           }
         },
         {
-          "eventId": "order.assigned-o1-85",
+          "eventId": "order.assigned-o1-79",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600085,
+          "at": 1735689600079,
           "event": {
             "type": "order.assigned",
             "assignment": {
@@ -5385,11 +4519,11 @@
     },
     "readEventsSinceMid": [
       {
-        "eventId": "order.assigned-o1-84",
+        "eventId": "order.assigned-o1-78",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600084,
+        "at": 1735689600078,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5401,11 +4535,11 @@
         }
       },
       {
-        "eventId": "order.assigned-o1-85",
+        "eventId": "order.assigned-o1-79",
         "threadId": "t1",
         "orderId": "o1",
         "host": "h1",
-        "at": 1735689600085,
+        "at": 1735689600079,
         "event": {
           "type": "order.assigned",
           "assignment": {
@@ -5420,11 +4554,11 @@
     "readEventsAfterMid": {
       "events": [
         {
-          "eventId": "order.assigned-o1-85",
+          "eventId": "order.assigned-o1-79",
           "threadId": "t1",
           "orderId": "o1",
           "host": "h1",
-          "at": 1735689600085,
+          "at": 1735689600079,
           "event": {
             "type": "order.assigned",
             "assignment": {
@@ -5444,11 +4578,11 @@
     },
     "readMatchingEvents": [],
     "findEventByIdHit": {
-      "eventId": "order.assigned-o1-84",
+      "eventId": "order.assigned-o1-78",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
-      "at": 1735689600084,
+      "at": 1735689600078,
       "event": {
         "type": "order.assigned",
         "assignment": {
@@ -5470,11 +4604,11 @@
       "$undefined": true
     },
     "factsCreation": {
-      "eventId": "order.created-o1-83",
+      "eventId": "order.created-o1-77",
       "threadId": "t1",
       "orderId": "o1",
       "host": "h1",
-      "at": 1735689600083,
+      "at": 1735689600077,
       "event": {
         "type": "order.created",
         "order": {

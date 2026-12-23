@@ -116,12 +116,6 @@ export class JournalMirror {
     this.kick(0);
   }
 
-  /** Re-read these Threads from their files' last seq (the one-time migration's backlog). */
-  heal(threadIds: Iterable<string>): void {
-    for (const threadId of threadIds) this.retry.set(threadId, { attempts: 0, at: 0 });
-    if (this.retry.size) this.kick(0);
-  }
-
   /** A Thread was deleted: close its file and remove it (after any write already under way). */
   remove(threadId: string, file: string): void {
     this.removals.set(file, threadId);
@@ -195,7 +189,7 @@ export class JournalMirror {
       const now = Date.now();
       for (const [threadId, r] of [...this.retry]) {
         if (!retryNow && r.at > now) continue;
-        await this.heal1(threadId);
+        await this.heal(threadId);
       }
       const rows = this.read(() => this.source.rowsAfter(this.cursor, BATCH_ROWS));
       if (!rows.length) return;
@@ -219,7 +213,7 @@ export class JournalMirror {
   }
 
   /** Re-read a Thread from the last seq its file holds (after a failure, a gap, or the migration). */
-  private async heal1(threadId: string): Promise<void> {
+  private async heal(threadId: string): Promise<void> {
     const file = this.read(() => this.source.fileOf(threadId));
     if (!file) { this.retry.delete(threadId); return; }
     const h = await this.handle(threadId, file).catch((error: Error) => this.failed(threadId, file, error));
@@ -242,7 +236,7 @@ export class JournalMirror {
     if (!fresh.length) return;
     if (fresh[0]!.seq !== h.seq + 1) {
       // A gap: rows the file should already hold are missing. Read them from the authority.
-      await this.heal1(threadId);
+      await this.heal(threadId);
       return;
     }
     await this.append(threadId, file, h, fresh);
@@ -379,7 +373,7 @@ export class JournalMirror {
       this.log(`journal mirror: remove ${file}: ${(error as Error).message}`);
     }
     // A Thread recreated with the same id before this removal ran has rows of its own: write them.
-    if (this.read(() => this.source.fileOf(threadId))) await this.heal1(threadId);
+    if (this.read(() => this.source.fileOf(threadId))) await this.heal(threadId);
   }
 }
 

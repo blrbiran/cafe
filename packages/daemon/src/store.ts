@@ -19,19 +19,16 @@ import { RecipientInbox } from "./store/inbox.ts";
 import { orderOwnerSql, ThreadRows } from "./store/threads.ts";
 import { OwnerLinks } from "./store/owner-links.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
+import { assertUsable, openSchema, SCHEMA_VERSION, type SchemaRun } from "./store/schema.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
-import { reportPreview } from "./domain/thread-view.ts";
 import { rememberEncoding } from "./wire.ts";
-import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 import { InvariantError, PendingFull, StorageConflict } from "./store/errors.ts";
 import { ThreadHosts, type RelevanceEntry } from "./store/thread-hosts.ts";
 import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 
-/** How much of one journal an ordinary read imports in a single pass. */
-const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** #410: one stopped task (never pruned; one small row per stopped task). */
 export type TaskStopRecord = {
   threadId: string; orderId: string; requestedAt: number; requestedBy: string; operationId: string; applied?: true;
@@ -46,18 +43,7 @@ export type TaskStopRecord = {
 export type WithdrawalOutbox = { threadId: string; orderIds: string[]; hosts: string[]; queuedAt: number };
 /** #401: an Order its creator Home deleted, as that Home told this one. */
 export type WithdrawnOrder = { host: string; at: number };
-/**
- * The schema this release writes and the highest it opens (`PRAGMA user_version`). Round 170: the
- * schema only moves forward; the daemon brings every Home here on open. 13 and 14 were lazy fences
- * (a collection policy, the first task stop) with no tables of their own; they stay as numbers
- * because Homes already sit at 14.
- */
-export const SCHEMA_VERSION = 14;
-/**
- * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
- * a Store opened with `migrate: true` — the daemon, under its writer lease.
- */
-const SHARED_SCHEMA_VERSION = 4;
+export { SCHEMA_VERSION };
 /** #319 v16 §3.1: rowids per log epoch (an epoch's rows are `[n·EPOCH, (n+1)·EPOCH)`). */
 const EPOCH = 2 ** 32;
 /** Epoch numbers stay below this, so every rowid is an exact JS number (`n·EPOCH < 2^53`). */
@@ -81,6 +67,23 @@ function tombstoneOf(row: { deletedAt: number; reason: string; orders: string | 
     try { const parsed = JSON.parse(row.orders); if (Array.isArray(parsed)) orders = parsed.filter((id): id is string => typeof id === "string"); } catch { /* a corrupt marker names no Orders */ }
   }
   return { deletedAt: row.deletedAt, reason: row.reason === "manual" ? "manual" : "retention", orders: new Set(orders) };
+}
+
+/**
+ * Open `cafe.db` once it is known to be usable. Round 85 (#319 review): the Connector CLI opens its own
+ * Store while the daemon runs; without a timeout the second writer fails instead of waiting.
+ */
+function openUsable(file: string, leased: boolean, beforeUpdate?: () => void): DatabaseSync {
+  const open = () => {
+    const db = new DatabaseSync(file, { timeout: 5000 });
+    try { return { db, ...assertUsable(db, leased) }; } catch (error) { db.close(); throw error; }
+  };
+  const first = open();
+  if (!first.bridge || !beforeUpdate) return first.db;
+  // Copying a SQLite file drops this process's locks on it, so no connection may be open meanwhile.
+  first.db.close();
+  beforeUpdate();
+  return open().db;
 }
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
@@ -115,10 +118,12 @@ export interface LogIdentity {
 
 export interface StoreOptions {
   /**
-   * #319 v16 §3.6: run the schema steps above 4. Only the daemon passes it, after it holds the writer
-   * lease; the CLI, a Connector and the Supervisor open the database as it is (steps 1–4 on a new one).
+   * Only the daemon passes it, after it holds the writer lease: it may bring an older database to this
+   * release's schema. Every opener creates a new one whole.
    */
   migrate?: boolean;
+  /** Runs before an older database is changed, with no connection open (the daemon copies the files). */
+  beforeUpdate?: () => void;
   /** This Host's name (the daemon's), so the steps that must skip this Host can (§3.3). */
   host?: string;
   /** Tests only: smaller epochs, a lower epoch-number limit and margin, to reach their edges (§3.1). */
@@ -142,46 +147,6 @@ export interface Tombstone {
 }
 
 
-/**
- * The insert trigger of schemas 1–5, behind `events_totals` and `origin_seq_max`. Round 97 (#319 v13
- * D1): it also keeps `origin_seq_max.applied`, the position up to which this Host holds an origin's
- * events without a gap. Schema v6 (#319 v16 §3.7) drops `origin_seq_max` and replaces this trigger
- * with `EVENTS_TOTALS_AI`; the earlier steps still create it (v6 runs after them). Exported for the
- * tests that put a home back to an older schema.
- */
-export const EVENTS_TOTALS_AI_V5 = `
-      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          ON CONFLICT(thread_id) DO UPDATE SET
-            n=n+1, chars=chars+LENGTH(new.json),
-            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq,applied)
-          SELECT new.thread_id, new.origin_host, new.origin_seq, CASE WHEN new.origin_seq = 1 THEN 1 ELSE 0 END
-          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
-          ON CONFLICT(thread_id,origin_host) DO UPDATE SET
-            max_seq=MAX(origin_seq_max.max_seq, new.origin_seq),
-            applied=CASE
-              WHEN new.origin_seq <> origin_seq_max.applied + 1 THEN origin_seq_max.applied
-              WHEN origin_seq_max.max_seq <= new.origin_seq THEN new.origin_seq
-              -- Filled a gap below rows already held (a relayed creation arrives before its routing):
-              -- chase to the end of the run. Only out-of-order arrivals pay these index probes.
-              ELSE (SELECT MIN(e.origin_seq) FROM events e
-                    WHERE e.thread_id = new.thread_id AND e.origin_host = new.origin_host AND e.origin_seq >= new.origin_seq
-                      AND NOT EXISTS (SELECT 1 FROM events n WHERE n.thread_id = e.thread_id AND n.origin_host = e.origin_host AND n.origin_seq = e.origin_seq + 1))
-            END;
-      END;`;
-
-/** #319 v16 §3.7: the insert trigger from schema v6 on — `events_totals` only. */
-const EVENTS_TOTALS_AI = `
-      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          ON CONFLICT(thread_id) DO UPDATE SET
-            n=n+1, chars=chars+LENGTH(new.json),
-            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
-      END;`;
-
 /** The exact-Order history markers, read together (Round 82). */
 export interface OrderResultMarkers {
   reported: boolean;
@@ -203,14 +168,6 @@ export interface StoredOrderAssignment {
 const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
 const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
-
-/** Round 96 (#319 v12 A4): small key-addressed tables stored as one B-tree (see `rebuildWithoutRowid`). */
-// Not `kv`, `registry`, `owner_delivery_data`: their values can be whole JSON documents, and a WITHOUT
-// ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
-const WITHOUT_ROWID_TABLES = [
-  "thread_participants", "event_assignments", "order_assignments",
-  "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
-] as const;
 
 /**
  * The daemon's one authority (Round 95, #319 v11): every event, Thread row and piece of daemon state
@@ -265,7 +222,6 @@ export class Store {
   private mirrorCursorDirty = false;
   /** A mirror kick is already queued for the open transaction's COMMIT. */
   private mirrorKickQueued = false;
-  private importSkipped = 0;
   /** Open SAVEPOINT depth inside the outermost transaction (names stay unique). */
   private savepoints = 0;
   /** After-commit actions queued by the open transaction, in order (§3.2). */
@@ -312,8 +268,6 @@ export class Store {
   onGroupCommitted?: () => void;
   /** The daemon's fail-stop when a group's COMMIT fails. */
   onGroupFailed?: (error: Error) => void;
-  private importConflicts = 0;
-  private importedFiles = 0;
   private sink?: (message: string) => void;
   /** Messages from the constructor (schema rebuilds), held until a sink is set. */
   private readonly earlyLog: string[] = [];
@@ -326,16 +280,10 @@ export class Store {
     if (sink) for (const message of this.earlyLog.splice(0)) sink(message);
   }
   readonly home: string;
-  /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
-  readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
-  /**
-   * #319 v17 §3.E: what this open did to the schema — the version it found, the version it left, and
-   * whether it ran the ladder. `/api/health` reports it so a person can tell a migrated home from a
-   * fresh one; the CLI prints the version. Reads no clock.
-   */
-  readonly schemaRun = { from: 0, to: 0, migrated: false };
+  /** What this open did to the schema: `/api/health` tells an updated Home from a fresh one. */
+  readonly schemaRun: SchemaRun;
 
-  /** Whether this Store runs the leased schema steps (and may arm the log). */
+  /** Whether this is the daemon's Store, under its writer lease (it may update the schema and arm the log). */
   private readonly migrate: boolean;
   /** This Host's name, from the daemon: `thread_hosts` never names it (§3.3). */
   private readonly selfHost: string | undefined;
@@ -376,7 +324,8 @@ export class Store {
     this.epochLimit = opts.epoch?.limit ?? EPOCH_LIMIT;
     this.epochMargin = opts.epoch?.margin ?? EPOCH_MARGIN;
     mkdirSync(join(home, "sessions"), { recursive: true });
-    this.db = cacheStatements(new DatabaseSync(join(home, "cafe.db")));
+    const file = join(home, "cafe.db");
+    this.db = cacheStatements(openUsable(file, this.migrate, opts.beforeUpdate));
     this.hosts = new HostDirectory(this.db);
     this.artifacts = new ArtifactRecords(this.db);
     this.agents = new AgentRecords(this.db);
@@ -401,17 +350,17 @@ export class Store {
       set: (key: string, value: unknown) => this.setKv(key, value),
     });
     try {
-      this.initialize();
-      // Round 167: a state map added after a Home's last ladder step would never be created by the
-      // ladder (the Round 150 crash). The daemon creates any that are missing on every open; every
-      // statement is `IF NOT EXISTS`.
+      this.setPragmas();
+      this.schemaRun = openSchema(this.db, this.migrate);
+      // Round 167: a state map added in a later release needs no schema step: the daemon creates any
+      // that are missing on every open (`IF NOT EXISTS`).
       if (this.migrate) this.db.exec(stateSchema());
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
     }
     this.ownerLinks = new OwnerLinks(this.db, this.state, (fn) => this.durably(fn), this.hasTable("owner_links"));
-    this.mirror = new JournalMirror(this.mirrorSource(), this.getKv<number>("journalMirrorRowid") ?? this.eventsEnd(), {
+    this.mirror = new JournalMirror(this.mirrorSource(), this.getKv<number>("journalMirrorRowid") ?? 0, {
       log: (m) => this.logMessage?.(m),
       onCursor: () => { this.mirrorCursorDirty = true; },
     });
@@ -448,14 +397,12 @@ export class Store {
 
   /**
    * Round 96 (#319 v12 A6): a Thread's mirror file is its row's `meta.file`. Appends only remember it
-   * in memory (no write per Thread per process); a home from before Round 96 may still name a file
-   * only in `journal_export`.
+   * in memory (no write per Thread per process).
    */
   private mirrorFileOf(threadId: string): string | undefined {
     const known = this.mirrorFiles.get(threadId);
     if (known) return known;
-    const row = (this.db.prepare("SELECT json_extract(meta, '$.file') AS file FROM threads WHERE thread_id = ?").get(threadId) as { file: string | null } | undefined)
-      ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined);
+    const row = (this.db.prepare("SELECT json_extract(meta, '$.file') AS file FROM threads WHERE thread_id = ?").get(threadId) as { file: string | null } | undefined);
     if (row?.file && this.fileThreadId(row.file) === threadId) return row.file;
     // Review I6: events can commit before their Thread row (a replacement appends before the row is
     // written); after a crash in between, the file follows from the first event's day, the same
@@ -471,54 +418,8 @@ export class Store {
     this.setKv("journalMirrorRowid", this.mirror.cursor);
   }
 
-  /**
-   * Round 95 (#319 v11 §3.3, review I3–I5/I11): the daemon's start, under the writer lease. A home
-   * last opened by a version that treated the JSONL files as a source imports, once, every Thread
-   * file that changed since that version last imported it (only events the database does not hold),
-   * and every Thread the old export left behind is healed from its file's last line. Afterwards the
-   * files are never read again (`importJournal` stays the one explicit way in). Then the mirror
-   * starts, so a backlog left by a crash is written without waiting for the next append.
-   */
+  /** The daemon's start: write a mirror backlog a crash left, without waiting for the next append. */
   startJournal(): void {
-    if (this.getKv<number>("journalMirror") !== 1) {
-      const started = Date.now();
-      const cols = new Set((this.db.prepare("PRAGMA table_info(journal_export)").all() as { name: string }[]).map((c) => c.name));
-      const old = cols.has("imported_signature") && cols.has("export_seq");
-      const rows = this.db.prepare(old
-        ? "SELECT t.thread_id AS threadId, json_extract(t.meta, '$.file') AS file, j.imported_signature AS signature, j.export_seq AS exported FROM threads t LEFT JOIN journal_export j ON j.thread_id = t.thread_id"
-        : "SELECT t.thread_id AS threadId, json_extract(t.meta, '$.file') AS file, NULL AS signature, NULL AS exported FROM threads t",
-      ).all() as Array<{ threadId: string; file: string | null; signature: string | null; exported: number | null }>;
-      let files = 0;
-      const behind: string[] = [];
-      for (const row of rows) {
-        if (!row.file || this.fileThreadId(row.file) !== row.threadId) continue;
-        let signature = "";
-        try {
-          const st = statSync(row.file);
-          if (st.isFile()) signature = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-        } catch { /* no file: nothing to import */ }
-        if (signature && signature !== row.signature) {
-          // One unreadable historical file must not stop the daemon or the rest of the import.
-          try {
-            this.importJournal(row.file);
-            files++;
-          } catch (error) {
-            this.logMessage?.(`journal import skipped ${row.file}: ${(error as Error).message}`);
-          }
-        }
-        if (this.lastSeq(row.threadId) > (row.exported ?? 0)) {
-          this.mirrorFiles.set(row.threadId, row.file);
-          behind.push(row.threadId);
-        }
-      }
-      this.transaction(() => {
-        this.setKv("journalMirrorRowid", this.eventsEnd());
-        this.setKv("journalMirror", 1);
-      });
-      this.mirror.cursor = this.eventsEnd();
-      this.mirror.heal(behind);
-      this.logMessage?.(`journal: one-way mirror enabled (imported ${files} changed legacy file(s), ${behind.length} Thread(s) to catch up, ${Date.now() - started} ms)`);
-    }
     if (this.mirror.lag > 0) this.mirror.kick(0);
   }
 
@@ -527,12 +428,9 @@ export class Store {
     return this.mirror.drain();
   }
 
-  private initialize(): void {
+  private setPragmas(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
-      -- Round 85 (#319 review): the Connector CLI opens its own Store while the daemon runs. Without a
-      -- busy timeout the second writer fails on the first BEGIN IMMEDIATE instead of waiting.
-      PRAGMA busy_timeout = 5000;
       -- Round 90 (#319 v7 A4), restated in Round 95 (#319 v11 §3.6): this database is the only
       -- authority (the JSONL files are an unsynced mirror). With WAL at NORMAL a process crash loses
       -- nothing committed and nothing can corrupt; an OS crash or power loss may lose the last
@@ -544,299 +442,15 @@ export class Store {
       PRAGMA mmap_size = 268435456;
       PRAGMA temp_store = MEMORY;
     `);
-    // Round 98 (#319 v14 §3.F): the schema ladder. A database at SCHEMA_VERSION has every table,
-    // column, index, trigger and one-time rebuild below; opening it runs none of the probes. A
-    // database below it runs the idempotent steps it lacks, then records the version, so an old
-    // home upgrades without anyone touching it. A later schema change adds a step, never edits one.
-    const readVersion = () => (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    const seen = readVersion();
-    if (seen > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${seen}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
-    this.schemaRun.from = seen;
-    this.schemaRun.to = seen;
-    // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
-    // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
-    const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
-    if (seen >= target) return;
-    // The daemon, the CLI and a Connector may open the database at once: the steps and the version
-    // they reach are one transaction, and the version is read again once the write lock is held.
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const version = readVersion();
-      if (version > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${version}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
-      // A database with no tables is being created, not migrated (a pre-ladder home is v0 with tables).
-      const created = version === 0 && this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get() === undefined;
-      if (version < 1) this.schemaV1();
-      if (version < 2) this.schemaV2();
-      if (version < 3) this.schemaV3();
-      if (version < 4) this.schemaV4();
-      if (this.migrate && version < 5) this.schemaV5();
-      if (this.migrate && version < 6) this.schemaV6();
-      if (this.migrate && version < 7) this.schemaV7();
-      if (this.migrate && version < 8) this.schemaV8();
-      if (this.migrate && version < 9) this.schemaV9();
-      if (this.migrate && version < 10) this.schemaV10();
-      if (this.migrate && version < 11) this.schemaV11();
-      if (this.migrate && version < 12) this.schemaV12();
-      // 13 and 14 have no steps (they were fences; the state maps they guarded are created on every
-      // daemon open by `stateSchema()`).
-      if (version < target) {
-        this.db.exec(`PRAGMA user_version = ${target}`);
-        this.schemaRun.to = target;
-        this.schemaRun.migrated = !created;
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-      throw error;
-    }
   }
 
   /**
-   * Schema version 2 (Round 98, #319 v14 §3.C′, review #16): the pull cursor folds into
-   * `origin_seq_max.applied` (a position only the cursor knew — every event there was skipped — keeps
-   * a row with `max_seq = 0`), then its table goes; dead kv keys of the removed roster CAS go too.
-   */
-  private schemaV2(): void {
-    this.db.exec(`
-      INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
-        SELECT thread_id, origin_host, 0, seq FROM replication_cursor WHERE seq > 0
-        ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(origin_seq_max.applied, excluded.applied);
-      DROP TABLE IF EXISTS replication_cursor;
-      DELETE FROM kv WHERE key IN ('teamRosterCas', 'rosterRootIds');
-    `);
-  }
-
-  /**
-   * Schema version 3 (Round 99, #319 v15 §10): `threads_status_created_id` moved on every status
-   * change of every Thread (routing → delivering → working → done) and was 4.3% of all pages written
-   * (480-Order recording). Open Threads are paged by `threads_open_created`, `done` by the creation
-   * index; only the rare terminal statuses keep a status index, and a Thread enters it once.
-   */
-  private schemaV3(): void {
-    this.db.exec(`
-      DROP INDEX IF EXISTS threads_status_created_id;
-      -- One index per status: SQLite uses a partial index only when a query's WHERE contains the
-      -- index's own term, and \`status = 'failed'\` does not imply \`status IN (...)\` to its planner.
-      CREATE INDEX IF NOT EXISTS threads_failed_created ON threads(created_at, thread_id) WHERE status = 'failed';
-      CREATE INDEX IF NOT EXISTS threads_cancelled_created ON threads(created_at, thread_id) WHERE status = 'cancelled';
-    `);
-  }
-
-  /**
-   * Schema version 4 (Round 100, #319): the one-time row repairs `Daemon.recover()` used to run at start
-   * until a kv flag (`startupRepairs`, Round 92) said the home had finished them. Both fill a field of
-   * Threads closed before the live fold (`applyThreadState`) wrote it, from the Thread's own events,
-   * and append nothing. They read `events` and write `threads` only, so they run here, inside the
-   * ladder's transaction: a statement that fails rolls back every step and the open fails with the
-   * version unchanged; a row that cannot be repaired is skipped and counted (`repairRows`). A repair
-   * the flag marks finished does not run again; the flag goes either way.
-   */
-  private schemaV4(): void {
-    const finished = this.getKv<{ finalReplyAt?: boolean; finalReport?: boolean }>("startupRepairs") ?? {};
-    const skipped = new Set<string>();
-    if (!finished.finalReplyAt) {
-      this.upgradeRepairs.finalReplyAt = this.repairRows((n, after) => this.threads.terminalPage(n, after), (meta) => {
-        const final = this.orderFacts.finalReply(meta.file, meta.orderId);
-        return final ? { ...meta, finalReplyAt: final.at } : undefined;
-      }, skipped);
-    }
-    if (!finished.finalReport) {
-      this.upgradeRepairs.finalReport = this.repairRows((n, after) => this.threads.reportedWithoutFinalReportPage(n, after), (meta) => this.withFinalReport(meta), skipped);
-    }
-    this.db.prepare("DELETE FROM kv WHERE key = 'startupRepairs'").run();
-    const { finalReplyAt, finalReport } = this.upgradeRepairs;
-    if (finalReplyAt || finalReport) this.logMessage?.(`schema 4: filled in ${finalReplyAt} final-reply time(s) and ${finalReport} result report(s) for Threads closed before the fields existed`);
-  }
-
-  /**
-   * Schema version 5 (#319 v16 §3.6, stage 1 of log shipping; protocol 4 unchanged). Run only by the
-   * daemon under its writer lease (`migrate: true`), inside the ladder's transaction.
-   * - `log_epochs`: one row per opening of this Host's event log (§3.1); empty until the first event
-   *   of the first run. `logId` names this database's log.
-   * The kv keys `replicationDirty`/`backfill` stay: protocol 4 still reads and writes them.
-   */
-  private schemaV5(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS log_epochs (n INTEGER PRIMARY KEY, run TEXT NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
-        PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
-      -- No (host, since) index: the page scan finds a join point itself (rev.7, §3.3).
-      -- #319 v16 §3.5: a deleted Thread's positions per origin at deletion, and (origin '') when.
-      CREATE TABLE IF NOT EXISTS deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL,
-        max_seq INTEGER NOT NULL, deleted_at INTEGER NOT NULL,
-        PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
-    `);
-    if (this.getKv<string>("logId") === undefined) this.setKv("logId", randomBytes(16).toString("hex"));
-    this.backfillThreadHosts();
-    // rev.4 I-A: staged events expire by this Host's staging time; rows already staged start now.
-    const pendingCols = new Set((this.db.prepare("PRAGMA table_info(pending_events)").all() as Array<{ name: string }>).map((c) => c.name));
-    if (!pendingCols.has("staged_at")) {
-      this.db.exec("ALTER TABLE pending_events ADD COLUMN staged_at INTEGER");
-      this.db.prepare("UPDATE pending_events SET staged_at = ?").run(Date.now());
-    }
-  }
-
-  /**
-   * Schema version 6 (#319 v16 §3.7, stage 2: log shipping). Leased like v5, inside the ladder's
-   * transaction; every statement is idempotent, so a home put back to 5 runs it again unharmed.
-   * - `log_received`: how far this Host has read each peer's log, per mode (§4.4, §4.7).
-   * - `thread_repairs`: orphan repairs under way or interrupted (§4.5, rev.9 CRIT-B).
-   * - `log_epochs.hi`: the highest rowid each epoch handed out (§4.4 case 3, rev.8 I-6). Every closed
-   *   epoch — below the newest — gets it here from one ordered scan of `events` (rev.9 m5). An epoch
-   *   whose rows are all gone keeps NULL; rows from before v5 (n = 0) have no epoch row.
-   * - `origin_seq_max` goes, and with it its half of the insert trigger (rev.7 I4, M7): positions per
-   *   `(Thread, origin)` served only the protocol-4 pull and its lag.
-   * - The protocol-4 dirty set (`replicationDirty`, and the older `backfill`): protocol 5's first
-   *   paging starts from position 0 (§4.8).
-   */
-  private schemaV6(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS log_received (peer TEXT NOT NULL, log_id TEXT NOT NULL, mode TEXT NOT NULL,
-        epoch_n INTEGER, epoch_run TEXT, pos INTEGER NOT NULL, prior_cursor TEXT,
-        own_origin INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (peer, log_id, mode)) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS thread_repairs (thread_id TEXT NOT NULL, peer TEXT NOT NULL, mode TEXT NOT NULL,
-        started_at INTEGER NOT NULL, PRIMARY KEY (thread_id, peer, mode)) WITHOUT ROWID;
-      DROP TRIGGER IF EXISTS events_totals_ai;
-      ${EVENTS_TOTALS_AI}
-      DROP TABLE IF EXISTS origin_seq_max;
-      DELETE FROM kv WHERE key IN ('replicationDirty', 'backfill');
-    `);
-    const epochCols = new Set((this.db.prepare("PRAGMA table_info(log_epochs)").all() as Array<{ name: string }>).map((c) => c.name));
-    if (!epochCols.has("hi")) this.db.exec("ALTER TABLE log_epochs ADD COLUMN hi INTEGER");
-    const newest = (this.db.prepare("SELECT MAX(n) AS n FROM log_epochs").get() as { n: number | null }).n;
-    if (newest === null) return;
-    // Never lowers a recorded `hi` (rows deleted since would otherwise pull it down, §4.4 case 3).
-    const fill = this.db.prepare("UPDATE log_epochs SET hi = ? WHERE n = ? AND (hi IS NULL OR hi < ?)");
-    // The epoch size is inlined: a bound JS number is a REAL to SQLite, and `rowid / 1000.0` does not divide to an integer.
-    for (const { n, hi } of this.db.prepare(`SELECT rowid / ${Math.trunc(this.epochSize)} AS n, MAX(rowid) AS hi FROM events GROUP BY n`).all() as Array<{ n: number; hi: number }>) {
-      if (n < newest) fill.run(hi, n, hi);
-    }
-  }
-
-  /**
-   * Schema version 7 (#319 v17 §3.A, Round 103). Leased like v5/v6, inside the ladder's transaction.
-   * - `deleted_threads.reason`: why a Thread went — `retention` (the sweep: a local space decision,
-   *   repairable from another Host) or `manual` (a person said the content is unwanted). Rows written
-   *   before this step are `retention`: their semantics were the sweep's (repair back on new activity).
-   * - `deleted_threads.orders`: for a manual delete, the Orders that existed then (JSON array); a row
-   *   of one is refused however late it arrives. NULL for a retention prune.
-   */
-  private schemaV7(): void {
-    const cols = new Set((this.db.prepare("PRAGMA table_info(deleted_threads)").all() as Array<{ name: string }>).map((c) => c.name));
-    if (!cols.has("reason")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN reason TEXT NOT NULL DEFAULT 'retention'");
-    if (!cols.has("orders")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN orders TEXT");
-  }
-
-  /**
-   * Schema version 8 (#319 v17 §3.C, Round 103). Leased like v5–v7, inside the ladder's transaction.
-   * `events_totals` and its three triggers go: the trigger was an upsert on every inserted, updated
-   * and deleted event — the deterministic page gate measured 6.0% of all frames — and only two
-   * loopback health values read it. `eventsMetrics` and `quarantinedCount` now aggregate `events`
-   * on demand (a full scan on `/api/metrics`, which nothing polls). The write path loses one
-   * statement per event; nothing else changes.
-   */
-  private schemaV8(): void {
-    this.db.exec(`
-      DROP TRIGGER IF EXISTS events_totals_ai;
-      DROP TRIGGER IF EXISTS events_totals_ad;
-      DROP TRIGGER IF EXISTS events_totals_au;
-      DROP TABLE IF EXISTS events_totals;
-      DELETE FROM kv WHERE key = 'eventsTotalsBuilt';
-    `);
-  }
-
-  /**
-   * Schema version 9 (#319 v18 §3.B.1, Round 104). Leased like v5–v8.
-   * `threads_closed_activity` is dropped: its only reader was the pull path's `recentThreads`, deleted
-   * with the pull path in Round 102. It was maintained on every close and every activity bump of a
-   * closed Thread — 1.2% of written pages in the deterministic gate. The step is a drop only; a home
-   * created fresh by schema v1–v6 still creates the index and this step removes it (the ladder never
-   * edits an older step).
-   */
-  private schemaV9(): void {
-    this.db.exec("DROP INDEX IF EXISTS threads_closed_activity");
-  }
-
-  /**
-   * Schema version 10 (#319 v18 §3.B.2, Round 104). One partial index for the prompt history: a
-   * follow-up used to page the Thread newest-first and JSON-decode rows until it had 12 creations and
-   * final answers (30.9 ms on a 5,000-reply Thread). The index holds only the rows history can
-   * return — creations/replacements, the accepted answer, a final reply and a final operator
-   * override — so the read is a seek plus a short scan. Its predicate is written exactly as the
-   * query writes it: SQLite only uses a partial index when the query repeats the predicate. Entries
-   * are written only for those rows (one or two per Order), never for a mid-run reply or heartbeat.
-   */
-  private schemaV10(): void {
-    this.db.exec(`CREATE INDEX IF NOT EXISTS events_thread_history ON events(thread_id, seq)
-      WHERE ${THREAD_HISTORY_PREDICATE}`);
-  }
-
-  /**
-   * Schema version 12 (#319 v18 §3.F, protocol 7, Round 104). Relayed targets that arrived before
-   * the creation/assignment rows they name are staged here and replayed when the proof commits.
-   * A relay target is a delivery command, not an event, so it does not share `pending_events`.
-   */
-  private schemaV12(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS pending_relays (
-        assignment_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        target_host_id TEXT NOT NULL,
-        owner_host_id TEXT NOT NULL,
-        order_created_event_id TEXT NOT NULL,
-        assignment_event_id TEXT NOT NULL,
-        deadline_at INTEGER,
-        body TEXT,
-        history TEXT,
-        staged_at INTEGER NOT NULL,
-        sender_host_id TEXT
-      );
-      CREATE INDEX IF NOT EXISTS pending_relays_thread ON pending_relays(thread_id, order_id);
-    `);
-  }
-
-  /**
-   * Schema version 11 (#319 v18 §3.C, Round 104). The search index becomes **contentless**: the FTS
-   * table keeps the trigram index only, and `search_meta` keeps the rowid → event mapping readers
-   * need to assemble a hit (the text itself is read from the `events` row). The old table duplicated
-   * every searchable text — 14.4% of the deterministic write pages. Because the old and new tables
-   * cannot share rowids, the step resets both backfill markers and the catch-up watermark: existing
-   * Threads are re-indexed by the ordinary bounded backfill, and catch-up starts at the current end
-   * instead of synchronously indexing the whole log on the first search.
-   */
-  private schemaV11(): void {
-    this.db.exec(`
-      DROP TABLE IF EXISTS search_index;
-      CREATE VIRTUAL TABLE search_index USING fts5(text, content='', contentless_delete=1, tokenize='trigram');
-      CREATE TABLE IF NOT EXISTS search_meta(
-        rowid INTEGER PRIMARY KEY,
-        event_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        who TEXT NOT NULL,
-        at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS search_meta_thread ON search_meta(thread_id);
-      CREATE INDEX IF NOT EXISTS search_meta_at ON search_meta(at DESC);
-      DELETE FROM search_indexed;
-      DELETE FROM search_backfilled_threads;
-    `);
-    // Catch-up starts at the current end: the old index's positions mean nothing in the new table, and
-    // a watermark of 0 would make the first search synchronously re-index the whole log. The bounded
-    // backfill (`search_backfilled_threads`, cleared above) rebuilds existing Threads in the background.
-    const end = (this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS n FROM events").get() as { n: number }).n;
-    this.setKv("searchRowid", end);
-  }
-
-  /**
-   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
+   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three
+   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
    * keyed by hostId where a binding exists, never this Host, `since = 0`. Idempotent (`INSERT OR
-   * IGNORE`). Run by schema v5 and again by a Root whose home ran as a child since; sets
-   * `threadHostsComplete` in the same transaction. The origins come from `events` (rev.7 I4: schema
-   * v6 drops `origin_seq_max`); the predicate is the partial index's, so this reads the index only.
+   * IGNORE`). Run by a Root whose home has no complete table (a new one, or one that ran as a child
+   * since); sets `threadHostsComplete` in the same transaction. The origins come from `events`; the
+   * predicate is the partial index's, so this reads the index only.
    */
   private backfillThreadHosts(): void {
     const started = Date.now();
@@ -882,435 +496,6 @@ export class Store {
     if (root && !complete) this.transaction(() => this.backfillThreadHosts());
     else if (!root && complete) this.transaction(() => this.deleteKv("threadHostsComplete"));
     this.threadHosts.enabled = root;
-  }
-
-  /**
-   * One schema-4 repair: page through `page` by (created_at, thread_id) and write each row `fix` returns.
-   * `skipped` holds the Threads either repair already skipped, so each is logged and counted once.
-   */
-  private repairRows(page: (n: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[], fix: (meta: ThreadMeta) => ThreadMeta | undefined, skipped: Set<string>): number {
-    let repaired = 0;
-    let cursor: { createdAt: number; threadId: string } | undefined;
-    for (let rows = page(1000); rows.length; rows = page(1000, cursor)) {
-      for (const meta of rows) {
-        let fixed: ThreadMeta | undefined;
-        try {
-          fixed = fix(meta);
-        } catch (error) {
-          // A statement that fails (I/O, a full disk, a constraint) aborts the ladder at the old version.
-          // Anything else is this one row (an undecodable journal path or event): the fields are derived
-          // display data and the row stays as bad either way, so it is skipped and counted, not fatal.
-          if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
-          if (!skipped.has(meta.threadId)) {
-            skipped.add(meta.threadId);
-            this.upgradeRepairs.failed++;
-            this.logMessage?.(`schema 4: skipped repairing Thread ${meta.threadId}: ${(error as Error).message}`);
-          }
-          continue;
-        }
-        if (!fixed) continue;
-        this.threads.write(fixed);
-        repaired++;
-      }
-      const last = rows.at(-1)!;
-      cursor = { createdAt: last.createdAt, threadId: last.threadId };
-    }
-    return repaired;
-  }
-
-  /**
-   * #292 (r78): the `finalReport` a Thread closed before the field existed would carry, replayed from
-   * the reported Order's own events the way `recordEvent` judged them live: `afterCancel` by that
-   * Order's own close, never a later follow-up's.
-   */
-  private withFinalReport(meta: ThreadMeta): ThreadMeta | undefined {
-    if (!meta.reportedOrderId || meta.finalReport) return undefined;
-    let cancelled = false;
-    let report: ThreadMeta["finalReport"];
-    for (const env of this.readOrderEvents(meta.file, meta.reportedOrderId)) {
-      const ev = env.event;
-      if (ev.type === "order.closed") cancelled = ev.status === "cancelled";
-      else if (ev.type === "order.reported") {
-        // The registry cache (a child Host's) first, then the address the Thread recorded for the agent.
-        const cached = this.db.prepare("SELECT json_extract(record, '$.address') AS address FROM registry WHERE agent_id = ?").get(ev.agentId) as { address: string | null } | undefined;
-        report = reportPreview(env, ev, cancelled, cached?.address ?? meta.replies?.find((r) => r.agentId === ev.agentId)?.address);
-      }
-    }
-    return report ? { ...meta, finalReport: report } : undefined;
-  }
-
-  /** Schema version 1: everything up to Round 97, as idempotent probes (a home of any older release). */
-  private schemaV1(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS threads (
-        thread_id TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        channel TEXT,
-        parent_order_id TEXT,
-        meta TEXT NOT NULL
-      );
-      -- #255: which Agents took part in a Thread, so "this agent's conversations" is an indexed join.
-      CREATE TABLE IF NOT EXISTS thread_participants (
-        thread_id TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        PRIMARY KEY (thread_id, agent_id)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS thread_participants_agent ON thread_participants(agent_id, thread_id);
-      CREATE INDEX IF NOT EXISTS threads_status_created_id ON threads(status, created_at, thread_id);
-      -- Round 88 (#319 v6 P6.2): derived per-channel counters, maintained by putThread/deleteThreads.
-      -- Derived and rebuildable: an empty table means "not built yet" and the readers fall back.
-      CREATE TABLE IF NOT EXISTS channel_stats (
-        channel TEXT PRIMARY KEY,
-        threads INTEGER NOT NULL DEFAULT 0,
-        last_activity INTEGER NOT NULL DEFAULT 0,
-        content_activity INTEGER NOT NULL DEFAULT 0,
-        done INTEGER NOT NULL DEFAULT 0,
-        failed INTEGER NOT NULL DEFAULT 0,
-        cancelled INTEGER NOT NULL DEFAULT 0,
-        open INTEGER NOT NULL DEFAULT 0
-      ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS registry (
-        agent_id TEXT PRIMARY KEY,
-        record TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS agent_events (
-        agent_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        at INTEGER NOT NULL,
-        thread_id TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS agent_events_at ON agent_events(at);
-      CREATE TABLE IF NOT EXISTS agent_sessions (
-        kind TEXT NOT NULL,
-        cwd TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (kind, cwd, thread_id)
-      ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS artifacts (
-        id TEXT PRIMARY KEY,
-        thread_id TEXT,
-        host TEXT NOT NULL,
-        name TEXT NOT NULL,
-        mime TEXT NOT NULL,
-        size INTEGER NOT NULL,
-        sha256 TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
-      -- Full-text index over the searchable text of each Order/reply (#34). Trigram tokenizer =
-      -- case-insensitive substring match (cafe search is substring, not word, matching); a query
-      -- shorter than 3 characters falls back to the JSONL scan.
-      CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(event_id UNINDEXED, thread_id UNINDEXED, order_id UNINDEXED, who UNINDEXED, at UNINDEXED, text, tokenize='trigram');
-      CREATE TABLE IF NOT EXISTS search_indexed (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS search_backfilled_threads (thread_id TEXT PRIMARY KEY) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS pending_events (
-        event_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        missing_authority TEXT NOT NULL,
-        event_json TEXT NOT NULL,
-        at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS pending_events_order_at ON pending_events(order_id, at, event_id);
-      -- Round 92 (#319 v9): every created/assigned/delivered/replied event asks which staged events
-      -- it unblocks; without this expression index that was a json_extract over every staged row.
-      CREATE INDEX IF NOT EXISTS pending_events_missing_id ON pending_events(json_extract(missing_authority, '$.id'));
-      CREATE TABLE IF NOT EXISTS host_identities (
-        host_id TEXT PRIMARY KEY,
-        host TEXT NOT NULL UNIQUE,
-        key_fingerprint TEXT NOT NULL UNIQUE,
-        state TEXT NOT NULL,
-        revision INTEGER,
-        record_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS invite_redemptions (
-        invite_digest TEXT PRIMARY KEY,
-        request_id TEXT NOT NULL,
-        public_key_fingerprint TEXT NOT NULL,
-        sans_hash TEXT NOT NULL,
-        host_id TEXT NOT NULL,
-        state TEXT NOT NULL,
-        record_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS host_invites (
-        invite_digest TEXT PRIMARY KEY,
-        host_id TEXT NOT NULL,
-        expires_at INTEGER NOT NULL,
-        state TEXT NOT NULL,
-        record_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS caller_principals (
-        kind TEXT NOT NULL,
-        credential_digest TEXT NOT NULL,
-        principal_id TEXT NOT NULL,
-        PRIMARY KEY(kind, credential_digest),
-        UNIQUE(kind, principal_id)
-      );
-      CREATE TABLE IF NOT EXISTS owner_delivery_data (
-        kind TEXT NOT NULL,
-        id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        value TEXT NOT NULL,
-        PRIMARY KEY(kind, id)
-      );
-      CREATE INDEX IF NOT EXISTS owner_delivery_data_thread ON owner_delivery_data(thread_id);
-      CREATE TABLE IF NOT EXISTS recipient_assignments (
-        assignment_id TEXT PRIMARY KEY,
-        order_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        target_agent_id TEXT NOT NULL,
-        target_host_id TEXT NOT NULL,
-        record_json TEXT NOT NULL,
-        received_at INTEGER NOT NULL,
-        expires_at INTEGER
-      );
-      CREATE INDEX IF NOT EXISTS recipient_assignments_received ON recipient_assignments(received_at, assignment_id);
-      CREATE TABLE IF NOT EXISTS recipient_assignment_receipts (
-        assignment_id TEXT PRIMARY KEY REFERENCES recipient_assignments(assignment_id),
-        agent_id TEXT NOT NULL,
-        accepted_at INTEGER NOT NULL,
-        record_json TEXT NOT NULL
-      );
-      -- Round 84 (#319 route B, P2): the event authority. Round 95: the only one — the JSONL files
-      -- are a one-way mirror written from these rows (journal-mirror.ts).
-      CREATE TABLE IF NOT EXISTS events (
-        event_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        at INTEGER NOT NULL,
-        host TEXT NOT NULL,
-        event_host_id TEXT,
-        json TEXT NOT NULL,
-        -- Round 85 (#319 Phase 1): the named-fact columns. Every "last event matching this" query is
-        -- answered by one of these plus an index, so events is the only read model and no derived
-        -- projection has to be folded, validated or rebuilt.
-        type TEXT NOT NULL DEFAULT "",
-        agent_id TEXT,
-        assignment_id TEXT,
-        previous_order_id TEXT,
-        target_agent_id TEXT,
-        child_thread_id TEXT,
-        from_host TEXT,
-        clarification_recipient INTEGER,
-        source TEXT,
-        text_hash TEXT,
-        needs_human INTEGER,
-        final INTEGER,
-        -- 1 only when orderReplyView would call this row a final answer (the daemon's predicate:
-        -- a reply that is auditOnly/awaitingOwner is not one; a final-accepted always is; an
-        -- override only when final). Mirrors the view, so a single indexed row is the answer.
-        final_answer INTEGER,
-        audit_only INTEGER,
-        awaiting_owner INTEGER,
-        protected INTEGER,
-        status TEXT,
-        UNIQUE(thread_id, seq)
-      );
-      -- Round 95: no separate (thread_id, seq) index — UNIQUE(thread_id, seq) already is one.
-      -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
-      -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
-      CREATE TABLE IF NOT EXISTS event_assignments (
-        event_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        assignment_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        body_hash TEXT NOT NULL,
-        PRIMARY KEY(event_id, assignment_id)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS event_assignments_lookup ON event_assignments(thread_id, assignment_id);
-      /* Round 86 (#319 Phase 2): replication position. origin_host is the Host that emitted the
-         event (never the one relaying it), and origin_seq is that Host's own counter for the
-         Thread. A receiving Host advances one cursor per (Thread, origin), so catch-up after a
-         disconnect is "pull past my cursor" — not a guess at a time window, and not a scan for ids
-         that might already be present. Both columns are NULL on rows that predate this and on rows
-         whose origin cannot be established; the importer still records origin_host for them. */
-      CREATE TABLE IF NOT EXISTS replication_cursor (
-        thread_id TEXT NOT NULL,
-        origin_host TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (thread_id, origin_host)
-      ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS journal_export (
-        thread_id TEXT PRIMARY KEY,
-        file TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      -- Round 83: one row per assignment id, so the append conflict check is a key lookup. The
-      -- ambiguous flag records that two journal lines claim the same id with different bodies; every
-      -- lookup then throws, exactly as the scan did.
-      CREATE TABLE IF NOT EXISTS order_assignments (
-        assignment_id TEXT PRIMARY KEY,
-        order_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        body_hash TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        ambiguous INTEGER NOT NULL DEFAULT 0
-      ) WITHOUT ROWID;
-    `);
-    // Round 90 (#319 v7 A2/A3): two derived tables, kept exact by triggers rather than by every
-    // write path remembering to update them. `SUM(LENGTH(json))` over a large home was 40 ms and the
-    // replication-lag GROUP BY another 18 ms per health poll; both are now a one-row read.
-    //
-    // `chars` follows SQLite's `LENGTH(json)` (code points, not UTF-8 bytes): the value must equal
-    // the old `SUM(LENGTH(json))` exactly, including for CJK bodies.
-    //
-    // `origin_seq_max` mirrors the partial-unique-index predicate: rows without an origin position
-    // are ignored. #319 v16 §3.7: schema v6 drops it again (with its half of the insert trigger).
-    //
-    // `events_totals` is marked built by a `kv` key (`eventsTotalsBuilt`), not by non-emptiness: an
-    // empty home legitimately has zero rows.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS events_totals (
-        thread_id TEXT PRIMARY KEY,
-        n INTEGER NOT NULL,
-        chars INTEGER NOT NULL,
-        creations INTEGER NOT NULL
-      ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS origin_seq_max (
-        thread_id TEXT NOT NULL,
-        origin_host TEXT NOT NULL,
-        max_seq INTEGER NOT NULL,
-        applied INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (thread_id, origin_host)
-      ) WITHOUT ROWID;
-      ${EVENTS_TOTALS_AI_V5}
-      CREATE TRIGGER IF NOT EXISTS events_totals_ad AFTER DELETE ON events BEGIN
-        UPDATE events_totals SET
-          n=n-1, chars=chars-LENGTH(old.json),
-          creations=creations-(CASE WHEN old.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          WHERE thread_id=old.thread_id;
-      END;
-      CREATE TRIGGER IF NOT EXISTS events_totals_au AFTER UPDATE ON events BEGIN
-        UPDATE events_totals SET
-          n=n-1, chars=chars-LENGTH(old.json),
-          creations=creations-(CASE WHEN old.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          WHERE thread_id=old.thread_id;
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          ON CONFLICT(thread_id) DO UPDATE SET
-            n=n+1, chars=chars+LENGTH(new.json),
-            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
-        -- an import rewrite never changes origin_host/origin_seq, so max_seq needs no update here.
-      END;
-    `);
-    const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
-    if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
-    this.db.exec("CREATE INDEX IF NOT EXISTS recipient_assignments_expiry ON recipient_assignments(expires_at, assignment_id)");
-    // Round 86 (#319 Phase 2): add the replication columns to an existing `events` table, then make
-    // the origin position unique. `origin_seq` is assigned inside the append transaction, so two
-    // events from one Host can never share a position; a relayed event keeps the sender's pair.
-    const eventCols = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
-    if (!eventCols.has("origin_host")) this.db.exec("ALTER TABLE events ADD COLUMN origin_host TEXT");
-    if (!eventCols.has("origin_seq")) this.db.exec("ALTER TABLE events ADD COLUMN origin_seq INTEGER");
-    // Round 86: a position is per (Thread, origin). The Thread must be in the key — without it, the
-    // first event of every Thread an origin writes would all claim position 1.
-    this.db.exec("DROP INDEX IF EXISTS events_origin_seq");
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS events_thread_origin_seq ON events(thread_id, origin_host, origin_seq) WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL");
-    // v2: identity (`name@host`, survives restarts) and the Order's keywords, for routing hints.
-    const cols = new Set((this.db.prepare("PRAGMA table_info(agent_events)").all() as { name: string }[]).map((c) => c.name));
-    if (!cols.has("identity")) this.db.exec("ALTER TABLE agent_events ADD COLUMN identity TEXT");
-    if (!cols.has("tokens")) this.db.exec("ALTER TABLE agent_events ADD COLUMN tokens TEXT");
-    if (!cols.has("result_id")) this.db.exec("ALTER TABLE agent_events ADD COLUMN result_id TEXT");
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS agent_events_result ON agent_events(result_id) WHERE result_id IS NOT NULL");
-    // After the migration: an older database gets `identity` just above (#68).
-    this.db.exec("CREATE INDEX IF NOT EXISTS agent_events_identity ON agent_events(identity, kind, at DESC)");
-    // v4-11: channel is a first-class column so filtering never scans the 200-Thread snapshot
-    // or the metadata JSON. Old rows are default-channel Threads.
-    const threadCols = new Set((this.db.prepare("PRAGMA table_info(threads)").all() as { name: string }[]).map((c) => c.name));
-    if (!threadCols.has("channel")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN channel TEXT");
-      this.db.exec("UPDATE threads SET channel = COALESCE(json_extract(meta, '$.channel'), 'default')");
-    }
-    // v4-12: channel history and observer digests page by ACTIVITY, not creation time. An old
-    // Thread that receives a reply must not fall outside the newest-500-by-creation window.
-    if (!threadCols.has("last_activity")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN last_activity INTEGER");
-      this.db.exec("UPDATE threads SET last_activity = COALESCE(json_extract(meta, '$.lastActivityAt'), created_at)");
-    }
-    // v4-13: a sub-Thread's parent is queryable without scanning the metadata JSON (#112).
-    if (!threadCols.has("parent_thread_id")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN parent_thread_id TEXT");
-      this.db.exec("UPDATE threads SET parent_thread_id = json_extract(meta, '$.parentThreadId')");
-    }
-    if (!threadCols.has("parent_order_id")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN parent_order_id TEXT");
-      this.db.exec("UPDATE threads SET parent_order_id = json_extract(meta, '$.parentOrderId')");
-    }
-    // #261: the observer digest must not treat a heartbeat as a change. `content_activity` moves only
-    // on events that change what an observer can see; `last_activity` keeps its "any event" meaning
-    // for list ordering and card time. Old rows seed from last_activity (no content column existed).
-    if (!threadCols.has("content_activity")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN content_activity INTEGER");
-      this.db.exec("UPDATE threads SET content_activity = COALESCE(last_activity, created_at)");
-    }
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_content_activity ON threads(channel, content_activity DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_created_id ON threads(created_at DESC, thread_id DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created_id ON threads(channel, created_at DESC, thread_id DESC)");
-    // Round 93 (write amplification): `threads_created` and `threads_channel_created` were strict
-    // prefixes, in the same order, of `threads_created_id` / `threads_channel_created_id`; the planner
-    // uses the longer index for every query the prefix served, and each extra index costs pages on
-    // every `putThread`.
-    this.db.exec("DROP INDEX IF EXISTS threads_created");
-    this.db.exec("DROP INDEX IF EXISTS threads_channel_created");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
-    // Round 96 (#319 v12 A3): only child Threads have a parent, so the parent indexes are partial; a
-    // top-level Thread no longer writes them. `parent_thread_id = ?` / `IN (...)` implies the
-    // predicate, so every parent query still seeks them.
-    this.db.exec("DROP INDEX IF EXISTS threads_parent");
-    this.db.exec("DROP INDEX IF EXISTS threads_parent_order");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children ON threads(parent_thread_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children_order ON threads(parent_thread_id, parent_order_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
-    // Round 91 (#319 v8 A4): replication asks for "open Threads first, then newest activity" every
-    // 2 s. `ORDER BY (status IN (...))` is an expression, so SQLite scanned `threads` and sorted it
-    // (0.71 ms at 2,000 Threads, measured). A virtual generated column can be indexed, makes the
-    // ordering a plain indexed scan-with-limit (0.15 ms), and cannot drift: it is computed from
-    // `status`, which only `putThread` writes.
-    //
-    // The column set was read before this block; re-read it, because the ALTERs above are no-ops on
-    // a later open of the same home and this check must not repeat them. `PRAGMA table_info` hides
-    // generated columns — `table_xinfo` is the one that lists them.
-    const afterAlter = new Set((this.db.prepare("PRAGMA table_xinfo(threads)").all() as { name: string }[]).map((c) => c.name));
-    if (!afterAlter.has("terminal")) {
-      this.db.exec("ALTER TABLE threads ADD COLUMN terminal INTEGER GENERATED ALWAYS AS (CASE WHEN status IN ('done','failed','cancelled') THEN 1 ELSE 0 END) VIRTUAL");
-    }
-    // Round 96 (#319 v12 A3): `(terminal, created_at, thread_id)` and `(terminal, last_activity DESC,
-    // thread_id)` indexed every Thread twice and moved on every close and every activity bump of an
-    // open Thread. Two partial indexes replace them: open Threads by creation (the startup passes'
-    // keyset pages, Round 92 P1; small and hot), closed Threads by activity (replication's "most
-    // recently active closed", Round 91 A4). The closed-Thread repair passes page through
-    // threads_created_id and filter, which is the same range they read before.
-    this.db.exec("DROP INDEX IF EXISTS threads_terminal_activity");
-    this.db.exec("DROP INDEX IF EXISTS threads_terminal_created");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_open_created ON threads(created_at, thread_id) WHERE terminal = 0");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1");
-    // Round 95 (#319 v11 §3.4): the Round 83/84 projection tables were never read or written after
-    // Round 85 (`events` is the only read model); existing homes drop them once.
-    this.db.exec(`
-      DROP TABLE IF EXISTS order_facts;
-      DROP TABLE IF EXISTS order_deliveries;
-      DROP TABLE IF EXISTS thread_journal;
-      DROP TABLE IF EXISTS subthread_closed;
-      DROP TABLE IF EXISTS projection_meta;
-      DROP TABLE IF EXISTS event_offsets;
-      -- Round 95: an exact duplicate of UNIQUE(thread_id, seq)'s own index; every append wrote both.
-      DROP INDEX IF EXISTS events_thread_seq;
-    `);
-    this.db.exec(stateSchema());
-    this.ensureEventColumns();
-    const originCols = new Set((this.db.prepare("PRAGMA table_info(origin_seq_max)").all() as Array<{ name: string }>).map((c) => c.name));
-    if (!originCols.has("applied")) this.db.exec("ALTER TABLE origin_seq_max ADD COLUMN applied INTEGER NOT NULL DEFAULT 0");
-    this.rebuildEventTotalsIfNeeded();
-    this.buildOriginAppliedIfNeeded();
-    this.pruneOrphanParticipantsOnce();
-    // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
-    // watermark at the current end; everything after it is indexed by catch-up.
-    this.searchWatermark();
   }
 
   /**
@@ -1828,150 +1013,6 @@ export class Store {
   }
 
   /**
-   * Round 96 (#319 v12 A4): a TEXT or composite primary key on an ordinary table is two B-trees —
-   * the rowid table and the key's automatic index — so every write to it writes both. These tables
-   * have small rows, are read by their key, and nothing uses their rowid, so they are WITHOUT ROWID
-   * (one B-tree). A home created before that rebuilds each one once, in its own transaction, from
-   * its own stored definition: copy, drop, rename, recreate its indexes. `legacy_alter_table` keeps
-   * the rename from rewriting the `events_totals_*` trigger bodies, which name these tables. A row
-   * whose key is NULL (legal in a rowid table, impossible here) is dropped and counted in the log.
-   * Only the daemon calls this, under its writer lease (review I5): a rebuild of a large table holds
-   * the write lock, and a Connector CLI's Store must never make the daemon wait on it.
-   */
-  rebuildWithoutRowid(): void {
-    for (const table of WITHOUT_ROWID_TABLES) {
-      const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql: string } | undefined;
-      if (!row || /WITHOUT\s+ROWID\s*$/i.test(row.sql)) continue;
-      const keys = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; pk: number }>).filter((c) => c.pk > 0).map((c) => c.name);
-      const indexes = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL").all(table) as Array<{ sql: string }>).map((i) => i.sql);
-      const started = Date.now();
-      this.db.exec("PRAGMA legacy_alter_table = ON");
-      try {
-        this.transaction(() => {
-          this.db.exec(`${row.sql.replace(new RegExp(`^CREATE TABLE\\s+"?${table}"?`, "i"), `CREATE TABLE ${table}__rebuild`)} WITHOUT ROWID`);
-          const copied = Number(this.db.prepare(`INSERT INTO ${table}__rebuild SELECT * FROM ${table} WHERE ${keys.map((k) => `${k} IS NOT NULL`).join(" AND ")}`).run().changes);
-          const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
-          this.db.exec(`DROP TABLE ${table}`);
-          this.db.exec(`ALTER TABLE ${table}__rebuild RENAME TO ${table}`);
-          for (const sql of indexes) this.db.exec(sql);
-          this.logMessage?.(`store: ${table} rebuilt WITHOUT ROWID (${copied} rows${total > copied ? `, ${total - copied} with a NULL key dropped` : ""}, ${Date.now() - started} ms)`);
-        });
-      } finally {
-        this.db.exec("PRAGMA legacy_alter_table = OFF");
-      }
-    }
-  }
-
-  /**
-   * Round 97 (#319 v13 review #16): `deleteThreads` did not delete `thread_participants`, so every
-   * pruned or deleted Thread left its agent rows behind. Once per home, drop the rows whose Thread is
-   * gone (a range read of the table and a key lookup per Thread); `deleteThreads` deletes them now.
-   */
-  private pruneOrphanParticipantsOnce(): void {
-    if (this.getKv<boolean>("participantsPruned") === true) return;
-    this.transaction(() => {
-      this.db.exec("DELETE FROM thread_participants WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread_id = thread_participants.thread_id)");
-      this.db.prepare("INSERT INTO kv(key,value) VALUES('participantsPruned','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
-    });
-  }
-
-  /**
-   * Round 97 (#319 v13 D1): `origin_seq_max.applied`, the position up to which this Host holds an
-   * origin's events without a gap, kept by the insert trigger on the row it already updates (no extra
-   * page). A home from before this gets the column, the new trigger and the value once: a group whose
-   * rows are dense (`COUNT = MAX`, positions are unique per origin) is applied to its maximum; any other
-   * keeps the pull cursor, and the next retry pulls the gap once. Idempotent; a kv marker skips it.
-   */
-  private buildOriginAppliedIfNeeded(): void {
-    if (this.getKv<boolean>("originAppliedBuilt") === true) return;
-    this.transaction(() => {
-      this.db.exec("DROP TRIGGER IF EXISTS events_totals_ai");
-      this.db.exec(EVENTS_TOTALS_AI_V5);
-      this.db.exec(`
-        UPDATE origin_seq_max SET applied = CASE
-          WHEN (SELECT COUNT(*) FROM events e WHERE e.thread_id = origin_seq_max.thread_id AND e.origin_host = origin_seq_max.origin_host AND e.origin_seq IS NOT NULL) = max_seq THEN max_seq
-          ELSE MAX(applied, COALESCE((SELECT c.seq FROM replication_cursor c WHERE c.thread_id = origin_seq_max.thread_id AND c.origin_host = origin_seq_max.origin_host), 0))
-        END;
-      `);
-      this.db.prepare("INSERT INTO kv(key,value) VALUES('originAppliedBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
-    });
-  }
-
-  /**
-   * Round 90 (#319 v7 A2/A3): build the derived totals once per home, then let the triggers keep
-   * them exact. The marker is a `kv` key so an empty home (zero rows) is still "built". #319 v16
-   * §3.7: `origin_seq_max` is no longer rebuilt here (schema v6 drops it; nothing before v6 reads it).
-   */
-  private rebuildEventTotalsIfNeeded(): void {
-    if (this.getKv<boolean>("eventsTotalsBuilt") === true) return;
-    this.transaction(() => {
-      this.db.exec("DELETE FROM events_totals");
-      this.db.exec(`
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          SELECT thread_id, COUNT(*), COALESCE(SUM(LENGTH(json)), 0),
-                 SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          FROM events GROUP BY thread_id;
-      `);
-      this.db.prepare("INSERT INTO kv(key,value) VALUES('eventsTotalsBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
-    });
-  }
-
-  /**
-   * Round 85: add the named-fact columns to an `events` table created before they existed, then fill
-   * them from `json` once. The fill is bounded by the row count and is logged; on a fresh home it is
-   * a no-op.
-   */
-  private ensureEventColumns(): void {
-    const have = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
-    const missing = EVENT_COLUMN_NAMES.filter((name) => !have.has(name));
-    // These indexes name the extracted columns, so they can only be created after the columns exist.
-    // A database created before them gets both in one pass; one already up to date pays three
-    // `IF NOT EXISTS` no-ops.
-    const indexes = () => this.db.exec(`
-      -- Round 96 (#319 v12 A2): one Order index instead of (type, order_id, seq) + (order_id, seq).
-      -- Every "last event of this type in this Order" read is an equality seek on (order_id, type)
-      -- plus seq order; reading an Order's whole history sorts its few rows. The two old indexes
-      -- were 12% of all pages written per COMMIT (perf-p99 --pages).
-      CREATE INDEX IF NOT EXISTS events_order_type_seq ON events(order_id, type, seq);
-      DROP INDEX IF EXISTS events_type_order_seq;
-      DROP INDEX IF EXISTS events_order_seq;
-      CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
-      -- Round 93 (index audit): events_at, events_assignment, events_child and events_text were used by
-      -- no query plan (every statement the full suite prepares was EXPLAINed; the readers of those
-      -- columns seek the Order index or the (thread_id, seq) unique index first). Each cost index pages on
-      -- every append; dropped below for existing homes.
-      DROP INDEX IF EXISTS events_at;
-      DROP INDEX IF EXISTS events_assignment;
-      DROP INDEX IF EXISTS events_child;
-      DROP INDEX IF EXISTS events_text;
-      -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
-      -- full=1 channel page and the child-close note. Without this index it walked
-      -- the Order's whole history (0.083 ms at 500 events, measured); the
-      -- partial index answers it with one seek. at DESC, seq DESC is the order both readers want
-      -- (the later-timed answer wins, ties go to the later append), so it is the indexed order.
-      CREATE INDEX IF NOT EXISTS events_final_answer ON events(thread_id, order_id, final_answer, at DESC, seq DESC) WHERE final_answer = 1;
-    `);
-    if (!missing.length) { indexes(); return; }
-    for (const name of missing) {
-      const columnType = ["clarification_recipient", "needs_human", "final", "final_answer", "audit_only", "awaiting_owner", "protected"].includes(name)
-        ? "INTEGER"
-        : name === "type" ? "TEXT NOT NULL DEFAULT ''" : "TEXT";
-      this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${columnType}`);
-    }
-    indexes();
-    const rows = this.db.prepare("SELECT event_id, json FROM events").all() as { event_id: string; json: string }[];
-    if (!rows.length) return;
-    const update = this.db.prepare(`UPDATE events SET ${EVENT_COLUMN_NAMES.map((n) => `${n} = ?`).join(", ")} WHERE event_id = ?`);
-    this.transaction(() => {
-      for (const row of rows) {
-        const env = parseEnvelope(row.json);
-        if (!env) continue;
-        update.run(...eventColumnValues(eventColumns(env)), row.event_id);
-      }
-    });
-  }
-
-  /**
    * Persist an authenticated event that is waiting for its Order/assignment evidence. Round 86
    * (review): the check-then-insert runs in one `BEGIN IMMEDIATE`, since the Connector CLI opens its
    * own Store while the daemon runs and two callers could both pass the count and the id check.
@@ -2281,8 +1322,7 @@ export class Store {
    * The last position `originHost` holds in a Thread: its highest row; for an origin with no row in a
    * Thread this Host deleted, the tombstone's snapshot (#319 v16 §3.5). A Thread rebuilt after its
    * deletion then numbers this Host's events above every position peers that still hold its
-   * tombstone saw. Only this Host's own origin reads it (rev.5 C-1). The stage-1 seeding of
-   * `origin_seq_max` from the same row went with the table (schema v6, rev.7 I4).
+   * tombstone saw. Only this Host's own origin reads it (rev.5 C-1).
    */
   private originSeqStart(threadId: string, originHost: string): number {
     const row = this.db.prepare(
@@ -2449,81 +1489,6 @@ export class Store {
     return this.hydrateAll(envelopesOf(rows));
   }
 
-  /**
-   * Round 95 (#319 v11 §3.3): add the events of one JSONL file that the database does not hold yet.
-   *
-   * The database is the authority: a line whose `event_id` is already stored is skipped (a different
-   * payload is counted as a conflict, never written over the row), and a new line gets the Thread's
-   * next seq. Bounded pages keep memory flat; each page is one transaction. Used by the one-time
-   * migration and by fixtures; nothing imports on its own any more.
-   */
-  importJournal(file: string): { imported: number; skipped: number; conflicts: number } {
-    const threadId = this.requireThreadId(file);
-    const total = { imported: 0, skipped: 0, conflicts: 0 };
-    let from = 0;
-    for (;;) {
-      const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
-      // #319 v16 §3.1: the import is an entry point that inserts events; each page is its own unit.
-      if (page.events.length) this.ensureLogOpen();
-      const r = this.importPage(file, threadId, page);
-      total.imported += r.imported;
-      total.skipped += page.report.skipped.length;
-      total.conflicts += page.report.conflicts.length + r.conflicts;
-      if (page.complete || page.next <= from) break;
-      from = page.next;
-    }
-    this.importedFiles++;
-    this.importSkipped += total.skipped;
-    this.importConflicts += total.conflicts;
-    if (total.skipped) this.logMessage?.(`journal ${threadId}: skipped ${total.skipped} unreadable line(s)`);
-    if (total.conflicts) this.logMessage?.(`journal ${threadId}: ${total.conflicts} line(s) disagree with the stored event; the stored one stands`);
-    return total;
-  }
-
-  /** Commit one bounded page of a legacy journal: new events only. */
-  private importPage(file: string, threadId: string, page: JournalPage): { imported: number; conflicts: number } {
-    return this.transaction(() => {
-      const stored = this.db.prepare("SELECT thread_id, json FROM events WHERE event_id = ?");
-      const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
-      let next = this.lastSeq(threadId);
-      let imported = 0;
-      let conflicts = 0;
-      // Round 86: positions come from an in-page counter, one query per origin per page (a scan per
-      // row made a first import quadratic in the Thread's length).
-      const originCounters = new Map<string, number>();
-      const nextOriginSeq = (origin: string): number => {
-        let n = originCounters.get(origin);
-        if (n === undefined) n = this.originSeqStart(threadId, origin);
-        originCounters.set(origin, ++n);
-        return n;
-      };
-      for (const env of page.events) {
-        const known = stored.get(env.eventId) as { thread_id: string; json: string } | undefined;
-        if (known) {
-          // One event id belongs to one Thread, and a stored event is never rewritten from a file.
-          if (known.thread_id !== threadId || known.json !== JSON.stringify(env)) conflicts++;
-          continue;
-        }
-        const seq = ++next;
-        // Round 86: a line that already carries a position keeps it; a legacy line gets the emitting
-        // Host's next one, so history imported here stays one origin's stream.
-        const originHost = env.originHost ?? env.eventHostId ?? env.host;
-        const originSeq = env.originSeq ?? nextOriginSeq(originHost);
-        this.insertEventRow(env, threadId, seq, JSON.stringify(env), originHost, originSeq, assignmentsOf(env));
-        for (const assignment of assignmentsOf(env)) {
-          const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
-          addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, bodyHash);
-        }
-        imported++;
-      }
-      if (imported) this.mirrorFiles.set(threadId, file);
-      // #319 v18 §3.B.3: the import inserted rows under its own counter; the append cache must not
-      // hand out a seq the table already holds (a rollback clears it in `dropQueued` anyway).
-      if (imported) this.forgetAppendCache(threadId);
-      return { imported, conflicts };
-    });
-  }
-
   /** The thread id a journal path names, or undefined when it names none. */
   threadIdOf(file: string): string | undefined {
     return this.fileThreadId(file);
@@ -2558,31 +1523,24 @@ export class Store {
     return row ? Object.values(row)[0] : undefined;
   }
 
-  /**
-   * #319 v17 §3.E: what this open found and left — the schema version on disk and whether the
-   * ladder ran. `/api/health` reports it (a migrated home reads differently from a fresh one).
-   */
+  /** The schema this open found and left, for `/api/health`. */
   schemaStatus(): { version: number; from: number; migrated: boolean; target: number } {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    // `target` is the ladder a normal open of this Store reaches (SCHEMA_VERSION for the daemon, 4 for a shared open).
-    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION };
+    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: SCHEMA_VERSION };
   }
 
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/metrics`.
-   * #319 v17 §3.C (schema v8): computed from `events` on demand — the derived table and its
-   * per-event trigger are gone. A full scan, on a loopback route nothing polls. */
+   * #319 v17 §3.C (schema v8): computed from `events` on demand: a full scan, on a loopback route nothing polls. */
   eventsMetrics(): {
     threads: number; events: number; bytes: number;
     /** Round 95: rows committed but not yet in their JSONL file (the mirror's backlog). */
     exportLagSeq: number; exportFailures: number; mirrorRetrying: number;
-    imported: number; importSkipped: number; importConflicts: number;
     quarantined: number;
   } {
     const agg = this.db.prepare("SELECT COUNT(*) AS threads, COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes FROM (SELECT thread_id, COUNT(*) AS n, SUM(LENGTH(json)) AS chars FROM events GROUP BY thread_id)").get() as { events: number; bytes: number; threads: number };
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
       exportLagSeq: this.mirror.lag, exportFailures: this.mirror.stats.failures, mirrorRetrying: this.mirror.retrying,
-      imported: this.importedFiles, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
       quarantined: this.quarantinedCount(),
     };
   }
@@ -2691,16 +1649,10 @@ export class Store {
   }
 
   /**
-   * The last indexed `events.rowid`. A home first opened by this version starts at its current end
-   * (earlier versions indexed inline; the legacy backfill covers older history). Clamped to the
-   * newest row: SQLite reuses `max(rowid) + 1` after the newest rows are deleted (§2.6).
+   * The last indexed `events.rowid`. Clamped to the newest row: SQLite reuses `max(rowid) + 1` after the newest rows are deleted (§2.6).
    */
   private searchWatermark(): number {
-    const mark = this.getKv<number>("searchRowid");
-    if (typeof mark === "number") return mark;
-    const end = this.eventsEnd();
-    this.setKv("searchRowid", end);
-    return end;
+    return this.getKv<number>("searchRowid") ?? 0;
   }
 
   /** Daemon start: clamp a watermark a crash left above the newest row, then catch up in the background. */
@@ -2715,7 +1667,7 @@ export class Store {
     this.searchTimer = setTimeout(() => {
       this.searchTimer = undefined;
       try {
-        // Review I3: bounded per tick (a lazily imported Thread can add thousands of rows at once).
+        // Review I3: bounded per tick (a catch-up from another Host can add thousands of rows at once).
         if (this.indexSearch(2)) this.scheduleSearchCatchUp();
       } catch (error) {
         this.logMessage?.(`search index catch-up: ${(error as Error).message}`);
@@ -3240,34 +2192,6 @@ export class Store {
   }
 
   /**
-   * Round 96 (#319 v12 A1): the daemon's one-time switch from the per-event follow-up projection.
-   * Every failed Thread is decided again from its events (review I1: a projection that stalled on an
-   * offset mismatch still claimed to be complete), then the progress table goes.
-   */
-  finishFollowupProjection(decide: (meta: ThreadMeta) => ThreadMeta | undefined): number {
-    if (this.getKv<number>("followupAtClose") === 1) return 0;
-    let changed = 0;
-    let after: { createdAt: number; threadId: string } | undefined;
-    for (;;) {
-      const page = this.threads.statusPage("failed", 500, after);
-      if (!page.length) break;
-      this.transaction(() => {
-        for (const meta of page) {
-          const next = decide(meta);
-          if (next) { this.threads.write(next); changed++; }
-        }
-      });
-      const last = page[page.length - 1]!;
-      after = { createdAt: last.createdAt, threadId: last.threadId };
-    }
-    this.transaction(() => {
-      this.db.exec("DROP TABLE IF EXISTS followup_projection_progress");
-      this.setKv("followupAtClose", 1);
-    });
-    return changed;
-  }
-
-  /**
    * #351: the per-channel counters are derived, but nothing ever built them for a home that predates
    * the table: the first Thread written to any channel switched reads off the full-table fallback and
    * every other channel's history vanished from `team status` and `/api/channels`. One idempotent
@@ -3307,11 +2231,9 @@ export class Store {
     // transaction (Round 95: the mirror removes the file once this commits).
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
-    const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
-    // #319 v17 §3.C: schema v8 dropped `events_totals`, so a deleted Thread has no derived totals to remove.
     // #319 v16 §3.5 (rev.2 C1): the tombstone records each origin's position at the deletion, taken
     // before the events go; another deletion keeps the higher position and the new time. rev.7 I4:
-    // read from `events` (the partial index), not `origin_seq_max` (schema v6 dropped it).
+    // read from `events` (the partial index).
     const deletedAt = Date.now();
     const ordersOf = this.db.prepare("SELECT DISTINCT order_id AS id FROM events WHERE thread_id = ? AND order_id IS NOT NULL");
     const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at, reason, orders)
@@ -3371,7 +2293,6 @@ export class Store {
         marker.run(m.threadId, deletedAt, manual ? "manual" : "retention", orders ? JSON.stringify(orders) : null);
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
-        delJournalExport.run(m.threadId);
         // #319 v18 §3.B.3: the Thread's rows are gone; a recreated Thread starts its seq over.
         this.forgetAppendCache(m.threadId);
         // §4.5 (rev.9): an unfinished repair of the Thread goes with it.

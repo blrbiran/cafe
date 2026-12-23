@@ -2,15 +2,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
-import { toSchemaV5 } from "./harness/old-schema.ts";
 
 /**
- * #319 v16 §3.6, stage 1: schema v5. The `thread_hosts` backfill from a v4 home's three sources
- * (origins, assignment targets, the parent Order's Host; hostIds where bound; never this Host), the
- * `threadHostsComplete` flag a child drops and a Root re-earns (N35).
+ * #319 v16 §3.3: the `thread_hosts` backfill from its three sources (origins, assignment targets, the
+ * parent Order's Host; hostIds where bound; never this Host), and the `threadHostsComplete` flag a
+ * child drops and a Root re-earns (N35).
  */
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
@@ -29,9 +28,9 @@ const meta = (threadId: string, host: string, parent?: { threadId: string; order
   ...(parent ? { parentThreadId: parent.threadId, parentOrderId: parent.orderId } : {}),
 } as unknown as ThreadMeta);
 
-/** A home with history, put back to schema 4 as the previous release left it. */
-function v4Home(): string {
-  const home = tempDir(cleanups, "cafe-v5-");
+/** A home with history whose relevance rows were never built. */
+function unbuiltHome(): string {
+  const home = tempDir(cleanups, "cafe-thread-hosts-");
   const store = openStore(home, { host: "root" });
   const put = (m: ThreadMeta) => store.putThread({ ...m, file: store.threadFile(m.threadId, 1) });
   put(meta("T1", "c1"));
@@ -44,13 +43,9 @@ function v4Home(): string {
   store.appendEvent(store.threadFile("P", 1), creation("P", "p-host", "hid-p"));
   put(meta("T2", "c3", { threadId: "P", orderId: "P-o" }));
   store.appendEvent(store.threadFile("T2", 1), creation("T2", "c3"));
-  store.setKv("replicationDirty", ["T1"]);
   store.close();
-  // Back to 5 first (origin_seq_max and its trigger half, no v6 tables), then to 4.
-  toSchemaV5(home);
   const raw = new DatabaseSync(join(home, "cafe.db"));
-  // A v4 home never had epochs: its rowids are small.
-  raw.exec(`UPDATE events SET rowid = rowid - 4294967295; DROP TABLE thread_hosts; DROP TABLE log_epochs; DELETE FROM kv WHERE key IN ('threadHostsComplete', 'logId'); PRAGMA user_version = 4;
+  raw.exec(`DELETE FROM thread_hosts; DELETE FROM kv WHERE key = 'threadHostsComplete';
     INSERT INTO host_identities(host_id, host, key_fingerprint, state, revision, record_json) VALUES ('hid-c1', 'c1', 'fp-c1', 'enrolled', 1, '{}');
     INSERT INTO host_identities(host_id, host, key_fingerprint, state, revision, record_json) VALUES ('hid-root', 'root', 'fp-root', 'enrolled', 1, '{}');`);
   raw.close();
@@ -66,20 +61,18 @@ const rows = (home: string) => {
   }
 };
 
-describe("schema v5 (#319 v16 §3.6)", () => {
-  it("backfills thread_hosts on a v4 home from origins, assignment targets and parent Orders, skipping this Host", () => {
-    const home = v4Home();
+describe("thread_hosts backfill (#319 v16 §3.3)", () => {
+  it("a Root backfills from origins, assignment targets and parent Orders, skipping this Host", () => {
+    const home = unbuiltHome();
     const store = new Store(home, { migrate: true, host: "root" });
     cleanups.push(() => store.close());
+    store.prepareThreadHosts(true);
     expect(rows(home)).toEqual(["P:hid-p:0", "T1:c2:0", "T1:hid-c1:0", "T2:c3:0", "T2:hid-p:0"]);
     expect(store.getKv("threadHostsComplete")).toBe(true);
-    // v5 kept the protocol-4 dirty set; v6, run in the same open, drops it (§3.7).
-    expect(store.getKv("replicationDirty")).toBeUndefined();
-    expect(store.getKv<string>("logId")).toMatch(/^[0-9a-f]{32}$/);
   });
 
   it("N35: a home that ran as a child is backfilled again before a Root's first write; a Root restarting twice backfills once", () => {
-    const home = v4Home();
+    const home = unbuiltHome();
     const store = new Store(home, { migrate: true, host: "root" });
     cleanups.push(() => store.close());
     // Started as a child: the flag goes, and the child's events write no rows.
@@ -101,55 +94,4 @@ describe("schema v5 (#319 v16 §3.6)", () => {
     store.prepareThreadHosts(true);
     expect(rows(home).filter((r) => r.startsWith("CH:"))).toEqual([]);
   });
-
-  it("N32: a non-leased Store leaves a v4 home at 4; an old daemon's later events are covered when the daemon migrates", () => {
-    const home = v4Home();
-    // The CLI or a Connector opens it first: no migration, everything it uses still works.
-    const cli = new Store(home, { migrate: false });
-    cli.principals.put({ kind: "connector", credentialDigest: "d".repeat(64), principalId: "p-1" });
-    cli.close();
-    const version = () => {
-      const db = new DatabaseSync(join(home, "cafe.db"));
-      try {
-        return (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-      } finally {
-        db.close();
-      }
-    };
-    expect(version()).toBe(4);
-    // The old daemon (schema 4) keeps writing: a new Thread with another Host's events.
-    const raw = new DatabaseSync(join(home, "cafe.db"));
-    raw.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, json, origin_host, origin_seq, type)
-      VALUES ('late-1', 'LATE', 'LATE-o', 1, 5, 'c7', '{}', 'c7', 1, 'order.replied')`).run();
-    raw.close();
-    const daemon = new Store(home, { migrate: true, host: "root" });
-    cleanups.push(() => daemon.close());
-    expect(version()).toBe(SCHEMA_VERSION);
-    expect(rows(home)).toContain("LATE:c7:0");
-    expect(daemon.principals.get("connector", "d".repeat(64))).toBe("p-1");
-  });
-
-  it("N32: a new home opened first by the CLI gets every table of schema 4 and stays there", () => {
-    const home = tempDir(cleanups, "cafe-v5-fresh-");
-    const cli = new Store(home, { migrate: false });
-    cli.principals.put({ kind: "connector", credentialDigest: "e".repeat(64), principalId: "p-2" });
-    expect(cli.threads.count()).toBe(0);
-    cli.close();
-    const db = new DatabaseSync(join(home, "cafe.db"));
-    try {
-      expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(4);
-      const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name);
-      expect(tables).toEqual(expect.arrayContaining(["events", "threads", "kv", "caller_principals", "pending_events", "origin_seq_max"]));
-      expect(tables).not.toContain("thread_hosts");
-    } finally {
-      db.close();
-    }
-    // A Store of an older release (schema 4) cannot open a migrated home; this one can (4 to 6).
-    const daemon = new Store(home, { migrate: true, host: "root" });
-    daemon.close();
-    const reopened = new Store(home, { migrate: false });
-    expect(reopened.principals.get("connector", "e".repeat(64))).toBe("p-2");
-    reopened.close();
-  });
 });
-

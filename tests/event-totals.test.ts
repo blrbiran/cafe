@@ -1,4 +1,3 @@
-import { writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
@@ -50,7 +49,7 @@ function expectParity(store: Store) {
 }
 
 describe("event totals answer from events directly (#319 v17 §3.C)", () => {
-  it("matches a full re-scan across append, import and delete", () => {
+  it("matches a full re-scan across append and delete", () => {
     const store = scratch();
     const file = store.threadFile("t1", 1_700_000_000_000);
     store.appendEvent(file, created("t1", "o1"));
@@ -58,12 +57,7 @@ describe("event totals answer from events directly (#319 v17 §3.C)", () => {
     for (let i = 1; i <= 3; i++) store.appendEvent(file, replied("t1", "o1", i, `中文答案🧪 ${i}`));
     expectParity(store);
 
-    // Round 95: an import only adds events the authority does not hold (never rewrites one).
-    writeFileSync(file, `${JSON.stringify(replied("t1", "o1", 9, "导入的一段回答"))}\n`);
-    store.importJournal(file);
-    expectParity(store);
-
-    // Put a threads row first: deleteThreads removes the events, and the DELETE trigger their totals.
+    // Put a threads row first: deleteThreads removes the events.
     store.putThread({
       threadId: "t1", orderId: "o1", kind: "order", channel: "default",
       from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done" as never,

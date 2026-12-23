@@ -30,7 +30,7 @@ const order = (threadId: string, orderId: string, turn = 1, extra: Record<string
   orderId, threadId, kind: "order", from, body: `body-${orderId}`, createdAt: at, turn, chain: [], depth: 0, history: [], ...extra,
 });
 
-export interface Scenario { name: string; threadId: string; events: ThreadEnvelope[]; raw?: (events: ThreadEnvelope[]) => string }
+export interface Scenario { name: string; threadId: string; events: ThreadEnvelope[] }
 
 export function scenarios(): Scenario[] {
   const T = "t1";
@@ -81,25 +81,6 @@ export function scenarios(): Scenario[] {
     { name: "at-zero", threadId: T, events: atZero },
     { name: "heartbeats", threadId: T, events: heartbeats },
     {
-      name: "malformed",
-      threadId: T,
-      events: [created("o1"), replied("o1", "answer"), closed("o1")],
-      raw: (events) => [
-        JSON.stringify(events[0]),
-        "not json at all",
-        "null",
-        "42",
-        JSON.stringify(events[1]),
-        JSON.stringify(events[2]),
-      ].join("\n") + "\n",
-    },
-    {
-      name: "torn-tail",
-      threadId: T,
-      events: [created("o1"), replied("o1", "answer"), closed("o1")],
-      raw: (events) => events.map((e) => JSON.stringify(e)).join("\n") + '\n{"eventId":"torn',
-    },
-    {
       name: "multi-close",
       threadId: T,
       events: [created("o1"), closed("o1", "done"), replied("o1", "late"), closed("o1", "failed")],
@@ -118,8 +99,7 @@ export function capture(scenario: Scenario): Record<string, unknown> {
   const store = openStore(join(dir, "home"));
   const file = store.threadFile(scenario.threadId, at);
   try {
-    if (scenario.raw) { writeFileSync(file, scenario.raw(scenario.events)); store.importJournal(file); }
-    else for (const e of scenario.events) store.appendEvent(file, e);
+    for (const e of scenario.events) store.appendEvent(file, e);
     const facts = store.orderFacts;
     const mid = scenario.events[Math.floor(scenario.events.length / 2)]?.eventId ?? "missing";
     const midAt = scenario.events[Math.floor(scenario.events.length / 2)]?.at ?? at;

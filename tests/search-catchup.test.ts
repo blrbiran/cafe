@@ -83,19 +83,15 @@ describe("search index catch-up (Round 93)", () => {
     store.close();
   });
 
-  it("does not re-index an existing home on first open, and a Store without an address resolver never indexes", () => {
+  it("leaves indexing to the daemon: a Store without an address resolver indexes nothing, the daemon catches up", () => {
     const dir = home();
     const cli = openStore(dir); // e.g. the Connector CLI: no resolver
     cli.appendEvent(cli.threadFile("t1", at), created("t1", "legacy question"));
     expect(hits(cli, "legacy")).toEqual([]);
     expect(indexedRows(cli)).toBe(0);
-    (cli as unknown as { db: DatabaseSync }).db.prepare("DELETE FROM kv WHERE key = 'searchRowid'").run();
     cli.close();
-    // A home first opened by this version: history up to now is someone else's (inline or backfill).
     const daemon = daemonStore(dir);
-    expect(hits(daemon, "legacy")).toEqual([]);
-    daemon.appendEvent(daemon.threadFile("t1", at), replied("t1", 1, "legacy answer"));
-    expect(hits(daemon, "legacy")).toEqual(["t1-r1"]);
+    expect(hits(daemon, "legacy")).toEqual(["t1-created"]);
     daemon.close();
   });
 });

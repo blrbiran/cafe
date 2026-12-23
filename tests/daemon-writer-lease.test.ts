@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { runDaemon } from "../packages/daemon/src/index.ts";
-import { waitFor } from "./helpers.ts";
+import { waitFor, writeState } from "./helpers.ts";
 
 const bin = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const timeScale = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
@@ -220,7 +220,7 @@ it("restores saved Supervisor state using one business connection per daemon sta
   const dir = home();
   configure(dir);
   const spec = { dir: join(dir, "absent-worker"), bin: join(dir, "absent-runtime") };
-  writeFileSync(join(dir, "baristas.json"), JSON.stringify([spec]));
+  writeState(dir, "baristas.json", [spec]);
   const businessDb = join(realpathSync(dir), "cafe.db");
   const connections = new Set<DatabaseSync>();
   const prepare = DatabaseSync.prototype.prepare;

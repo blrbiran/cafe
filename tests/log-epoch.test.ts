@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -77,15 +77,12 @@ describe("log epochs (#319 v16 §3.1)", () => {
     expect(Math.min(...fresh)).toBe(3 * EPOCH);
   });
 
-  it("N2: appendEvent and importJournal insert at the epoch's explicit rowids, through one statement", () => {
+  it("N2: appendEvent inserts at the epoch's explicit rowids, through one statement", () => {
     const home = tempDir(cleanups, "cafe-epoch-n2-");
     const store = openStore(home);
     cleanups.push(() => store.close());
     store.appendEvent(store.threadFile("a", 1_700_000_000_000), created("a"));
-    const legacy = join(home, "sessions", "legacy.jsonl");
-    mkdirSync(join(home, "sessions"), { recursive: true });
-    writeFileSync(legacy, `${JSON.stringify(created("legacy"))}\n`);
-    expect(store.importJournal(legacy).imported).toBe(1);
+    store.appendEvent(store.threadFile("b", 1_700_000_000_000), created("b"));
     expect(rowids(home)).toEqual([EPOCH, EPOCH + 1]);
     const source = readFileSync(new URL("../packages/daemon/src/store.ts", import.meta.url), "utf8");
     expect(source.match(/INSERT INTO events\s*\(/g)).toHaveLength(1);
@@ -248,14 +245,12 @@ describe("log epochs (#319 v16 §3.1)", () => {
 
   it("N24: every entry point that inserts events opens the log before its unit's first write (table-driven over the source)", () => {
     const daemon = readFileSync(new URL("../packages/daemon/src/daemon.ts", import.meta.url), "utf8");
-    const store = readFileSync(new URL("../packages/daemon/src/store.ts", import.meta.url), "utf8");
     // [source, the call that inserts, the writes of the same unit that must come after the open]
     const sites: Array<[string, string, string, RegExp]> = [];
     for (const m of daemon.matchAll(/this\.writeRecordedEvent\(env, \{\}, witness\)/g)) sites.push(["daemon.ts", daemon, `writeRecordedEvent@${m.index}`, /this\.store\.(ownerDelivery\.put|group|transaction|durably)\(/g]);
     // Inside writeRecordedEvent: the replacement's own append and the event's unit.
     for (const m of daemon.matchAll(/this\.appendEvent\(file, env\)|this\.store\.group\(durable\)/g)) sites.push(["daemon.ts", daemon, `insert@${m.index}`, /this\.(appendEvent|store\.group)\(/g]);
-    for (const m of store.matchAll(/this\.importPage\(/g)) sites.push(["store.ts", store, `importPage@${m.index}`, /this\.(transaction|group)\(/g]);
-    expect(sites.length).toBeGreaterThanOrEqual(4);
+    expect(sites.length).toBeGreaterThanOrEqual(3);
     for (const [file, text, site, writes] of sites) {
       const at = Number(site.split("@")[1]);
       // The method the call is in starts at the previous blank-line-separated declaration.

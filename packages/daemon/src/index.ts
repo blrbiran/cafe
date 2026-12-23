@@ -29,7 +29,7 @@ import { SCHEMA_VERSION } from "./store.ts";
 import { Handover, canExecve } from "./release/handover.ts";
 import { FollowController, NOT_A_CHILD } from "./release/follow.ts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { TRIAL_DONE_ENV, readUpdateState, updateState, type Trial } from "./release/state.ts";
+import { TRIAL_DONE_ENV, backUpDatabase, readUpdateState, updateState, type Trial } from "./release/state.ts";
 import { TRIAL_DEADLINE_MS, decideTrial, markTrial, promote, recoverTrial } from "./release/trial.ts";
 
 export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";
@@ -232,7 +232,12 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     releasePid = acquireLock(home);
     if (!releasePid) throw busy();
     checkStartAllowed(home);
-    const running = await startOwnedDaemon(home, opts, opened, stop);
+    // An in-place update copied the database before it handed over; any other first start of a release
+    // that changes it copies it here.
+    const beforeDatabaseUpdate = decision.kind === "trial" && decision.trial.backup ? undefined : () => {
+      notes.push(`updating this Home's database; the copy from before is ${backUpDatabase(home, opts.version ?? "dev")}`);
+    };
+    const running = await startOwnedDaemon(home, opts, opened, stop, beforeDatabaseUpdate);
     checkStartAllowed(home);
     for (const note of notes) running.daemon.log(note);
     if (opts.handover) {
@@ -375,7 +380,7 @@ function startTrial(home: string, t: Trial, opened: StartupResources, hooks: Non
   return { promoted, fail, stopTrial, get settled() { return settled; } };
 }
 
-async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"]): Promise<Running> {
+async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"], beforeDatabaseUpdate?: () => void): Promise<Running> {
   const config = loadConfig(home, { persist: true });
   const mode = opts.mode ?? config.mode;
   if (opts.port !== undefined) config.port = opts.port;
@@ -389,7 +394,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const daemon = opened.daemon = new Daemon({
     config, mode, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     recoveringOrders: true,
-    onFatal: opts.onFatal,
+    onFatal: opts.onFatal, beforeDatabaseUpdate,
   });
   daemon.onHostLinked = () => opened.onHostLinked?.();
   const opening = performance.now();
@@ -639,9 +644,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     stopAdvert?.();
   };
   daemon.recover();
-  // Round 85 (#319 Phase 1): there is no migration step. Every read imports its Thread on first touch
-  // (`Store.ensureImported`), so startup only pays for the Threads recovery actually opens, and a
-  // thread added later is imported the moment anything asks about it.
   daemon.finishOrderRecovery();
   // Round 93: the search index is a catch-up projection; resume it once the registry can name agents.
   daemon.store.startSearchCatchUp();

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installConnector, removeConnector, restartConnector, superviseConnector, startConnector, statusConnector, stopConnector } from "../packages/cli/src/connector.ts";
 import { openStore } from "./harness/store.ts";
+import { toBridgeHome } from "./harness/schema.ts";
 
 // #56: a connector that ends cleanly is finished, not crashed. Manual starts are not crash restarts.
 // #58: a signal-killed helper must be reported by name, not as `null`.
@@ -74,6 +75,36 @@ describe("connector caller credential lifecycle", () => {
       expect(existsSync(keyPath)).toBe(false);
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("connector changes on a Home the daemon has not updated yet", () => {
+  it("refuse before anything is stopped, replaced or created", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-conn-old-db-"));
+    homes.push(home);
+    const source = join(home, "fixture-source");
+    mkdirSync(source);
+    const manifest = (name: string, version: string) => writeFileSync(join(source, "cafe-connector.json"), JSON.stringify({ name, kind: "customer-connector", version, entry: "index.mjs", configSchema: {}, permissions: ["orders:write"] }));
+    manifest("fixture", "1.0.0");
+    writeFileSync(join(source, "index.mjs"), "process.exit(0);\n");
+    installConnector(home, source);
+    await startConnector(home, "fixture", { supervisorArgv: [process.execPath, "-e", "setInterval(() => {}, 1000);"] });
+    try {
+      const { pid } = statusConnector(home, "fixture");
+      expect(pid).toBeGreaterThan(0);
+      toBridgeHome(home);
+      await expect(removeConnector(home, "fixture")).rejects.toThrow(/next: cafe daemon restart/);
+      expect(() => process.kill(pid!, 0)).not.toThrow();
+      manifest("fixture", "2.0.0");
+      expect(() => installConnector(home, source, { force: true })).toThrow(/next: cafe daemon restart/);
+      expect(statusConnector(home, "fixture")).toMatchObject({ version: "1.0.0", pid });
+      manifest("another", "1.0.0");
+      expect(() => installConnector(home, source)).toThrow(/next: cafe daemon restart/);
+      expect(existsSync(join(home, "connector-data", "another"))).toBe(false);
+      expect(existsSync(join(home, "connectors", "another"))).toBe(false);
+    } finally {
+      await stopConnector(home, "fixture");
     }
   });
 });

@@ -1,10 +1,10 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { created, envelope, heartbeat, order, replied, threadMeta } from "./fixtures/envelopes.ts";
-import { openStore } from "./harness/store.ts";
+import { appendEvents, openStore } from "./harness/store.ts";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -16,43 +16,30 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-const env = (i: number): ThreadEnvelope => envelope(heartbeat("A"), { eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i });
+const env = (i: number, threadId = "T"): ThreadEnvelope => envelope(heartbeat("A"), { eventId: `E${i}`, threadId, orderId: "O", host: "h", at: i });
 /** A Thread meta keyed by its id, with a per-Thread order id and journal path. */
 const metaFor = (threadId: string, over: Partial<ThreadMeta> = {}): ThreadMeta => threadMeta({
   threadId, orderId: `O-${threadId}`, from: { id: "customer", address: "customer@h", host: "h" }, summary: threadId, createdAt: 1, file: `/nonexistent/${threadId}.jsonl`, ...over,
 });
 
 describe("Store", () => {
-  it("keeps the next event readable after a partially written line", () => {
-    const store = openStore(temp());
-    const file = store.threadFile("T", 0);
-    writeFileSync(file, `${JSON.stringify(env(1))}\n{"eventId":"partial`);
-    store.importJournal(file);
-    store.appendEvent(file, env(2));
-    expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["E1", "E2"]);
-    expect(store.readEventsTail(file, 1).map((e) => e.eventId)).toEqual(["E2"]);
-  });
   it("reads only the tail of a long event file", () => {
     const home = temp();
     const store = openStore(home);
     const file = join(home, "sessions", "tail.jsonl");
-    const lines = Array.from({ length: 500 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n";
-    writeFileSync(file, lines);
-    store.importJournal(file);
+    appendEvents(store, file, Array.from({ length: 500 }, (_, i) => env(i, "tail")));
     const tail = store.readEventsTail(file, 12);
     expect(tail).toHaveLength(12);
     expect(tail.at(0)?.eventId).toBe("E488");
     expect(tail.at(-1)?.eventId).toBe("E499");
   });
 
-  it("pages backwards from the end, before an event id, across read chunks", () => {
+  it("pages backwards from the end, before an event id", () => {
     const home = temp();
     const store = openStore(home);
     const file = join(home, "sessions", "page.jsonl");
-    // Pad each line so the file spans several 64 KiB read chunks.
-    const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
-    writeFileSync(file, Array.from({ length: 500 }, (_, i) => big(i)).join("\n") + "\n");
-    store.importJournal(file);
+    const big = (i: number) => ({ ...env(i, "page"), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } }) as ThreadEnvelope;
+    appendEvents(store, file, Array.from({ length: 500 }, (_, i) => big(i)));
 
     const newest = store.readEventsPage(file, 3);
     expect(newest.events.map((e) => e.eventId)).toEqual(["E497", "E498", "E499"]);
@@ -77,22 +64,20 @@ describe("Store", () => {
     const store = openStore(home);
     const file = join(home, "sessions", "order.jsonl");
     const ev = (i: number, orderId: string, type = "order.heartbeat") =>
-      JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId, host: "h", at: i, event: type === "order.created" ? { type, order: { orderId } } : { type, agentId: "A", note: "x".repeat(1000) } });
+      ({ eventId: `E${i}`, threadId: "order", orderId, host: "h", at: i, event: type === "order.created" ? { type, order: { orderId } } : { type, agentId: "A", note: "x".repeat(1000) } }) as unknown as ThreadEnvelope;
     const lines = [ev(0, "O1", "order.created"), ...Array.from({ length: 300 }, (_, i) => ev(i + 1, "O1")), ev(301, "O2", "order.created"), ev(302, "O1"), ev(303, "O2")];
-    writeFileSync(file, lines.join("\n") + "\n");
-    store.importJournal(file);
+    appendEvents(store, file, lines);
     expect(store.readOrderEvents(file, "O2").map((e) => e.eventId)).toEqual(["E301", "E303"]);
     expect(store.readOrderEvents(file, "O1")).toHaveLength(302);
     expect(store.readOrderEvents(file, "nope")).toEqual([]);
   });
 
-  it("reads the events at or after a time, from the end, across read chunks", () => {
+  it("reads the events at or after a time, from the end", () => {
     const home = temp();
     const store = openStore(home);
     const file = join(home, "sessions", "since.jsonl");
-    const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
-    writeFileSync(file, Array.from({ length: 500 }, (_, i) => big(i)).join("\n") + "\n");
-    store.importJournal(file);
+    const big = (i: number) => ({ ...env(i, "since"), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } }) as ThreadEnvelope;
+    appendEvents(store, file, Array.from({ length: 500 }, (_, i) => big(i)));
     expect(store.readEventsSince(file, 497).map((e) => e.eventId)).toEqual(["E497", "E498", "E499"]);
     expect(store.readEventsSince(file, 0)).toHaveLength(500);
     expect(store.readEventsSince(file, 1000)).toEqual([]);
@@ -102,53 +87,10 @@ describe("Store", () => {
     const home = temp();
     const store = openStore(home);
     const file = join(home, "sessions", "last.jsonl");
-    writeFileSync(file, Array.from({ length: 50 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n");
-    store.importJournal(file);
+    appendEvents(store, file, Array.from({ length: 50 }, (_, i) => env(i, "last")));
     expect(store.readMatchingEvents(file, 1, (e) => e.at % 7 === 0)[0]?.eventId).toBe("E49");
     expect(store.readMatchingEvents(file, 1, (e) => e.at < 3)[0]?.eventId).toBe("E2");
     expect(store.readMatchingEvents(file, 1, () => false)).toEqual([]);
-  });
-
-  it("imports complete CJK and emoji text at each interior UTF-8 block boundary", () => {
-    // Round 95: each case imports into a fresh Store (an import never rewrites a stored event).
-    let store = openStore(temp());
-    let file = store.threadFile("T", 0);
-    const order = { orderId: "O", threadId: "T" };
-    const creation = { ...env(0), event: { type: "order.created", order } };
-    const reply = (text: string, index = 1): ThreadEnvelope => ({
-      ...env(index), event: { type: "order.replied", agentId: "A", text, final: false },
-    });
-    const blockBytes = 64 * 1024;
-    const check = (character: string, offset: number, blocks: number, newer: ThreadEnvelope[] = []) => {
-      const encode = (text: string) => Buffer.from([creation, reply(text), ...newer].map((event) => `${JSON.stringify(event)}\n`).join(""));
-      const compact = encode(character);
-      const start = compact.indexOf(character);
-      expect(start).toBeGreaterThan(0);
-      // The reader starts at EOF. Pad so the selected block splits inside this code point.
-      const split = start + offset;
-      const text = character + "x".repeat(blocks * blockBytes - (compact.length - split));
-      const bytes = encode(text);
-      expect(bytes.length - blocks * blockBytes).toBe(split);
-      store.close();
-      store = openStore(temp());
-      file = store.threadFile("T", 0);
-      writeFileSync(file, bytes);
-      store.importJournal(file);
-
-      const expected = [creation, reply(text), ...newer];
-      expect(store.readEventsSince(file, 0)).toEqual(expected);
-      expect(store.readEventsPage(file, expected.length).events).toEqual(expected);
-      expect(store.readOrderEvents(file, "O")).toEqual(expected);
-      expect(store.readMatchingEvents(file, 1, (e) => e.eventId === "E1")[0]).toEqual(reply(text));
-    };
-    try {
-      for (const character of ["问", "🙂"]) {
-        for (let offset = 1; offset < Buffer.byteLength(character); offset++) check(character, offset, 1);
-      }
-      check("🙂", 2, 2, [reply("later", 2), reply("latest", 3)]);
-    } finally {
-      store.close();
-    }
   });
 
   it("pages open Threads in stable creation-time and id order", () => {
@@ -163,20 +105,6 @@ describe("Store", () => {
     expect(first.map((item) => item.threadId)).toEqual(["a", "b"]);
     expect(second.map((item) => item.threadId)).toEqual(["c", "d"]);
     expect(end).toEqual([]);
-  });
-
-  it("pages terminal Threads in stable creation-time and id order", () => {
-    const store = openStore(temp());
-    const meta = (threadId: string, createdAt: number, status: ThreadMeta["status"]) => metaFor(threadId, { status, createdAt });
-    const alreadyBackfilled = { ...meta("e", 30, "done"), finalReplyAt: 5 };
-    for (const item of [meta("b", 10, "done"), meta("a", 10, "failed"), meta("d", 20, "cancelled"), meta("c", 20, "working"), alreadyBackfilled]) store.putThread(item);
-    const page = (limit: number, after?: { createdAt: number; threadId: string }) => store.threads.terminalPage(limit, after);
-
-    const first = page?.(2);
-    expect(first?.map((item) => item.threadId)).toEqual(["a", "b"]);
-    const second = first && page?.(2, { createdAt: first[1]!.createdAt, threadId: first[1]!.threadId });
-    expect(second?.map((item) => item.threadId)).toEqual(["d"]);
-    expect(second && page?.(2, { createdAt: second[0]!.createdAt, threadId: second[0]!.threadId })).toEqual([]);
   });
 
   it("queries child Threads for one exact parent Order", () => {

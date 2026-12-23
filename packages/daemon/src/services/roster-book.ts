@@ -12,8 +12,7 @@ export interface RosterStore {
 
 /**
  * Round 92 (#319 v9 Teams): the stored roster records. Round 96 (#319 v12 §3): they live in
- * `cafe.db` (`state_team_rosters`, keyed by `rosterKey`), which is their only copy; `teams.json` is
- * migrated once at the daemon's start. Every write commits before it returns (`Store.durably`), so
+ * `cafe.db` (`state_team_rosters`, keyed by `rosterKey`), which is their only copy. Every write commits before it returns (`Store.durably`), so
  * nothing is announced for a record that is not stored. Readers get a read-only view, cached until
  * any state write (`DaemonState.cached`): routing reads it several times per decision.
  */

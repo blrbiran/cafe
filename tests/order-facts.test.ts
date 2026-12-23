@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -265,23 +265,6 @@ describe("OrderFacts behaviour (sql)", () => {
       try {
         expect(facts.childClosed(file, "child-1")?.event).toMatchObject({ childThreadId: "child-1" });
         expect(facts.childClosed(file, "child-2")).toBeUndefined();
-      } finally { close(); }
-    });
-  });
-
-  describe("malformed input", () => {
-    it("survives a malformed line and a final line with no LF", () => {
-      const dir = mkdtempSync(join(tmpdir(), "cafe-facts-torn-"));
-      dirs.push(dir);
-      const journal = join(dir, `${threadId}.jsonl`);
-      writeFileSync(journal, "{not json\n" + JSON.stringify(created("o1")) + "\n" + JSON.stringify(replied("o1", "tail")));
-      const store = openStore(join(dir, "store"));
-      store.importJournal(journal);
-      const facts = new SqlOrderFacts(store);
-      const close = () => store.close();
-      try {
-        expect(facts.creation(journal, "o1")?.orderId).toBe("o1");
-        expect(facts.finalReply(journal, "o1")?.event).toMatchObject({ text: "tail" });
       } finally { close(); }
     });
   });

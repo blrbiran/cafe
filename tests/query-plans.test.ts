@@ -213,7 +213,6 @@ describe("status filters read without a status index that moves on every transit
     expect(plans(store, "failed", (s) => s.threads.list(10, "failed"))[1]).toContain("threads_failed_created");
     expect(plans(store, "cancelled", (s) => s.threads.list(10, "cancelled"))[1]).toContain("threads_cancelled_created");
     expect(plans(store, "working", (s) => s.threads.list(10, "working"))[1]).toContain("threads_open_created");
-    expect(store.threads.statusPage("failed", 10)).toEqual([]);
   });
 
   // #319 v17 §3.C: `IN (subquery)` materialised and sorted every Thread the Agent joined (55.9 ms at

@@ -7,9 +7,11 @@
 //   npm run test:release -- --with-optional   # also install it and check the LLM router loads
 //   npm run test:release -- --skip-build      # reuse an existing release/
 //   npm run test:release -- --from <tgz>      # test this package instead of building one
-//   npm run test:release -- --upgrade-from published   # run everything on a Home the newest older
-//                                             # npm release made (or --upgrade-from 0.1.5)
-import { execFileSync, spawn } from "node:child_process";
+//   npm run test:release -- --upgrade-from published   # run everything on a Home the newest npm
+//                                             # release made (or --upgrade-from 0.2.0), and check
+//                                             # that a Home from before 0.2.0 is refused whole
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -30,7 +32,7 @@ if (fromIndex >= 0 && (!from || !existsSync(from))) {
 const upgradeIndex = argv.indexOf("--upgrade-from");
 const upgradeFrom = upgradeIndex < 0 ? null : argv[upgradeIndex + 1];
 if (upgradeIndex >= 0 && (!upgradeFrom || upgradeFrom.startsWith("--"))) {
-  console.error("--upgrade-from needs a version or `published` (the newest npm release older than this one)");
+  console.error("--upgrade-from needs a version or `published` (the newest npm release not newer than this one)");
   process.exit(2);
 }
 const work = mkdtempSync(join(tmpdir(), "cafe-release-test-"));
@@ -71,18 +73,19 @@ const olderVersion = (a, b) => {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
   return false;
 };
-// The release a person upgrades from: the newest published final version older than this one.
+// The release a person upgrades from: the newest published final version not newer than this one. Between
+// releases the checkout still carries the last published number.
 function previousRelease(name, version) {
   const mine = versionParts(version);
   if (upgradeFrom !== "published") {
     const asked = versionParts(upgradeFrom);
-    if (!asked || !mine || !olderVersion(asked, mine)) throw new Error(`--upgrade-from ${upgradeFrom} is not a release older than ${version}`);
+    if (!asked || !mine || olderVersion(mine, asked)) throw new Error(`--upgrade-from ${upgradeFrom} is newer than ${version}`);
     return upgradeFrom;
   }
   const published = JSON.parse(execFileSync("npm", ["view", name, "versions", "--json"], { encoding: "utf8" }));
-  const older = [].concat(published).map((v) => [v, versionParts(v)]).filter(([, p]) => p && mine && olderVersion(p, mine));
+  const older = [].concat(published).map((v) => [v, versionParts(v)]).filter(([, p]) => p && mine && !olderVersion(mine, p));
   older.sort((x, y) => (olderVersion(x[1], y[1]) ? -1 : 1));
-  if (!older.length) throw new Error(`no published ${name} release is older than ${version}`);
+  if (!older.length) throw new Error(`no published ${name} release is as old as ${version}`);
   return older.at(-1)[0];
 }
 
@@ -183,6 +186,37 @@ try {
     if (!legacy) throw new Error(`could not prepare a ${from} Home to upgrade`);
     // The new daemon must not race the old one for the port and the database.
     if (!oldGone) throw new Error(`the ${from} daemon was still answering 10 s after cafe daemon stop`);
+  }
+
+  // A Home from before the bridge release is refused with its content untouched; 0.2.0 still brings it over.
+  if (upgradeFrom) {
+    const early = "0.1.5", bridge = "0.2.0";
+    const earlyHome = join(work, "early-home");
+    const earlyPort = await freePort();
+    mkdirSync(earlyHome);
+    writeFileSync(join(earlyHome, "config.yml"), `host: early\nmode: root\nport: ${earlyPort}\ndiscovery: false\nsecurity:\n  mode: plaintext\n`);
+    const at = (version) => {
+      const dir = join(work, `cafe-${version}`);
+      execFileSync("npm", ["i", "-g", "--prefix", dir, "--omit=optional", "--no-audit", "--no-fund", `${pkg.name}@${version}`], { stdio: "pipe" });
+      return join(dir, "bin", "cafe");
+    };
+    const run = (bin, ...a) => spawnSync(bin, a, { cwd: work, env: { ...env, CAFE_HOME: earlyHome }, encoding: "utf8" });
+    const startAndStop = (bin) => {
+      const started = run(bin, "daemon", "start");
+      assert(started.status === 0, `${bin}: ${started.stdout}${started.stderr}`);
+      assert(run(bin, "daemon", "stop").status === 0, `${bin} did not stop`);
+    };
+    const digest = () => createHash("sha256").update(readFileSync(join(earlyHome, "cafe.db"))).digest("hex");
+    check(`a ${early} Home is refused unchanged, and comes over through ${bridge}`, () => {
+      startAndStop(at(early));
+      const before = digest();
+      const refused = run(cafeBin, "daemon", "start");
+      const said = refused.stdout + refused.stderr;
+      assert(refused.status !== 0 && said.includes("install cafe 0.2.0"), `not refused with the way on: ${said.slice(-400)}`);
+      assert(digest() === before, "the refused database changed");
+      startAndStop(at(bridge));
+      startAndStop(cafeBin);
+    });
   }
 
   check("cafe --version", () => {

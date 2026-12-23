@@ -65,27 +65,4 @@ describe("events columns", () => {
       store.close();
     }
   });
-
-  it("backfills an events table created without the columns, and is idempotent", () => {
-    const dir = mkdtempSync(join(tmpdir(), "cafe-cols-old-"));
-    dirs.push(dir);
-    // Build the old shape and a row by hand, then open a Store on it.
-    const db = new DatabaseSync(join(dir, "cafe.db"));
-    db.exec(`CREATE TABLE events (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, order_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, host TEXT NOT NULL, event_host_id TEXT, json TEXT NOT NULL, UNIQUE(thread_id, seq))`);
-    const legacy = env("o1", { type: "order.replied", agentId: "w", text: "backfilled", final: true });
-    db.prepare("INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(legacy.eventId, T, "o1", 1, legacy.at, host, null, JSON.stringify(legacy));
-    db.close();
-
-    const store = openStore(dir);
-    try {
-      const first = store.debugEventsColumns(legacy.eventId);
-      expect(first).toMatchObject({ type: "order.replied", agent_id: "w", final: 1 });
-      store.close();
-      const again = openStore(dir);
-      try {
-        expect(again.debugEventsColumns(legacy.eventId)).toEqual(first);
-      } finally { again.close(); }
-    } finally { try { store.close(); } catch { /* already closed */ } }
-  });
 });

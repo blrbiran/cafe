@@ -1,4 +1,5 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -8,10 +9,14 @@ import { runDaemon } from "../packages/daemon/src/index.ts";
 import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { acquireWriterLease } from "../packages/daemon/src/writer-lease.ts";
 import { openStore } from "./harness/store.ts";
+import { schemaShape, toBridgeHome, type SchemaShape } from "./harness/schema.ts";
+
+/** The structure the published cafe 0.2.0 gives a Home, new or updated from 0.1.5. */
+const released = JSON.parse(readFileSync(new URL("./fixtures/schema-0.2.0.json", import.meta.url), "utf8")) as SchemaShape;
 
 /**
- * Round 170: the schema only moves forward. The daemon brings every Home to SCHEMA_VERSION on open
- * (13 and 14 were lazy fences and are no-op steps now); a database above it is refused.
+ * The schema is created whole and only moves forward: a Home cafe 0.2.0 left (14) is finished once by the
+ * daemon; an older or a newer one is refused with its content untouched.
  */
 const cleanup = useCleanup();
 
@@ -44,42 +49,130 @@ const setVersion = (home: string, v: number) => {
   try { db.exec(`PRAGMA user_version = ${v}`); } finally { db.close(); }
 };
 
-describe("forward-only schema (Round 170)", () => {
-  it("opens a fresh Home at SCHEMA_VERSION", () => {
-    expect(SCHEMA_VERSION).toBe(14);
-    const home = tempDir(cleanup, "cafe-schema-fresh-");
-    openStore(home).close();
+const kv = (home: string): Record<string, unknown> => {
+  const db = new DatabaseSync(join(home, "cafe.db"), { readOnly: true });
+  try { return Object.fromEntries((db.prepare("SELECT key, value FROM kv").all() as Array<{ key: string; value: string }>).map((r) => [r.key, JSON.parse(r.value)])); } finally { db.close(); }
+};
+const digest = (home: string) => createHash("sha256").update(readFileSync(join(home, "cafe.db"))).digest("hex");
+const codeOf = (fn: () => unknown): string | undefined => {
+  try { fn(); } catch (error) { return (error as { code?: string }).code; }
+  return undefined;
+};
+
+describe("a new Home", () => {
+  it.each([true, false])("has the structure cafe 0.2.0 gave one, minus what only old data needed (daemon: %s)", (migrate) => {
+    const home = tempDir(cleanup, "cafe-schema-new-");
+    new Store(home, { migrate }).close();
+    const { journal_export: _gone, ...tables } = released.tables;
+    expect(schemaShape(home)).toEqual({ ...released, tables });
     expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(kv(home)).toEqual({ logId: expect.stringMatching(/^[0-9a-f]{32}$/), journalMirrorRowid: 0, searchRowid: 0 });
   });
 
-  it.each([12, 13])("brings a Home at %i to SCHEMA_VERSION on the daemon's open and calls it migrated", (at) => {
-    const { home } = homeWithThread(`cafe-schema-${at}-`);
+  it("is not reported as updated, and its next open changes nothing", () => {
+    const home = tempDir(cleanup, "cafe-schema-again-");
+    const first = openStore(home);
+    expect(first.schemaStatus()).toEqual({ version: SCHEMA_VERSION, from: 0, migrated: false, target: SCHEMA_VERSION });
+    first.close();
+    const again = new Store(home, { migrate: true });
+    expect(again.schemaStatus()).toEqual({ version: SCHEMA_VERSION, from: SCHEMA_VERSION, migrated: false, target: SCHEMA_VERSION });
+    again.close();
+  });
+});
+
+describe("a Home cafe 0.2.0 left", () => {
+  it("is finished once by the daemon and keeps its content", () => {
+    const { home } = homeWithThread("cafe-bridge-");
+    toBridgeHome(home);
+    const store = new Store(home, { migrate: true });
+    expect(store.schemaStatus()).toEqual({ version: SCHEMA_VERSION, from: 14, migrated: true, target: SCHEMA_VERSION });
+    expect(store.threads.get("t")).toMatchObject({ orderId: "o" });
+    store.close();
+    const fresh = tempDir(cleanup, "cafe-bridge-fresh-");
+    openStore(fresh).close();
+    expect(schemaShape(home)).toEqual(schemaShape(fresh));
+    expect(Object.keys(kv(home)).filter((k) => /^(stateFile:|journalMirror$|participantsPruned|originAppliedBuilt|followupAtClose)/.test(k))).toEqual([]);
+  });
+
+  // v4-32 (#311): nothing that is stopped today may start after the update.
+  it("stores old team states in today's form", () => {
+    const { home } = homeWithThread("cafe-bridge-team-");
+    const spec = { name: "x", members: [{ name: "run" }, { name: "idle" }, { name: "missing" }, { name: "safety" }, { name: "term", mode: "tui" }] };
+    const old = {
+      spec, rosterDir: "/r", rosterRootId: "id", committedHash: "h", pendingSpec: { name: "x", members: [{ name: "added" }] },
+      members: { run: { launchHash: "1", wanted: true }, idle: { launchHash: "2", wanted: false }, safety: { launchHash: "3", wanted: false, restartWanted: true } },
+    };
+    const current = { version: 2, spec, rosterDir: "/n", members: { idle: { launchHash: "2" } }, stopped: ["run"] };
+    toBridgeHome(home, `INSERT INTO state_team_sync(key, value) VALUES ('/r', '${JSON.stringify(old)}'), ('/n', '${JSON.stringify(current)}');`);
+    const store = new Store(home, { migrate: true });
+    const states = store.state.map<Record<string, unknown>>("team_sync");
+    store.close();
+    expect(Object.keys(states)).toEqual(["/r", "/n"]);
+    expect(states["/r"]).toEqual({
+      ...old, members: { run: { launchHash: "1" }, idle: { launchHash: "2" }, safety: { launchHash: "3" } },
+      stopped: ["idle", "missing", "added"], held: ["safety"],
+    });
+    expect(states["/n"]).toEqual(current);
+  });
+
+  it("is copied before the first start of this release changes it, and not again on the next start", async () => {
+    const { home } = homeWithThread("cafe-bridge-copy-");
+    writeFileSync(join(home, "config.yml"), "host: h\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+    toBridgeHome(home);
+    const logs: string[] = [];
+    const run = async () => (await runDaemon({ home, bind: "127.0.0.1", port: 0, noSupervisor: true, version: "0.3.0", log: (m) => logs.push(m) })).stop();
+    await run();
+    const copies = readdirSync(join(home, "backups"));
+    expect(copies).toEqual(["0.3.0-pre-update"]);
+    expect(version(join(home, "backups", copies[0]!))).toBe(14);
+    expect(logs.filter((m) => m.includes(join(home, "backups", copies[0]!)))).toHaveLength(1);
+    await run();
+    expect(readdirSync(join(home, "backups"))).toEqual(copies);
+  });
+
+  it("is left to the daemon by everything else, and changes nothing when the copy cannot be made", async () => {
+    const { home } = homeWithThread("cafe-bridge-shared-");
+    writeFileSync(join(home, "config.yml"), "host: h\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+    toBridgeHome(home);
+    const before = digest(home);
+    expect(() => new Store(home, { migrate: false })).toThrow(/next: cafe daemon restart/);
+    expect(codeOf(() => new Store(home, { migrate: false }))).toBe("schema_too_old");
+    writeFileSync(join(home, "backups"), "in the way");
+    await expect(runDaemon({ home, bind: "127.0.0.1", port: 0, noSupervisor: true, version: "0.3.0", log: () => {} })).rejects.toThrow();
+    expect(digest(home)).toBe(before);
+  });
+
+  it.each([
+    ["a state file it had not moved", "DELETE FROM kv WHERE key = 'stateFile:teams.json';", /not finished updating this Home \(teams\.json\)[^]*0\.2\.0/],
+    ["a state file it could not read", `UPDATE kv SET value = '"corrupt:bad scopes"' WHERE key = 'stateFile:team-write-scopes.json';`, /could not read team-write-scopes\.json \(bad scopes\)[^]*next: correct/],
+    ["conversations it had not taken in", "DELETE FROM kv WHERE key = 'journalMirror';", /earlier conversations/],
+  ])("is refused unchanged when 0.2.0 left %s", (_what, sql, message) => {
+    const { home } = homeWithThread("cafe-bridge-unfinished-");
+    toBridgeHome(home, sql);
+    const before = digest(home);
+    expect(() => new Store(home, { migrate: true })).toThrow(message);
+    expect(codeOf(() => new Store(home, { migrate: true }))).toBe("bridge_unfinished");
+    expect(digest(home)).toBe(before);
+  });
+});
+
+describe("a Home this release cannot use", () => {
+  it.each([0, 1, 4, 13])("at schema %i is refused unchanged, naming the way through 0.2.0", (at) => {
+    const { home } = homeWithThread("cafe-schema-old-");
     setVersion(home, at);
-    const store = openStore(home);
-    try {
-      expect(store.schemaStatus()).toMatchObject({ version: SCHEMA_VERSION, from: at, migrated: true, target: SCHEMA_VERSION });
-    } finally {
-      store.close();
+    const before = digest(home);
+    for (const migrate of [true, false]) {
+      expect(() => new Store(home, { migrate })).toThrow(/before 0\.2\.0[^]*next: install cafe 0\.2\.0/);
+      expect(codeOf(() => new Store(home, { migrate }))).toBe("schema_too_old");
     }
+    expect(digest(home)).toBe(before);
   });
 
-  it("leaves the version alone for a migrate:false Store past step 4", () => {
-    const { home } = homeWithThread("cafe-schema-shared-");
-    setVersion(home, 12);
-    const store = new Store(home, { migrate: false });
-    try {
-      expect(store.schemaStatus()).toMatchObject({ version: 12, target: 4 });
-    } finally {
-      store.close();
-    }
-    expect(version(home)).toBe(12);
-  });
-
-  it("refuses a schema above the ceiling with the unchanged message", () => {
-    const home = tempDir(cleanup, "cafe-schema-above-");
-    openStore(home).close();
+  it("from a newer cafe is refused", () => {
+    const { home } = homeWithThread("cafe-schema-above-");
     setVersion(home, SCHEMA_VERSION + 1);
     expect(() => openStore(home)).toThrow(/newer than this cafe/);
+    expect(codeOf(() => openStore(home))).toBe("schema_too_new");
   });
 });
 
@@ -221,27 +314,5 @@ describe("exact-stop writer gate evidence (#399)", () => {
     expect(existsSync(join(home, "daemon.lock"))).toBe(false);
     const release = acquireWriterLease(home);
     try { expect(release).toBeTypeOf("function"); } finally { release?.(); }
-  });
-});
-
-describe("schema status of a new database", () => {
-  it("does not call creating a database a migration, but still calls a pre-ladder v0 home one", () => {
-    const fresh = tempDir(cleanup, "cafe-fresh-");
-    const store = openStore(fresh);
-    try {
-      expect(store.schemaStatus()).toMatchObject({ version: SCHEMA_VERSION, from: 0, migrated: false });
-    } finally {
-      store.close();
-    }
-    const old = tempDir(cleanup, "cafe-v0-");
-    const db = new DatabaseSync(join(old, "cafe.db"));
-    db.exec("CREATE TABLE legacy_marker (x INTEGER)");
-    db.close();
-    const upgraded = openStore(old);
-    try {
-      expect(upgraded.schemaStatus()).toMatchObject({ version: SCHEMA_VERSION, from: 0, migrated: true });
-    } finally {
-      upgraded.close();
-    }
   });
 });

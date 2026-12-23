@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import type { RecordOutcome } from "../packages/daemon/src/record-outcome.ts";
-import { SCHEMA_VERSION, type Store } from "../packages/daemon/src/store.ts";
+import type { Store } from "../packages/daemon/src/store.ts";
 import { customer, identity, startDaemon, tempDir, useCleanup } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 
@@ -115,29 +115,6 @@ describe("a deletion's reason (#319 v17 §3.A, schema v7)", () => {
     expect(reopened.tombstoneReason("T")).toBe("manual");
     expect(reopened.tombstoned(ev("T", "late", "c", deletedAt + 10_000, 9))).toBe(true);
     void store;
-  });
-
-  it("schema v6 → v7 adds the columns with 'retention' for rows that predate them", () => {
-    const home = tempDir(cleanups, "cafe-schema7-");
-    const store = openStore(home, { host: HOME_HOST });
-    cleanups.push(() => store.close());
-    store.putThread(meta(store, "T", HOME_HOST));
-    store.appendEvent(store.threadFile("T", 1), creation("T", HOME_HOST, 1));
-    store.deleteThreads([store.threads.get("T")!]);
-    // Put the home back to 6 (the row written by v7 loses its columns to a rebuild of the table).
-    const db = new DatabaseSync(join(home, "cafe.db"));
-    try {
-      db.exec("PRAGMA user_version = 6");
-      db.exec("ALTER TABLE deleted_threads DROP COLUMN reason");
-      db.exec("ALTER TABLE deleted_threads DROP COLUMN orders");
-    } finally { db.close(); }
-    store.close();
-    const migrated = openStore(home, { host: HOME_HOST });
-    cleanups.push(() => migrated.close());
-    expect(tombstoneRows(home).find((r) => r.o === "")).toMatchObject({ reason: "retention", orders: null });
-    expect(migrated.tombstoneReason("T")).toBe("retention");
-    const version = new DatabaseSync(join(home, "cafe.db"));
-    try { expect(version.prepare("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION }); } finally { version.close(); }
   });
 
   it("a person's delete on the daemon refuses a late row of the deleted Order and rebuilds only on a new Order", async () => {

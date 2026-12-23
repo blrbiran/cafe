@@ -65,14 +65,6 @@ export function followupOutcomeAtClose(store: Store, meta: ThreadMeta, addressOf
   return outcomeFor(state, meta, true);
 }
 
-/** The row with the outcome a failed Thread's events give now, or undefined when it is unchanged. */
-export function redecideFollowupOutcome(store: Store, meta: ThreadMeta, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
-  const outcome = meta.status === "failed" ? followupOutcomeAtClose(store, meta, addressOf) : undefined;
-  if (isDeepStrictEqual(outcome, meta.followupOutcome)) return undefined;
-  const { followupOutcome: _stale, ...rest } = meta;
-  return outcome ? { ...rest, followupOutcome: outcome } : rest;
-}
-
 /**
  * The Thread row after `env` when its follow-up outcome changes, else undefined. A failed close of
  * the current Order decides it; any other moment keeps it only while the row still describes that

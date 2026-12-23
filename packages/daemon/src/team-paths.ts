@@ -43,8 +43,7 @@ export interface RevokedPathGrant extends PathGrant { state: "revoked"; }
 
 /**
  * Round 96 (#319 v12 §3): grants live in the daemon's database (`state_team_path_grants`, in
- * creation order); `team-path-grants.json` is migrated once at the daemon's start
- * (`state-files.ts`). Every change commits before the caller acts on it.
+ * creation order). Every change commits before the caller acts on it.
  */
 export interface PathGrantStore {
   readonly state: DaemonState;
@@ -89,7 +88,6 @@ function sameGrantKey(a: Pick<PathGrant, "rosterRoot" | "member" | "target">, b:
 }
 
 function readRaw(store: PathGrantStore): PathGrant[] {
-  store.state.check("team-path-grants.json");
   return store.state.list<PathGrant>("team_path_grants");
 }
 function save(store: PathGrantStore, grants: PathGrant[]): void {

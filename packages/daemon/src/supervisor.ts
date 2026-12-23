@@ -11,7 +11,6 @@ import { sameJson, TeamLaunchSpec, type AgentRecord, type HeadlessDialogCancella
 import type { SupervisedWorker, WorkerStartup } from "@cafe/protocol/views";
 import { RpcError } from "@cafe/protocol/peer";
 import { Store } from "./store.ts";
-import { migrateStateFiles } from "./state-files.ts";
 import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
@@ -295,8 +294,6 @@ interface TeamSyncIntent {
   staleTuiReservationIds: string[];
 }
 interface TeamSyncState {
-  /** v4-32: 2 = `stopped`/`held` are the person's and safety intent; older states are migrated on read. */
-  version?: 2;
   rosterRootId: string;
   rosterDir: string;
   committedHash: string;
@@ -380,11 +377,6 @@ export class Supervisor {
   constructor(opts: SupervisorOptions) {
     this.ownsStore = !opts.store;
     this.store = opts.store ?? new Store(opts.home, { migrate: false });
-    if (this.ownsStore) migrateStateFiles(this.store, opts.log);
-    // Unreadable write scopes or relocation state stop the Supervisor here, as their files did
-    // (state-files.ts keeps the file and the error until it is fixed).
-    this.store.state.check("team-relocations.json");
-    this.store.state.check("team-write-scopes.json");
     this.logDir = join(opts.home, "logs");
     this.piBin = opts.piBin ?? process.env.CAFE_PI_BIN ?? "pi";
     this.extension = opts.extension ?? defaultExtensionPath();
@@ -632,7 +624,6 @@ export class Supervisor {
     const dropped = Object.entries(states).filter(([dir, state]) => (!onlyDir || dir === onlyDir) && state.spec.name === team &&
       (channel === undefined || state.spec.channel === channel) && !this.workers.some((worker) => worker.rosterDir === dir) && !this.hasRetiringTeamGroup(dir));
     if (!dropped.length) return [];
-    this.store.state.check("team-sync.dropped.json");
     const directories = new Set(dropped.map(([dir]) => dir));
     const saved = this.store.state.list<BaristaSpec>("barista_specs");
     const remaining = saved.filter((spec) => !spec.team || !directories.has(canonicalPathOrMissing(spec.team.rosterDir)));
@@ -846,45 +837,13 @@ export class Supervisor {
   }
 
   /**
-   * The applied team states. #319 v10 A6 (review I4): parsed and migrated once per file version — the
-   * cache is keyed by the file's stat signature (size, mtime, inode), so a change made by anyone else
-   * is read as before — and every caller gets its own copy, because callers edit the result and
-   * write it back. Read on every Agent registration and team operation (51 call sites).
+   * The applied team states, cached until any state write here or on another connection (read on every
+   * Agent registration and team operation). Every caller gets its own copy, because callers edit the
+   * result and write it back.
    */
   private syncStates(): Record<string, TeamSyncState> {
-    // Round 96 (#319 v12 §3): read from cafe.db, migrated per state on read (never rewritten by a
-    // read), cached until any state write here or on another connection; every caller gets its own
-    // copy because callers edit the result and write it back.
-    this.store.state.check("team-sync.json");
-    const states = this.store.state.cached("team_sync", () => {
-      const raw = this.store.state.map<TeamSyncState>("team_sync");
-      for (const [dir, state] of Object.entries(raw)) raw[dir] = this.migrateSyncState(state);
-      return raw;
-    });
+    const states = this.store.state.cached("team_sync", () => this.store.state.map<TeamSyncState>("team_sync"));
     return structuredClone(states);
-  }
-
-  /**
-   * v4-32 (#311): an old state says only `wanted`, written by eight different paths. Nothing that is
-   * stopped today may start after the upgrade: an unstarted or stopped member becomes `stopped`, a
-   * member a safety stop held becomes `held` (a committed sync releases it). Deterministic, so a read
-   * never rewrites the file; the next write stores version 2.
-   */
-  private migrateSyncState(state: TeamSyncState): TeamSyncState {
-    if (state.version === 2) return state;
-    const stopped = new Set(state.stopped ?? []);
-    const held = new Set(state.held ?? []);
-    // An interrupted legacy sync did not opt new members into automatic starts.
-    const membersToMigrate = [...(state.spec?.members ?? []), ...(state.pendingSpec?.members ?? [])];
-    for (const member of membersToMigrate) {
-      if (member.mode === "tui") continue;
-      const rec = state.members?.[member.name] as { launchHash: string; wanted?: boolean; restartWanted?: boolean } | undefined;
-      if (rec?.restartWanted) held.add(member.name);
-      else if (!rec || rec.wanted !== true) stopped.add(member.name);
-    }
-    const members: Record<string, { launchHash: string }> = {};
-    for (const [name, rec] of Object.entries(state.members ?? {})) members[name] = { launchHash: rec.launchHash };
-    return { ...state, version: 2, members, ...(stopped.size ? { stopped: [...stopped] } : {}), ...(held.size ? { held: [...held] } : {}) };
   }
 
   /**
@@ -979,7 +938,6 @@ export class Supervisor {
     if (!prior && fullRoster) for (const member of fullRoster) if (member.mode !== "tui" && !selected.has(member.name)) stopped.add(member.name);
     const committedHash = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
     states[rosterDir] = {
-      version: 2,
       rosterRootId: prior?.rosterRootId ?? createHash("sha256").update(rosterDir).digest("hex"), rosterDir, committedHash, spec, members,
       ...(prior?.held?.length ? { held: prior.held } : {}),
       ...(stopped.size ? { stopped: [...stopped] } : {}),
@@ -1202,7 +1160,7 @@ export class Supervisor {
       const targetHash = createHash("sha256").update(JSON.stringify(targetSpec)).digest("hex");
       const latestStates = this.syncStates();
       const state: TeamSyncState = latestStates[dir] ?? prior ?? {
-        version: 2, rosterRootId: createHash("sha256").update(dir).digest("hex"), rosterDir: dir, committedHash: oldHash,
+        rosterRootId: createHash("sha256").update(dir).digest("hex"), rosterDir: dir, committedHash: oldHash,
         spec: { members: [] }, members: {},
       };
       // v4-32 (2.2/2.4): a safety revocation is held — durable even if the preflight below fails — and is
@@ -1311,7 +1269,6 @@ export class Supervisor {
     // v4-32: the sync keeps the person's stops and clears the safety holds (the file is applied).
     const stoppedNow = currentState?.stopped ?? [];
     const state: TeamSyncState = {
-      version: 2,
       rosterRootId: currentState?.rosterRootId ?? createHash("sha256").update(dir).digest("hex"),
       rosterDir: dir, committedHash, spec: team, members,
       ...(stoppedNow.length ? { stopped: stoppedNow } : {}),
@@ -1389,7 +1346,7 @@ export class Supervisor {
     const held = new Set([...invalidRosterMembers, ...terminal, ...unsafe.map((worker) => worker.member!)]);
     if (held.size) {
       const targetHash = team ? createHash("sha256").update(JSON.stringify(team)).digest("hex") : "invalid-roster";
-      const nextState = prior ?? { version: 2 as const, rosterRootId: createHash("sha256").update(canonical).digest("hex"), rosterDir: canonical, committedHash: "", spec: { members: [] }, members: {} };
+      const nextState = prior ?? { rosterRootId: createHash("sha256").update(canonical).digest("hex"), rosterDir: canonical, committedHash: "", spec: { members: [] }, members: {} };
       // v4-32 (2.4): a safety stop holds these members (and any terminal-held member of the roster) until
       // a committed sync; nothing here is a person's stop.
       const heldNow = new Set([...(nextState.held ?? []), ...held]);

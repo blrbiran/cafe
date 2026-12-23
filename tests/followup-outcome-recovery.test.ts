@@ -3,8 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadMeta } from "@cafe/protocol";
-import { DatabaseSync } from "node:sqlite";
-import { nextFollowupOutcome, redecideFollowupOutcome } from "../packages/daemon/src/followup-outcome.ts";
+import { nextFollowupOutcome } from "../packages/daemon/src/followup-outcome.ts";
 import { closed, created, envelope, order, replied, threadMeta, type EventInput } from "./fixtures/envelopes.ts";
 import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
@@ -95,31 +94,6 @@ describe("follow-up outcome", () => {
     store.appendEvent(file, late);
     expect(nextFollowupOutcome(store, { ...current, status: "delivering" }, late)?.followupOutcome).toBeUndefined();
     store.close();
-  });
-
-  it("is decided again for every failed Thread once at the daemon's start, then the progress table goes", () => {
-    const { store } = fixture();
-    for (const id of ["stalled", "fresh"]) {
-      const file = join(store.home, "sessions", `${id}.jsonl`);
-      store.putThread(meta(id, file));
-      for (const env of history(id)) store.appendEvent(file, env);
-    }
-    store.close();
-    // An older home: the projection of "stalled" claims to be complete but never decided (it stopped
-    // on an offset mismatch, review I1); "fresh" has no progress row at all.
-    const raw = new DatabaseSync(join(store.home, "cafe.db"));
-    raw.exec("CREATE TABLE followup_projection_progress (thread_id TEXT PRIMARY KEY, offset INTEGER NOT NULL, complete INTEGER NOT NULL, state_json TEXT NOT NULL)");
-    raw.exec("INSERT INTO followup_projection_progress VALUES ('stalled', 3, 1, '{}')");
-    raw.close();
-    const reopened = openStore(store.home);
-    const decide = (m: ThreadMeta) => redecideFollowupOutcome(reopened, m, () => "worker@root");
-    expect(reopened.finishFollowupProjection(decide)).toBe(2);
-    for (const id of ["stalled", "fresh"]) expect(reopened.threads.get(id)?.followupOutcome).toMatchObject({ orderId: `${id}-next`, answer: { orderId: `${id}-first`, text: "saved answer" } });
-    expect(reopened.finishFollowupProjection(decide)).toBe(0);
-    reopened.close();
-    const check = new DatabaseSync(join(store.home, "cafe.db"), { readOnly: true });
-    expect(check.prepare("SELECT name FROM sqlite_master WHERE name = 'followup_projection_progress'").get()).toBeUndefined();
-    check.close();
   });
 
   it("reads a bounded page by record count", () => {

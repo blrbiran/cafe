@@ -108,30 +108,6 @@ export class ThreadRows {
     return rows.map((r) => threadMeta(r.meta));
   }
 
-  /** Terminal Threads missing finalReplyAt, in stable creation/id order for bounded repair pages. */
-  terminalPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
-    const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 1000;
-    if (n === 0) return [];
-    const rows = (after
-      ? this.db.prepare("SELECT meta FROM threads WHERE terminal = 1 AND (created_at, thread_id) > (?, ?) AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(after.createdAt, after.threadId, n)
-      : this.db.prepare("SELECT meta FROM threads WHERE terminal = 1 AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(n)) as { meta: string }[];
-    return rows.map((row) => threadMeta(row.meta));
-  }
-
-  /**
-   * #292 (r78): terminal Threads that name a reported Order but carry no `finalReport` in their row,
-   * oldest first. Independent of `finalReplyAt` (a reported Thread usually has one).
-   */
-  reportedWithoutFinalReportPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
-    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_000) : 1000;
-    const where = "terminal = 1 AND json_extract(meta, '$.reportedOrderId') IS NOT NULL AND json_extract(meta, '$.finalReport') IS NULL";
-    const rows = (after
-      ? this.db.prepare(`SELECT meta FROM threads WHERE terminal = 1 AND (created_at, thread_id) > (?, ?) AND ${where} ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(after.createdAt, after.threadId, n)
-      : this.db.prepare(`SELECT meta FROM threads WHERE ${where} ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(n)) as { meta: string }[];
-    return rows.map((row) => threadMeta(row.meta));
-  }
-
-
   write(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
     // Round 88 (#319 v6 P6.2): keep the per-channel counters current in the same write. The previous
@@ -311,15 +287,6 @@ export class ThreadRows {
   /** Cheap count for /api/health; never loads the metadata payloads. */
   count(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM threads").get() as { n: number }).n;
-  }
-
-  /** Threads in one status, oldest first, in (created_at, thread_id) keyset pages (one-time passes). */
-  statusPage(status: string, limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
-    const where = statusFilter(status);
-    const rows = (after
-      ? this.db.prepare(`SELECT meta FROM threads WHERE ${where.sql} AND (created_at, thread_id) > (?, ?) ORDER BY created_at, thread_id LIMIT ?`).all(...where.params, after.createdAt, after.threadId, limit)
-      : this.db.prepare(`SELECT meta FROM threads WHERE ${where.sql} ORDER BY created_at, thread_id LIMIT ?`).all(...where.params, limit)) as { meta: string }[];
-    return rows.map((row) => threadMeta(row.meta));
   }
 
   /** Newest first. A timestamp-only cursor still excludes the entire boundary timestamp. */

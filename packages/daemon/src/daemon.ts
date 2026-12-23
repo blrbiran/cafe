@@ -161,8 +161,7 @@ import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
 import { EMPTY_HOME, revokedMessage, type EnrollmentRequest, type HostInviteRecord, type NameHolder, type NetworkNames } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
-import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
-import { migrateStateFiles } from "./state-files.ts";
+import { nextFollowupOutcome } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
@@ -211,6 +210,8 @@ const publicRoute = (event: ThreadEventBody): boolean =>
 export interface DaemonOptions {
   /** Fail-stop when a group commit fails (see RunOptions.onFatal). */
   onFatal?: (error: Error) => void;
+  /** Runs before an older database is changed (`StoreOptions.beforeUpdate`). */
+  beforeDatabaseUpdate?: () => void;
   config: CafeConfig;
   /** Effective role resolved by startup. The config remains the persisted fallback. */
   mode?: CafeConfig["mode"];
@@ -703,7 +704,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     // #319 v16 §3.6: the daemon is the one writer (it runs under the writer lease), so its Store runs
     // the leased schema steps and is the only one that arms the event log (below).
-    this.store = new Store(opts.home, { migrate: true, host: this.host });
+    this.store = new Store(opts.home, { migrate: true, host: this.host, beforeUpdate: opts.beforeDatabaseUpdate });
     // Round 169: refusals of other Hosts' events survive a restart (they are history this Home lacks).
     // Written in the current group (a savepoint inside a transaction): nothing outside the process
     // waits on these rows, so they ride the next group COMMIT; a closed store writes nothing.
@@ -771,7 +772,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.setMaxListeners(0);
       this.startLagSampler();
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
-      // Round 95: the Store's own diagnostics (mirror failures, the one-time journal import).
+      // Round 95: the Store's own diagnostics (mirror failures).
       this.store.logMessage = (m) => this.log(m);
       // #319 v16 §4: log shipping. The sender frames each commit for its live links from the commit
       // hook; frames of a standalone transaction (no group, so no gate to open) leave right after it.
@@ -823,17 +824,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.logSender.hookFailed();
         if (!grouped) this.releaseOutbox();
       };
-      // Round 96 (#319 v12 §3.5): the state files move into cafe.db once, before anything reads them
-      // (and after `this.log` exists: the migration reports each file it moves).
-      migrateStateFiles(this.store, (m) => this.log(m));
       this.rosterBook.load();
-      // Round 96 (#319 v12 A4/A5): one-time schema work under the writer lease. A Root keeps no
-      // registry cache; one left by a version that wrote it (or by a time as a child) goes once.
-      this.store.rebuildWithoutRowid();
+      // A Root keeps no registry cache; one left by its time as a child goes once (#319 v12 A5).
       if (this.isRoot) this.store.dropRegistryCache();
       this.store.startJournal();
-      const decided = this.store.finishFollowupProjection((meta) => redecideFollowupOutcome(this.store, meta, (agentId) => this.addressOn(meta, agentId)));
-      if (decided) this.log(`follow-up outcomes decided again from events for ${decided} failed Thread(s)`);
       this.mirrors = new Mirrors({
         store: this.store,
         host: this.host,
@@ -6873,11 +6867,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private seen = new Set<string>();
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
-  /** Historical rows the schema-4 step repaired when this daemon opened its home (`Store.schemaV4`). */
-  get finalReplyAtBackfilled(): number { return this.store.upgradeRepairs.finalReplyAt; }
-  get finalReportBackfilled(): number { return this.store.upgradeRepairs.finalReport; }
-  /** Threads that step skipped because their row could not be repaired (each logged once). */
-  get upgradeRepairFailed(): number { return this.store.upgradeRepairs.failed; }
   /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */

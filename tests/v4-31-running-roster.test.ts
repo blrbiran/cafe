@@ -361,19 +361,6 @@ describe("v4-32 lifecycle", () => {
     expect(sup.syncedRosters()[0]!.run).toMatchObject({ mon: "stopped", dev2: "running" });
   });
 
-  it("migrates a missing old member record and preserves an old safety stop", async () => {
-    const { home, roster, write, make } = fixture();
-    const spec = write(five);
-    writeState(home, "team-sync.json", ({ [roster]: {
-      spec, rosterDir: roster, rosterRootId: "old", committedHash: "old",
-      members: { mon: { launchHash: "old", wanted: false, restartWanted: true } },
-    } }));
-    const sup = make();
-    await sup.restore();
-    expect(sup.list()).toEqual([]);
-    expect(sup.syncedRosters()[0]).toMatchObject({ desired: [], stopped: ["dev2"], held: ["mon"] });
-  });
-
   it("archives an old purged team's saved roster even while its directory still exists", async () => {
     const { home, roster, write, make } = fixture();
     writeState(home, "teams.json", []);

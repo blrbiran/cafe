@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import type { OrderHandle } from "@cafe/protocol/client";
+import { SCHEMA_VERSION } from "../packages/daemon/src/store.ts";
 import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 /**
@@ -99,7 +100,7 @@ it("keeps the stop across a restart, with the writer floor raised", async () => 
   dev.client.close();
   await d.stop();
   const db = new DatabaseSync(join(home, "cafe.db"), { readOnly: true });
-  try { expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 14 }); } finally { db.close(); }
+  try { expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION }); } finally { db.close(); }
   const again = await startDaemon("stop-restart", { home });
   cleanup.push(again.stop);
   expect(again.daemon.taskStopOf(delegation.threadId, delegation.orderId, undefined, true)).toMatchObject({ threadId: root.threadId, orderId: root.orderId });

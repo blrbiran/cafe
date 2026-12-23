@@ -168,10 +168,10 @@ function ensureConnectorPrincipal(home: string, name: string): { key: string; pr
 }
 
 function registerConnectorPrincipal(home: string, name: string): void {
-  const { key, principalId } = ensureConnectorPrincipal(home, name);
-  const credentialDigest = createHash("sha256").update(key).digest("hex");
   const store = new Store(home, { migrate: false });
   try {
+    const { key, principalId } = ensureConnectorPrincipal(home, name);
+    const credentialDigest = createHash("sha256").update(key).digest("hex");
     const existing = store.principals.get("connector", credentialDigest);
     if (existing && existing !== principalId) throw new Error(`connector principal mismatch for ${name}; remove and reinstall this connector`);
     store.principals.put({ kind: "connector", credentialDigest, principalId });
@@ -180,15 +180,16 @@ function registerConnectorPrincipal(home: string, name: string): void {
   }
 }
 
-function revokeConnectorPrincipal(home: string, name: string): void {
+/** Stop a connector and revoke its credential. A database this cafe cannot open refuses before the stop. */
+async function retireConnector(home: string, name: string): Promise<boolean> {
   const identity = readConnectorPrincipal(home, name);
-  if (!identity) return;
-  const credentialDigest = createHash("sha256").update(identity.key).digest("hex");
-  const store = new Store(home, { migrate: false });
+  const store = identity && new Store(home, { migrate: false });
   try {
-    store.principals.remove("connector", credentialDigest);
+    const { stopped } = await stopConnector(home, name);
+    if (store) store.principals.remove("connector", createHash("sha256").update(identity.key).digest("hex"));
+    return stopped;
   } finally {
-    store.close();
+    store?.close();
   }
 }
 
@@ -421,6 +422,8 @@ function installConnectorLocked(home: string, source: string, opts: { force?: bo
         if (runtime.startsWith("could not install")) runtime += `; run: cd ${dest} && npm install discord.js`;
       }
     }
+    // Before the installed copy is replaced: a database this cafe cannot open refuses here.
+    registerConnectorPrincipal(home, manifest.name);
     if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
     mkdirSync(connectorRoot(home), { recursive: true });
     cpSync(prepared, dest, { recursive: true, force: true, verbatimSymlinks: scratch !== undefined });
@@ -431,7 +434,6 @@ function installConnectorLocked(home: string, source: string, opts: { force?: bo
   writeMarker(dest, manifest, src);
   ensureConfig(home, manifest);
   mkdirSync(connectorStateDir(home, manifest.name), { recursive: true });
-  registerConnectorPrincipal(home, manifest.name);
   // npm prunes undeclared symlinks, so link the SDK after installing the runtime.
   linkSdkPackages(dest);
 
@@ -938,8 +940,7 @@ async function removeConnectorLocked(home: string, name: string, opts: { force?:
 
   const ours = (hasDir && isCafeInstalled(dir)) || (!hasDir && hasData);
   if (!ours && !opts.force) throw new Error(`${dir} was not installed by cafe; use --force to remove it`);
-  const stopped = (await stopConnector(home, name)).stopped;
-  revokeConnectorPrincipal(home, name);
+  const stopped = await retireConnector(home, name);
   if (hasDir) rmSync(dir, { recursive: true, force: true });
   if (hasData) rmSync(data, { recursive: true, force: true });
   return { removed: true, forced: !ours, stopped, dir };

@@ -37,7 +37,7 @@ const storeDir = join(import.meta.dirname, "../packages/daemon/src/store");
 const storeAllowed = (name: string) =>
   name === "@cafe/protocol" || name === "@cafe/protocol/peer" || // the shared error type
   /^\.\/[\w-]+\.ts$/.test(name) ||          // a sibling domain
-  name === "node:util" || name === "node:fs" || name === "node:sqlite"; // side-effect-free standard modules
+  name === "node:util" || name === "node:crypto" || name === "node:fs" || name === "node:sqlite"; // side-effect-free standard modules
 
 it("keeps store domains independent of the composition root and the daemon", () => {
   const files = readdirSync(storeDir).filter((name) => name.endsWith(".ts"));
