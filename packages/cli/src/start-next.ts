@@ -3,7 +3,9 @@ import { dirname, resolve } from "node:path";
 import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { findExecutable } from "../../daemon/src/proc/runtime-probe.ts";
 import type { StartFailure, StoppedAgent } from "../../daemon/src/supervisor.ts";
-import { localDaemon } from "./context.ts";
+import type { AgentRecord } from "@cafe/protocol";
+import { isAddressLabel } from "@cafe/protocol/names";
+import { api, localDaemon } from "./context.ts";
 import { shellWord } from "./shell.ts";
 
 /**
@@ -47,6 +49,15 @@ export async function startAgentNext(
   // Asked for someone else: this directory's agent is not the answer, and init would fail here.
   if (name && name !== here.name) return step(`${name} is not running; start it in its own directory: cafe barista start --dir <its directory> (add --agent codex, claude, pi or omp the first time)`);
   return step(`start ${here.name}, this directory's agent: cafe barista start${at} --agent codex (or --agent claude, pi, omp)`);
+}
+
+/** #499: a display name may hold spaces, which no address can: say so and give the address, never "it is not running". */
+export async function displayNameNext(target: string | undefined): Promise<string | undefined> {
+  const name = target?.split("@")[0]?.split("#")[0]?.trim();
+  if (!name || isAddressLabel(name)) return undefined;
+  const agents = await api<AgentRecord[]>("/api/agents").catch(() => []);
+  const same = agents.filter((agent) => agent.displayName === name);
+  return same.length ? `"${name}" is a display name, not an address; ask it with --to ${same.map((agent) => agent.address).join(" or --to ")}` : undefined;
 }
 
 function cafeHere(cwd: string): { dir: string; real?: string; name: string; role: string; team: boolean } | undefined {

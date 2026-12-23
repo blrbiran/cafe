@@ -6,6 +6,7 @@ import { Command, Help, Option } from "commander";
 // the help tree can be rendered in-process (main.ts parses; the test only renders).
 import { addConnectorCommands } from "./connector.ts";
 import { base, cafeVersion, out, setJsonOut } from "./context.ts";
+import { CliError } from "./errors.ts";
 import { registerSetup } from "./groups/setup.ts";
 import { registerUpdate } from "./groups/update.ts";
 import { registerDaemon } from "./groups/daemon.ts";
@@ -21,6 +22,21 @@ import { registerSessions } from "./groups/sessions.ts";
 import { registerIntegrations } from "./groups/integrations.ts";
 import { registerMaintenance } from "./groups/maintenance.ts";
 
+/**
+ * An empty name or ID (often an unset shell variable) reached the daemon as a path without that segment
+ * and came back as "no such API route". One check for every command; a setting's value may be empty,
+ * and a message made of words has its own wording.
+ */
+function assertNoBlankArgument(action: Command): void {
+  action.registeredArguments.forEach((argument, i) => {
+    const value: unknown = action.processedArgs[i];
+    if (typeof value !== "string" || value.trim() || argument.name() === "value") return;
+    const path = [];
+    for (let at: Command | null = action; at; at = at.parent) path.unshift(at.name());
+    throw new CliError("bad_request", `<${argument.name()}> must not be empty\nnext: ${path.join(" ")} --help`);
+  });
+}
+
 export function buildProgram(): Command {
   const program = new Command("cafe")
     .description("cafe: route a message to the agent(s) on the network that can answer it")
@@ -35,6 +51,7 @@ export function buildProgram(): Command {
     } })
     .hook("preAction", (_root, action) => {
       setJsonOut(!!action.optsWithGlobals().json);
+      assertNoBlankArgument(action);
     });
 
   program.addHelpText(

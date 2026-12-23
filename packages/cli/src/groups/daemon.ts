@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Command, Option } from "commander";
 import { MAX_DRAIN_MS, PROTOCOL_VERSION, type DaemonRecord } from "@cafe/protocol";
-import { secondsOption } from "../numeric-options.ts";
+import { integerOption, secondsOption } from "../numeric-options.ts";
 import { installVersion } from "../launch.ts";
 import { cafeHome, type ConfigDiff, describeConfigChange, loadConfig, patchConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { authorizeDaemonStart } from "../../../daemon/src/daemon-stop.ts";
@@ -28,7 +28,7 @@ daemon
   .command("run")
   .description("run the daemon in the foreground")
   .option("--root", "run as the Root Daemon")
-  .option("--port <port>", "listen port", Number)
+  .option("--port <port>", "listen port (0 picks a free one)", integerOption(0, 65_535))
   .action(async (o) => {
     const { runDaemon, TrialSuperseded, DaemonStartStopped } = await import("@cafe/daemon");
     // Round 172 (#27 A2): an in-place update re-runs `<release>/bin/cafe.js daemon run <these options>`.

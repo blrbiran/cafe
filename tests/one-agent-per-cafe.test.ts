@@ -36,7 +36,7 @@ describe("one worker per .cafe (§2.1)", () => {
     const sup = supervisor();
     const { dir, src } = project();
     sup.start({ dir: src });
-    expect(() => sup.start({ dir })).toThrow(/project-agent is already running in .*src/);
+    expect(() => sup.start({ dir })).toThrow(expect.objectContaining({ code: "already_running", message: expect.stringMatching(/project-agent is already running in .*src\nnext: .*cafe barista stop --dir /) }));
     expect(sup.list()).toHaveLength(1);
   });
 

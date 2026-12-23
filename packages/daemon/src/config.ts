@@ -1,4 +1,5 @@
 import { cafeHomeOf } from "@cafe/protocol/home";
+import { similar } from "./similar.ts";
 import { readFileSync, realpathSync, existsSync, lstatSync } from "node:fs";
 import { assertFileImage, readFileImage, replaceFileImage } from "./proc/file-image.ts";
 import { acquireSidecarLock } from "./writer-lease.ts";
@@ -257,6 +258,27 @@ export interface ConfigDiff {
   file: unknown;
   running: unknown;
   mode: "hot" | "restart-required";
+}
+
+/**
+ * #520: settings in config.yml that cafe does not know. The schema drops them when it reads the file, so a
+ * misspelt one looks saved and never applies. Entries of a map (`knownDaemons.<host>`) are names, not
+ * settings. One line each, naming the closest setting at that level.
+ */
+export function unknownConfigKeys(home = cafeHome()): string[] {
+  const lines: string[] = [];
+  const walk = (value: unknown, type: unknown, prefix: string): void => {
+    if (!value || typeof value !== "object" || Array.isArray(value) || isRecord(type)) return;
+    const shape = shapeOf(type);
+    if (!shape) return;
+    for (const [name, inner] of Object.entries(value)) {
+      if (Object.hasOwn(shape, name)) { walk(inner, shape[name], `${prefix}${name}.`); continue; }
+      const near = similar(name, Object.keys(shape))[0];
+      lines.push(`unknown setting ${prefix}${name} is ignored${near ? `; did you mean ${prefix}${near}?` : ""}`);
+    }
+  };
+  walk(rawConfig(home), CafeConfig, "");
+  return lines;
 }
 
 /** Compare what is saved in config.yml with what the daemon is actually using. */

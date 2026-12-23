@@ -4,6 +4,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { Command } from "commander";
 import { isOrchestratorDuty, waitingText, memberAccess, renderTeamPlaybook, type AgentRecord } from "@cafe/protocol";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
+import { existingDirectory } from "../../../daemon/src/path-errors.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
 import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { threadOutcome } from "../team-status.ts";
@@ -287,9 +288,10 @@ team
         return out([
           `team ${name}: no roster published yet${notes.length ? "" : " (run cafe team sync or cafe team start)"}`,
           ...notes.map((note) => `${note.detail}\n  next: ${note.next}`),
-        ].join("\n"), notes.length ? {
-          team: name, restoreFailures: running?.restoreFailures, syncRecovery: running?.syncRecovery,
-        } : null);
+        ].join("\n"), {
+          team: name, channel, published: false, next: notes[0]?.next ?? "cafe team start",
+          ...(notes.length ? { restoreFailures: running?.restoreFailures, syncRecovery: running?.syncRecovery } : {}),
+        });
       }
     }
     const accessFields = (memberName: string) => {
@@ -500,8 +502,8 @@ team
   .description("move this Host's saved roster owner to another local roster directory")
   .option("--yes", "confirm the canonical source and destination")
   .action(async (oldRosterDir: string, newRosterDir: string, options: { yes?: boolean }) => {
-    const source = realpathSync(resolve(oldRosterDir));
-    const destination = realpathSync(resolve(newRosterDir));
+    const source = existingDirectory(resolve(oldRosterDir));
+    const destination = existingDirectory(resolve(newRosterDir));
     if (!options.yes) throw new Error(`relocation stops managed workers and moves local ownership from ${source} to ${destination}; repeat with --yes to confirm`);
     const oldSpec = rosterAt(source).team;
     const newSpec = rosterAt(destination).team;

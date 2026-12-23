@@ -234,7 +234,7 @@ describe("supervisor teams (v4-11)", () => {
       { ...team.members[0]!, access: "write" },
       { ...team.members[1]!, access: "write", dir: "nested" },
     ];
-    expect(() => sup.startTeam(roster, { ...team, members })).toThrow(/overlapping directories/);
+    expect(() => sup.startTeam(roster, { ...team, members })).toThrow(expect.objectContaining({ code: "write_scope_overlap", message: expect.stringMatching(/overlapping directories[\s\S]*\nnext: /) }));
     expect(sup.list()).toHaveLength(0);
   });
 
@@ -490,7 +490,7 @@ describe("supervisor teams (v4-11)", () => {
     sup.startTeam(roster, teamWriter);
     await waitFor(() => existsSync(pidfile));
     expect(sup.personStop(roster, "dev1")).toBe(1);
-    expect(() => sup.startTeam(roster, teamWriter)).toThrow(/still stopping/);
+    expect(() => sup.startTeam(roster, teamWriter)).toThrow(expect.objectContaining({ code: "writer_retiring", message: expect.stringContaining("still stopping") }));
   });
 
   it("refuses a member with a missing worktree before starting anything", () => {

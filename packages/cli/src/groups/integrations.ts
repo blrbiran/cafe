@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, sep } from "node:path";
 import { Command } from "commander";
-import { type AgentRecord } from "@cafe/protocol";
+import { MAX_TIMER_MS, type AgentRecord } from "@cafe/protocol";
 import { cafeHome } from "../../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { findExecutable } from "../../../daemon/src/proc/runtime-probe.ts";
@@ -17,6 +17,7 @@ import {
 import { COMMAND_AGENTS, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
 import { PlainCliError } from "../errors.ts";
+import { integerOption } from "../numeric-options.ts";
 
 import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
@@ -191,7 +192,7 @@ codexCmd
   .argument("<event>", "start or end")
   .requiredOption("--thread <id>", "the Codex thread")
   .requiredOption("--dir <dir>", "the session's working directory")
-  .requiredOption("--at <ms>", "when the hook ran", Number)
+  .requiredOption("--at <ms>", "when the hook ran", integerOption(0))
   .option("--parent <pid:lstart>", "the Codex process that ran the hook")
   .action(async (event: string, o) => {
     const say = (m: string) => console.log(`[${new Date().toISOString()}] ${event} ${o.thread}: ${m}`);
@@ -220,7 +221,7 @@ program
   .option("--preset <name>", `ready-made command: ${Object.keys(PRESETS).join(", ")} (read-only unless --write)`)
   .option("--dir <dir>", "directory whose .cafe gives the identity (and where the command runs)", process.cwd())
   .option("--write", "with --preset: let the agent edit files in --dir (default: read-only)")
-  .option("--timeout <ms>", "kill the command after this long (default: no limit)", Number)
+  .option("--timeout <ms>", "kill the command after this long (0 or not given: no limit)", integerOption(0, MAX_TIMER_MS))
   .action(async (o) => {
     if (o.write && !o.preset) throw new Error("--write is for --preset; a custom --exec command defines its own access");
     const cmd = o.exec ?? (o.preset ? presetCommand(o.preset, !!o.write) : undefined);

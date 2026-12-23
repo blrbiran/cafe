@@ -10,6 +10,13 @@ export function isChannelName(value: string): boolean {
   return CHANNEL_NAME.test(value);
 }
 
+/** The name a question is asked under (`--as`), the first part of `from.address`; `cafe inbox --as` finds it again. */
+const CUSTOMER_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+export const CUSTOMER_NAME_RULE = "a customer name uses letters, digits, '.', '_' or '-', at most 64 characters";
+export function isCustomerName(value: string): boolean {
+  return CUSTOMER_NAME.test(value);
+}
+
 /**
  * Display names shared by the CLI and the Web (#319 v10 C8: both carried a copy). Type-only imports:
  * the Web bundles this without zod.

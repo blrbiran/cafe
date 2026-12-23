@@ -26,6 +26,8 @@ export interface MirrorDeps {
   rootHost?(): string | undefined;
   rootOnline(): boolean;
   forgotten(host: string): boolean;
+  /** The error for a Thread this Home does not hold. */
+  unknownThread(threadId: string): Error;
   mirrorStaleMs(): number;
   startedAt(): number;
   /** Old rows may lack `orderHost`; the journal is read once and cached. */
@@ -175,7 +177,7 @@ export class Mirrors {
    */
   abandonCopy(threadId: string, by: string, metaOf: (threadId: string) => ThreadMeta | undefined, error: (code: string, message: string) => Error): { threadId: string; owner: string; at: number } {
     const meta = metaOf(threadId);
-    if (!meta) throw error("not_found", `unknown thread ${threadId}`);
+    if (!meta) throw this.deps.unknownThread(threadId);
     const owner = this.ownerOf(meta);
     if (!owner || owner === this.deps.host) throw error("owned_here", "this Host owns that Order; cancel it instead (cafe cancel)");
     const mirror = this.mirrorOf(meta);

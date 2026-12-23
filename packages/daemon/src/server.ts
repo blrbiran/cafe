@@ -4,7 +4,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { dirname, extname, join, relative, resolve } from "node:path";
@@ -15,7 +15,7 @@ import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUns
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
-import { channelWithoutHash, isChannelName } from "@cafe/protocol/names";
+import { channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 import type { Daemon } from "./daemon.ts";
@@ -29,6 +29,7 @@ import { createSseWriter, type SseWriter } from "./sse-writer.ts";
 import { envelopeJson } from "./wire.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
+import { existingDirectory } from "./path-errors.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 import { receiveUpload } from "./api/artifact-upload.ts";
 import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, readJsonObject, send, tokenOf } from "./api/http.ts";
@@ -665,10 +666,8 @@ function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
   };
 }
 
-/** #419: one answer for a Thread this Home does not hold: its ID, and whether it was deleted here. */
 function threadNotFound(daemon: Daemon, threadId: string): { error: "not_found"; message: string } {
-  const deletedAt = daemon.store.tombstoneAt(threadId);
-  return { error: "not_found", message: deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)` };
+  return { error: "not_found", message: daemon.unknownThread(threadId).message };
 }
 
 /**
@@ -1048,7 +1047,7 @@ const ROUTES: Route[] = [
       cursor = { createdAt: Number(m[1]), threadId: m[2]! };
     }
     const asName = url.searchParams.get("as");
-    if (asName !== null && !/^[a-zA-Z0-9_.-]{1,64}$/.test(asName)) throw new RpcError("bad_request", "as must be a customer name (letters, digits, . _ -)");
+    if (asName !== null && !isCustomerName(asName)) throw new RpcError("bad_request", `as: ${CUSTOMER_NAME_RULE}`);
     return send(res, 200, await daemon.inbox(owner, { limit: parseLimit(url.searchParams.get("limit"), 50), ...(cursor ? { cursor } : {}), ...(asName ? { asName } : {}) }));
   } },
   { method: "GET", path: "/api/threads", handler: async ({ daemon, req, res, url }) => {
@@ -1316,8 +1315,8 @@ const ROUTES: Route[] = [
       throw new RpcError("bad_request", "oldRosterDir and newRosterDir are required");
     }
     try {
-      const oldRoot = realpathSync(resolve(input.oldRosterDir));
-      const newRoot = realpathSync(resolve(input.newRosterDir));
+      const oldRoot = existingDirectory(resolve(input.oldRosterDir));
+      const newRoot = existingDirectory(resolve(input.newRosterDir));
       const file = join(newRoot, ".cafe");
       const sourceFile = join(oldRoot, ".cafe");
       if (!existsSync(sourceFile)) throw new Error("source roster .cafe is missing");
@@ -1703,17 +1702,17 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
     if (revokeGrant) return send(res, 200, daemon.revokeTeamPath(revokeGrant[1]!));
     if (m === "GET") {
       const dir = url.searchParams.get("rosterDir");
-      const root = dir ? realpathSync(resolve(dir)) : undefined;
+      const root = dir ? existingDirectory(resolve(dir)) : undefined;
       return send(res, 200, daemon.localTeamPathGrants().filter((grant) => !root || grant.rosterRoot === root));
     }
     const input = await readJsonObject(req);
     if (typeof input.rosterDir !== "string" || !input.rosterDir || typeof input.member !== "string" || !input.member || typeof input.path !== "string" || !input.path) {
       throw new RpcError("bad_request", "rosterDir, member and path are required");
     }
-    const root = realpathSync(resolve(input.rosterDir));
+    const root = existingDirectory(resolve(input.rosterDir));
     const roster = readCafeFile(join(root, ".cafe"));
     if (!roster.team) throw new RpcError("bad_request", "the file does not declare a team");
-    const target = realpathSync(resolve(root, input.path));
+    const target = existingDirectory(resolve(root, input.path));
     return send(res, 200, trustMemberPath(daemon.store, root, roster.team.name ?? roster.name, input.member, relative(root, target)));
   } catch (err) {
     if (err instanceof RpcError) throw err;

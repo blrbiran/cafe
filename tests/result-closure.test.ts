@@ -160,7 +160,7 @@ describe("result closure for a human front door (#197/#236)", () => {
     const created = await (await fetch(`http://${d.addr}/api/orders`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-cafe-order-owner": key },
-      body: JSON.stringify({ body: "ship it", to: "lead", as: "cli@closure" }),
+      body: JSON.stringify({ body: "ship it", to: "lead", as: "cli" }),
     })).json() as { threadId: string; orderId: string };
 
     await waitFor(async () => (await detail(d.addr, created.threadId)).pendingChildren === 1, 8000);

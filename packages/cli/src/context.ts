@@ -10,6 +10,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
+import { similar } from "../../daemon/src/similar.ts";
 import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
@@ -1081,24 +1082,3 @@ export function rootLine(h: HubLinkInput): string {
     }
   }
 }
-
-export function editDistance(a: string, b: string): number {
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-    }
-  }
-  return d[a.length][b.length];
-}
-
-/** Commands within a small edit distance (or sharing a prefix), nearest first. */
-export function similar(word: string, names: string[]): string[] {
-  return names
-    .map((n) => ({ n, d: n.startsWith(word) || word.startsWith(n) ? 1 : editDistance(word, n) }))
-    .filter((x) => x.d <= Math.max(2, Math.floor(word.length / 3)))
-    .sort((x, y) => x.d - y.d)
-    .map((x) => x.n);
-}
-

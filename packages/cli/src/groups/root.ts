@@ -8,10 +8,11 @@ import { describeFetchError } from "../../../daemon/src/net-errors.ts";
 import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsAddressOf, trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
-import { hubLink, type HubLinkInput } from "@cafe/protocol";
+import { hubLink, MAX_TIMER_MS, type HubLinkInput } from "@cafe/protocol";
 import { joinAddresses, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "../../../daemon/src/net/addresses.ts";
 import { CliError } from "../errors.ts";
 import { joinText } from "../join-text.ts";
+import { integerOption } from "../numeric-options.ts";
 
 import { api, base, out, ownDaemonRunning, setRootAndApply } from "../context.ts";
 
@@ -30,7 +31,7 @@ root
 root
   .command("discover")
   .description("look for Root Daemons on the local network (mDNS)")
-  .option("--timeout <ms>", "how long to listen", Number, 2000)
+  .option("--timeout <ms>", "how long to listen", integerOption(1, MAX_TIMER_MS), 2000)
   .action(async (o) => {
     const { discoverRoots } = await import("../../../daemon/src/discovery.ts");
     const found = await discoverRoots(o.timeout);

@@ -71,7 +71,7 @@ export async function orderWaitHttpError(res: Response, context: string): Promis
   if (res.status === 400) {
     const body = await res.json().catch(() => undefined) as { error?: unknown; message?: unknown } | undefined;
     if (body?.error === "order_not_in_thread" && typeof body.message === "string") {
-      return Object.assign(new CliError(body.error, formatApiError(body, res.status)), { status: res.status });
+      return Object.assign(new CliError(body.error, apiErrorFields(body, body.error).message), { status: res.status });
     }
   }
   return Object.assign(new Error(`${context}: ${res.status}`), { status: res.status });

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { findCafeFile, loadAgentIdentity, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type AgentRecord, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
 import type { SupervisedWorker, WorkerStartup } from "@cafe/protocol/views";
+import { RpcError } from "@cafe/protocol/peer";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
 import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
@@ -20,6 +21,11 @@ import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
 import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, type ProbedLaunch, probeReadonlyRuntime, retryableProbe } from "./proc/runtime-probe.ts";
 import { observeRuntimeLaunch, runtimeChange, runtimeOf, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
+
+// #506: a start refused because of another worker has a code a script can branch on, and the way out.
+const overlapError = (message: string) => new RpcError("write_scope_overlap", `${message}\nnext: cafe barista list shows who works where; use another directory, start it read-only, or stop the other one`);
+const retiringError = (message: string) => new RpcError("writer_retiring", `${message}\nnext: retry in a few seconds`);
+const syncRequired = (message: string, dir: string) => new RpcError("team_sync_required", `${message}\nnext: cafe team sync --dir ${dir}`);
 
 export interface BaristaSpec {
   /** Directory the headless pi runs in (its `.cafe` decides identity). */
@@ -669,7 +675,7 @@ export class Supervisor {
     const state = this.syncStates()[dir];
     if (!state || state.intent || this.relocationFenceBlocks(dir) || !this.desiredMembers(state, dir).includes(name)) return;
     const member = state.spec.members.find((entry) => entry.name === name)!;
-    if (this.hasRetiringTeamGroup(dir, name)) throw new Error(`${name}'s previous worker is still stopping`);
+    if (this.hasRetiringTeamGroup(dir, name)) throw retiringError(`${name}'s previous worker is still stopping`);
     this.startTeam(dir, { ...state.spec, members: [member] }, false, state.spec.members);
   }
 
@@ -738,13 +744,13 @@ export class Supervisor {
       if (conflict) {
         const recovery = reserved && reservationRecovery(reserved);
         if (recovery) throw new TeamPathError("terminal_reservation", conflict.member, `${member.name} would overlap the ${recovery}`);
-        throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
+        throw overlapError(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
       }
       const retiring = this.reservedWriter(scope);
-      if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
+      if (retiring) throw retiringError(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && (worker.member === member.name || stopping?.has(worker.member!))) &&
         worker.writeScope && writeScopesOverlap(worker.writeScope, scope));
-      if (active) throw new Error(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
+      if (active) throw overlapError(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
       if (prior) retainedTerminals.add(prior.reservationId);
       scopes.push(candidate);
     }
@@ -758,7 +764,7 @@ export class Supervisor {
       if (conflict) {
         const recovery = reservationRecovery(entry);
         if (recovery) throw new TeamPathError("terminal_reservation", entry.member, `${conflict.member} would overlap the ${recovery}`);
-        throw new Error(`${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
+        throw overlapError(`${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
       }
     }
     return [...otherRosters, ...scopes, ...retiringTerminals.map((entry) => ({ ...entry, tui: { ...entry.tui!, stale: true } }))];
@@ -808,15 +814,15 @@ export class Supervisor {
     if (live) {
       const who = live.cafe ? readCafeName(live.cafe) ?? "this agent" : "a barista";
       const joined = live.spec.session && live.spec.thread ? ` (joined from Codex session ${live.spec.thread}; \`cafe barista stop\` frees it)` : "";
-      throw new Error(`${who} is already running in ${live.spec.dir}${joined}`);
+      throw new RpcError("already_running", `${who} is already running in ${live.spec.dir}${joined}\nnext: ask it (cafe agents shows its address), or stop it first: cafe barista stop --dir ${live.spec.dir}`);
     }
     const writeScope = !spec.tui && spec.access === "workspace-write" ? captureWriteScope(realpathSync(dir)) : undefined;
     const configured = writeScope && this.rosterWriteScopes.find((entry) => writeScopesOverlap(writeScope, entry.scope));
-    if (configured) throw new Error(`${dir} overlaps a write scope reserved by ${configured.member} in ${configured.scope.path}`);
+    if (configured) throw overlapError(`${dir} overlaps a write scope reserved by ${configured.member} in ${configured.scope.path}`);
     const retiring = writeScope && this.reservedWriter(writeScope);
-    if (retiring) throw new Error(`${dir} would overlap a write-enabled worker still stopping in ${retiring.path}`);
+    if (retiring) throw retiringError(`${dir} would overlap a write-enabled worker still stopping in ${retiring.path}`);
     const active = writeScope ? this.workers.find((worker) => !existing.includes(worker) && worker.writeScope && writeScopesOverlap(writeScope, worker.writeScope)) : undefined;
-    if (active) throw new Error(`${dir} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
+    if (active) throw overlapError(`${dir} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
     const { cafe } = loadIdentity(writeScope?.path ?? dir);
     for (const w of existing) this.kill(w);
     if (existing.length) this.workers = this.workers.filter((w) => !existing.includes(w));
@@ -998,15 +1004,15 @@ export class Supervisor {
       throw new Error(`team directory ${dir} is fenced by a roster relocation`);
     }
     const syncState = this.syncStates()[dir];
-    if (persist && syncState?.intent) throw new Error(`team ${dir} has a pending reconciliation; retry cafe team sync before starting members`);
+    if (persist && syncState?.intent) throw syncRequired(`team ${dir} has a pending reconciliation`, dir);
     const selected = new Set(team.members.map((member) => member.name));
     const held = syncState?.held?.filter((name) => selected.has(name)) ?? [];
-    if (persist && held.length) throw new Error(`${held.join(", ")} held after a safety stop; run cafe team sync --dir ${dir} first`);
+    if (persist && held.length) throw syncRequired(`${held.join(", ")} held after a safety stop`, dir);
     const terminal = this.terminalHolds.get(dir);
     if (terminal) team = { ...team, members: team.members.filter((member) => !terminal.has(member.name)) };
     const rosterTag = createHash("sha256").update(dir).digest("hex").slice(0, 8);
     for (const member of team.members) {
-      if (member.mode !== "tui" && this.hasRetiringTeamGroup(dir, member.name)) throw new Error(`${member.name} has a worker still stopping`);
+      if (member.mode !== "tui" && this.hasRetiringTeamGroup(dir, member.name)) throw retiringError(`${member.name} has a worker still stopping`);
     }
     const validatedPaths = new Map(team.members.map((member) => [member.name, validateMemberPath(this.store, dir, member.name, member.dir).realPath]));
     for (const member of team.members) {
@@ -1015,14 +1021,14 @@ export class Supervisor {
       const previousTeam = running.spec.team?.spec;
       const previousMember = previousTeam?.members.find((entry) => entry.name === member.name);
       if (previousTeam && previousMember && (this.launchHash(previousTeam, previousMember, running.cwd ?? dir) !== this.launchHash(team, member, validatedPaths.get(member.name)!) || this.registrationChanged(previousTeam, previousMember, team, member))) {
-        throw new Error(`${member.name}'s launch settings changed while its worker is running; run cafe team sync`);
+        throw syncRequired(`${member.name}'s launch settings changed while its worker is running`, dir);
       }
       if (this.directoryReplaced(running, validatedPaths.get(member.name)!)) {
-        throw new Error(`${member.name}'s directory was replaced while its worker is running; run cafe team sync`);
+        throw syncRequired(`${member.name}'s directory was replaced while its worker is running`, dir);
       }
       // v4-24: same hash, different access (a default changed): the worker must be restarted by sync.
       if (member.mode !== "tui" && running.spec.access !== (accessOf(member) === "write" ? "workspace-write" : "read-only")) {
-        throw new Error(`${member.name}'s access changed while its worker is running (${accessOf(member) === "write" ? "it can now run commands and change files" : "it is now read-only"}); run cafe team sync`);
+        throw syncRequired(`${member.name}'s access changed while its worker is running (${accessOf(member) === "write" ? "it can now run commands and change files" : "it is now read-only"})`, dir);
       }
     }
     const writes = team.members.filter((member) => accessOf(member) === "write");
@@ -1031,17 +1037,17 @@ export class Supervisor {
       const target = writeScopes.get(member.name)!;
       const committed = this.rosterWriteScopes.find((entry) => entry.rosterDir === dir && entry.member === member.name);
       if (committed && !sameWriteDirectory(committed.scope, target)) {
-        throw new Error(`${member.name}'s write directory changed since the roster was committed. Run cafe team sync.`);
+        throw syncRequired(`${member.name}'s write directory changed since the roster was committed`, dir);
       }
       const reserved = this.rosterWriteScopes.find((entry) => !(entry.rosterDir === dir && entry.member === member.name) && writeScopesOverlap(target, entry.scope));
-      if (reserved) throw new Error(`${member.name} would overlap a write scope reserved by ${reserved.member} in ${reserved.scope.path}${overlapFix(member)}`);
+      if (reserved) throw overlapError(`${member.name} would overlap a write scope reserved by ${reserved.member} in ${reserved.scope.path}${overlapFix(member)}`);
       const conflict = writes.slice(0, index).find((other) => writeScopesOverlap(target, writeScopes.get(other.name)!));
-      if (conflict) throw new Error(`${member.name} and ${conflict.name} would write to overlapping directories${overlapFix(member)}`);
+      if (conflict) throw overlapError(`${member.name} and ${conflict.name} would write to overlapping directories${overlapFix(member)}`);
       const retiring = this.reservedWriter(target);
-      if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
+      if (retiring) throw retiringError(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((other) => !(other.rosterDir === dir && other.member === member.name) &&
         other.writeScope && writeScopesOverlap(target, other.writeScope));
-      if (active) throw new Error(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
+      if (active) throw overlapError(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
     }
     // v4-32: only a person's start (`persist`) changes the stopped list; a restore or sync start does not.
     if (persist) this.persistExplicitStarts(dir, team, fullRoster, selected);
@@ -1243,7 +1249,7 @@ export class Supervisor {
       for (const [index, member] of writers.entries()) {
         const scope = captureWriteScope(resolved.get(member.name)!);
         const conflict = writers.slice(0, index).find((other) => writeScopesOverlap(scope, captureWriteScope(resolved.get(other.name)!)));
-        if (conflict) throw new Error(`${member.name} and ${conflict.name} would write to overlapping directories`);
+        if (conflict) throw overlapError(`${member.name} and ${conflict.name} would write to overlapping directories${overlapFix(member)}`);
       }
     } catch (error) {
       if (revoked.size && this.syncStates()[dir]?.intent) {

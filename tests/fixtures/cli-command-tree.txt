@@ -199,7 +199,7 @@ run the daemon in the foreground
 
 Options:
   --root         run as the Root Daemon
-  --port <port>  listen port
+  --port <port>  listen port (0 picks a free one)
   -h, --help     display help for command
 
 === cafe daemon start
@@ -1264,7 +1264,7 @@ Options:
                    "<CWD>")
   --write          with --preset: let the agent edit files in --dir (default:
                    read-only)
-  --timeout <ms>   kill the command after this long (default: no limit)
+  --timeout <ms>   kill the command after this long (0 or not given: no limit)
   -h, --help       display help for command
 
 === cafe pi-extension-path

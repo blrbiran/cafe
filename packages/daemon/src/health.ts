@@ -64,6 +64,8 @@ export interface DoctorSnapshot {
   rootConfigError?: string;
   /** `runtimeConfig().pending`: saved-but-not-applied config keys and how each applies. */
   pending: Array<{ key: string; mode: "restart-required" | "hot" | string }>;
+  /** Lines from `unknownConfigKeys`: settings in config.yml that cafe does not know and ignores. */
+  unknownConfig: string[];
   webStale: boolean;
   webBuildBehind: boolean;
   waitingCopies: WaitingCopy[];
@@ -174,6 +176,8 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   if (restart.length) checks.push({ name: "config", level: "warn", detail: `restart required: ${restart.map((p) => p.key).join(", ")}`, next: "cafe daemon restart" });
   else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
   else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
+
+  if (snap.unknownConfig.length) checks.push({ name: "config-keys", level: "warn", detail: snap.unknownConfig.join("; "), next: "correct or remove them in config.yml" });
 
   // The source check first: its next step (build, then restart) also covers a stale served build.
   if (snap.webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });

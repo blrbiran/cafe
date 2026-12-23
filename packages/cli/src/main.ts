@@ -6,7 +6,8 @@ import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
 import { ConfigValidationError } from "../../daemon/src/config.ts";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
-import { initEntry, jsonOut, similar } from "./context.ts";
+import { similar } from "../../daemon/src/similar.ts";
+import { initEntry, jsonOut } from "./context.ts";
 import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, PlainCliError, splitNext, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 

@@ -90,7 +90,7 @@ describe("notice closes when its targets finish (#159)", () => {
       const owner = randomBytes(32).toString("hex");
       const post = (path: string, body: unknown) =>
         fetch(`http://${d.addr}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner }, body: JSON.stringify(body) }).then((r) => r.json());
-      const created = await post("/api/orders", { body: "heads up", kind: "notice", to: "n#1@notice-close", as: "cli@notice-close" }) as { threadId: string; orderId: string };
+      const created = await post("/api/orders", { body: "heads up", kind: "notice", to: "n#1@notice-close", as: "cli" }) as { threadId: string; orderId: string };
       let status = "working";
       await waitFor(async () => {
         const meta = await fetch(`http://${d.addr}/api/threads/${created.threadId}`).then((r) => r.json()) as { meta: { status: string } };

@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { makeDirectory } from "../../daemon/src/path-errors.ts";
+import { CliError } from "./errors.ts";
 import { quoteShellArg } from "./shell.ts";
 
 export interface InitOptions {
@@ -78,7 +80,9 @@ function addToGitignore(dir: string): string | undefined {
 export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
   const dir = resolve(opts.dir ?? ".");
   const file = join(dir, ".cafe");
-  const existing = lstatSync(file, { throwIfNoEntry: false });
+  let existing: Stats | undefined;
+  try { existing = lstatSync(file, { throwIfNoEntry: false }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error; } // makeDirectory names the path
   if (existing?.isDirectory()) throw new Error(`${file} is a directory (cafe's data directory); refusing to replace it`);
   // #231: `--gitignore` is its own action. When `.cafe` already exists and no --force is given,
   // only add the ignore entry — that is exactly what the "tracked by git" warning tells a person
@@ -127,7 +131,6 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
   let role = opts.role;
   let concurrency = opts.concurrency;
 
-  mkdirSync(dir, { recursive: true });
   const ask = !opts.yes && opts.interactive !== false && process.stdin.isTTY && process.stdout.isTTY;
   if (ask) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -154,9 +157,10 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
     concurrency: Number(concurrency ?? 1),
   });
   if (!identity.success) {
-    const issues = identity.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
-    throw new Error(`invalid .cafe: ${issues}`);
+    const issues = identity.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`);
+    throw new CliError("bad_request", `invalid .cafe: ${issues.join("; ")}\nnext: cafe init --help`, issues);
   }
+  makeDirectory(dir);
 
   const id = identity.data;
   const content = `# Agent identity for cafe. ${id.name} answers questions matching this description.

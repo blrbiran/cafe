@@ -1,11 +1,16 @@
 import { Command } from "commander";
-import { cafeHome, configKeyPath, type ConfigDiff, describeConfigChange, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
+import { cafeHome, configKeyPath, type ConfigDiff, describeConfigChange, loadConfig, readConfigForDisplay, unknownConfigKeys } from "../../../daemon/src/config.ts";
 
 import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
 import { CliError } from "../errors.ts";
 
 /** Round 92 (#319 v9 E2): the `config` commands, registered by main.ts in their original order. */
 export function registerConfig(program: Command): void {
+
+/** On stderr, so the value on stdout (and `--json`) stays what a script reads. */
+function warnUnknown(home: string): void {
+  for (const line of unknownConfigKeys(home)) console.error(`warning: ${line}`);
+}
 
 const config = program.command("config").description("~/.cafe/config.yml");
 config
@@ -23,10 +28,12 @@ config
     }
     if (!key) {
       // The token is a full-access credential: showing the whole config must not leak it by default.
+      warnUnknown(home);
       const shown = o.reveal ? c : { ...c, ...(typeof c.token === "string" ? { token: "<redacted; `cafe config get token` or --reveal to show>" } : {}) };
       out(JSON.stringify(shown, null, 2), shown);
       return;
     }
+    warnUnknown(home);
     const v = configKeyPath(key).reduce<unknown>((value, k) => (value as Record<string, unknown> | undefined)?.[k], c);
     if (v === undefined) {
       out("(not set)", null);
@@ -53,6 +60,7 @@ config
   .command("diff")
   .description("compare config.yml with the running daemon; mark each change hot or restart-required")
   .action(async () => {
+    if (!process.env.CAFE_DAEMON) warnUnknown(cafeHome());
     if (!process.env.CAFE_DAEMON && !(await healthy())) {
       out("daemon is not running; config.yml will be used on the next start", { running: false });
       return;

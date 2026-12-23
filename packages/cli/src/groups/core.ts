@@ -13,6 +13,7 @@ import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, wait
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT } from "../../../daemon/src/config.ts";
+import { makeDirectory } from "../../../daemon/src/path-errors.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
 import { hasPreEnrollmentHistory } from "../../../daemon/src/store/hosts.ts";
 import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
@@ -272,7 +273,7 @@ program
       .option("--after <ms>", "only Threads with activity after this timestamp", integerOption(0))
       .option("--before <ms>", "only Threads with activity before this timestamp", integerOption(0))
       .option("--cursor <cursor>", "continue from the previous page's nextCursor")
-      .option("--limit <n>", "Threads per page", Number, 30)
+      .option("--limit <n>", "Threads per page", integerOption(1), 30)
       .option("--full", "include each Thread's latest full reply (an observer's digest only previews it)")
       .action(async (name: string, o) => {
         await ensureDaemon();
@@ -311,7 +312,7 @@ program
   .command("search")
   .description("find past questions and answers containing some text")
   .argument("<text...>")
-  .option("--limit <n>", "max threads", Number, 20)
+  .option("--limit <n>", "max threads", integerOption(1), 20)
   .option("--channel <name>", "only search this channel")
   .action(async (words: string[], o: { limit: string; channel?: string }) => {
     const q = words.join(" ");
@@ -331,7 +332,7 @@ program
 program
   .command("prune")
   .description("delete finished threads and stats older than N days (shows what would go unless --yes)")
-  .requiredOption("--older-than <days>", "age in days", Number)
+  .requiredOption("--older-than <days>", "age in days", integerOption(1))
   .option("--yes", "really delete")
   .action(async (o) => {
     await ensureDaemon();
@@ -348,7 +349,7 @@ program
   .description("list recent threads")
   .option("--status <status>")
   .option("--channel <name>", "only this channel")
-  .option("--limit <n>", "", Number, 30)
+  .option("--limit <n>", "", integerOption(1), 30)
   .action(async (o) => {
     await ensureDaemon();
     const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
@@ -397,7 +398,7 @@ program
   .description("show a page of a thread's event log, or download an attachment")
   .argument("<threadId>")
   .option("--before <eventId>", "show events older than this event")
-  .option("--limit <n>", "events per page", Number)
+  .option("--limit <n>", "events per page", integerOption(1))
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
   .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
@@ -423,7 +424,7 @@ program
       const cd = res.headers.get("content-disposition") ?? "";
       const name = (/filename="([^"]+)"/.exec(cd)?.[1] ?? `${o.download}.bin`).replace(/[/\\]/g, "_");
       const dir = resolve(o.out);
-      mkdirSync(dir, { recursive: true });
+      makeDirectory(dir);
       const path = join(dir, basename(name));
       // Round 160: a download creates a file; it never replaces one (spec §3.3).
       try {

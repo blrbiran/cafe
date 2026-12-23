@@ -137,7 +137,7 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
-import { hostUsesLabel, isAddressLabel, resolveHostLabel } from "@cafe/protocol/names";
+import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, resolveHostLabel } from "@cafe/protocol/names";
 import { editHostNames } from "./host-names.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
@@ -145,7 +145,7 @@ import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
-import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField, saveRootAddress } from "./config.ts";
+import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField, saveRootAddress, unknownConfigKeys } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
@@ -838,6 +838,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ownerState: (host) => this.ownerState(host),
         rootOnline: () => this.rootOnline,
         forgotten: (host) => this.forgotten.has(host),
+        unknownThread: (threadId) => this.unknownThread(threadId),
         mirrorStaleMs: () => this.timing.mirrorStaleMs,
         startedAt: () => this.startedAt,
         orderOwner: (meta) => this.findParentOrder(meta.orderId, meta.threadId)?.from.host,
@@ -3408,11 +3409,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Root: a person's hand-set address for another Host. It beats the address that Host reports about
    * itself, and — once proven reachable — is what the Root broadcasts to children (#75). `null` clears it.
    */
-  async setHostAddress(host: string, url: string | null): Promise<DaemonRecord & { verified?: boolean; error?: string; code?: string }> {
+  async setHostAddress(name: string, url: string | null): Promise<DaemonRecord & { verified?: boolean; error?: string; code?: string }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can set another Host's address");
+    const host = this.resolveHostId(name);
+    if (!host) throw new RpcError("not_found", `no machine '${name}'\nnext: cafe daemon status lists the machines of this network`);
     if (host === this.host) throw new RpcError("bad_request", "this is the Root itself; set `advertise` instead");
-    const record = this.daemons().find((d) => d.host === host);
-    if (!record && !host) throw new RpcError("bad_request", "host is required");
+    // A Host known only from config.yml (not seen since the Root started) has no live record.
+    const view = (): DaemonRecord => this.daemons().find((d) => d.host === host) ??
+      { host, displayName: host, aliases: [], legacyAliases: [], url: this.config.pinnedDaemons[host] ?? this.config.knownDaemons[host] ?? "", isRoot: false, online: false, lastSeenAt: 0 };
     if (url === null) {
       patchConfig(this.store.home, [[["pinnedDaemons", host], undefined]]);
       delete this.config.pinnedDaemons[host];
@@ -3423,7 +3427,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rec) rec.url = this.reportedUrls.get(host) ?? this.verifiedAddress(host) ?? rec.url;
       this.emitDaemons();
       this.log(`cleared pinned address for ${host}`);
-      return this.daemons().find((d) => d.host === host) ?? record!;
+      return view();
     }
     const pin = assertDaemonAddress(url).replace(/^ws:\/\//, "");
     // Prove the new address before it reaches the children: a hand-typed Docker address is as useless
@@ -3446,10 +3450,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.config.pinnedDaemons[host] = pin;
       this.log(`saved unverified address for ${host} -> ${pin} (not reachable from the Root)`);
     } else {
-      this.log(`not saving ${host} address ${pin}: not reachable from the Root; keeping ${record?.url ?? "its current address"}`);
+      this.log(`not saving ${host} address ${pin}: not reachable from the Root; keeping ${view().url || "its current address"}`);
     }
-    const result = this.daemons().find((d) => d.host === host) ?? record!;
-    return { ...result, ...probe };
+    return { ...view(), ...probe };
   }
 
   /** Root: the internal id for a Host name — id, display name, alias or legacy alias, of a live or remembered Host. */
@@ -3827,9 +3830,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
     this.assertOrderAdmission();
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
-    // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
-    const label = (p.as ?? "cli").replace(/[#@]/g, "_") || "cli";
-    const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${label}@${this.host}`, host: this.host };
+    // (`name#n@host`), so a label can never be shaped like one.
+    if (!peer && p.as !== undefined && !isCustomerName(p.as)) throw new RpcError("bad_request", `as: ${CUSTOMER_NAME_RULE}`);
+    const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${p.as ?? "cli"}@${this.host}`, host: this.host };
     if (p.escalate && !p.parentOrderId) throw new RpcError("unknown_parent", "escalate: true requires parentOrderId");
     if (p.parentThreadId && !p.parentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
     const parent = p.parentOrderId ? this.findParentOrder(p.parentOrderId, p.parentThreadId) : undefined;
@@ -3867,7 +3870,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let prior: ThreadMeta | undefined;
     if (!p.escalate && p.threadId) {
       prior = this.metaOf(p.threadId);
-      if (!prior) throw new RpcError("not_found", `unknown thread ${p.threadId}`);
+      if (!prior) throw this.unknownThread(p.threadId);
       if (prior.clarification) throw new RpcError("clarification_required", "answer the clarification from the original conversation");
       const tc = prior.channel ?? DEFAULT_CHANNEL;
       if (p.channel && p.channel !== tc) throw new RpcError("channel_mismatch", `thread ${prior.threadId} is in channel ${tc}`);
@@ -6815,10 +6818,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return true;
   }
 
+  /** #419: the one answer for a Thread this Home does not hold: its ID, and whether it was deleted here. */
+  unknownThread(threadId: string): RpcError {
+    const deletedAt = this.store.tombstoneAt(threadId);
+    return new RpcError("not_found", deletedAt !== undefined ? `Thread ${threadId} was deleted here (${new Date(deletedAt).toISOString()})` : `no Thread ${threadId} here (unknown ID, or not on this Host)`);
+  }
+
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
   replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): { threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean } {
     const meta = this.metaOf(threadId);
-    if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
+    if (!meta) throw this.unknownThread(threadId);
     const orderId = p.orderId;
     const t = this.tracking.get(orderId);
     if (!t || meta.orderId !== orderId || t.state.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
@@ -9043,7 +9052,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Judge the committed state and do not acknowledge a deletion whose marker is still queued.
     this.store.flushBeforeDurableWrite();
     const meta = this.metaOf(threadId);
-    if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
+    if (!meta) throw this.unknownThread(threadId);
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
     const setAside = this.mirrors.mirrorOf(meta)?.state === "set_aside";
     // A set-aside copy skips only the status check; an Order this Host still tracks is never deleted.
@@ -9271,6 +9280,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       rootConnected: this.rootConnected,
       rootConfigError: this.rootConfigError,
       pending,
+      unknownConfig: unknownConfigKeys(this.store.home),
       webStale,
       webBuildBehind,
       waitingCopies: waiting,

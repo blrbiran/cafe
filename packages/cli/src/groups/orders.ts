@@ -7,7 +7,7 @@ import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
-import { startAgentNext } from "../start-next.ts";
+import { displayNameNext, startAgentNext } from "../start-next.ts";
 import { AskSubmittedError, CliError, PlainCliError, type AskReceipt } from "../errors.ts";
 import { cafeHome, homeId } from "../../../daemon/src/config.ts";
 import { discoverTeamRoster } from "../team-roster.ts";
@@ -156,7 +156,8 @@ program
         const local = !res.decision?.hubOffline && (failure.code === "no_online_barista" || failure.code === "unknown_team")
           ? await startAgentNext(stoppedAgents, { target: o.to }) : undefined;
         // A name nobody knows keeps "did you mean" and the generic step, unless it is a stopped agent's.
-        const usable = local && (failure.code === "no_online_barista" || local.stopped) ? local.next : undefined;
+        const shown = failure.code === "no_online_barista" ? await displayNameNext(o.to) : undefined;
+        const usable = shown ?? (local && (failure.code === "no_online_barista" || local.stopped) ? local.next : undefined);
         const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\``
           : usable ?? failure.next ? `\nnext: ${usable ?? failure.next}` : "";
         throw new PlainCliError(failure.code, `${failure.message}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,

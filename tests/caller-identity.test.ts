@@ -175,7 +175,7 @@ describe("HTTP caller identity and idempotency", () => {
     const post = (key: string) => fetch(`http://${d.addr}/api/orders`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-cafe-connector-key": key },
-      body: JSON.stringify({ body: "connector task", idempotencyKey: "event-1", as: "claimed connector" }),
+      body: JSON.stringify({ body: "connector task", idempotencyKey: "event-1", as: "claimed-connector" }),
     });
 
     expect((await post(credential)).status).toBe(401);
