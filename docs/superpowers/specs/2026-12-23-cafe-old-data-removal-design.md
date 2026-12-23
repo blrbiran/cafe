@@ -1,6 +1,13 @@
 # 删除旧数据代码（0.2.0 之后）
 
-状态：已经过一次独立评审并按意见修订，**未实现**。前提是 `npm view @blrbiran/cafe version` 已显示 0.2.0，在那之前不删任何代码（维护者 2026-12-23 的决定：0.2.0 是过渡版本，更旧的 Home 先经过它）。
+状态：已实现（2026-12-23，0.2.0 上 npm 之后）。维护者的决定：0.2.0 是过渡版本，更旧的 Home 先经过它。
+
+实现与下文不同的地方：
+
+- `createSchema()` 只写入 `logId`、`journalMirrorRowid`、`searchRowid`。`threadHostsComplete` 和 `channelStatsBuilt` 由 daemon 第一次打开时自己写，预先写入会跳过它该做的检查。
+- 检查和升级用同一个连接。只有要备份时才先关闭、复制、再打开：复制 SQLite 文件会丢掉本进程持有的锁。
+- 两份结构样本（新建的和从 0.1.5 升级的）按名字比较完全一样，只有 `threads` 的列顺序不同，代码不依赖它。
+- `cafe connector install` 也改为先打开数据库，再替换已装的文件。
 
 ## 目标
 
