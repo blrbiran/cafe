@@ -4,6 +4,54 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 185 — 0.2.0 已发布，旧数据代码已删除
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 测试者按下面的台账建议复验；有新问题先修。
+2. 维护者决定下一版的版本号（建议 0.3.0，见“需要人处理”），再按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布。说明草稿在 [`docs/releases/v0.3.0.md`](../releases/v0.3.0.md)。
+
+0.2.0 已在 npm 上（运行 51346452765 全部通过，含发布后验证和 GitHub Release）。`main` 上协议仍是 10，schema 是 **15**。未修改外部台账，未调用付费模型。
+
+**数据库结构只写在一处。** `store/schema.ts` 一次建成最终结构；v1–v13 的逐级迁移、JSONL 导入、状态文件导入和一次性修补都已删除。更旧的 Home 必须先经过 0.2.0，否则被拒绝，内容不变，并给出下一步。0.2.0 的 Home 第一次启动时先备份，再在一个事务里升级。规则见 [`rules/core.md`](rules/core.md)，设计与实现的差异写在[设计文档](../superpowers/specs/2026-12-23-cafe-old-data-removal-design.md)开头。
+
+**回退补上了 npm 这条路。** 中心节点通常用 `npm install -g` 升级，旧程序会被覆盖，原来的 `cafe update rollback --restore` 在这种情况下只会报“没有更早的版本”。现在它会放回数据库副本，并写明装回哪个版本。要在装回旧版本**之前**执行，因为已发布的 0.2.0 没有这项能力。
+
+**连接器。** `connector install/remove` 先确认数据库能打开，再替换或停止。
+
+**重启后 daemon 没起来（本轮在维护者的 Mac 上遇到，已修）。** 机器很忙时，旧进程放开端口和锁之后还要一会儿才退出；这时 launchd 会忽略启动请求，旧进程退出后也没有人再拉起。现在先等旧进程结束再启动。0.2.0 仍有这个问题，遇到时再执行一次 `cafe daemon start` 即可。
+
+**评审。** 独立评审查出 7 处：6 处已修（回退、备份位置没记日志、多行错误丢掉下一步、漏查一个 0.2.0 标记、发布检查的竞态、并发新建时可能误拒）；1 处只写进设计文档：被拒绝的库若带着崩溃留下的 WAL，文件字节会变，内容不变。
+
+**验证。** 类型检查通过；全量测试只有 `cross-home-stop` 失败一次（向明文端口发了 TLS，推测是并行测试抢到同一端口，未查实；单独连跑 4 次通过）；压力测试通过；页面写入量与 0.2.0 相比 -0.01%。用 npm 上的真实版本跑过：0.1.5 被拒绝、经 0.2.0 后可用；TLS 双机从 0.2.0 升级，子机自动跟随，对话、附件、搜索都在；两种升级方式都能回退到 0.2.0。没有实测：两台真实机器；真实 0.2.0 里带团队的升级（只有构造数据的测试）。
+
+**Round 184 在 tag 之后修的四处也不在 0.2.0 里**，随下一版发布，见下文。
+
+**需要人处理。**
+
+- 下一版的版本号和 tag。建议 0.3.0：它拒绝 0.1.x 的 Home，数据库也不能直接退回 0.2.0。如果想先单独发 0.2.0 的修补，从删除旧数据代码之前的 `c17d782d` 发 0.2.1。
+- 建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有发布工作流能发布。
+- 外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
+- 是否删除已合并的本地分支 `round-184`、`round-185` 和工作目录 `cafe-round-184`。
+
+**给台账维护者（只读，以下是建议；Round 183 的建议除下列各条外仍有效，见下文）。**
+
+```text
+#535｜建议改为 P1，复验后关闭。除台账现象外，root 指向主端口时附件和网络令牌会以明文发送。复验：TLS 网络里从中心节点给子机的 agent 发附件，两种端口写法都应收到；明文端口上不应出现 authorization 或 /api/artifacts。
+#533｜建议复验后关闭。子机离线时重启中心节点：daemon status 仍列出它，doctor 报 offline，改名成功且子机回来后生效；host forget 之后不再出现。
+#530 #531｜建议复验后关闭。错误码：互斥 conflicting_options，缺少配套选项 missing_option，其他参数错误 bad_request，需要确认 confirmation_required，文件已存在 file_exists，daemon 未运行 daemon_stopped，均带 next。
+#532｜建议复验后关闭（Round 183 已修，本轮逐条复跑通过）。
+#534｜建议复验后关闭。空串和空白都返回 400 empty_body 和 next，notice 相同，不建 Thread。
+#536｜建议改判据后关闭：GET /api/agents/stats 没有任何使用者，已删除，现在返回 404。
+#537｜建议改判据后关闭：config set knownDaemons.* / pinnedDaemons.* 一律拒绝（合法地址也拒绝），改用 cafe host address，它会核对地址。手写的错误值会指出键名。
+#538｜建议复验后关闭。list --all 列出所有存在的频道，含只有隐藏标记的和 agent 声明的；unhide 之后，没有对话也没有 agent 使用的频道不再列出，因为它已不存在。
+#492｜建议改判据后关闭：daemon 未运行时 cafe daemon status 返回 1，JSON 仍有 running:false。
+#457｜建议现在关闭：0.2.0 已在 npm 上，发布工作流从 npm 重新下载并冒烟通过，GitHub Release 已建。
+#495 #473｜建议复验后关闭。
+#376 #474｜ssh1 连不上，建议由维护者按隔离环境的证据关闭。
+#482｜决定不改，约 12-25 之后复验。
+```
+
 ### Round 184 — 台账新条目全部处理，机器名单落盘，发布后自动验证
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
