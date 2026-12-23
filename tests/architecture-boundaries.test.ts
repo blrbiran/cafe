@@ -35,7 +35,7 @@ it("detects direct, re-exported, and literal dynamic runtime dependencies", () =
  */
 const storeDir = join(import.meta.dirname, "../packages/daemon/src/store");
 const storeAllowed = (name: string) =>
-  name === "@cafe/protocol" ||
+  name === "@cafe/protocol" || name === "@cafe/protocol/peer" || // the shared error type
   /^\.\/[\w-]+\.ts$/.test(name) ||          // a sibling domain
   name === "node:util" || name === "node:fs" || name === "node:sqlite"; // side-effect-free standard modules
 

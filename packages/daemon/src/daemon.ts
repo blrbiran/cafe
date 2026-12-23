@@ -371,7 +371,6 @@ const REGISTRY_CACHE_MS = 2_000;
 const WITHDRAWAL_CHUNK = 256;
 const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
-/** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
 /** #376 §3.5: the kv mark of the one replay of the Root's log after the legacy-history fix. */
 const LEGACY_REPLAY_MARK = "legacyHistoryReplay376";
 const CLOSED_HISTORY_SCAN = "closedHistoryRepair474";
@@ -3416,13 +3415,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   async setHostAddress(name: string, url: string | null): Promise<DaemonRecord & { verified?: boolean; error?: string; code?: string }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can set another Host's address");
+    const pin = url === null ? null : assertDaemonAddress(url).replace(/^ws:\/\//, "");
     const host = this.resolveHostId(name);
     if (!host) throw new RpcError("not_found", `no machine '${name}'\nnext: cafe daemon status lists the machines of this network`);
     if (host === this.host) throw new RpcError("bad_request", "this is the Root itself; set `advertise` instead");
     // A Host known only from config.yml (not seen since the Root started) has no live record.
     const view = (): DaemonRecord => this.daemons().find((d) => d.host === host) ??
       { host, displayName: host, aliases: [], legacyAliases: [], url: this.config.pinnedDaemons[host] ?? this.config.knownDaemons[host] ?? "", isRoot: false, online: false, lastSeenAt: 0 };
-    if (url === null) {
+    if (pin === null) {
       patchConfig(this.store.home, [[["pinnedDaemons", host], undefined]]);
       delete this.config.pinnedDaemons[host];
       const rec = this.daemonRecords.get(host);
@@ -3434,7 +3434,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log(`cleared pinned address for ${host}`);
       return view();
     }
-    const pin = assertDaemonAddress(url).replace(/^ws:\/\//, "");
     // Prove the new address before it reaches the children: a hand-typed Docker address is as useless
     // to them as a self-reported one (#75). The probe goes first, so "saved" is never shown for an
     // address the Root just failed to reach (#83), and a failed probe never overwrites the address a

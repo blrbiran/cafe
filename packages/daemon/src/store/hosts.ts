@@ -70,6 +70,7 @@ export interface EnrollmentPlan {
   replay?: InviteRedemptionRecord;
 }
 
+/** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
 export function revokedMessage(host: string): string {
   return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
 }

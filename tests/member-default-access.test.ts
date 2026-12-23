@@ -93,7 +93,7 @@ describe("member default access (v4-24)", () => {
 
     // The other member leaves: dev's directory is its own now. Same declared settings, new access.
     const alone = spec([m("dev", "worktrees/dev")]);
-    expect(() => sup.startTeam(roster, alone, true, alone.members)).toThrow(/access changed.*run cafe team sync/);
+    expect(() => sup.startTeam(roster, alone, true, alone.members)).toThrow(/access changed[^]*next: cafe team sync/);
     const up = await sup.syncTeam(roster, alone);
     expect(up.restarted).toContain("dev");
     await waitFor(() => launched(sup, "dev")?.spec.access === "workspace-write");

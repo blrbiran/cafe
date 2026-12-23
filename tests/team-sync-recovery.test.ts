@@ -346,7 +346,7 @@ describe("team sync recovery", () => {
     supervisor.startTeam(roster, rosterSpec([member("one", "one")]));
     await waitFor(() => supervisor.list().some((worker) => worker.running));
 
-    expect(() => supervisor.startTeam(roster, rosterSpec([{ ...member("one", "one"), agent: "claude" }]))).toThrow(/run cafe team sync/);
+    expect(() => supervisor.startTeam(roster, rosterSpec([{ ...member("one", "one"), agent: "claude" }]))).toThrow(/next: cafe team sync/);
     expect(supervisor.list()).toHaveLength(1);
   });
 

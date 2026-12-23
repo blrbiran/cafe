@@ -264,9 +264,9 @@ export const api = {
   saveConfig: (p: { advertise?: string | null; retentionDays?: number | null }) =>
     call<{ ok: boolean; restartRequired: boolean; pending: RuntimeConfig["pending"] }>("POST", "/api/config", p),
   doctor: () => call<{ ok: boolean; checks: DoctorCheck[] }>("GET", "/api/doctor"),
-  /** Upload one file before creating the Order; the returned metadata goes on the Order. */
   /** Refuse too many or too large files before any of them is uploaded, as the CLI does. */
   checkAttachments: (sizes: number[]) => call<{ ok: true }>("POST", "/api/artifacts/preflight", { sizes }),
+  /** Upload one file before creating the Order; the returned metadata goes on the Order. */
   uploadAttachment: (file: File, onProgress?: (pct: number) => void): Promise<Attachment> =>
     new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
