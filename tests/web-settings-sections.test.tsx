@@ -105,7 +105,8 @@ describe("Settings Host aliases (#489)", () => {
       fireEvent.click(scope.getByRole("button", { name: t.settingsAddAlias }));
       await within(drawer).findByRole("status");
       fireEvent.click(scope.getByRole("button", { name: `${t.removeAlias} old-alias` }));
-      await within(drawer).findByRole("status");
+      // The first edit's status line is still shown, so wait for the second request itself.
+      await waitFor(() => expect(edits).toHaveLength(2));
       const target = name === "remote" ? { host: "remote" } : {};
       expect(edits).toEqual([
         { path, body: { ...target, aliases: ["new-alias"], removeAliases: [] } },

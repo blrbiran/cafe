@@ -178,7 +178,7 @@ describe("read-only worker launch", () => {
     else process.env.FAKE_ARGS_FILE = saved;
     try {
       sup.start({ dir, args: ["--model", "fixture"] });
-      await waitForWorker(sup, dir, "running", 4000);
+      await waitForWorker(sup, dir, "running");
       await waitForArgv(argsFile, 1);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
         "--mode", "rpc", "--no-session", "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
