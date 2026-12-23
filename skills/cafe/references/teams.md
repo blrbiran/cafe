@@ -23,6 +23,9 @@ cafe channel list                                        # channels, Thread coun
 cafe channel threads <name> [--after <ms>]               # one channel's Threads (observer catch-up)
 ```
 
+- `.cafe` accepts only known fields; an unknown or misspelt one is an error that
+  names it. While the file is wrong, `sync` and `start` refuse and the running
+  team keeps the roster of its last sync; `cafe team stop` still works.
 - `to: <team>` reaches **only the orchestrator** (the team's front door). A
   fresh message in the team channel with no `to:` does the same. `to: <member>`
   assigns one member; `to: <duty>` asks the unique online member with that duty.

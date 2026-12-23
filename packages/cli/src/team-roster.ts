@@ -277,8 +277,10 @@ export function copyOfSyncedRoot(found: { rosterDir: string; team?: { name?: str
  * `team sync`, or, when the roster directory is gone, remove the team (nothing can be synced).
  */
 export function rosterDriftNext(rosterDir: string, drift: RosterDrift, team?: string): string {
-  return drift.dirGone
-    ? `cafe team remove ${shellWord(team ?? rosterDir)} to clear it (other teams are not affected)`
+  if (drift.dirGone) return `cafe team remove ${shellWord(team ?? rosterDir)} to clear it (other teams are not affected)`;
+  // A file that is missing or has a mistake cannot be applied: sync would only refuse it.
+  return drift.state !== "differs"
+    ? `${drift.state === "missing" ? "restore" : "fix"} the file, then run cafe team sync --dir ${shellWord(rosterDir)}`
     : `cafe team sync --dir ${shellWord(rosterDir)} to apply the file (it stops members the file no longer names), or restore the file`;
 }
 
@@ -291,7 +293,7 @@ export function rosterDriftBlock(rosterDir: string, drift: RosterDrift, team?: s
     ? "the .cafe file differs from the running team"
     : drift.state === "missing" ? "the running team's .cafe file is missing" : "the running team's .cafe file cannot be read";
   return [
-    `${head} (a daemon restart keeps the running team; \`cafe team sync --dir ${shellWord(rosterDir)}\` applies the file):`,
+    `${head} (a daemon restart keeps the running team; ${drift.state === "differs" ? `\`cafe team sync --dir ${shellWord(rosterDir)}\` applies the file` : rosterDriftNext(rosterDir, drift)}):`,
     ...(drift.state === "differs" ? lines.map((line) => `  ${line}`) : drift.state === "unreadable" ? [`  ${drift.error ?? ""}`] : []),
   ];
 }

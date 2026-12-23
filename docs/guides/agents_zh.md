@@ -19,7 +19,7 @@ concurrency: 1       # headless worker 进程数
 
 - 没有 `.cafe` 时：Customer（CLI、通过 skill 提问的 Claude Code / Codex）以目录名匿名工作；Barista（`serve`、`barista start`）需要显式身份，会提示 `cafe init`。
 - 目录名也叫 `.cafe` 的是 cafe 的数据目录（`~/.cafe`），不会被当成身份文件；`cafe init` 也不会覆盖它。
-- `.cafe` 解析失败时会指出文件路径、缺失字段和最小模板，而不是裸 `EISDIR` / ZodError。
+- `.cafe` 写错时会报出文件路径和其中的每一处错误。Cafe 不认识的字段也算错误，所以拼错的 `access` 不会被悄悄忽略。
 - Git 仓库里的 team `.cafe` 是运行时名册，内容会独立于分支合并变化。`cafe init` 会提示忽略它；运行 `cafe init --gitignore` 才会写入忽略规则。若名册仍被 Git 跟踪，`cafe team start` 和 `sync` 会警告。已有跟踪文件时，添加忽略规则后运行 `git rm --cached .cafe`，停止合并旧副本；工作区文件会保留。
 
 ## 作为 Customer

@@ -38,6 +38,8 @@ cafe team remove <team>    # stop managed workers and remove the roster; close o
 starts eligible new or reintroduced headless members and preserves a person's
 `team stop`. Use `--dry-run` before applying a change; it does not change the
 running roster or its workers. A daemon restart restores the last applied roster.
+If the file has a mistake, `sync` and `start` refuse and say what to fix, and the
+running team keeps the last applied roster; `cafe team stop` still works.
 In a Git repository, add `.cafe` to
 `.gitignore` so branch merges do not restore an older roster; `cafe init` gives
 the command, and team start/sync warn while it is tracked. A member may launch from a separate

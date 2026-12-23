@@ -33,7 +33,7 @@ cafe team stop             # 停掉被托管的成员；你的 TUI 会话不受�
 cafe team remove <team>    # 停掉托管成员并删除名册；请先关闭仍打开的团队终端
 ```
 
-`cafe team sync` 会在本机应用名册：符合条件的新成员或重新加入的 headless 成员会启动，之前由人用 `team stop` 停掉的成员保持停止。应用前用 `--dry-run` 查看变化；预览不改运行中的名册或进程。重启 Daemon 会恢复上次已应用的名册。
+`cafe team sync` 会在本机应用名册：符合条件的新成员或重新加入的 headless 成员会启动，之前由人用 `team stop` 停掉的成员保持停止。应用前用 `--dry-run` 查看变化；预览不改运行中的名册或进程。重启 Daemon 会恢复上次已应用的名册。如果文件写错了，`sync` 和 `start` 会拒绝并说明要改哪里，运行中的团队继续使用上次已应用的名册；`cafe team stop` 照常可用。
 
 Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，避免合并分支时恢复旧名册；`cafe init` 会提示命令，文件仍被跟踪时 `team start/sync` 也会警告。
 

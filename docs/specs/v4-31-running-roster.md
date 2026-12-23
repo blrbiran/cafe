@@ -36,7 +36,8 @@ the running team (only the started members become wanted), so starting members o
 never synced is not drift. Restore and sync start members one by one; nothing throws past a committed
 sync. Without `--dir`, a running team's root at or above the current directory wins over a file further
 up when its own `.cafe` is missing or unreadable (status then shows the running team and why the file
-cannot be used). A refused copy in `team sync` never triggers the invalid-roster safety stop.
+cannot be used). A refused copy in `team sync` never triggers the invalid-roster safety stop
+(Round 186 removed that stop: an invalid file changes nothing).
 `/api/teams[].rosterFile` is computed per request, not in `teams()`.
 
 ## 2. Rule

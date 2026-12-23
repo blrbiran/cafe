@@ -1,5 +1,9 @@
 # v4-32: Which members run is computed, not stored; a terminal takes a member over (r58)
 
+> Round 186 (`docs/superpowers/specs/2026-12-24-cafe-one-input-rule-design.md`) removed the safety stop of
+> an invalid roster and `stopUnsafeTeamWorkers`: a file that cannot be used changes nothing. Dry run is
+> `POST /api/team-sync {dryRun: true}`. The rest of this spec stands.
+
 Ledger: #311, #305, #306, #315, #318, #317, #307, #302 (doctor). Owner decisions 2026-12-03 (round 58).
 
 Status: **rev.3** (2026-12-03). The implementation review added startup gating, preservation of

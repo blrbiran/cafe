@@ -19,7 +19,7 @@ concurrency: 1       # headless worker processes
 
 - Without a `.cafe`: Customers (CLI, Claude Code / Codex through the skill) work anonymously under the directory name; Baristas (`serve`, `barista start`) need an explicit identity and are pointed at `cafe init`.
 - A directory named `.cafe` is cafe's data directory (`~/.cafe`), not an identity file; `cafe init` will not overwrite it.
-- A broken `.cafe` reports the file path, the missing field and a minimal template instead of a raw `EISDIR` / ZodError.
+- A broken `.cafe` is refused with the file path and every mistake in it. A field Cafe does not know is a mistake too, so a misspelt `access` is never silently ignored.
 - In a Git repository, a team `.cafe` is a runtime roster that can change outside a branch merge. `cafe init` prompts you to ignore it; use `cafe init --gitignore` to write the ignore entry. `cafe team start` and `sync` warn if the roster is tracked. For an already tracked roster, add the ignore entry and run `git rm --cached .cafe` to stop merging stale copies; this keeps the working file.
 
 ## As a Customer

@@ -384,7 +384,7 @@ describe("team setup guidance", () => {
     // v4-31: the running team (last sync) is still shown, with why its file cannot be read.
     const bothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status");
     expect(bothBad.status, bothBad.stderr).toBe(0);
-    expect(bothBad.stdout).toContain("the running team's .cafe file cannot be read");
+    expect(bothBad.stdout).toContain("the running team's .cafe file cannot be read (a daemon restart keeps the running team; fix the file, then run cafe team sync --dir ");
     expect(bothBad.stdout).toMatch(/line \d+, column \d+/);
     expect(bothBad.stdout).toMatch(/teamlab.*0\/4 online/);
 
