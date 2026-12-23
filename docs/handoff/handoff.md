@@ -81,64 +81,53 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 183 — 预验全部待复验条目，路由模型独立线程，发布改为工作流
+### Round 184 — 台账新条目全部处理，机器名单落盘，发布后自动验证
 
-**接续入口。** 选定的开发项都已完成并推送到 `main`；开工前用 `git log --oneline -5` 和 `gh run list -L 3` 看当前提交和 CI。按顺序：
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
-1. 测试者抽查下面的台账建议；有新问题先修。
-2. 所有者完成一次性发布设置（见“需要人处理”），再按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布 0.2.0。
-3. 确认 npm 上已有 0.2.0 后，删除旧数据迁移代码（§7 第一条），并关闭 #457。
+1. 如果 npm 上还不是 0.2.0：打开 `v0.2.0` 的 release 运行，看停在哪一步（等审批，或有失败任务）。缺少 runner 或 npm 较慢时重跑失败任务，不用新 tag。
+2. npm 上已是 0.2.0：确认运行里的 `verify` 和 `announce` 通过，然后删除旧数据迁移代码（§7 第一条），并建议关闭 #457。
+3. 测试者抽查下面的台账建议；有新问题先修。
 
-协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
+协议 10、schema v14 不变；未修改外部台账，未调用付费模型。
 
-**维护者的决定（2026-12-23）。** 旧数据迁移代码等 0.2.0 发布后再删。#376/#474 按隔离证据结案。npm 由 CI 发布，维护者点批准。
+**维护者的决定（2026-12-23）。** 按新方案处理全部条目；`cafe daemon status` 在 daemon 未运行时返回 1（改掉 Round 183 对 #492 的决定）；全部通过后由 agent 推送 `v0.2.0` tag，维护者只点批准。
 
-**预验。** 对 27 条待复验条目，在隔离 Home 里按台账的现象和判据逐条实跑当前 `main`，再加两三个相邻输入。主判据都满足，或与已记录的决定一致；相邻处发现十几个缺口，本轮已修：
+**#535 比台账写的严重。** 子机把中心节点的地址记成 `ws://`，下载附件时自己拼 `http://`。连 TLS 端口时失败；如果 `root` 写的是主端口，网络令牌和文件会以明文发出（用记录流量的代理证实）。现在所有发往其他机器的请求都走 `daemon.hostRequest(机器名, 路径)`，地址、加密和令牌只在这一处决定。附件改为边收边写盘，不再整个放进内存。
 
-- 空选项等于没写：`ask --to ""` 会发给路由器挑的 agent，`inbox --as ""` 返回全部。现在所有命令的空参数和空选项都直接报错。
-- 空白的 `cafe reply` 会用空答案结束订单，现在拒绝。
-- 子机正在原地换版本的瞬间执行 `daemon restart`，会误报失败，现在会等它。
-- 错误码和下一步：团队启动保留 `write_scope_overlap`；名册有改动时返回 `team_sync_required`；未知 Thread 加 `--order` 统一为 `not_found`；提示里的路径带引号、带 `--dir`，可直接粘贴。
-- 只读目录不再露出 Node 原文；`claude uninstall` 失败时退出码非 0；`host address` 核对失败会说明；证书不含该地址时直接说原因；回执带附件名。
+**#533 机器名单。** 中心节点重启后，离线的机器会从状态、doctor 和改名里消失。原因是名单只在内存里，别处各自用配置拼凑。现在中心节点把名单存进数据库的键值表，启动时读回；五处拼凑的代码删掉了。设计见 [`2026-12-23-cafe-machine-list-design.md`](../superpowers/specs/2026-12-23-cafe-machine-list-design.md)。代价：不再使用的机器会一直列为离线，直到执行 `cafe host forget`。
 
-**启动慢。** 本机日志有过 20、54、72 秒的启动。路由模型的 SDK 加载时会占住整个进程，而且发生在监听端口之前。现在它在独立线程里加载：开始监听的时间从 0.43–0.90 秒降到 0.02–0.11 秒，加载期间主线程最长停 7 毫秒。那三次慢启动没有分段记录，所以只能说这很可能是原因；以后超过 5 秒的启动会在日志里写明时间花在哪里。
+**#530/#531 命令行参数。** 互斥和依赖的选项改为在选项上声明，命令执行前统一检查；命令组里不再有不带错误码的报错，有测试守住。
 
-**依赖。** Pi SDK 从 1.5.2 升到 1.11.0，其余只取补丁。真实 Pi 1.11.0 和 OMP 19.8.11 通过只读检查，并各跑通一次对话框上限的订单（脚本模型）。zod 4、vite 8 等大版本没有升级。
+**其余小修。** #534 空白消息由 daemon 拒绝；#536 删除没人用的接口；#537 机器地址只能用 `cafe host address` 设置，配置文件里写错会指出键名；#538 `channel list --all` 列出所有存在的频道；daemon 停止时 doctor 也提示未知配置键；`team relocate` 找不到名册时给出下一步。
 
-**发布工作流。** `.github/workflows/release.yml`：推送 `v*` tag 后跑 CI 和 `gate:release`，维护者批准后上传测试过的那个包。手动运行是演练，不上传。第一次演练发现，发布冒烟依赖本机的 Ollama 才能启动 OMP，已改为测试自带模型配置；第二次演练全部通过（run 51308029712）。真正的上传和可信发布登记还没有试过，只有第一次发布时才能验证。写入量检查（page gate）只比较上一个提交，发布提交没改 `packages/` 时会跳过。
+**发布工作流。** 新增两步：上传后从 npm 重新下载，确认与测试过的包逐字节一致，再在全新的机器上安装并冒烟；然后用 `docs/releases/v<版本>.md` 创建 GitHub Release。手动运行仍是演练，不上传，也不建 Release。五处“0.2.0 还没发布”的说明已删除。
 
-**文档。** §7 逐条对照代码核实，删掉已完成的，只留真正没做的。
+**评审。** 独立评审查出四处，均已修：发布后验证在没有依赖的机器上必然失败；中心节点会用从未连通的固定地址去下载；配置检查可能拒绝旧版本存下的地址，导致 daemon 起不来；下载中断留下的文件不会被清理。
 
-**验证。** 本机全量 3249 条通过，唯一失败是本轮新测试的写法错误，改正后该文件 24/24。类型检查、路由评测 74/74、发布冒烟通过；`92f29103` 的主 CI 8 个任务和发布演练全绿，演练里又在 Linux 上跑了全量、多 Host 压力和从 npm 旧版升级。本机 daemon 已换成 `e5b7af92` 并重启，doctor 全部通过；之后只改了测试和文档。没有实测：加入途中崩溃、复制的 Home、两台机器的 IPv6。
+**验证。** @@VERIFY@@
 
-**需要人处理。** 发布前由所有者做一次设置：GitHub 新建 `npm` 环境并指定审批人，npmjs.com 登记可信发布（步骤见 `CONTRIBUTING_zh.md`）。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
+**已知但没有修。** 带空格的显示名不能用在 `--to agent@显示名` 里；明文模式的中心节点使用 IPv6 `advertise` 时没有提示。
 
-主目录里有两个未跟踪的测试残留：`att.txt`，以及名字是两个空格的文件夹（里面只有一个 `att.txt`），内容都是 “hello”，由本轮子任务误建。删除需要用户同意，已经问过，还没有答复；在此之前不要在主目录执行 `git add -A`。
+**需要人处理。** 外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。首次发布成功后，建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有这个工作流能发布。
 
-**已知但没有修的小问题**（预验时看到，影响小，未记入台账）：
-
-- `cafe host invite --name "Lab Box"` 这样带空格的显示名，不能用在 `--to agent@Lab Box` 里；网络指南说显示名可以用作地址。
-- 目录里没有 `.cafe` 时，`cafe team relocate` 只返回 `failed`，没有下一步。
-- daemon 停止时，`cafe doctor` 不提示配置文件里的未知键。
-- 配置有误时，`cafe daemon start --json` 返回 `failed`，而 `cafe daemon run` 返回 `bad_config`。
-- 明文模式的 Hub 使用 IPv6 `advertise` 时没有相应提示。
-
-**给台账维护者（只读，以下是建议，取代前两轮的建议）。**
+**给台账维护者（只读，以下是建议；Round 183 的建议除下列各条外仍有效，见 [`history.md`](history.md)）。**
 
 ```text
-以下条目已在隔离 Home 用当前 main 实跑，原判据满足，建议抽查后关闭：
-#499 #502 #503 #504 #505 #506 #507 #508 #509 #510 #511 #514 #516 #517 #519 #520 #521 #522 #523 #524 #525 #527 #528 #529
-#495｜建议复验后关闭。真实 Pi 1.7.0/1.11.0 和 OMP 19.4.1/19.8.11 的订单拒绝原因均以 dialog_limit 开头。
-#473｜建议复验后关闭。CI 在真实 launchd 和 systemd 下冷启动只读 Pi/OMP 并重启复查，持续通过。复验请停掉 Ollama。原现场的超时没有再现，根因不作结论。
-#376/#474｜维护者决定按隔离证据结案。未核对的部分：ssh1 上原来的四笔订单（ssh1 无法连接）。再遇到同样现象请重开并附 cafe doctor 输出。
-#482｜决定不改：旧身份的行 7 天后自然消失。约 12-25 之后复验。
-#492｜决定不改：cafe daemon status 是查询，未运行也返回 0。
-#457｜等 0.2.0 发布后关闭。
-新增（均已修，请按需记账）｜空选项被当成没写，ask --to "" 会发给别的 agent；空白 cafe reply 会结束订单；子机换版本瞬间 daemon restart 误报失败；cafe claude uninstall 失败仍返回 0；配置了路由模型时 daemon 启动被模型运行时加载阻塞。
-复验时请注意新行为：任何命令的空参数或空选项都返回 bad_request；名册与运行中的团队不一致时 team start 返回 team_sync_required（原为 conflict）。
+#535｜建议改为 P1，复验后关闭。除台账现象外，root 指向主端口时附件和网络令牌会以明文发送。复验：TLS 网络里从中心节点给子机的 agent 发附件，两种端口写法都应收到；明文端口上不应出现 authorization 或 /api/artifacts。
+#533｜建议复验后关闭。子机离线时重启中心节点：daemon status 仍列出它，doctor 报 offline，改名成功且子机回来后生效；host forget 之后不再出现。
+#530 #531｜建议复验后关闭。错误码：互斥 conflicting_options，缺少配套选项 missing_option，其他参数错误 bad_request，需要确认 confirmation_required，文件已存在 file_exists，daemon 未运行 daemon_stopped，均带 next。
+#532｜建议复验后关闭（Round 183 已修，本轮逐条复跑通过）。
+#534｜建议复验后关闭。空串和空白都返回 400 empty_body 和 next，notice 相同，不建 Thread。
+#536｜建议改判据后关闭：GET /api/agents/stats 没有任何使用者，已删除，现在返回 404。
+#537｜建议改判据后关闭：config set knownDaemons.* / pinnedDaemons.* 一律拒绝（合法地址也拒绝），改用 cafe host address，它会核对地址。手写的错误值会指出键名。
+#538｜建议复验后关闭。list --all 列出所有存在的频道，含只有隐藏标记的和 agent 声明的；unhide 之后，没有对话也没有 agent 使用的频道不再列出，因为它已不存在。
+#492｜建议改判据后关闭：daemon 未运行时 cafe daemon status 返回 1，JSON 仍有 running:false。
+#457｜npm 上有 0.2.0 后关闭。
+#482｜决定不改，约 12-25 之后复验。
 ```
 
-Earlier rounds (Round 182 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 183 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
