@@ -41,10 +41,10 @@ const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((
 /**
  * v4-31 (#302): find the roster for a team command. An explicit --dir is used as given. Otherwise the
  * nearest .cafe upward, unless it is a copy of a running team's roster (a git worktree inside it): then
- * `read` uses the running roster with a note and `change` refuses with both --dir choices. The synced
- * (running) team is returned too; a roster whose file is missing or unreadable still has it.
+ * `read` uses the running roster with a note; `change` and `stop` refuse with both --dir choices. The
+ * synced (running) team is returned too; only `change` needs a file it can read.
  */
-async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change") {
+async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop") {
   const synced = await fetchSyncedRosters();
   const explicit = o.teamDir ?? o.dir;
   const fromFile = (dir: string) => {
@@ -52,7 +52,8 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
     try {
       return { ...rosterAt(dir), running };
     } catch (error) {
-      if (!running || purpose === "change") throw error;
+      if (!running) throw error;
+      if (purpose === "change") throw teamKeepsRunning(error as Error, running.rosterDir);
       return { rosterDir: resolve(dir), team: { name: running.team, channel: running.channel, agent: running.agent, members: running.members } as LocalTeamRoster, ignored: [] as string[], running };
     }
   };
@@ -71,21 +72,20 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
   const root = found.rosterDir ? copyOfSyncedRoot({ rosterDir: found.rosterDir, team: found.team }, synced) : undefined;
   if (root) {
     const copy = join(found.rosterDir!, ".cafe");
-    if (purpose === "change") throw new PlainCliError("roster_copy", `${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
+    if (purpose !== "read") throw new PlainCliError("roster_copy", `${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
     console.error(`note: ${copy} is a copy (for example a git worktree); using the team roster at ${root.rosterDir}`);
     return fromFile(root.rosterDir);
   }
   const located = rosterAtFromCwd(process.cwd());
   return { ...located, running: syncedRosterAt(located.rosterDir, synced) };
 }
+/** The file was refused, nothing was applied: say so, with the way to stop the team at once. */
+const teamKeepsRunning = (error: Error, rosterDir: string) => new PlainCliError("bad_request",
+  `${error.message.trimEnd()}\nThe running team is unchanged: it keeps the roster of its last sync. To stop it now: cafe team stop --dir ${quoteShellArg(rosterDir)}\nnext: fix the file, then run cafe team sync --dir ${quoteShellArg(rosterDir)}`);
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;
 
-/** #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk. */
-function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }): Promise<unknown> {
-  return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
-}
 
 const team = program.command("team").description("agent teams declared in .cafe");
 team
@@ -181,9 +181,9 @@ team
     // The daemon publishes the roster from disk even when only TUI members remain, so a team that
     // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
     const publish = selected;
-    const launched = publish.length ? await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) }) : [];
+    const launched = publish.length ? await api<SupervisedWorker[]>("/api/team-start", { method: "POST", body: JSON.stringify({ rosterDir, members: publish.map((m) => m.name) }) }) : [];
     const requested = new Set(missingHeadless.map((m) => m.name));
-    const states = Array.isArray(launched) ? (launched as SupervisedWorker[]).filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member)) : [];
+    const states = Array.isArray(launched) ? launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member)) : [];
     const readiness = new Map<string, boolean>();
     const extensionReady = (kind: string): boolean => {
       if (kind !== "pi" && kind !== "omp") return false;
@@ -407,8 +407,8 @@ team
       if (!members && names.length > 1) throw new PlainCliError("no_roster", "cannot validate member names without a saved roster\nnext: stop one member at a time, or stop the whole team");
       known = members?.map((member) => member.name) ?? names;
     } else {
-      const found = await locateRoster(o, "change").catch((error: Error) => {
-        if (/looks like a copy/.test(error.message)) throw error;
+      const found = await locateRoster(o, "stop").catch((error: Error) => {
+        if (error instanceof PlainCliError && error.code === "roster_copy") throw error;
         if (discoverTeamRoster(process.cwd()).rosterDir) throw error;
         return undefined;
       });
@@ -454,52 +454,38 @@ team
   .action(async (o) => {
     if (!o.dryRun) await ensureDaemon();
     await requireProtocol();
-    const rosterPath = o.teamDir ?? o.dir;
-    let rosterDir = resolve(rosterPath ?? process.cwd());
-    const safetyOnly = rosterPath === undefined;
-    let located = false;
-    try {
-      const selected = await locateRoster(o, "change");
-      rosterDir = selected.rosterDir;
-      located = true;
-      const { team: spec, ignored } = selected;
-      if (o.dryRun) {
-        const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/baristas", {
-          method: "POST", body: JSON.stringify({ dir: rosterDir, members: spec.members.map((member) => member.name), sync: true, dryRun: true }),
-        });
-        const lines = [
-          ["would stop", plan.stopped], ["would restart", plan.restarted], ["would start", plan.started], ["stays stopped", plan.staysStopped],
-        ].flatMap(([label, names]) => Array.isArray(names) && names.length ? [`${label}: ${names.join(", ")}`] : []);
-        return out(lines.join("\n") || "no member process changes", plan);
-      }
-      const trackedWarning = trackedRosterWarning(rosterDir);
-      if (trackedWarning) console.error(trackedWarning);
-      if (ignored.length) console.error(tuiAccessNotice(ignored));
-      // v4-31 (#301): say before applying which running members the file no longer names.
-      const leaving = selected.running?.file.state === "differs" ? selected.running.file.onlyRunning : [];
-      if (leaving.length) console.error(`this sync stops ${leaving.join(", ")}: not in the .cafe file`);
-      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }) as {
-        publishPending?: boolean; desired?: string[]; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
-      };
-      const desired = result.desired ? new Set(result.desired) : undefined;
-      const accessNotice = defaultAccessNotice(spec.members, rosterDir, desired);
-      if (accessNotice) console.error(accessNotice);
-      const restarted = new Set(result.restarted ?? []);
+    const { rosterDir, team: spec, ignored, running } = await locateRoster(o, "change");
+    if (o.dryRun) {
+      const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/team-sync", {
+        method: "POST", body: JSON.stringify({ rosterDir, dryRun: true }),
+      });
       const lines = [
-        `roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`,
-        ...((result.stopped ?? []).filter((n) => !restarted.has(n)).length ? [`stopped: ${(result.stopped ?? []).filter((n) => !restarted.has(n)).join(", ")}`] : []),
-        ...(restarted.size ? [`restarted (settings changed): ${[...restarted].join(", ")}`] : []),
-        ...(result.started?.length ? [`started: ${result.started.join(", ")}`] : []),
-        ...(result.notStarted ?? []).map((n) => `could not start ${n.member}: ${n.reason}`),
-      ];
-      out(lines.join("\n"), result);
-    } catch (error) {
-      // v4-31 (review): a refused copy is the person's choice to make, not a broken roster.
-      if (located || o.dryRun || /looks like a copy of the team roster/.test((error as Error).message)) throw error;
-      // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
-      await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
-      throw error;
+        ["would stop", plan.stopped], ["would restart", plan.restarted], ["would start", plan.started], ["stays stopped", plan.staysStopped],
+      ].flatMap(([label, names]) => Array.isArray(names) && names.length ? [`${label}: ${names.join(", ")}`] : []);
+      return out(lines.join("\n") || "no member process changes", plan);
     }
+    const trackedWarning = trackedRosterWarning(rosterDir);
+    if (trackedWarning) console.error(trackedWarning);
+    if (ignored.length) console.error(tuiAccessNotice(ignored));
+    // v4-31 (#301): say before applying which running members the file no longer names.
+    const leaving = running?.file.state === "differs" ? running.file.onlyRunning : [];
+    if (leaving.length) console.error(`this sync stops ${leaving.join(", ")}: not in the .cafe file`);
+    const result = await api<{
+      publishPending?: boolean; desired?: string[]; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
+    }>("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir }) });
+    const desired = result.desired ? new Set(result.desired) : undefined;
+    const accessNotice = defaultAccessNotice(spec.members, rosterDir, desired);
+    if (accessNotice) console.error(accessNotice);
+    const restarted = new Set(result.restarted ?? []);
+    const stopped = (result.stopped ?? []).filter((name) => !restarted.has(name));
+    const lines = [
+      `roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`,
+      ...(stopped.length ? [`stopped: ${stopped.join(", ")}`] : []),
+      ...(restarted.size ? [`restarted (settings changed): ${[...restarted].join(", ")}`] : []),
+      ...(result.started?.length ? [`started: ${result.started.join(", ")}`] : []),
+      ...(result.notStarted ?? []).map((n) => `could not start ${n.member}: ${n.reason}`),
+    ];
+    out(lines.join("\n"), result);
   });
 team
   .command("relocate <oldRosterDir> <newRosterDir>")

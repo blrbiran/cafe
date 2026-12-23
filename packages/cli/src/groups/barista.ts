@@ -36,6 +36,8 @@ barista
     const native = BRIDGED_AGENTS.includes(o.agent);
     if (o.model && o.agent && !native) throw usageError(command, "--model is for --agent codex or claude");
     assertTuiAgent(command, o);
+    if (o.member && (o.agent || o.write || o.model || o.tui || o.thread)) throw usageError(command, "--member takes its runtime and access from the team .cafe; set them there and run cafe team sync");
+    if (o.teamDir && !o.member) throw usageError(command, "--team-dir needs --member");
     // Starting an agent is a person asking for cafe to run, even after a `cafe daemon stop`.
     await ensureDaemon({ explicit: true });
     const dir = resolve(o.dir);
@@ -56,11 +58,11 @@ barista
       ...(o.model ? { model: o.model } : {}),
       ...(o.tui ? { tui: true } : {}),
       ...(o.thread ? { thread: o.thread } : {}),
-      ...(o.member ? { member: o.member } : {}),
-      ...(o.teamDir ? { teamDir: resolve(o.teamDir) } : {}),
     };
     if (o.member) await requireProtocol();
-    const target = await api<SupervisedWorker[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
+    const target = o.member
+      ? await api<SupervisedWorker[]>("/api/team-start", { method: "POST", body: JSON.stringify({ rosterDir: resolve(o.teamDir ?? dir), members: [o.member] }) })
+      : await api<SupervisedWorker[]>("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
     const initial = target.find((worker) => worker.member === (o.member || undefined));
     if (!initial) throw new PlainCliError("not_found", "no background worker was requested for this member\nnext: cafe team status or cafe barista list");
     const runtime = initial.agent ?? o.agent ?? "pi";

@@ -69,7 +69,6 @@ describe("team start never learns an executable from the request body", () => {
       list: () => [],
       commitRosterWriteScopes: () => {},
       pendingTeamRelocation: () => undefined,
-      stopUnsafeTeamWorkers: async () => ({ stopped: [], pending: [] }),
       startTeam: (dir: string, team: (typeof calls)[number]["team"]) => {
         calls.push({ dir, team });
         return [];
@@ -83,10 +82,10 @@ describe("team start never learns an executable from the request body", () => {
 
     const post = (fields: Record<string, unknown>) =>
       new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = fetch(`http://${d.addr}/api/baristas`, {
+        const req = fetch(`http://${d.addr}/api/team-start`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ dir: roster, ...fields }),
+          body: JSON.stringify({ rosterDir: roster, ...fields }),
         });
         req.then(
           async (res) => resolve({ status: res.status, body: await res.text() }),
@@ -95,9 +94,8 @@ describe("team start never learns an executable from the request body", () => {
       });
 
     // A roster-shaped body (the form older CLIs sent) is refused outright: only names select.
-    const shaped = await post({ team: { agent: "codex", channel: "hijacked", members: [{ name: "dev1", bin: "/bin/sh", agent: "codex" }] } });
+    const shaped = await post({ members: [{ name: "dev1", bin: "/bin/sh", agent: "codex" }] });
     expect(shaped.status, shaped.body).toBe(400);
-    expect(shaped.body).toContain("unknown field(s): team");
     expect(calls).toHaveLength(0);
 
     const ok = await post({ members: ["dev1"] });
@@ -138,10 +136,10 @@ describe("team start never learns an executable from the request body", () => {
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;
 
-    const res = await fetch(`http://${d.addr}/api/baristas`, {
+    const res = await fetch(`http://${d.addr}/api/team-sync`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dir: roster, members: ["orch"], sync: true }),
+      body: JSON.stringify({ rosterDir: roster }),
     });
     expect(res.status, await res.text()).toBe(200);
     expect(started).toBe(0);
@@ -160,7 +158,6 @@ describe("team start never learns an executable from the request body", () => {
       list: () => [],
       commitRosterWriteScopes: () => {},
       pendingTeamRelocation: () => undefined,
-      stopUnsafeTeamWorkers: async () => ({ stopped: [], pending: [] }),
       startTeam: (_dir: string, team: (typeof calls)[number]["team"]) => {
         calls.push({ team });
         return [];
@@ -172,10 +169,10 @@ describe("team start never learns an executable from the request body", () => {
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;
 
-    const res = await fetch(`http://${d.addr}/api/baristas`, {
+    const res = await fetch(`http://${d.addr}/api/team-start`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dir: roster, members: ["human"] }),
+      body: JSON.stringify({ rosterDir: roster, members: ["human"] }),
     });
     expect(res.status, await res.text()).toBe(200);
     expect(calls).toHaveLength(1);

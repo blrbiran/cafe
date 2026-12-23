@@ -1325,66 +1325,6 @@ export class Supervisor {
     return { committedHash, restarted, stopped: [...stopped], started, pending: [], desired: [...desiredNow], ...(notStarted.length ? { notStarted } : {}) };
   }
 
-  async stopUnsafeTeamWorkers(rosterDir: string, team?: TeamSpec): Promise<{ stopped: string[]; pending: string[] }> {
-    const canonical = canonicalPathOrMissing(rosterDir);
-    const unsafe = this.workers.filter((worker) => {
-      if (worker.rosterDir !== canonical) return false;
-      const member = team?.members.find((entry) => entry.name === worker.member);
-      if (!member || member.mode !== "headless") return true;
-      if (worker.writeScope && effectiveMemberAccess(member, team!.members) !== "write") return true;
-      try {
-        const path = validateMemberPath(this.store, canonical, member.name, member.dir).realPath;
-        if (path !== worker.cwd) return true;
-        return this.directoryReplaced(worker, path) || (!!worker.writeScope && !sameWriteDirectory(worker.writeScope, captureWriteScope(path)));
-      } catch { return true; }
-    });
-    const groups = unsafe.flatMap((worker) => worker.child?.pid ? [{ pid: worker.child.pid, member: worker.member!, startedAt: worker.startedAt, scope: worker.writeScope }] : []);
-    const states = this.syncStates();
-    const prior = states[canonical];
-    const terminal = this.terminalHeld(canonical);
-    const invalidRosterMembers = team ? [] : prior?.spec.members.filter((member) => member.mode !== "tui").map((member) => member.name) ?? [];
-    const held = new Set([...invalidRosterMembers, ...terminal, ...unsafe.map((worker) => worker.member!)]);
-    if (held.size) {
-      const targetHash = team ? createHash("sha256").update(JSON.stringify(team)).digest("hex") : "invalid-roster";
-      const nextState = prior ?? { rosterRootId: createHash("sha256").update(canonical).digest("hex"), rosterDir: canonical, committedHash: "", spec: { members: [] }, members: {} };
-      // v4-32 (2.4): a safety stop holds these members (and any terminal-held member of the roster) until
-      // a committed sync; nothing here is a person's stop.
-      const heldNow = new Set([...(nextState.held ?? []), ...held]);
-      nextState.held = [...heldNow];
-      states[canonical] = {
-        ...nextState,
-        intent: {
-          rosterRootId: prior?.rosterRootId ?? createHash("sha256").update(canonical).digest("hex"),
-          fromPath: canonical, committedHash: prior?.committedHash ?? "", targetHash, phase: "stopping",
-          affectedGroups: groups, staleTuiReservationIds: [],
-        },
-        pendingSpec: undefined,
-      };
-      this.writeSyncStates(states);
-      this.interruptedTeamRestores.delete(canonical);
-      for (const worker of unsafe) if (worker.member) this.onTeamMemberStopping?.(canonical, worker.member);
-    }
-    for (const worker of unsafe) this.kill(worker);
-    this.workers = this.workers.filter((worker) => !unsafe.includes(worker));
-    if (unsafe.length) { this.save(); this.saveRuntime(); }
-    const pending: string[] = [];
-    await Promise.all(groups.map(async ({ pid, member }) => {
-      if (!(await waitGone(pid, this.graceMs + 500))) pending.push(member);
-    }));
-    for (const [pid, entry] of this.retiringWriters) {
-      if (entry.dir === canonical && probeGroup(pid) !== "gone" && !groups.some((group) => group.pid === pid)) pending.push(entry.writeScope.path);
-    }
-    if (held.size) {
-      const updated = this.syncStates();
-      const state = updated[canonical]!;
-      if (pending.length) state.intent!.phase = "stop-pending";
-      else state.intent = undefined;
-      updated[canonical] = state;
-      this.writeSyncStates(updated);
-    }
-    return { stopped: unsafe.map((worker) => worker.member!), pending };
-  }
-
   /** Stop supervised workers of one team, optionally one member. Never touches a TUI or plain Barista. */
   async relocateTeam(input: {
     rosterRootId: string;

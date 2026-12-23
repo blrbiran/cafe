@@ -51,10 +51,10 @@ team:
     const d = await startDaemon("tui-migration", { home, mode: "root", noSupervisor: false });
     cleanup.push(d.stop);
     expect(d.daemon.supervisor).toBeDefined();
-    const post = (sync: boolean) => fetch(`http://${d.addr}/api/baristas`, {
+    const post = (sync: boolean) => fetch(`http://${d.addr}/api/team-${sync ? "sync" : "start"}`, {
       method: "POST",
       headers: { authorization: "Bearer t0k", "content-type": "application/json" },
-      body: JSON.stringify({ dir, members: ["mon"], sync }),
+      body: JSON.stringify({ rosterDir: dir, ...(sync ? {} : { members: ["mon"] }) }),
     });
     const sync = await post(true);
     expect(await sync.json()).toMatchObject({ published: true, team: "repo" });

@@ -259,18 +259,6 @@ describe("team sync recovery", () => {
     expect(Object.values(state)[0]!.stopped).toContain("one");
   });
 
-  it("safety-stops saved workers when the roster directory has been removed", async () => {
-    const { roster, makeSupervisor } = fixture();
-    const supervisor = makeSupervisor();
-    supervisor.startTeam(roster, rosterSpec([member("one", "one")]));
-    await waitFor(() => supervisor.list().some((worker) => worker.running));
-    rmSync(roster, { recursive: true, force: true });
-
-    const result = await supervisor.stopUnsafeTeamWorkers(roster);
-    expect(result.stopped).toEqual(["one"]);
-    expect(supervisor.list()).toEqual([]);
-  });
-
   it("keeps TUI directory reservations stale when the roster becomes invalid", () => {
     const { roster, makeSupervisor } = fixture();
     const supervisor = makeSupervisor();

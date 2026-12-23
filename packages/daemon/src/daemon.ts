@@ -7,7 +7,7 @@ import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation } from "./domain/assignment-evidence.ts";
@@ -2698,19 +2698,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.noteChannelConflict(next);
     this.notifyRosterChange(current, next, opts);
     if (this.isRoot) for (const child of this.children.values()) if (child !== from) child.notify(Methods.teamUpsert, { team: next });
-  }
-
-  /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
-  savedRosterAncestor(start: string): string | undefined {
-    const owners = this.rosterOwners();
-    const paths = new Set(Object.values(owners).map(canonicalPathOrMissing));
-    let dir = canonicalPathOrMissing(start);
-    while (!paths.has(dir)) {
-      const parent = dirname(dir);
-      if (parent === dir) return undefined;
-      dir = parent;
-    }
-    return dir;
   }
 
   quarantineTeamRoster(rosterDir: string): string[] {

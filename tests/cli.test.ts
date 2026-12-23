@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { formatApiError } from "../packages/cli/src/errors.ts";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
@@ -146,7 +146,7 @@ it.each(["online", "replaced", "unavailable"])("observes only the requested memb
     paths.push(`${req.method} ${req.url}`);
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ protocolVersion: PROTOCOL_VERSION }));
-    if (req.url === "/api/baristas" && req.method === "POST") return res.end(JSON.stringify([other, worker]));
+    if (req.url === "/api/team-start" && req.method === "POST") return res.end(JSON.stringify([other, worker]));
     if (req.url === "/api/baristas" && req.method === "GET") {
       if (expected === "unavailable") return res.writeHead(503).end("{}");
       return res.end(JSON.stringify([other, expected === "replaced" ? { ...ready, instanceId: "request-2" } : ready]));
@@ -161,7 +161,7 @@ it.each(["online", "replaced", "unavailable"])("observes only the requested memb
   const rows = JSON.parse(result.stdout);
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({ member: "worker", instanceId: "request-1", observation: expected });
-  expect(paths.filter((path) => !path.endsWith("/health"))).toEqual(["POST /api/baristas", "GET /api/baristas"]);
+  expect(paths.filter((path) => !path.endsWith("/health"))).toEqual(["POST /api/team-start", "GET /api/baristas"]);
 });
 
 it("bounds health reads after a Barista start was already accepted", async () => {
@@ -196,7 +196,7 @@ it("team start describes the receipt, not a subsequent same-member launch", asyn
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ host: "local", protocolVersion: PROTOCOL_VERSION }));
-    if (req.url === "/api/baristas" && req.method === "POST") return res.end(JSON.stringify([worker]));
+    if (req.url === "/api/team-start" && req.method === "POST") return res.end(JSON.stringify([worker]));
     if (req.url === "/api/baristas") return res.end(JSON.stringify(++reads === 1 ? [] : [{ ...worker, instanceId: "replacement", startup: { phase: "needs_attention" } }]));
     return res.end("[]");
   });
@@ -388,14 +388,14 @@ describe("team setup guidance", () => {
     expect(bothBad.stdout).toMatch(/line \d+, column \d+/);
     expect(bothBad.stdout).toMatch(/teamlab.*0\/4 online/);
 
-    const stopUnsafe = vi.spyOn(d.daemon.supervisor!, "stopUnsafeTeamWorkers");
-    try {
-      const badSync = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "sync");
-      expect(badSync.status).toBe(1);
-      expect(stopUnsafe).toHaveBeenCalledWith(realpathSync(roster));
-    } finally {
-      stopUnsafe.mockRestore();
-    }
+    // Round 186: the refused sync says the team keeps running, and stop does not need the file.
+    const badSync = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "sync");
+    expect(badSync.status).toBe(1);
+    expect(badSync.stderr).toContain("The running team is unchanged");
+    expect(badSync.stderr).toContain("cafe team stop --dir");
+    expect(d.daemon.supervisor!.heldMembers(roster)).toEqual([]);
+    const stop = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "stop");
+    expect(stop.status, stop.stderr).toBe(0);
 
     const doctorBothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "--json", "doctor");
     const identity = JSON.parse(doctorBothBad.stdout).checks.find((check: { name: string }) => check.name === "identity");

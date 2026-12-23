@@ -463,7 +463,7 @@ describe("supervisor teams (v4-11)", () => {
     expect(restarted.syncedRosters()[0]).not.toHaveProperty("restoreFailures");
   });
 
-  it("stops removed and narrowed workers during sync without starting new members", async () => {
+  it("sync restarts a narrowed worker read-only and stops a removed one", async () => {
     const { home, roster } = setup();
     for (const dir of ["dev1", "dev2", "new"]) mkdirSync(join(roster, dir));
     const sup = supervisor(home);
@@ -477,10 +477,9 @@ describe("supervisor teams (v4-11)", () => {
       { ...configured.members[0]!, access: "read-only" as const },
       { ...configured.members[1]!, name: "new", dir: "new" },
     ] };
-    const result = await sup.stopUnsafeTeamWorkers(roster, next);
-    expect(result.stopped.sort()).toEqual(["dev1", "dev2"]);
-    expect(result.pending).toEqual([]);
-    expect(sup.list()).toEqual([]);
+    const result = await sup.syncTeam(roster, next);
+    expect(result).toMatchObject({ stopped: expect.arrayContaining(["dev1", "dev2"]), restarted: ["dev1"], started: ["new"], pending: [] });
+    expect(sup.list().map((worker) => [worker.member, worker.access === "workspace-write"]).sort()).toEqual([["dev1", false], ["new", true]]);
   });
 
   it("holds the write directory while the stopped worker group is still exiting", async () => {

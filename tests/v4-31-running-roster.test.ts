@@ -270,7 +270,7 @@ describe("v4-31 daemon API and team start", () => {
     const { d, roster, write, sup } = await daemonWithTeam();
     sup.personStop(roster, "dev2");
     write(four.concat([{ name: "dev2", dir: "dev2", access: "write" }]));
-    const start = () => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: roster, members: ["dev2"] }) });
+    const start = () => fetch(`http://${d.addr}/api/team-start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rosterDir: roster, members: ["dev2"] }) });
     const refused = await start();
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: "team_sync_required", message: expect.stringMatching(/the \.cafe file differs from the running team .*\nnext: cafe team sync --dir /) });
@@ -292,7 +292,7 @@ describe("v4-31 daemon API and team start", () => {
     expect(() => d.daemon.publishRoster(roster, team)).toThrow(expect.objectContaining({ code: "write_scope_overlap", message: expect.stringContaining("\nnext: ") }));
   });
 
-  it.each([{ members: ["dev2"] }, { member: "dev2" }])("team start with %j leaves a replaced write directory for explicit sync (#335)", async (selection) => {
+  it("team start leaves a replaced write directory for explicit sync (#335)", async () => {
     const fx = fixture();
     const d = await startDaemon("v431-replaced-directory", { mode: "root" });
     cleanup.push(d.stop);
@@ -305,16 +305,16 @@ describe("v4-31 daemon API and team start", () => {
     renameSync(cwd, join(fx.roster, "old-dev2"));
     mkdirSync(cwd);
 
-    const post = (body: object) => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: fx.roster, ...body }) });
-    const refused = await post(selection);
+    const post = (route: string, body: object = {}) => fetch(`http://${d.addr}/api/${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rosterDir: fx.roster, ...body }) });
+    const refused = await post("team-start", { members: ["dev2"] });
     expect(refused.status).toBe(400);
     expect(await refused.text()).toMatch(/dev2's write directory changed.*cafe team sync/);
     expect(sup.list()).toEqual([]);
     expect(readState(fx.home, "team-write-scopes.json")).toEqual(original);
 
-    const synced = await post({ members: ["dev2"], sync: true });
+    const synced = await post("team-sync");
     expect(synced.status, await synced.clone().text()).toBe(200);
-    const started = await post(selection);
+    const started = await post("team-start", { members: ["dev2"] });
     expect(started.status, await started.clone().text()).toBe(200);
     expect(running(sup)).toContain("dev2");
   });
@@ -327,7 +327,7 @@ describe("v4-31 daemon API and team start", () => {
     fx.write(five);
     const sup = fx.make();
     d.daemon.supervisor = sup;
-    const start = (member: string) => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: fx.roster, members: [member] }) });
+    const start = (member: string) => fetch(`http://${d.addr}/api/team-start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rosterDir: fx.roster, members: [member] }) });
     const one = await start("mon");
     expect(one.status, await one.clone().text()).toBe(200);
     const two = await start("dev2");
@@ -389,8 +389,8 @@ describe("v4-32 lifecycle", () => {
     sup.startTeam(roster, spec);
     d.daemon.publishRoster(roster, spec);
     const before = readState(home, "team-sync.json");
-    const post = () => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ dir: roster, members: ["orch"], sync: true, dryRun: true }) });
+    const post = () => fetch(`http://${d.addr}/api/team-sync`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rosterDir: roster, dryRun: true }) });
     write([five[0]!, { ...five[1]!, access: "read-only" }, { name: "new", dir: "dev" }]);
     const preview = await post();
     expect(preview.status, await preview.clone().text()).toBe(200);
@@ -399,6 +399,30 @@ describe("v4-32 lifecycle", () => {
     expect((await post()).status).toBe(400);
     expect(readState(home, "team-sync.json")).toEqual(before);
     expect(running(sup)).toEqual(["dev2", "mon"]);
+  });
+
+  // Round 186: the last sync is the running team, so a file that cannot be read changes nothing.
+  it("refuses a sync of a broken file without stopping or holding anyone", async () => {
+    const { home, roster, write, make } = fixture();
+    const d = await startDaemon("r186-broken-sync", { mode: "root" });
+    cleanup.push(d.stop);
+    const sup = make();
+    d.daemon.supervisor = sup;
+    const spec = write(five);
+    sup.startTeam(roster, spec);
+    d.daemon.publishRoster(roster, spec);
+    await waitFor(() => sup.list().every((worker) => worker.running));
+    const pids = sup.list().map((worker) => worker.pid);
+    const before = readState(home, "team-sync.json");
+    for (const broken of ["team: [broken", "name: lab\n", undefined]) {
+      if (broken === undefined) rmSync(join(roster, ".cafe"));
+      else writeFileSync(join(roster, ".cafe"), broken);
+      const res = await fetch(`http://${d.addr}/api/team-sync`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rosterDir: roster }) });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "bad_request" });
+      expect(readState(home, "team-sync.json")).toEqual(before);
+      expect(sup.list().map((worker) => worker.pid)).toEqual(pids);
+    }
   });
 
   it("hands an active member to a terminal and restores its worker after the terminal closes", async () => {

@@ -38,9 +38,9 @@ it("never retries a refused sync preview as a real sync (#318)", async () => {
       for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks).toString();
       posted.push({ method: req.method ?? "", url: req.url ?? "", ...(raw ? { body: JSON.parse(raw) } : {}) });
-      if (req.method === "POST" && req.url === "/api/baristas") {
+      if (req.method === "POST" && req.url === "/api/team-sync") {
         res.statusCode = 400;
-        return res.end(JSON.stringify({ error: "bad_request", message: "unknown field(s): dryRun; cafe only starts its own agents (pi, omp, codex, claude)" }));
+        return res.end(JSON.stringify({ error: "bad_request", message: "dryRun refused by the stub" }));
       }
     }
     res.statusCode = 404;
@@ -54,7 +54,7 @@ it("never retries a refused sync preview as a real sync (#318)", async () => {
   const result = await run(home, home, `127.0.0.1:${address.port}`, "team", "sync", "--dir", home, "--dry-run");
   expect(result.status, result.stderr).toBe(1);
   expect(result.stderr).toContain("dryRun");
-  expect(posted).toEqual([{ method: "POST", url: "/api/baristas", body: expect.objectContaining({ sync: true, dryRun: true }) }]);
+  expect(posted).toEqual([{ method: "POST", url: "/api/team-sync", body: { rosterDir: home, dryRun: true } }]);
 }, 20_000);
 
 describe("v4-31 team status shows the running team (#301)", () => {
