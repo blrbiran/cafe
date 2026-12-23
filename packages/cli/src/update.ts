@@ -8,7 +8,7 @@ import type { UpdateHealth } from "../../daemon/src/release/health.ts";
 import { rollbackTarget } from "../../daemon/src/release/commands.ts";
 import { acquireDaemonLease } from "../../daemon/src/release/maintenance-lock.ts";
 import { describeInstall, describeRelease } from "../../daemon/src/release/stage.ts";
-import { currentTarget, diskSchema, logEntry, preUpdateBackup, readUpdateState, releasesDir, restoreDatabase, updateState, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
+import { currentTarget, diskSchema, logEntry, readUpdateState, releasesDir, restorableBackup, restoreDatabase, updateState, type UpdateLogEntry } from "../../daemon/src/release/state.ts";
 import { promote } from "../../daemon/src/release/trial.ts";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { api, ensureDaemon, localOperatorKey, ownDaemonRunning } from "./context.ts";
@@ -208,8 +208,7 @@ export async function switchBack(home: string, opts: { restore?: boolean; instal
   try {
     const schema = diskSchema(join(home, "cafe.db"));
     if (schema !== undefined && schema > target.schema) {
-      const backup = state.current ? preUpdateBackup(home, state.current) : undefined;
-      const usable = backup && existsSync(join(backup, "cafe.db")) && (diskSchema(join(backup, "cafe.db")) ?? Infinity) <= target.schema ? backup : undefined;
+      const usable = state.current ? restorableBackup(home, state.current, target.schema) : undefined;
       if (!opts.restore || !usable) {
         throw new CliError("schema_too_new", `this database is at schema ${schema} and cafe ${to} opens at most ${target.schema}` +
           (usable ? `\nnext: cafe update rollback --restore puts back the copy taken before ${from} (${usable}); what was written since is lost` : "\nno compatible copy from before the update was found; keep this release and recover forward"));

@@ -57,6 +57,22 @@ describe("participant index (#255)", () => {
 });
 
 describe("participant backfill (#255)", () => {
+  it("finishes past a Thread whose events cannot be read", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-participant-bad-"));
+    const store = openStore(home);
+    try {
+      seed(store, "broken", { file: "" });
+      seed(store, "good", { createdAt: 2000, file: store.threadFile("good", 2000) });
+      const read = (f: string) => store.readEvents(f);
+      expect(() => read("")).toThrow();
+      expect(store.backfillParticipants(read)).toEqual({ completed: true, scanned: 1 });
+      expect(store.participantsBackfilled()).toBe(true);
+    } finally {
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("re-writes nothing on a second run and indexes only real participants", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-participant-backfill-"));
     try {

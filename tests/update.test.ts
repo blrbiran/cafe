@@ -55,6 +55,24 @@ describe("offline rollback", () => {
     expect(diskSchema(join(h, "cafe.db"))).toBe(14);
   });
 
+  it("restores the newest copy the previous release opens, not the one an earlier failed try left", async () => {
+    const h = await home({ previous: 14, current: 15 });
+    const db = join(h, "cafe.db");
+    const write = (note: string) => { const d = new DatabaseSync(db); d.exec(`CREATE TABLE IF NOT EXISTS notes (n TEXT); INSERT INTO notes VALUES ('${note}')`); d.close(); };
+    const at = (dir: string, when: number) => writeFileSync(join(dir, "backup.json"), JSON.stringify({ at: when }));
+    schema(db, 14);
+    write("before the first try");
+    at(backUpDatabase(h, "0.2.1")!, 1);
+    write("between the tries");
+    at(backUpDatabase(h, "0.2.1")!, 2);
+    schema(db, 15);
+    at(backUpDatabase(h, "0.2.1")!, 3); // a copy the previous release cannot open does not count
+    await expect(switchBack(h, { restore: true })).resolves.toMatchObject({ ok: true, to: "0.2.0" });
+    const d = new DatabaseSync(db, { readOnly: true });
+    expect(d.prepare("SELECT n FROM notes").all().map((row) => row.n)).toEqual(["before the first try", "between the tries"]);
+    d.close();
+  });
+
   it("after the first update, goes back to the installed cafe (removing current) and holds the release it left", async () => {
     const h = temp("cafe-rollback-install-");
     const work = temp("cafe-rollback-install-work-");

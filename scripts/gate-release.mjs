@@ -3,21 +3,23 @@
 //   npm run gate:release
 //
 // Holds the heavy-job lock for the whole gate (its steps see CAFE_HEAVY_LOCK_HELD and do not wait
-// for it), runs every step even after a failure, and prints one line per step. The page gate (T1)
-// runs as `npm run gate:pages` once that script exists; until then it is reported as not available.
+// for it), runs every step even after a failure, and prints one line per step.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireHeavyLock } from "./heavy-lock.mjs";
+import { git } from "./test-support.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const scripts = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts ?? {};
+
+// Everything since the last release, not only the last commit: on main itself that is usually a change to
+// docs or tests, and the page gate then measured nothing (Round 184). HEAD^ passes over HEAD's own tag.
+const lastRelease = git(["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"], root);
 
 const steps = [
   ["full suite", ["npm", "test"]],
   ["multi-Host stress", ["npm", "run", "test:stress", "--", "--force"]],
-  ["page gate", scripts["gate:pages"] ? ["npm", "run", "gate:pages"] : null],
+  ["page gate", ["npm", "run", "gate:pages", "--", "--base", lastRelease]],
   ["routing eval", ["npm", "run", "routing:eval"]],
   ["authority drill", ["node", "scripts/authority-drill.ts"]],
   ["release smoke test", ["npm", "run", "test:release"]],
@@ -30,10 +32,6 @@ const steps = [
 await acquireHeavyLock("gate:release");
 const results = [];
 for (const [name, cmd] of steps) {
-  if (!cmd) {
-    results.push(`skip  ${name}: not available yet (no gate:pages script)`);
-    continue;
-  }
   console.log(`\n── gate:release: ${name} (${cmd.join(" ")}) ──`);
   const t0 = Date.now();
   const r = spawnSync(cmd[0], cmd.slice(1), { cwd: root, stdio: "inherit" });

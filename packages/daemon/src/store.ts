@@ -3207,7 +3207,16 @@ export class Store {
       if (!rows.length) break;
       this.transaction(() => {
         for (const row of rows) {
-          this.threads.writeParticipants(row.threadId, threadParticipantsFromEvents(readEvents(row.file)));
+          let participants: ReturnType<typeof threadParticipantsFromEvents>;
+          try {
+            participants = threadParticipantsFromEvents(readEvents(row.file));
+          } catch (error) {
+            // A failing statement stops the run; one undecodable row must not keep every start repeating it.
+            if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
+            this.logMessage?.(`participants: skipped Thread ${row.threadId}: ${(error as Error).message}`);
+            continue;
+          }
+          this.threads.writeParticipants(row.threadId, participants);
           scanned++;
         }
         const last = rows[rows.length - 1]!;

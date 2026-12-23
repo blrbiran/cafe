@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -86,7 +86,7 @@ export const releasesDir = (home: string) => join(home, "releases");
 export const currentLink = (home: string) => join(home, "current");
 export const updateStateFile = (home: string) => join(home, "update.json");
 /** Where the pre-update backup of the database for `to` lives (only when one was taken). */
-export const preUpdateBackup = (home: string, to: string) => join(home, "backups", `${to}-pre-update`);
+const preUpdateBackup = (home: string, to: string) => join(home, "backups", `${to}-pre-update`);
 
 export { TRIAL_DONE_ENV } from "@cafe/protocol/version";
 
@@ -174,6 +174,25 @@ export function backUpDatabase(home: string, to: string): string | undefined {
   }
   writeFileSync(join(dir, "backup.json"), `${JSON.stringify({ at: Date.now(), release: to, home }, null, 2)}\n`);
   return dir;
+}
+
+/**
+ * The newest complete copy taken before an update to `to` that a release opening at most `ceiling` can use.
+ * An update tried more than once left several; an older one would lose what was written between the tries.
+ */
+export function restorableBackup(home: string, to: string, ceiling: number): string | undefined {
+  const base = join(home, "backups");
+  if (!existsSync(base)) return undefined;
+  let newest: { dir: string; at: number } | undefined;
+  for (const name of readdirSync(base)) {
+    const dir = join(base, name);
+    if (dir !== preUpdateBackup(home, to) && !dir.startsWith(`${preUpdateBackup(home, to)}-`)) continue;
+    try {
+      const { at } = JSON.parse(readFileSync(join(dir, "backup.json"), "utf8")) as { at: number };
+      if ((!newest || at > newest.at) && (diskSchema(join(dir, "cafe.db")) ?? Infinity) <= ceiling) newest = { dir, at };
+    } catch { /* not a complete copy */ }
+  }
+  return newest?.dir;
 }
 
 /** Put a backup's files back in place (the caller holds the writer lease). Files the backup lacks are removed. */
