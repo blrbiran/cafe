@@ -107,7 +107,9 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **验证。** 本机全量 3290 条通过、3 条跳过；类型检查、路由评测 74/74、发布冒烟（含可选依赖，并在没有 `node_modules` 的目录里跑过发布后验证）通过。用隔离的 TLS 双机把台账的复现命令全部重跑了一遍；记录流量的代理在明文端口上没有看到任何内容。`test:release --with-optional` 的路由检查从 Round 183 起就过时了（它读日志时路由还在加载，而平时没人带这个参数），已改为看 daemon 自己报告的结果。没有实测：两台真实机器，以及从 npm 下载后的那一步（要等第一次发布）。
 
-**已知但没有修。** 带空格的显示名不能用在 `--to agent@显示名` 里；明文模式的中心节点使用 IPv6 `advertise` 时没有提示。
+**第一次推 `v0.2.0` tag 失败，没有上传任何东西。** 运行 51337991449 的 `gate` 失败：按 tag 检出的仓库没有本地 `main`，压力测试和页面检查找不到基准。已修（`mergeBase` 会改用 `origin/main`）。旧 tag 指向 `fcdba4b3`，不含修复，重跑没有用；移动 tag 需要维护者同意。在 `main` 上演练发现不了这类问题。
+
+**已知但没有修。** 在 `main` 上跑 `gate:release` 时，压力测试和页面检查只和上一个提交比较，所以最后一个提交只改文档或测试时会直接跳过；合并前要用 `--base <本轮开始前的提交>` 跑（本轮页面检查已这样跑过，写入量不变）。带空格的显示名不能用在 `--to agent@显示名` 里；明文模式的中心节点使用 IPv6 `advertise` 时没有提示。
 
 **需要人处理。** 外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。首次发布成功后，建议在 npmjs.com 的包设置里选择 “Require two-factor authentication and disallow tokens”，此后只有这个工作流能发布。
 
