@@ -35,6 +35,12 @@ export interface ServiceJobRunnerResult {
 
 export type ServiceJobRunner = (cmd: string[], timeoutMs?: number) => ServiceJobRunnerResult;
 
+/**
+ * The job is per OS account, so every Home's start, restart and install takes this lock, also a Home that
+ * is not the job's. They queue instead of failing; the limit is above the 10 s a restart waits for its daemon to stop.
+ */
+const SERVICE_JOB_LOCK_WAIT_MS = 15_000;
+
 export interface ServiceJobOptions {
   platform?: NodeJS.Platform;
   uid?: number;
@@ -42,6 +48,8 @@ export interface ServiceJobOptions {
   file?: string;
   label?: string;
   lockDir?: string;
+  /** How long to wait for another Home's operation on the same job (default `SERVICE_JOB_LOCK_WAIT_MS`). */
+  lockWaitMs?: number;
   runner?: ServiceJobRunner;
 }
 
@@ -563,8 +571,8 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     ? join(job.accountHome, "Library", "Application Support", "cafe", "service-jobs")
     : join(job.accountHome, ".local", "state", "cafe", "service-jobs"));
   const name = `${job.platform}-${job.uid}-${job.label.replace(/[^a-zA-Z0-9._-]/g, "_")}.db`;
-  const release = acquireSidecarLock(directory, name, "service job lock");
-  if (!release) throw new Error(`service_job_busy: another operation is changing ${job.label}`);
+  const release = acquireSidecarLock(directory, name, "service job lock", opts.lockWaitMs ?? SERVICE_JOB_LOCK_WAIT_MS);
+  if (!release) throw new CliError("service_job_busy", `service_job_busy: another cafe command is still changing ${job.label}\nnext: wait for it to finish, then run this again`);
   const runner = opts.runner ?? defaultRunner;
   const beforeDeadline = (deadline: number): ServiceJobRunner => (cmd) => {
     const remaining = Math.floor(deadline - performance.now());

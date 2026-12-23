@@ -8,7 +8,7 @@ export function acquireWriterLease(home: string): (() => void) | undefined {
   return acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
 }
 
-export function acquireSidecarLock(home: string, name: string, description: string): (() => void) | undefined {
+export function acquireSidecarLock(home: string, name: string, description: string, waitMs = 0): (() => void) | undefined {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const file = join(realpathSync(home), name);
   try {
@@ -20,6 +20,7 @@ export function acquireSidecarLock(home: string, name: string, description: stri
   if (!stat.isFile() || stat.nlink !== 1) throw new Error(`${description} must be a regular, unshared file`);
   const db = new DatabaseSync(file);
   try {
+    db.exec(`PRAGMA busy_timeout=${waitMs}`);
     db.exec("BEGIN IMMEDIATE");
   } catch (error) {
     db.close();

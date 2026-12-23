@@ -61,17 +61,33 @@ it("two Homes that share one service job serialize on the same lock", async () =
   try {
     await waitFor(() => output.includes("held"), 5_000);
     const before = statSync(lockFile).ino;
-    await expect(withServiceJob(other, async () => undefined)).rejects.toThrow(/service_job_busy/);
+    await expect(withServiceJob(other, async () => undefined, { lockWaitMs: 0 })).rejects.toThrow(/service_job_busy/);
     await withServiceJob(linux, async () => undefined);
     child.kill("SIGKILL");
     await exit;
     await withServiceJob(other, async () => {
       expect(statSync(lockFile).ino).toBe(before);
       await Promise.resolve();
-      await expect(withServiceJob(job, async () => undefined)).rejects.toThrow(/service_job_busy/);
+      await expect(withServiceJob(job, async () => undefined, { lockWaitMs: 0 })).rejects.toThrow(/service_job_busy/);
     });
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exit;
   }
+});
+
+it("a Home waits for another Home's short operation on the same job instead of failing", async () => {
+  const accountHome = tempDir(cleanup);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { serviceJob, lockServiceJob } from ${JSON.stringify(entry)};
+    const job = serviceJob("/Users/a/.cafe", { platform: "darwin", accountHome: process.argv[1], uid: 501 });
+    const { release } = lockServiceJob(job);
+    process.stdout.write("held\\n");
+    setTimeout(release, 500);
+  `, accountHome], { stdio: ["ignore", "pipe", "inherit"] });
+  const exit = once(child, "exit");
+  await once(child.stdout, "data");
+  const job = serviceJob("/Users/b/.cafe", { platform: "darwin", accountHome, uid: 501 })!;
+  await expect(withServiceJob(job, async () => "ran")).resolves.toBe("ran");
+  await exit;
 });
