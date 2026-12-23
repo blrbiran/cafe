@@ -36,8 +36,8 @@ Part of the [handoff](../handoff.md). Read this before changing this area.
 - **A worktree's copy of `.cafe` is not the roster (round 57, #302).** Without `--dir`, every team command finds the nearest `.cafe` upward; it is a copy when its directory is not a synced root, lies strictly inside one (realpath), names the same team and channel (or is unreadable), and a `.git` entry sits between it and that root. `status`/`context` then use the root with a stderr note; `sync`/`start`/`stop` refuse and print both `--dir` choices. An explicit `--dir` is used as given (`team context`/`stop` no longer default it to cwd).
 - **Round 58, v4-32.** The daemon restores headless members from the applied roster in the `team_sync` state.
   A good `team sync` starts additions and removes safety holds. Only a person's explicit `team stop`
-  persists a voluntary stop, even through a temporary omission. A member whose access was narrowed stays
-  held until a good sync. Migration preserves old false, never-started and interrupted-sync intent.
+  persists a voluntary stop, even through a temporary omission. A member stopped by a sync that
+  then failed stays held until a good sync. Migration preserves old false, never-started and interrupted-sync intent.
   `/api/team-rosters` reports `desired`, `stopped`, `held` and `run` for local consumers. `team sync
   --dry-run` uses the daemon's change planner and skips mutation, publication and stops. Daemon-managed launch identities use the applied spec, including after a disk change.
 - **A terminal takes precedence over its managed background member (round 58).** The validated local

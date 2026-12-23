@@ -159,7 +159,6 @@ export function commitRouterEdit(home: string, edit: RouterEdit, expected: unkno
   });
 }
 
-/** The object shape under defaults/optionals, or undefined for a leaf. */
 function isRecord(type: unknown): boolean {
   let t: any = type;
   for (let i = 0; i < 5 && t; i++) {

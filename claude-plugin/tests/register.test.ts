@@ -246,5 +246,9 @@ test('a session that cannot answer says why, and a broken .cafe reaches the stat
   expect(host.statuses.at(-1)).toContain('.cafe cannot be used')
   const out = await $.command.run({ command: 'cafe-barista', args: '' } as any)
   expect(JSON.stringify(out)).toContain('agentt: unknown field')
+  // Once the file is repaired and the session answers, the old reason is gone.
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+  const again = await $.command.run({ command: 'cafe-barista', args: '' } as any)
+  expect(JSON.stringify(again)).not.toContain('agentt')
   host.close()
 })

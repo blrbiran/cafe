@@ -40,10 +40,12 @@ const WITH_BODY: Array<[path: string, schema: keyof typeof Body, wrong: Record<s
   ["/api/artifacts/preflight", "artifactPreflight", { sizes: [-1] }],
   ["/api/owner/pair-codes", "pairCode", { remote: "yes" }],
   ["/api/owner/pair", "pair", { code: 1 }],
+  ["/api/prune", "prune", { olderThanDays: 1.5 }],
   ["/api/prune", "prune", { dryRun: "no" }],
   ["/api/channels/x1/hidden", "channelHidden", { hidden: "yes" }],
   ["/api/mirrors/abandon", "abandonCopies", { yes: "yes" }],
   ["/api/orders", "order", { threadId: " " }],
+  ["/api/orders", "order", { via: { address: "" } }],
   ["/api/threads/x1/clarifications/x1/answer", "clarificationAnswer", { text: 1 }],
   ["/api/threads/x1/orders/x1/report", "report", { text: 1 }],
   ["/api/threads/x1/cancel", "cancel", { orderId: 1 }],
@@ -121,5 +123,12 @@ describe("API request bodies (Round 186)", () => {
   it("reads a channel with or without its #, over HTTP and agent RPC alike", () => {
     expect(Body.order.parse({ body: "x", channel: "#ops" }).channel).toBe("ops");
     expect(Body.order.safeParse({ body: "x", channel: "##ops" }).success).toBe(false);
+  });
+
+  it("refuses an unknown field inside an attachment", () => {
+    const file = { id: "i", name: "n", size: 1, sha256: "s" };
+    expect(Body.order.safeParse({ body: "x", attachments: [file] }).success).toBe(true);
+    expect(Body.order.safeParse({ body: "x", attachments: [{ ...file, mimee: "text/plain" }] }).success).toBe(false);
+    expect(Body.reply.safeParse({ agent: "a", text: "x", attachments: [{ ...file, mimee: "text/plain" }] }).success).toBe(false);
   });
 });

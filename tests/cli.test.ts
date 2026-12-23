@@ -394,6 +394,14 @@ describe("team setup guidance", () => {
     expect(badSync.stderr).toContain("The running team is unchanged");
     expect(badSync.stderr).toContain("cafe team stop --dir");
     expect(d.daemon.supervisor!.heldMembers(roster)).toEqual([]);
+    // Without the file, or without a team in it, the same refusal keeps the code it has with no team running.
+    writeFileSync(join(roster, ".cafe"), "name: lab\ndescription: lab\n");
+    const noTeam = await cafeAsyncIn(roster, d.home, d.addr, "--json", "team", "sync", "--dir", roster);
+    expect(JSON.parse(noTeam.stdout)).toMatchObject({ error: "no_roster", next: expect.stringContaining("fix the file") });
+    rmSync(join(roster, ".cafe"));
+    const gone = await cafeAsyncIn(roster, d.home, d.addr, "--json", "team", "sync", "--dir", roster);
+    expect(JSON.parse(gone.stdout)).toMatchObject({ error: "no_roster", next: expect.stringContaining("restore the file") });
+    writeFileSync(join(roster, ".cafe"), badParent);
     const stop = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "stop");
     expect(stop.status, stop.stderr).toBe(0);
 

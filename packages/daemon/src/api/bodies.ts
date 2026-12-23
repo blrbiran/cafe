@@ -38,7 +38,7 @@ export const Body = {
   artifactPreflight: z.strictObject({ sizes: z.array(z.number().int().nonnegative().safe()), threadId: z.string().optional() }),
   pairCode: z.strictObject({ remote: z.boolean().optional() }),
   pair: z.strictObject({ code: z.string() }),
-  prune: z.strictObject({ olderThanDays: z.number().min(1), dryRun: z.boolean().default(true) }),
+  prune: z.strictObject({ olderThanDays: z.number().int().min(1), dryRun: z.boolean().default(true) }),
   channelHidden: z.strictObject({ hidden: z.boolean() }),
   abandonCopies: z.strictObject({ host: filled, yes: z.boolean().default(false) }),
   order: CreateOrderParams,
@@ -46,7 +46,7 @@ export const Body = {
   report: z.strictObject({ text: z.string(), as: z.string().optional() }),
   cancel: z.strictObject({ orderId: z.string().optional() }),
   reply: z.strictObject({
-    orderId: z.string().optional(), agent: filled, text: z.string(), final: z.boolean().optional(), attachments: z.array(Attachment).optional(),
+    orderId: z.string().optional(), agent: filled, text: z.string(), final: z.boolean().optional(), attachments: z.array(Attachment.strict()).optional(),
   }),
   teamRelocate: z.strictObject({ oldRosterDir: filled, newRosterDir: filled }),
   teamPath: z.strictObject({ rosterDir: filled, member: filled, path: filled }),

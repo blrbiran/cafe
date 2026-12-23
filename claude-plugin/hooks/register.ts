@@ -61,6 +61,7 @@ async function handle($: EngineInterface, msg: HostMessage) {
     return
   }
   if (msg.type === 'ready') {
+    none = undefined
     socket = msg.socket
     address = msg.address
   } else if (msg.type === 'status') {

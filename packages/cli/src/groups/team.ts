@@ -11,7 +11,7 @@ import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
-import { PlainCliError, splitNext } from "../errors.ts";
+import { CliError, PlainCliError, splitNext } from "../errors.ts";
 import { usageError } from "../usage.ts";
 
 import type { SupervisedWorker } from "@cafe/protocol/views";
@@ -78,8 +78,12 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
   return { ...located, running: syncedRosterAt(located.rosterDir, synced) };
 }
 /** The file was refused, nothing was applied: say so, with the way to stop the team at once. */
-const teamKeepsRunning = (error: Error, rosterDir: string) => new PlainCliError("bad_request",
-  `${error instanceof CafeFileError ? error.detail : splitNext(error.message).message}\nThe running team is unchanged: it keeps the roster of its last sync. To stop it now: cafe team stop --dir ${quoteShellArg(rosterDir)}\nnext: fix the file, then run cafe team sync --dir ${quoteShellArg(rosterDir)}`, error instanceof CafeFileError ? error.issues : undefined);
+const teamKeepsRunning = (error: Error, rosterDir: string) => {
+  const file = error instanceof CafeFileError ? error : undefined;
+  const dir = quoteShellArg(rosterDir);
+  return new PlainCliError(file?.code ?? (error instanceof CliError ? error.code : "bad_request"),
+    `${file?.detail ?? splitNext(error.message).message}\nThe running team is unchanged: it keeps the roster of its last sync. To stop it now: cafe team stop --dir ${dir}\nnext: ${existsSync(join(rosterDir, ".cafe")) ? "fix" : "restore"} the file, then run cafe team sync --dir ${dir}`, file?.issues);
+};
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;

@@ -1621,7 +1621,9 @@ export default function cafe(pi: ExtensionAPI) {
       if (startup !== attempt) return;
       // A broken .cafe must be visible: pi itself only prints a generic "Extension error".
       startupError = err instanceof CafeFileError ? err.detail : (err as Error).message;
-      if (err instanceof CafeFileError) startupNext = "Next: fix the file in place, then start a new session.";
+      if (err instanceof CafeFileError) {
+        startupNext = err.problem === "invalid" ? "Next: fix the file in place, then start a new session." : `Next: ${err.message.split("\nnext: ")[1]}`;
+      }
       setUiStatus(`☕ cafe: not connected (${startupError})`);
       try {
         ctx.ui.notify(`cafe is unavailable: ${startupError}${startupNext ? `\n${startupNext}` : ""}`, "warning");

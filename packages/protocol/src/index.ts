@@ -1847,7 +1847,7 @@ export const CreateOrderParams = z.strictObject({
   origin: OrderOrigin.optional(),
   via: OrderVia.extend({ address: NotBlank }).strict().optional(),
   /** Already-uploaded files to attach (ids from POST /api/artifacts on the same daemon). */
-  attachments: z.array(Attachment).optional(),
+  attachments: z.array(Attachment.strict()).optional(),
   /** Ask every eligible Barista, bypassing routing (only when the customer explicitly wants it). */
   broadcast: z.boolean().optional(),
   /** Follow-up only: replace this exact still-open Order after owner authorization. */
