@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, sep } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -292,6 +292,16 @@ setInterval(() => {}, 1000);
       const result = await probeReadonlyRuntime(bin, agent, extension, { home: join(root, `model-home-${agent}`), probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS, args });
       expect(result, JSON.stringify(result)).toMatchObject({ supported: true });
       expect(result.launch?.args).toEqual(args);
+
+      // A settings directory that leads elsewhere is refused, and nothing is written there.
+      const home = join(root, `model-link-${agent}`);
+      const outside = join(root, `model-outside-${agent}`);
+      mkdirSync(join(home, "runtime-probe-home"), { recursive: true, mode: 0o700 });
+      mkdirSync(outside);
+      symlinkSync(outside, join(home, "runtime-probe-home", `.${agent}`));
+      expect(await probeReadonlyRuntime(bin, agent, extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS, args }))
+        .toMatchObject({ supported: false, reason: expect.stringContaining("symlink") });
+      expect(readdirSync(outside)).toEqual([]);
     });
 
   it.runIf(REAL_RUNTIMES)("passes the real Pi runtime when it is installed", async (ctx) => {

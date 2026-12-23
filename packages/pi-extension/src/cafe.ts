@@ -2013,7 +2013,7 @@ export default function cafe(pi: ExtensionAPI) {
   if (process.env.CAFE_HEADLESS === "1") {
     pi.registerCommand(DIALOG_LIMIT_COMMAND, {
       description: "internal: cafe records why it stops this run",
-      handler: async (args) => { if (current) current.dialogLimit = Number(args) || undefined; },
+      handler: async (args) => { if (current?.seen) current.dialogLimit = Number(args) || undefined; },
     });
   }
 

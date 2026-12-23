@@ -60,8 +60,15 @@ for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_S
 // refuse a worker's `--model` they do not know. The probe calls no model: it adds one of its own to the
 // profile and selects it last, which wins over the worker's choice. The worker itself keeps its argv.
 const MODEL = { provider: "cafe-probe", id: "none" };
-const modelFile = join(home, agent === "omp" ? ".omp" : ".pi", "agent", agent === "omp" ? "models.yml" : "models.json");
-mkdirSync(join(modelFile, ".."), { recursive: true, mode: 0o700 });
+const settingsDir = join(home, agent === "omp" ? ".omp" : ".pi");
+for (const dir of [settingsDir, join(settingsDir, "agent")]) {
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", reason: "the probe's settings directory is a symlink; refusing to write in an unverified profile" })}\n`);
+    process.exit(1);
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+const modelFile = join(settingsDir, "agent", agent === "omp" ? "models.yml" : "models.json");
 writeFileSync(`${modelFile}.${process.pid}`, JSON.stringify({
   providers: { [MODEL.provider]: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "none", models: [{ id: MODEL.id }] } },
 }), { mode: 0o600 });

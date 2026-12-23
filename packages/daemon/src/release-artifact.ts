@@ -61,7 +61,7 @@ export class ReleaseArtifact {
     let atStart: string | undefined;
     if (install.kind === "checkout") {
       atStart = await (this.started ?? Promise.resolve(undefined));
-      if (!atStart) throw unavailable("this hub cannot tell which source it runs (git is needed in its checkout)");
+      if (!atStart) throw unavailable("this hub could not read its checkout with git when its daemon started (see its daemon.log); restart it there (cafe daemon restart) to serve its release");
       const now = await this.currentFingerprint(install.root);
       if (now !== atStart) {
         this.pending = undefined;

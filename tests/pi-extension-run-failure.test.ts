@@ -45,17 +45,20 @@ describe("pi extension run failure evidence (#347, #484, #494)", () => {
     process.env.CAFE_HEADLESS = "1";
     try {
       const { pi, c } = await setup();
-      const reasonOf = async (n: number, limit?: string) => {
+      const reasonOf = async (n: number, limit?: "before the run" | "during the run") => {
         const order = await c.ask({ body: "check the tests", to: "widgets@root" });
         await waitFor(() => orders(pi).length === n);
         const closed = untilClosed(c, order.threadId, order.orderId);
-        if (limit) await pi.runCommand(DIALOG_LIMIT_COMMAND, limit, dir);
+        // An Order that is only injected is not the one that opened the dialogs.
+        if (limit === "during the run") await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[n - 1]!) }, dir);
+        if (limit) await pi.runCommand(DIALOG_LIMIT_COMMAND, "10", dir);
         await endRun(pi, host, [asCustom(orders(pi)[n - 1]!), { role: "assistant", content: [], stopReason: "aborted" }], true);
         const decline = (await closed).find(({ event }) => event.type === "order.declined")?.event;
         return decline?.type === "order.declined" ? decline.reason : undefined;
       };
-      expect(await reasonOf(1, "10")).toMatch(/^dialog_limit \(.*10 dialogs/);
+      expect(await reasonOf(1, "during the run")).toMatch(/^dialog_limit \(.*10 dialogs/);
       expect(await reasonOf(2)).toMatch(/interrupted/);
+      expect(await reasonOf(3, "before the run")).toMatch(/interrupted/);
     } finally {
       delete process.env.CAFE_HEADLESS;
     }
