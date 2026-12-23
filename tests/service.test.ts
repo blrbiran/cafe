@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,6 +111,27 @@ describe("autostart service files", () => {
       : failing.runner(cmd);
     expect(() => start(refuse)).toThrow(/kickstart/);
     expect(manualStarts).toBe(2);
+  });
+
+  // launchd and systemd ignore a start while the old process is still ending; nothing would run afterwards.
+  it("waits for a stopped daemon's process to end before it starts the job again", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-ending-"));
+    const f = serviceFile({ ...spec, home, platform: "darwin" });
+    mkdirSync(dirname(f.file), { recursive: true });
+    writeFileSync(f.file, f.content);
+    const fake = fakeLaunchd(f.file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
+    // Not a child of this process, so it is gone (not a zombie) once it ends.
+    const pid = Number(execFileSync("sh", ["-c", "sleep 0.6 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" }));
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    let aliveAtStart: boolean | undefined;
+    const runner: ServiceJobRunner = (cmd) => {
+      const r = fake.runner(cmd);
+      if (cmd[1] === "kickstart") aliveAtStart = alive();
+      return r.stdout.includes("state = not running") ? { ...r, stdout: r.stdout.replace("state = not running", `state = running\npid = ${pid}`) } : r;
+    };
+    expect(alive()).toBe(true);
+    expect(startOrRunDaemon("/u/.cafe", { platform: "darwin", accountHome: home, runner }, () => {}).kind).toBe("managed");
+    expect(aliveAtStart).toBe(false);
   });
 
   it("refuses other platforms with a hint", () => {

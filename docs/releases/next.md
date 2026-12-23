@@ -13,4 +13,5 @@
 - `cafe update rollback --restore` restores the newest copy the older release can open. After two attempts at an update it could restore the copy from the first one and lose what was written in between.
 - One unreadable conversation no longer stops the participant index from being built.
 - `cafe doctor` no longer says rules are routing while the routing model is still loading.
+- `cafe daemon restart` no longer leaves the daemon stopped when the old process takes a moment to exit under launchd.
 - `cafe connector install` and `cafe connector remove` check that the database can be opened before they replace or stop anything.

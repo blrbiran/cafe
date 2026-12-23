@@ -5,6 +5,8 @@ import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
+import { processAlive } from "@cafe/protocol/local-daemon";
+import { lockHolder } from "./context.ts";
 import { CliError } from "./errors.ts";
 
 /**
@@ -708,6 +710,10 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     start(cafeHome) {
       const before = requireOwned(cafeHome);
       if (!before) return "absent";
+      // Starting a job whose process is still there does nothing, and a stopped daemon lets go of its Home
+      // before its process ends. One that holds the Home is a running or starting daemon: nothing to wait for.
+      const old = before.active ? before.mainPid : undefined;
+      if (old) waitFor(() => !processAlive(old) || lockHolder(cafeHome) === old, 10_000);
       if (job.platform === "linux") run(["systemctl", "--user", "start", job.label]);
       else if (before.loaded) run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
       else {
