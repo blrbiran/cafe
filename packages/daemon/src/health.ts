@@ -224,7 +224,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
       name: "host-auth",
       level: "warn",
       detail: `these machines need Host enrollment: ${snap.legacyHosts.join(", ")}`,
-      next: "upgrade them and create a one-use invitation on this Root for each Host",
+      next: "upgrade them and create a one-use invitation on this Root for each Host, or remove one you no longer use: cafe host forget <host>",
     });
     else checks.push({ name: "host-auth", level: "ok", detail: "Host connections require an enrolled certificate" });
   } else if (snap.hostAuth) {
@@ -296,6 +296,6 @@ function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: bo
   const reasons = refused.map((d) => `${name(d)} runs cafe ${d.refused!.version ?? "(unknown)"} (protocol ${d.refused!.protocolVersion}), this machine protocol ${PROTOCOL_VERSION}`);
   const detail = [...(plain.length ? [`offline: ${plain.map(name).join(", ")}`] : []), ...reasons].join("; ");
   const first = refused[0];
-  if (!first) return { name: "machines", level: "warn", detail, next: "cafe daemon status" };
+  if (!first) return { name: "machines", level: "warn", detail, next: "start cafe there, or remove a machine you no longer use: cafe host forget <host>" };
   return { name: "machines", level: "warn", detail, next: refusedMachineNext(name(first), first.refused!.protocolVersion, encrypted) };
 }

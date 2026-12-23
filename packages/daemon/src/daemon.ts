@@ -140,6 +140,7 @@ import {
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
 import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHostId, resolveHostLabel } from "@cafe/protocol/names";
 import { editHostNames, normalizeHostDisplayName } from "./host-names.ts";
+import { rememberedMachines, savedMachines, type SavedMachine } from "./machine-list.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
@@ -641,7 +642,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   };
   /** The parent Order's Host of each child Thread recorded here (§3.3 I6); bounded. */
   private parentHosts = new Map<string, string>();
+  /**
+   * On the hub, every machine it remembers, online or not (spec 2026-12-23 machine list): filled at start
+   * from what the last run saved, removed only by `forgetHost`. On a child, itself and the hub.
+   */
   private daemonRecords = new Map<string, DaemonRecord>();
+  /** The list as last written, so an event that changes nothing in it costs no write. */
+  private machinesWritten = "";
   /** Child side: uplink to the Root. */
   private uplink?: Peer;
   private uplinkSocket?: WebSocket;
@@ -999,6 +1006,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.stagingTimer.unref?.();
       this.digests.start(this.timing.digestIntervalMs);
       if (this.isRoot) {
+        for (const rec of rememberedMachines({
+          self: this.host, tls: this.config.security.mode === "tls", config: this.config,
+          saved: this.store.getKv<Record<string, SavedMachine>>("machines") ?? {},
+          identities: this.store.hosts.listHostIdentities(), seenAt: (host) => this.mirrors.seenAt(host),
+        })) this.daemonRecords.set(rec.host, rec);
         this.hints.start();
       } else {
         this.linkTable.load();
@@ -1090,17 +1102,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * Who uses `name` in this network, other than the machine `hostId`. Live records alone are not enough:
-   * they miss removed machines, and members not seen since this hub started.
+   * Who uses `name` in this network, other than the machine `hostId`. The machine list alone is not
+   * enough: it leaves out removed machines, whose names stay reserved.
    */
   private hostNameHolder(name: string, hostId?: string): NameHolder | undefined {
     const member = this.store.hosts.getHostIdentityByHost(name);
     if (member) return member.hostId === hostId ? undefined : { host: name, kind: "member" };
     if (name === this.host) return { host: name, kind: "member" };
-    // Its own display names and saved address are keyed by slug, and outlive its live record.
-    if (this.daemonRecords.has(name) || this.registry.hasHost(name) || Object.hasOwn(this.config.hostNames, name) || Object.hasOwn(this.config.knownDaemons, name)) return { host: name, kind: "plaintext" };
-    const named = Object.entries(this.config.hostNames).map(([host, names]) => ({ host, ...names }));
-    const labelled = [...this.daemonRecords.values(), ...named].find((d) => hostUsesLabel(d, name));
+    if (this.daemonRecords.has(name) || this.registry.hasHost(name)) return { host: name, kind: "plaintext" };
+    const labelled = [...this.daemonRecords.values()].find((d) => hostUsesLabel(d, name));
     return labelled && { host: labelled.host, kind: "label" };
   }
 
@@ -1132,6 +1142,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const leaf = await this.tlsContext.issueHost(sans, plan.identity.hostId, input.publicKey);
     // Signing yields: a machine may have connected or a name been taken meanwhile, so the commit decides again.
     const result = this.store.commitHostEnrollment({ ...request, now: Date.now() }, names, plan, leaf.cert);
+    // A Home without history may come back under another slug; it is still one machine.
+    for (const [host, d] of this.daemonRecords) if (d.hostId === result.identity.hostId && host !== result.identity.host) this.daemonRecords.delete(host);
     const previous = this.daemonRecords.get(result.identity.host);
     this.daemonRecords.set(result.identity.host, {
       host: result.identity.host,
@@ -1477,7 +1489,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.daemonRecords.set(p.host, {
           ...(prev ?? { host: p.host, hostId: p.host, displayName: p.displayName ?? p.host, aliases: [], legacyAliases: [], url: "", isRoot: false }),
           online: false,
-          lastSeenAt: now,
+          lastSeenAt: prev?.lastSeenAt ?? now,
           ...(p.cafeVersion ? { version: p.cafeVersion } : {}),
           refused: { reason: "plaintext", at: now },
         });
@@ -1813,7 +1825,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.children.get(host) === peer) {
         this.children.delete(host);
         const rec = this.daemonRecords.get(host);
-        if (rec) rec.online = false;
+        if (rec) Object.assign(rec, { online: false, lastSeenAt: Date.now() });
         this.noteHostSeen(host, true);
         // Agents behind a disconnected Daemon go offline in the Registry.
         const offline = this.registry.all().filter((r) => r.host === host).map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const }));
@@ -3303,14 +3315,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Root: rename another Daemon. Works while it is offline (the alias is applied on reconnect). */
-  renameHost(host: string, displayName?: string, opts: { aliases?: string[]; removeAliases?: string[] } = {}): DaemonRecord {
+  renameHost(name: string, displayName?: string, opts: { aliases?: string[]; removeAliases?: string[] } = {}): DaemonRecord {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can rename another Host");
-    const rec = this.daemonRecords.get(host);
-    if (!rec) throw new RpcError("not_found", `no daemon '${host}'`);
+    const { host } = this.machine(name);
+    const rec = this.daemonRecords.get(host)!;
     const { removedAliases, ...next } = editHostNames(rec, { ...opts, displayName }, (label) => this.assertHostNameFree(label, host));
-    patchConfig(this.store.home, [[["hostNames", host], next]]);
+    // `hostNames` wins over the name a machine gives itself, so an alias edit must not freeze that one.
+    const override = displayName === undefined ? { ...next, displayName: this.config.hostNames[host]?.displayName } : next;
+    patchConfig(this.store.home, [[["hostNames", host], override]]);
     Object.assign(rec, next);
-    this.config.hostNames[host] = next;
+    this.config.hostNames[host] = override;
     this.children.get(host)?.notify(Methods.hostIdentity, { ...next, removeAliases: removedAliases });
     this.emitDaemons();
     return rec;
@@ -3394,12 +3408,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async setHostAddress(name: string, url: string | null): Promise<DaemonRecord & { verified?: boolean; error?: string; code?: string }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can set another Host's address");
     const pin = url === null ? null : assertDaemonAddress(url).replace(/^ws:\/\//, "");
-    const host = this.resolveHostId(name);
-    if (!host) throw new RpcError("not_found", `no machine '${name}'\nnext: cafe daemon status lists the machines of this network`);
+    const { host } = this.machine(name);
     if (host === this.host) throw new RpcError("bad_request", "this is the Root itself; set `advertise` instead");
-    // A Host known only from config.yml (not seen since the Root started) has no live record.
-    const view = (): DaemonRecord => this.daemons().find((d) => d.host === host) ??
-      { host, displayName: this.config.hostNames[host]?.displayName ?? host, aliases: this.config.hostNames[host]?.aliases ?? [], legacyAliases: this.config.hostNames[host]?.legacyAliases ?? [], url: this.config.pinnedDaemons[host] ?? this.config.knownDaemons[host] ?? "", isRoot: false, online: false, lastSeenAt: 0 };
+    const view = (): DaemonRecord => this.daemons().find((d) => d.host === host)!;
     if (pin === null) {
       patchConfig(this.store.home, [[["pinnedDaemons", host], undefined]]);
       delete this.config.pinnedDaemons[host];
@@ -3437,19 +3448,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { ...view(), ...probe };
   }
 
-  /** Root: the internal id for a Host name — id, display name, alias or legacy alias, of a live or remembered Host. */
-  private resolveHostId(name: string): string | undefined {
+  /** Root: the remembered machine a person names by its id, display name or an alias; an id wins. */
+  private machine(name: string): DaemonRecord {
     const n = name.trim();
-    if (!n) return undefined;
-    if (this.daemonRecords.has(n) || [this.config.knownDaemons, this.config.pinnedDaemons, this.config.hostNames].some((map) => Object.hasOwn(map, n))) return n;
-    for (const d of this.daemonRecords.values()) {
-      if (d.host === "__root__") continue;
-      if (d.displayName === n || d.aliases.includes(n) || (d.legacyAliases ?? []).includes(n)) return d.host;
-    }
-    for (const [host, x] of Object.entries(this.config.hostNames)) {
-      if (x.displayName === n || x.aliases.includes(n) || x.legacyAliases.includes(n)) return host;
-    }
-    return undefined;
+    const found = this.daemonRecords.get(n) ?? [...this.daemonRecords.values()].find((d) => hostUsesLabel(d, n));
+    if (!found) throw new RpcError("not_found", `no machine '${name}'\nnext: cafe daemon status lists the machines of this network`);
+    return found;
   }
 
   /**
@@ -3460,9 +3464,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   async forgetHost(name: string): Promise<{ host: string; agents: number; config: string[]; openCopies?: number; revoked?: true }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the hub can remove a machine; open the hub's Network page");
-    // A machine an older release forgot has no record left, only its binding (review §6.2).
-    const host = this.resolveHostId(name) ?? this.store.hosts.getHostIdentityByHost(name.trim())?.host;
-    if (!host) throw new RpcError("not_found", `no machine '${name}'`);
+    // A removed machine is not listed any more; removing it again still voids invitations made since.
+    const host = this.store.hosts.getHostIdentityByHost(name.trim())?.host ?? this.machine(name).host;
     if (host === this.host) throw new RpcError("bad_request", "this is the hub itself; it cannot be removed");
     const online = () => new RpcError("host_online", `${this.daemonRecords.get(host)?.displayName ?? host} is connected right now. Stop cafe on it first (cafe daemon stop), then remove it.`);
     const pinged = this.children.get(host);
@@ -3587,7 +3590,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     if (!url) {
       if (await this.uplinkAlive(host)) return viaUplink({ error: "no address to dial it directly" });
-      throw new RpcError("not_found", `no daemon '${host}'`);
+      throw rec ? new RpcError("no_address", `no address is known for ${host}\nnext: cafe host address ${host} <host:port>`) : new RpcError("not_found", `no machine '${host}'`);
     }
     const address = url.replace(/^wss?:\/\//, "");
     const started = Date.now();
@@ -3627,7 +3630,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.children.has(host)) return this.testHost(host);
     const rec = this.daemons().find((d) => d.host === host);
     const url = this.dialAddress(host, rec);
-    if (!url) throw new RpcError("not_found", `no daemon '${host}'`);
+    if (!url) return this.testHost(host);
     const me = this.mainAddress();
     try {
       await this.requestAt(url, "/api/root", {
@@ -9164,7 +9167,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return enrolled.size ? list.map((d) => (enrolled.has(d.host) && d.host !== this.host ? { ...d, enrolled: true } : d)) : list;
   }
 
+  /** Hub: keep the machine list for the next start. */
+  private saveMachines(): void {
+    if (!this.isRoot || this.stopped) return;
+    const saved = savedMachines([...this.daemonRecords.values()].filter((d) => d.host !== this.host && !this.refusedPlaintext.get(d.host)?.ownRecord));
+    const json = JSON.stringify(saved);
+    if (json === this.machinesWritten) return;
+    this.store.setKv("machines", saved);
+    this.machinesWritten = json;
+  }
+
   private emitDaemons(): void {
+    this.saveMachines();
     const list = this.daemons();
     const shown = this.daemonsForPeople(list);
     this.emit("daemons", shown);
@@ -9228,7 +9242,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const refused = this.refusals();
     const legacyHosts = this.isRoot && this.tlsContext
-      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
+      ? [...this.daemonRecords.keys()].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
       : undefined;
     const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline && !this.rootRefusal
       ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
@@ -9705,6 +9719,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   stop(): void {
+    try {
+      // Their connections close after the store does, so this is the last chance to note when they were seen.
+      for (const host of this.children.keys()) Object.assign(this.daemonRecords.get(host) ?? {}, { lastSeenAt: Date.now() });
+      this.saveMachines();
+    } catch (err) {
+      this.log(`machine list not written at stop: ${(err as Error).message}`);
+    }
     this.stopped = true;
     this.forwards.close();
     for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);

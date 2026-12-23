@@ -101,10 +101,8 @@ describe("forget an offline Host (v4-8)", () => {
   }, 30_000);
 
   it("forgets a Host that only lingers in config (after a Root restart)", async () => {
-    const root = await startDaemon("root", { mode: "root" });
+    const root = await startDaemon("root", { mode: "root", config: { knownDaemons: { ghost: "127.0.0.1:9" }, hostNames: { ghost: { displayName: "old-box" } } } });
     cleanup.push(root.stop);
-    root.daemon.config.knownDaemons.ghost = "127.0.0.1:9";
-    root.daemon.config.hostNames.ghost = { displayName: "old-box", aliases: [], legacyAliases: [] };
     const r = await forget(root.addr, "old-box");
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ host: "ghost", agents: 0 });
@@ -113,13 +111,12 @@ describe("forget an offline Host (v4-8)", () => {
   }, 30_000);
 
   it("does not let an address probe that was already running write the Host back", async () => {
-    const root = await startDaemon("root", { mode: "root" });
+    const root = await startDaemon("root", { mode: "root", config: { knownDaemons: { ghost: "127.0.0.1:9" } } });
     cleanup.push(root.stop);
     const slow: Server = createServer((_req, res) => setTimeout(() => res.end(JSON.stringify({ ok: true })), 400));
     await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
     cleanup.push(() => new Promise<void>((r) => slow.close(() => r())));
     const port = (slow.address() as { port: number }).port;
-    root.daemon.config.knownDaemons.ghost = "127.0.0.1:9";
     const probe = priv(root.daemon).rememberChildUrl("ghost", `127.0.0.1:${port}`);
     expect((await forget(root.addr, "ghost")).status).toBe(200);
     await probe;

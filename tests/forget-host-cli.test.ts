@@ -21,9 +21,8 @@ function cafe(addr: string, ...args: string[]): Promise<{ status: number | null;
 
 describe("cafe host forget", () => {
   it("prints what it removed", async () => {
-    const root = await startDaemon("root", { mode: "root" });
+    const root = await startDaemon("root", { mode: "root", config: { knownDaemons: { ghost: "127.0.0.1:9" } } });
     cleanup.push(root.stop);
-    root.daemon.config.knownDaemons.ghost = "127.0.0.1:9";
     const r = await cafe(root.addr, "host", "forget", "ghost");
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
