@@ -18,7 +18,6 @@ export function joinCommands(j: JoinHint): string[] {
 export interface JoinCommand {
   commands: string[];
   inviteExpiresAt?: number;
-  inviteHost?: string;
   needsInvite: boolean;
   /** #247: several addresses share one one-use invite (only the first command carries it). */
   inviteOneUse?: boolean;

@@ -7,6 +7,7 @@
  */
 import { X509Certificate, createHash, createPublicKey, createSign, createVerify } from "node:crypto";
 import { networkInterfaces } from "node:os";
+import { isHostId } from "@cafe/protocol/names";
 import { isIP } from "node:net";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
 
@@ -244,7 +245,7 @@ export async function issueLeaf(ca: CertPair, sans: string[], days = 90, key?: s
 
 /** Issue a dual-use certificate with a Root-assigned Host ID URI SAN. */
 export async function issueHostLeaf(ca: CertPair, sans: string[], hostId: string, key?: string): Promise<CertPair> {
-  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(hostId)) throw new Error("hostId must be a ULID");
+  if (!isHostId(hostId)) throw new Error("hostId must be a ULID");
   return issueSignedLeaf(ca, sans, 90, key, hostId);
 }
 
@@ -274,7 +275,7 @@ export function hostIdFromCertificate(certPem: string): string | undefined {
     const entries = (new X509Certificate(certPem).subjectAltName ?? "").split(/,\s*/);
     const prefix = "URI:spiffe://cafe/host/";
     const ids = entries.filter((entry) => entry.startsWith(prefix)).map((entry) => entry.slice(prefix.length));
-    return ids.length === 1 && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(ids[0]!) ? ids[0] : undefined;
+    return ids.length === 1 && isHostId(ids[0]!) ? ids[0] : undefined;
   } catch {
     return undefined;
   }

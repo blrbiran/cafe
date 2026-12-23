@@ -1,3 +1,4 @@
+import { joinRequest } from "./tls-helpers.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { request } from "node:https";
@@ -40,7 +41,7 @@ it("serves the running release to an enrolled machine's certificate and refuses 
   const invite = priv(root.daemon).createHostInvite({ name: "pc1" }) as { inviteCode: string };
   const keys = await generateHostKeyPair();
   const sans = sanList({ host: "pc1", advertise: "127.0.0.1", lan: localAddresses() });
-  const enrolled = await priv(root.daemon).redeemHostInvite({ inviteCode: invite.inviteCode, requestId: "test-pc1", publicKey: keys.publicKey, sans }) as { cert: string };
+  const enrolled = await priv(root.daemon).redeemHostInvite(joinRequest({ inviteCode: invite.inviteCode, host: "pc1", keys, sans })) as { cert: string };
   const client = { ca, cert: enrolled.cert, key: keys.privateKey };
 
   const info = await get(port, "/api/release", client);

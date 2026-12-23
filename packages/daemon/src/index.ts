@@ -1,5 +1,5 @@
+import { homeHostId, newHostId } from "./home-identity.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { ulid } from "ulid";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join, sep } from "node:path";
@@ -414,7 +414,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           const storedHostIdentity = daemon.store.hosts.getHostIdentityByHost(config.host);
           const existingHostLeaf = readLeaf(home, config.host);
           const enrolledHostId = existingHostLeaf ? hostIdFromCertificate(existingHostLeaf.cert) : undefined;
-          const hostId = (remote ? enrolledHostId : storedHostIdentity?.hostId ?? enrolledHostId) ?? ulid();
+          const hostId = homeHostId(existingHostLeaf, storedHostIdentity?.hostId, remote) ?? newHostId();
           let active: { cert: string; key: string };
           const rootHostId = config.security.tls.rootHostId ?? daemon.rootHostId;
           daemon.tlsNeedsEnrollment = remote && (!enrolledHostId || !rootHostId);

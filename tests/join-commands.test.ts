@@ -33,10 +33,12 @@ describe("join command assembly (#247)", () => {
 // #247: `cafe host invite` prints one runnable command; other addresses are named, not repeated.
 describe("cafe host invite text (#247)", () => {
   it("prints one command and names the other addresses", () => {
-    const text = inviteText({ host: "laptop", expiresAt: Date.now() + 1_800_000, command: "cafe connect 10.0.0.2:4778 --token t --invite abc --ca-fingerprint sha256:AA", otherAddresses: ["100.64.0.2:4778"] });
+    const text = inviteText({ name: "laptop", expiresAt: Date.now() + 1_800_000, command: "cafe connect 10.0.0.2:4778 --token t --invite abc --ca-fingerprint sha256:AA", otherAddresses: ["100.64.0.2:4778"] });
     expect(text.match(/cafe connect/g)).toHaveLength(1);
     expect(text).toContain("change it in the command to one of: 100.64.0.2:4778");
     expect(text).not.toMatch(/<[^>]+>/);
-    expect(text.split("\n")[0]).toMatch(/^Host invitation for laptop \(one use; expires in 30 minutes, at .+\)$/);
+    // The invitation says it before the person runs the command: joining makes earlier conversations visible.
+    expect(text).toContain("earlier conversations will also show on this hub");
+    expect(text.split("\n")[0]).toMatch(/^Invitation for a machine to be called laptop \(one use; expires in 30 minutes, at .+\)$/);
   });
 });

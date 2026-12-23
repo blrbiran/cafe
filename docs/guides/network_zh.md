@@ -32,10 +32,10 @@ cafe host invite --name laptop
 
 ### 机器 A · 连接、提问并追问
 
-先执行 B 打印的 `cafe connect` 命令，再启动并检查本机 daemon。A 加入 B 的网络后运行 B 的 cafe 版本：B 升级到新版本后，A 会自己跟上（立即执行用 `cafe update follow`；[跨协议升级](operations_zh.md#跨协议升级)）。
+执行 B 打印的 `cafe connect` 命令。A 以前用没用过 cafe 都可以：A 保留自己的身份和历史，正在运行的 daemon 由命令自动重启并接入网络。**加入后，A 以前的对话会和今后的对话一样，在 B 上可见**；不想公开的话，用一个单独的 Home 加入（在命令前加 `CAFE_HOME=<空目录>`）。A 加入 B 的网络后运行 B 的 cafe 版本：B 升级到新版本后，A 会自己跟上（立即执行用 `cafe update follow`；[跨协议升级](operations_zh.md#跨协议升级)）。
 
 ```bash
-cafe daemon start
+cafe daemon start      # 命令提示需要时才运行
 cafe daemon status
 cafe agents
 ```
@@ -65,7 +65,8 @@ cafe ask --thread "$THREAD_ID" "哪个测试覆盖了追问流程？"
 - `advertise` 可以只写主机（`192.168.1.20`），也可以写 `host:port`；已经带端口时不会再拼一遍。`cafe root set` 与 `cafe connect` 会先校验再写盘（`POST /api/root` 同样拒绝畸形地址），所以停着的 daemon 不会被写进一个它解析不了的地址。
 - **移除已经不用的机器。** 在中心节点的 Network 页打开该离线机器的卡片，点「移除」，或执行 `cafe host forget <host>`。这台机器和其 agent 会从网络列表移除，对话记录保留。在 TLS 网络（默认）里，这台机器的证书会同时作废：它的 cafe 无法再接入网络，其他机器也会断开与它的连接。它仍知道网络 token，可以打开中心节点的网页和 API；如有必要，同时更换 token。已移除的机器列在中心节点 Network 页的「已移除的机器」里（也可用 `cafe host removed` 查看）。要让其中一台回来，在中心节点本机的这个列表里点「邀请回来」，或运行 `cafe host invite --replace <host>`，再在那台机器上运行它打印的 `cafe connect … --invite <code>`（机器以前登记过也会真正兑换新邀请）。在此之前，被移除机器上的 `cafe status`、`cafe doctor` 和 `cafe root test` 会说明中心节点拒绝了它，以及要运行什么。明文网络里，被移除的机器只要还有 token，连上来就会重新出现。[移除机器的设计](../specs/v4-8-forget-host.md) · [吊销](../superpowers/specs/2026-12-18-cafe-host-revocation-design.md)
 - 子机 `advertise` 从 Root 不可达（Docker/NAT）时不再污染直连：Root 只广播验证过的地址，用 `cafe host address`（或 Network 页「改地址」）可以固定一个可用地址。手工固定的地址要等可达性探测成功才会下发给其它子机；`cafe host address <host> --clear` 会回退到 Root 最后验证过的地址。
-- **通过 TLS 登记机器。** 在中心节点运行 `cafe root show` 查看可达地址和 CA 指纹，`cafe host invite` 生成一次性邀请码，`cafe config get token` 查看共享 token。在要加入的机器上，把这些值填入 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，再启动或重启 daemon。用 `cafe daemon status` 确认连接。daemon 之间默认使用 TLS。如果 SSH 隧道只把中心节点的 TLS 监听映射到另一个端口，`cafe connect` 的地址填隧道端的 `host:port`，省略协议前缀。证书续期、自定义地址和排障见 [TLS 指南](../specs/v4-6-tls.md)。
+- **机器叫什么。** 机器用自己的主机名加入。`cafe host invite --name <名字>` 会再给它一个显示名，写地址时也能用。如果中心节点已有同名机器：没用过的机器改叫 `<主机名>-2`；已经有对话或团队的机器不能改名，中心节点会拒绝并说明怎么办。被移除的机器用任何一份新邀请都能回来；`--replace <host>` 用于重装后的机器接替原来的位置，或密钥丢失的机器。
+- **通过 TLS 登记机器。** 在中心节点运行 `cafe root show` 查看可达地址和 CA 指纹，`cafe host invite` 生成一次性邀请码，`cafe config get token` 查看共享 token。在要加入的机器上，把这些值填入 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，正在运行的 daemon 会自动重启并接入网络，否则用 `cafe daemon start` 启动。用 `cafe daemon status` 确认连接。daemon 之间默认使用 TLS。如果 SSH 隧道只把中心节点的 TLS 监听映射到另一个端口，`cafe connect` 的地址填隧道端的 `host:port`，省略协议前缀。证书续期、自定义地址和排障见 [TLS 指南](../specs/v4-6-tls.md)。
 
 ## 从别的设备访问 Web
 

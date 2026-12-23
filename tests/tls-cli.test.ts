@@ -1,14 +1,12 @@
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateCa } from "../packages/daemon/src/tls/certs.ts";
 import { readTlsConfig } from "../packages/daemon/src/tls/trust.ts";
 import { startDaemon, waitFor } from "./helpers.ts";
-import { runDaemon } from "../packages/daemon/src/index.ts";
 import { parse } from "yaml";
 import { setConfigValue } from "../packages/daemon/src/config.ts";
 
@@ -97,105 +95,6 @@ describe("cafe root show", () => {
 });
 
 describe("cafe connect --invite", () => {
-  it.each([
-    { missingLeaf: false, inviteName: "used-desk" },
-    { missingLeaf: true, inviteName: "used-desk" },
-    { missingLeaf: false, inviteName: "new-name" },
-  ])("keeps a used standalone Home bootable before first join ($inviteName, leaf missing: $missingLeaf)", async ({ missingLeaf, inviteName }) => {
-    const root = await startDaemon("used-home-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
-    const original = await startDaemon("used-desk", { home: home(), config: { security: { mode: "tls", tls: { port: 0 } } } });
-    const h = original.home;
-    let restarted: Awaited<ReturnType<typeof runDaemon>> | undefined;
-    try {
-      const { hostId: oldHostId } = original.daemon;
-      await original.stop();
-      const files = [join(h, "config.yml"), join(h, "tls", "used-desk.crt"), join(h, "tls", "used-desk.key"), join(h, "tls", "ca.crt")];
-      if (missingLeaf) {
-        const leaf = files.splice(1, 1)[0]!;
-        renameSync(leaf, `${leaf}.saved`);
-      }
-      const before = files.map((file) => readFileSync(file));
-      const response = await fetch(`http://${root.addr}/api/host/invites`, { method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") }, body: JSON.stringify({ name: inviteName }) });
-      expect(response.status).toBe(200);
-      const { command } = await response.json();
-      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
-      const result = await promisify(execFile)(process.execPath, [bin, ...command.split(" ").slice(1), "--json"], {
-        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
-      }).then(({ stdout }) => JSON.parse(stdout), (error: { stdout: string }) => JSON.parse(error.stdout));
-      expect(result).toMatchObject({ error: "join_requires_local_transition" });
-      expect(root.daemon.store.hosts.getHostIdentityByHost(inviteName)).toBeUndefined();
-      expect(files.map((file) => readFileSync(file))).toEqual(before);
-      restarted = await runDaemon({ home: h, noSupervisor: true, log: () => {} });
-      expect(restarted.daemon.hostId).toBe(oldHostId);
-      expect(restarted.daemon.expectsRoot()).toBe(false);
-    } finally {
-      await restarted?.stop();
-      await original.stop();
-      await root.stop();
-    }
-  }, 30_000);
-
-  it("refuses first join after deletion leaves history evidence in a plaintext Home", async () => {
-    const root = await startDaemon("pruned-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
-    const original = await startDaemon("pruned-desk", { home: home() });
-    const h = original.home;
-    try {
-      const history = await original.daemon.createOrder({ kind: "order", body: "stays local" });
-      original.daemon.deleteThread(history.threadId);
-      await original.stop();
-      const db = new DatabaseSync(join(h, "cafe.db"), { readOnly: true });
-      try {
-        for (const table of ["threads", "events", "host_identities"]) expect(db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()).toBeUndefined();
-        expect(db.prepare("SELECT 1 FROM deleted_threads LIMIT 1").get()).toBeDefined();
-      } finally { db.close(); }
-      const bytes = readFileSync(join(h, "config.yml"));
-      const invite = await fetch(`http://${root.addr}/api/host/invites`, {
-        method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") },
-        body: JSON.stringify({ name: "brand-new" }),
-      }).then((r) => r.json()) as { command: string };
-      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
-      const result = await promisify(execFile)(process.execPath, [bin, ...invite.command.split(" ").slice(1), "--json"], {
-        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
-      }).then(({ stdout }) => JSON.parse(stdout), (e: { stdout: string }) => JSON.parse(e.stdout));
-      expect(result).toMatchObject({ error: "join_requires_local_transition" });
-      expect(readFileSync(join(h, "config.yml"))).toEqual(bytes);
-    } finally {
-      await original.stop();
-      await root.stop();
-    }
-  }, 30_000);
-
-  it("refuses first join for a plaintext Home with local conversations", async () => {
-    const root = await startDaemon("plain-used-root", { home: home(), mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
-    const h = home();
-    const original = await startDaemon("plain-desk", { home: h });
-    try {
-      const history = await original.daemon.createOrder({ kind: "order", body: "local only" });
-      expect(history.orderId).toBeTruthy();
-      const local = await original.daemon.metaOf(history.threadId)?.summary;
-      expect(local).toBe("local only");
-      const db = new DatabaseSync(join(h, "cafe.db"));
-      try {
-        expect(db.prepare("SELECT COUNT(*) AS n FROM threads").get()).toMatchObject({ n: 1 });
-      } finally { db.close(); }
-      await original.stop();
-      const bytes = readFileSync(join(h, "config.yml"));
-      const invite = await fetch(`http://${root.addr}/api/host/invites`, {
-        method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") },
-        body: JSON.stringify({ name: "desk-other" }),
-      }).then((r) => r.json()) as { command: string };
-      const bin = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
-      const result = await promisify(execFile)(process.execPath, [bin, ...invite.command.split(" ").slice(1), "--json"], {
-        env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_DISCOVERY: "0" }, timeout: 15_000,
-      }).then(({ stdout }) => JSON.parse(stdout), (e: { stdout: string }) => JSON.parse(e.stdout));
-      expect(result).toMatchObject({ error: "join_requires_local_transition" });
-      expect(readFileSync(join(h, "config.yml"))).toEqual(bytes);
-    } finally {
-      await original.stop();
-      await root.stop();
-    }
-  }, 30_000);
-
   it("distinguishes a plaintext Root from a missing enrollment capability", async () => {
     const root = await startDaemon("plaintext-root", { home: home(), mode: "root" });
     const child = home();
@@ -225,7 +124,9 @@ describe("cafe connect --invite", () => {
     };
     try {
       setConfigValue("token", "pending-root-token", root.home);
-      const invite = await run(root.home, root.addr, "host", "invite", "--name", "invite-cli-child");
+      const invite = await run(root.home, root.addr, "host", "invite");
+      expect(invite).not.toHaveProperty("hostId");
+      setConfigValue("host", "invite-cli-child", childHome);
       expect(invite.command).toContain("--token t0k");
       expect(invite.command).not.toContain("pending-root-token");
       const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
@@ -235,11 +136,11 @@ describe("cafe connect --invite", () => {
       expect(invite.command).toContain(`--invite ${invite.inviteCode}`);
       expect(invite.command).toContain(`--ca-fingerprint sha256:${fingerprintOf(ca)}`);
       const result = await run(childHome, "127.0.0.1:1", ...invite.command.split(" ").slice(1));
-      expect(result).toMatchObject({ hostId: invite.hostId, rootHostId: root.daemon.hostId, restartRequired: true });
+      expect(result).toMatchObject({ host: "invite-cli-child", rootHostId: root.daemon.hostId, restarted: false, restartRequired: true, earlierConversations: 0 });
       const config = parse(readFileSync(join(childHome, "config.yml"), "utf8"));
       child = await startDaemon("invite-cli-child", { home: childHome, config: { ...config, port: 0, security: { ...config.security, tls: { ...config.security.tls, port: 0 } } } });
       await waitFor(() => child?.daemon.rootOnline === true, 10_000);
-      expect(child.daemon.hostId).toBe(invite.hostId);
+      expect(child.daemon.hostId).toBe(result.hostId);
     } finally {
       await child?.stop();
       await root.stop();
@@ -267,8 +168,9 @@ describe("cafe connect --invite", () => {
       return startDaemon("rejoin-child", { home: childHome, config: { ...config, port: 0, security: { ...config.security, tls: { ...config.security.tls, port: 0 } } } });
     };
     try {
-      const first = await run(root.home, root.addr, "host", "invite", "--name", "rejoin-child");
-      await run(childHome, "127.0.0.1:1", ...first.command.split(" ").slice(1));
+      setConfigValue("host", "rejoin-child", childHome);
+      const first = await run(root.home, root.addr, "host", "invite");
+      const joined = await run(childHome, "127.0.0.1:1", ...first.command.split(" ").slice(1));
       child = await startChild();
       await waitFor(() => child?.daemon.rootOnline === true, 10_000);
       await child.stop();
@@ -286,7 +188,7 @@ describe("cafe connect --invite", () => {
 
       const again = await run(root.home, root.addr, "host", "invite", "--replace", "rejoin-child");
       const result = await run(childHome, "127.0.0.1:1", ...again.command.split(" ").slice(1));
-      expect(result).toMatchObject({ hostId: first.hostId, restartRequired: true });
+      expect(result).toMatchObject({ hostId: joined.hostId, restartRequired: true });
       expect(result.alreadyEnrolled).toBeUndefined();
       expect(readFileSync(certPath, "utf8")).not.toBe(oldCert);
       const back = (root.daemon as any).store.hosts.getHostIdentityByHost("rejoin-child") as { state: string; revision: number };
@@ -300,7 +202,7 @@ describe("cafe connect --invite", () => {
       child.daemon.setRoot(`localhost:${rootPort}`);
       const configBefore = readFileSync(join(childHome, "config.yml"), "utf8");
       const replay = await run(childHome, "127.0.0.1:1", ...again.command.split(" ").slice(1));
-      expect(replay).toMatchObject({ hostId: first.hostId, alreadyEnrolled: true, unchanged: true, root: `localhost:${rootPort}` });
+      expect(replay).toMatchObject({ hostId: joined.hostId, alreadyEnrolled: true, unchanged: true, root: `localhost:${rootPort}` });
       expect(readFileSync(join(childHome, "config.yml"), "utf8")).toBe(configBefore);
       expect((await promisify(execFile)(process.execPath, [bin, ...again.command.split(" ").slice(1)], {
         env: { ...process.env, CAFE_HOME: childHome, CAFE_DAEMON: "127.0.0.1:1", CAFE_DISCOVERY: "0", CAFE_TOKEN: "t0k" }, timeout: 15_000,

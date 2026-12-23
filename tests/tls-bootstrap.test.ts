@@ -1,3 +1,4 @@
+import { joinRequest } from "./tls-helpers.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,12 +29,12 @@ async function enrollChild(root: { home: string; addr: string; server: { tlsPort
     method: "POST",
     headers: { "content-type": "application/json", "x-cafe-operator-key": operatorKey },
     body: JSON.stringify({ name: childHost }),
-  }).then((r) => r.json() as Promise<{ inviteCode: string; hostId: string }>);
+  }).then((r) => r.json() as Promise<{ inviteCode: string }>);
   const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
   const keys = await generateHostKeyPair();
   const { localAddresses, sanList } = await import("../packages/daemon/src/tls/certs.ts");
   const sans = sanList({ host: childHost, advertise: "127.0.0.1", lan: localAddresses() });
-  const body = JSON.stringify({ inviteCode: invite.inviteCode, requestId: "bootstrap-test-request", publicKey: keys.publicKey, sans });
+  const body = JSON.stringify(joinRequest({ inviteCode: invite.inviteCode, host: childHost, keys, sans }));
   const enrolled = await new Promise<{ cert: string; hostId: string }>((resolve, reject) => {
     const req = httpsPostRequest({ host: "127.0.0.1", port: root.server.tlsPort!, path: "/api/tls/leaf", method: "POST", ca,
       headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: "Bearer t0k" } }, (res) => {
@@ -51,8 +52,8 @@ async function enrollChild(root: { home: string; addr: string; server: { tlsPort
   mkdirSync(join(childHome, "tls"), { recursive: true });
   writeFileSync(join(childHome, "tls", `${childHost}.crt`), enrolled.cert, { mode: 0o644 });
   writeFileSync(join(childHome, "tls", `${childHost}.key`), keys.privateKey, { mode: 0o600 });
-  expect(hostIdFromCertificate(enrolled.cert)).toBe(invite.hostId);
-  return { ca, rootHostId, hostId: invite.hostId };
+  expect(hostIdFromCertificate(enrolled.cert)).toBe(enrolled.hostId);
+  return { ca, rootHostId, hostId: enrolled.hostId };
 }
 
 describe("CA bootstrap", () => {

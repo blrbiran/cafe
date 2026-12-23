@@ -28,6 +28,11 @@ export function explicitAliases(aliases: string[] | undefined, hide: Array<strin
   return (aliases ?? []).filter((a) => a && !blocked.has(a));
 }
 
+/** A Host ID is a ULID. */
+export function isHostId(value: string): boolean {
+  return /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value);
+}
+
 /** Used by both `parseAddress` and the Host alias writer. Presentation names use no such grammar. */
 export const ADDRESS_LABEL_SOURCE = "[a-zA-Z0-9_.-]+";
 const ADDRESS_LABEL = new RegExp(`^${ADDRESS_LABEL_SOURCE}$`);
@@ -39,7 +44,7 @@ export function isReservedHostLabel(d: Pick<DaemonRecord, "host" | "displayName"
   return d.host === label || d.displayName === label || (d.legacyAliases ?? []).includes(label);
 }
 
-export function hostUsesLabel(d: DaemonRecord, label: string): boolean {
+export function hostUsesLabel(d: Pick<DaemonRecord, "host" | "displayName" | "aliases" | "legacyAliases">, label: string): boolean {
   return isReservedHostLabel(d, label) || d.aliases?.includes(label) === true;
 }
 

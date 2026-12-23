@@ -33,9 +33,9 @@ cafe status                                           # daemon / router / root /
 cafe doctor                                           # daemon, identity, extension, skill, Claude command, router, root
 cafe root set 192.168.1.10:4777                       # Root moved; updates config and the live connection
 cafe root show                                        # the Root this Host uses + its CA fingerprint; on the Root, the cafe connect command for a new machine (one per address on a multi-address Root)
-cafe host forget <host>                       # Root only: remove an offline machine and its agents (it reappears if it reconnects)
+cafe host forget <host>                       # Root only: remove an offline machine and its agents (TLS: its certificate is revoked; a new invitation lets it back in)
 cafe host invite                                       # create a one-use invitation for the new Host; the machine that invites becomes the hub
-cafe connect 192.168.1.10:4778 --token <t> --invite <code> --ca-fingerprint <pin>  # on the new Host, then cafe daemon restart
+cafe connect 192.168.1.10:4778 --token <t> --invite <code> --ca-fingerprint <pin>  # on the new Host; it keeps its identity, and its earlier conversations show on the hub
 cafe update follow                                    # on a machine that joined a hub: install the hub's release now (it also follows by itself)
 cafe daemon backup                                    # snapshot this Home's database into <CAFE_HOME>/backups (the daemon keeps running)
 cafe daemon renew-cert [--san <name>]                 # reissue this Host's TLS leaf for every local address (+ extra names), keeps the key, no restart

@@ -7,7 +7,7 @@ import { ensureCaAsync, tlsPaths } from "./store.ts";
 import { enrollFingerprint, type TlsConfig } from "./trust.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT } from "../net/addresses.ts";
 import { RpcError } from "@cafe/protocol/peer";
-import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, pinnedServerIdentity, type CertPair } from "./certs.ts";
+import { fingerprintOf, generateCa, hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, pinnedServerIdentity, signHostRenewal, type CertPair } from "./certs.ts";
 
 /**
  * Trust bootstrap for a Daemon starting under `security.mode: tls` (v4-6 §3.3).
@@ -250,7 +250,7 @@ export async function fetchRootCa(root: string, expected: string | undefined, _t
 }
 
 /**
- * Redeem a one-use Root invitation for this Host's durable public key. The Root verifies its Root
+ * Register this Home's own identity with a one-use Root invitation. The Root verifies its Root
  * Host ID before this call; every retry keeps the same requestId so a lost response replays the
  * committed certificate rather than issuing another Host identity.
  */
@@ -258,9 +258,11 @@ export function enrollHostFromRoot(
   rootTls: string,
   caPem: string,
   token: string,
-  input: { rootHostId: string; inviteCode: string; requestId: string; publicKey: string; sans: string[] },
+  input: { rootHostId: string; inviteCode: string; requestId: string; privateKey: string; publicKey: string; sans: string[]; hostId: string; host: string; settled: boolean },
 ): Promise<{ cert: string; hostId: string; host: string; caFingerprint: string; retry: boolean }> {
-  const { rootHostId, ...payload } = input;
+  const { rootHostId, privateKey, ...identity } = input;
+  // The same proof as a renewal, with the invitation as the nonce: this key asks for this Host ID.
+  const payload = { ...identity, signature: signHostRenewal(privateKey, input.hostId, input.inviteCode) };
   return postTlsJson(rootTls, caPem, "/api/tls/leaf", JSON.stringify(payload), { authorization: `Bearer ${token}` }, rootHostId);
 }
 
@@ -277,7 +279,6 @@ export async function renewHostFromRoot(
 ): Promise<{ cert: string; hostId: string; caFingerprint: string }> {
   const headers = { authorization: `Bearer ${token}` };
   const challenge = await postTlsJson(rootTls, caPem, "/api/tls/challenge", JSON.stringify({ hostId: input.hostId }), headers, input.rootHostId);
-  const { signHostRenewal } = await import("./certs.ts");
   const signature = signHostRenewal(input.privateKey, input.hostId, challenge.nonce);
   const leaf = await postTlsJson(rootTls, caPem, "/api/tls/leaf", JSON.stringify({
     hostId: input.hostId,

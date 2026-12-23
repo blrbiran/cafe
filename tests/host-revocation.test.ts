@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { generateHostKeyPair, localAddresses, sanList } from "../packages/daemon/src/tls/certs.ts";
 import { FAST, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
-import { startEnrolledChild } from "./tls-helpers.ts";
+import { joinRequest, startEnrolledChild } from "./tls-helpers.ts";
 
 /**
  * Spec 2026-12-18 host revocation (rev.2): on a TLS network, removing a machine revokes its
@@ -29,14 +29,15 @@ async function hub(name: string) {
 async function enroll(root: Root, home: string, host: string, invite: { inviteCode: string }) {
   const keys = await generateHostKeyPair();
   const sans = sanList({ host, advertise: "127.0.0.1", lan: localAddresses() });
-  const redeem = () => priv(root.daemon).redeemHostInvite({ inviteCode: invite.inviteCode, requestId: `test-${host}`, publicKey: keys.publicKey, sans });
-  const enrolled = await redeem() as { cert: string; caFingerprint: string };
+  const request = joinRequest({ inviteCode: invite.inviteCode, host, keys, sans });
+  const redeem = () => priv(root.daemon).redeemHostInvite(request);
+  const enrolled = await redeem() as { cert: string; caFingerprint: string; hostId: string };
   const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
   mkdirSync(join(home, "tls"), { recursive: true });
   writeFileSync(join(home, "tls", "ca.crt"), ca, { mode: 0o644 });
   writeFileSync(join(home, "tls", `${host}.crt`), enrolled.cert, { mode: 0o644 });
   writeFileSync(join(home, "tls", `${host}.key`), keys.privateKey, { mode: 0o600 });
-  return { caFingerprint: enrolled.caFingerprint, redeem };
+  return { caFingerprint: enrolled.caFingerprint, hostId: enrolled.hostId, redeem };
 }
 
 /** Start (or restart) an enrolled child from its home. */
@@ -56,9 +57,9 @@ const binding = (root: Root, host: string) => priv(root.daemon).store.hosts.getH
 
 it("removing a machine revokes it: it cannot reconnect, other Homes learn it, renewal and the old invitation are refused", async () => {
   const { root, home } = await hub("revoke");
-  const invite = priv(root.daemon).createHostInvite({ name: "pc1" }) as { inviteCode: string; hostId: string };
+  const invite = priv(root.daemon).createHostInvite({ name: "pc1" }) as { inviteCode: string };
   const pc1Home = home("pc1");
-  const { caFingerprint, redeem } = await enroll(root, pc1Home, "pc1", invite);
+  const { caFingerprint, hostId, redeem } = await enroll(root, pc1Home, "pc1", invite);
   const pc1 = await startChild(root, pc1Home, "pc1", caFingerprint);
   cleanup.push(pc1.stop);
   const pc2 = await startEnrolledChild(root, "pc2", { home: home("pc2"), timing });
@@ -80,9 +81,9 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   expect(removed.status, JSON.stringify(removed.body)).toBe(200);
   expect(removed.body.revoked).toBe(true);
   // The revision moves on, so an invitation issued against the enrolled binding no longer matches.
-  expect(binding(root, "pc1")).toMatchObject({ state: "revoked", revision: before.revision + 1, hostId: invite.hostId });
+  expect(binding(root, "pc1")).toMatchObject({ state: "revoked", revision: before.revision + 1, hostId });
   // Other Homes hear of it.
-  await waitFor(() => priv(pc2.daemon).rootBindings.get(invite.hostId)?.state === "revoked");
+  await waitFor(() => priv(pc2.daemon).rootBindings.get(hostId)?.state === "revoked");
 
   // The removed machine, restarted with its old certificate, is refused and says why.
   const lines: string[] = [];
@@ -111,7 +112,7 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   await new Promise((resolve) => setTimeout(resolve, 600));
   expect(lines.filter((line) => /root refused this machine/.test(line))).toHaveLength(1);
   // Renewal and a replay of the original invitation are refused with the same reason.
-  expect(() => priv(root.daemon).issueHostChallenge(invite.hostId)).toThrow(expect.objectContaining({ code: "host_revoked" }));
+  expect(() => priv(root.daemon).issueHostChallenge(hostId)).toThrow(expect.objectContaining({ code: "host_revoked" }));
   await expect(redeem()).rejects.toMatchObject({ code: "host_revoked" });
   // A plain invitation for the name points at --replace.
   expect(() => priv(root.daemon).createHostInvite({ name: "pc1" })).toThrow(/--replace/);
@@ -121,11 +122,10 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   await again.stop();
   // The hub lists it, and mints the way back (loopback, as the Web's join command).
   const removedList = await (await fetch(`http://${root.addr}/api/hosts/removed`)).json();
-  expect(removedList).toEqual([{ host: "pc1", hostId: invite.hostId }]);
+  expect(removedList).toEqual([{ host: "pc1", hostId }]);
   const joinBack = await fetch(`http://${root.addr}/api/host/join-command`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ replaceHost: "pc1" }) });
-  const joinBody = await joinBack.json() as { commands: string[]; inviteHost?: string };
+  const joinBody = await joinBack.json() as { commands: string[] };
   expect(joinBack.status, JSON.stringify(joinBody)).toBe(200);
-  expect(joinBody.inviteHost).toBe("pc1");
   expect(joinBody.commands.some((c) => c.includes("--invite"))).toBe(true);
 
   // The way back: the invitation the hub just minted, redeemed with a new key; it connects again, enrolled.
@@ -134,7 +134,7 @@ it("removing a machine revokes it: it cannot reconnect, other Homes learn it, re
   const back = await startChild(root, pc1Home, "pc1", rejoined.caFingerprint);
   cleanup.push(back.stop);
   await waitFor(() => back.daemon.rootOnline);
-  expect(binding(root, "pc1")).toMatchObject({ state: "enrolled", hostId: invite.hostId });
+  expect(binding(root, "pc1")).toMatchObject({ state: "enrolled", hostId });
   expect(binding(root, "pc1")!.revision).toBeGreaterThan(before.revision + 1);
   // Back in: no longer listed as removed.
   expect(await (await fetch(`http://${root.addr}/api/hosts/removed`)).json()).toEqual([]);
@@ -158,7 +158,7 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   const stale = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
   expect((await forget(root, "pc1")).body.revoked).toBe(true);
   const keys = await generateHostKeyPair();
-  await expect(priv(root.daemon).redeemHostInvite({ inviteCode: stale.inviteCode, requestId: "late", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow(/revision\/fingerprint conflict/);
+  await expect(priv(root.daemon).redeemHostInvite(joinRequest({ inviteCode: stale.inviteCode, requestId: "late", host: "pc1", keys, sans: ["pc1"] }))).rejects.toMatchObject({ code: "conflict" });
   expect(binding(root, "pc1")!.state).toBe("revoked");
 
   // #429: removing it again cancels a way back issued after the first removal; a newer one works.
@@ -166,9 +166,9 @@ it("an invitation issued before the removal cannot bring the machine back", asyn
   const revision = binding(root, "pc1")!.revision;
   expect((await forget(root, "pc1")).body.revoked).toBe(true);
   expect(binding(root, "pc1")).toMatchObject({ state: "revoked", revision: revision + 1 });
-  await expect(priv(root.daemon).redeemHostInvite({ inviteCode: pending.inviteCode, requestId: "after-second", publicKey: keys.publicKey, sans: ["pc1"] })).rejects.toThrow(/revision\/fingerprint conflict/);
+  await expect(priv(root.daemon).redeemHostInvite(joinRequest({ inviteCode: pending.inviteCode, requestId: "after-second", host: "pc1", keys, sans: ["pc1"] }))).rejects.toMatchObject({ code: "conflict" });
   const fresh = priv(root.daemon).createHostInvite({ replaceHost: "pc1" }) as { inviteCode: string };
-  await priv(root.daemon).redeemHostInvite({ inviteCode: fresh.inviteCode, requestId: "fresh", publicKey: keys.publicKey, sans: ["pc1"] });
+  await priv(root.daemon).redeemHostInvite(joinRequest({ inviteCode: fresh.inviteCode, requestId: "fresh", host: "pc1", keys, sans: ["pc1"] }));
   expect(binding(root, "pc1")).toMatchObject({ state: "enrolled" });
   expect(binding(root, "pc1")!.revision).toBeGreaterThan(revision + 1);
 }, 60_000);

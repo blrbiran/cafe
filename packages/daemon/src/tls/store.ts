@@ -69,6 +69,10 @@ function readPair(certPath: string, keyPath: string): CertPair | undefined {
   return { cert, key, fingerprint256: fingerprintOf(cert) };
 }
 
+export function caKeyPathOf(certPath: string): string {
+  return certPath.endsWith(".crt") ? `${certPath.slice(0, -4)}.key` : `${certPath}.key`;
+}
+
 export interface CaOptions {
   /** Create the CA when it does not exist (Root only). */
   create: boolean;
@@ -83,7 +87,7 @@ export interface CaOptions {
 export async function ensureCaAsync(home: string, opts: CaOptions): Promise<CertPair | undefined> {
   const p = tlsPaths(home, "unused");
   const certPath = opts.caPath ?? p.caPath;
-  const keyPath = certPath.endsWith(".crt") ? `${certPath.slice(0, -4)}.key` : `${certPath}.key`;
+  const keyPath = caKeyPathOf(certPath);
   const existing = readPair(certPath, keyPath);
   if (existing) return existing;
   // A child Host has the CA certificate but not its key: it verifies peers with `ca.crt` and never

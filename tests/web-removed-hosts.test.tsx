@@ -22,7 +22,7 @@ it("lists removed machines on the hub and hands back the command that invites on
     "/api/hosts/removed": [{ host: "old-mac", hostId: "H1" }],
     "/api/host/join-command": (_url: URL, init?: RequestInit) => {
       expect(JSON.parse(String(init?.body))).toEqual({ replaceHost: "old-mac" });
-      return { commands: [command], inviteExpiresAt: Date.now() + 1_800_000, inviteHost: "old-mac", needsInvite: false };
+      return { commands: [command], inviteExpiresAt: Date.now() + 1_800_000, needsInvite: false };
     },
   });
   await act(async () => { await refreshStore(); });

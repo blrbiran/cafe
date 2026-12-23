@@ -361,6 +361,40 @@ try {
     }
     assert(!notRun.length, `real-runtime cases did not run: ${notRun.map((c) => `${c.title} (${c.status}${c.failureMessages?.length ? `: ${c.failureMessages.join(" ").slice(0, 300)}` : ""})`).join("; ")}; install pi/omp or set CAFE_RELEASE_SKIP_RUNTIMES=1`);
   });
+  check("two packed Homes: a machine with its own history joins with one command and keeps it (#519)", () => {
+    const ports = execFileSync(process.execPath, ["-e", "const n=require('node:net');const s=[0,0,0,0].map(()=>n.createServer().listen(0,'127.0.0.1'));setTimeout(()=>{console.log(s.map(x=>x.address().port).join(' '));s.forEach(x=>x.close())},50)"], { encoding: "utf8" }).trim().split(" ");
+    const homes = ["join-hub", "join-laptop"].map((host, i) => {
+      const dir = join(work, host);
+      mkdirSync(dir);
+      writeFileSync(join(dir, "config.yml"), `host: ${host}\nport: ${ports[2 * i]}\nadvertise: 127.0.0.1\ndiscovery: false\nsecurity:\n  mode: tls\n  tls:\n    port: ${ports[2 * i + 1]}\n`);
+      return dir;
+    });
+    const run = (dir, ...a) => JSON.parse(execFileSync(cafeBin, ["--json", ...a], { cwd: dir, env: { ...env, CAFE_HOME: dir }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+    const [hub, laptop] = homes;
+    let server;
+    try {
+      run(laptop, "daemon", "start");
+      const project = join(laptop, "project");
+      mkdirSync(project);
+      writeFileSync(join(project, ".cafe"), "name: echo\ndescription: answers\nrole: barista\n");
+      const serve = () => spawn(cafeBin, ["serve", "--exec", "printf packed-ok", "--dir", project], { env: { ...env, CAFE_HOME: laptop }, stdio: "ignore" });
+      const until = (test) => { for (let i = 0; i < 100; i++) { if (test()) return; execFileSync("sleep", ["0.1"]); } throw new Error("timed out"); };
+      server = serve();
+      until(() => JSON.stringify(run(laptop, "agents")).includes("echo#1"));
+      const before = run(laptop, "ask", "--to", "echo", "before joining");
+      const id = run(laptop, "host", "identity").hostId;
+      const { command } = run(hub, "host", "invite", "--name", "studio");
+      const joined = run(laptop, ...command.split(" ").slice(1));
+      assert(joined.hostId === id && joined.connected && joined.earlierConversations === 1, JSON.stringify(joined));
+      until(() => { try { return run(hub, "thread", before.threadId).meta.status === "done"; } catch { return false; } });
+      until(() => JSON.stringify(run(hub, "agents")).includes("echo#1"));
+      const answer = run(hub, "ask", "--to", "echo#1@studio", "after joining");
+      assert(JSON.stringify(answer).includes("packed-ok"), JSON.stringify(answer).slice(0, 200));
+    } finally {
+      server?.kill();
+      for (const dir of homes) try { run(dir, "daemon", "stop"); } catch { /* not started */ }
+    }
+  });
   check("daemon stop", () => cafe("daemon", "stop"));
   // Let the daemon and its headless workers finish exiting before the temp dir goes away.
   for (let i = 0; i < 50; i++) {

@@ -1,21 +1,7 @@
 import type { HostIdentity } from "@cafe/protocol";
+import { RpcError } from "@cafe/protocol/peer";
+import { isDeepStrictEqual } from "node:util";
 import type { SqliteDb } from "./core.ts";
-
-/** First join must not select new credentials over any existing local identity or history. */
-export function hasPreEnrollmentHistory(db: SqliteDb): boolean {
-  // Fresh stores contain only kv, search_index_data and search_index_config. Any of these
-  // tables holding a row is durable evidence of identity, history or local work, including
-  // deleted/pruned histories and staged attachments. An unknown database is not fresh either.
-  const tables = ["host_identities", "threads", "events", "deleted_threads", "artifacts", "caller_principals",
-    "agent_events", "agent_sessions", "pending_events", "pending_relays", "order_assignments", "event_assignments",
-    "journal_export", "recipient_assignments", "recipient_assignment_receipts", "owner_delivery_data", "search_meta",
-    "thread_participants", "thread_hosts", "log_epochs", "host_invites", "invite_redemptions", "registry", "channel_stats"];
-  const names = new Set(db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (${tables.map(() => "?").join(",")})`).all(...tables).map((row) => row.name));
-  const known = new Set(["kv", "search_index_data", "search_index_config", ...tables]);
-  const anyKnown = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().some((row) => typeof row.name === "string" && known.has(row.name));
-  if (!anyKnown) return true;
-  return tables.some((table) => names.has(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
-}
 
 /**
  * Round 92 (#319 v9 C): Host identities, enrollment invites and their redemptions — the Root's
@@ -37,37 +23,64 @@ export interface InviteRedemptionRecord {
   supersededByRevision?: number;
 }
 
+/**
+ * Permission for one machine to register its own identity (spec 2026-12-23 permanent identity).
+ * It names no identity itself, except the member that `--replace` lets back in or re-keys.
+ */
 export interface HostInviteRecord {
   inviteDigest: string;
   createdAt: number;
   expiresAt: number;
-  hostId: string;
-  host: string;
+  /** Display name the hub gives the machine that redeems it. */
+  name?: string;
+  /** Slug of the member to take the place of, and its binding when the invitation was made (none: plaintext era). */
+  replaceHost?: string;
   expectedHostRevision?: number;
   expectedKeyFingerprint?: string;
-  /** Existing routing slug being re-enrolled, including legacy Hosts without HostIdentity yet. */
-  replaceHostSlug?: string;
   state: "issued" | "consumed" | "superseded";
-  requestId?: string;
-  publicKeyFingerprint?: string;
-  sansHash?: string;
 }
 
-export interface HostEnrollmentInput {
+/** What the joining machine presents. */
+export interface EnrollmentRequest {
   inviteDigest: string;
   now: number;
   requestId: string;
   publicKeyFingerprint: string;
   sansHash: string;
-  certificate: string;
-  /** Computed by the Root immediately before the synchronous commit. */
-  replacementHostOnline?: boolean;
+  hostId: string;
+  host: string;
+  /** Its history or rosters already refer to `hostId` and `host`: register exactly those, or refuse. */
+  settled: boolean;
 }
 
-export interface HostEnrollmentResult {
+/** `member`: registered (also when removed); `plaintext`: known by slug only; `label`: a display name or alias of `host`. */
+export interface NameHolder { host: string; kind: "member" | "plaintext" | "label" }
+
+/** What the hub knows besides these tables. */
+export interface NetworkNames {
+  online(host: string): boolean;
+  /** Who uses `name`, other than the machine `hostId` itself. */
+  holder(name: string, hostId: string): NameHolder | undefined;
+}
+
+export interface EnrollmentPlan {
+  invite: HostInviteRecord;
   identity: HostIdentity;
-  redemption: InviteRedemptionRecord;
-  retry: boolean;
+  /** The same request was already answered: hand back this certificate. */
+  replay?: InviteRedemptionRecord;
+}
+
+export function revokedMessage(host: string): string {
+  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
+}
+
+const EMPTY_HOME = "to join as a new machine, run the command with CAFE_HOME set to an empty folder; this Home keeps working on its own";
+
+function nameTaken(host: string, holder: NameHolder): RpcError {
+  const next = holder.kind === "plaintext" ? `if that is this same machine, on the hub: cafe host invite --replace ${host}`
+    : holder.kind === "label" ? `if it is an alias, remove it on ${holder.host} (cafe host unalias ${host}) and use this invitation again; otherwise, ${EMPTY_HOME}`
+    : EMPTY_HOME;
+  return new RpcError("host_name_taken", `another machine in this network ${holder.kind === "label" ? "is called" : "has the name"} '${host}', and this machine's conversations already use that name\nnext: ${next}`);
 }
 
 export class HostDirectory {
@@ -112,26 +125,10 @@ export class HostDirectory {
   }
 
   createHostInvite(invite: HostInviteRecord): void {
-    if (invite.state !== "issued" || !invite.inviteDigest || invite.expiresAt <= invite.createdAt) {
-      throw new Error("invalid Host invite");
-    }
-    const current = this.getHostInvite(invite.inviteDigest);
-    if (current) {
-      if (JSON.stringify(current) === JSON.stringify(invite)) return;
-      throw new Error("invite digest already exists");
-    }
-    if (invite.expectedHostRevision !== undefined) {
-      const old = this.getHostIdentity(invite.hostId);
-      if (!old || old.revision !== invite.expectedHostRevision || old.keyFingerprint !== invite.expectedKeyFingerprint) {
-        throw new Error("Host replacement precondition does not match current identity");
-      }
-    } else if (invite.replaceHostSlug) {
-      if (invite.replaceHostSlug !== invite.host || this.getHostIdentityByHost(invite.host)) throw new Error("legacy Host replacement precondition does not match current identity");
-    } else if (this.getHostIdentity(invite.hostId) || this.getHostIdentityByHost(invite.host)) {
-      throw new Error("Host identity or routing slug already exists");
-    }
+    // `host_id` predates this design (NOT NULL, never queried): the member named by `replaceHost`, else empty.
+    const member = invite.replaceHost ? this.getHostIdentityByHost(invite.replaceHost)?.hostId : undefined;
     this.db.prepare("INSERT INTO host_invites(invite_digest, host_id, expires_at, state, record_json) VALUES (?, ?, ?, ?, ?)")
-      .run(invite.inviteDigest, invite.hostId, invite.expiresAt, invite.state, JSON.stringify(invite));
+      .run(invite.inviteDigest, member ?? "", invite.expiresAt, invite.state, JSON.stringify(invite));
   }
 
   getHostInvite(inviteDigest: string): HostInviteRecord | undefined {
@@ -139,90 +136,90 @@ export class HostDirectory {
     return row ? JSON.parse(row.record_json) as HostInviteRecord : undefined;
   }
 
+  /**
+   * Which identity this request registers, or why it is refused (spec 2026-12-23 §4). Reads only: the
+   * hub decides, signs the certificate for that ID, and `enroll` decides again before it writes.
+   */
+  plan(request: EnrollmentRequest, names: NetworkNames): EnrollmentPlan {
+    const invite = this.getHostInvite(request.inviteDigest);
+    if (!invite) throw new RpcError("invite_not_found", "this invitation is unknown or expired\nnext: on the hub, cafe host invite");
+    const redemption = this.getInviteRedemption(request.inviteDigest);
+    if (redemption) {
+      const identity = this.getHostIdentity(redemption.hostId);
+      // The original invitation replayed after a removal must not hand back the old certificate.
+      if (identity?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(identity.host));
+      if (!identity || redemption.state === "superseded" || identity.keyFingerprint !== redemption.publicKeyFingerprint) {
+        throw new RpcError("credential_superseded", "this invitation's certificate was replaced since\nnext: on the hub, cafe host invite");
+      }
+      if (redemption.requestId !== request.requestId || redemption.publicKeyFingerprint !== request.publicKeyFingerprint || redemption.sansHash !== request.sansHash) {
+        throw new RpcError("invite_used", `this invitation was already used by ${identity.host}\nnext: on the hub, cafe host invite`);
+      }
+      return { invite, identity, replay: redemption };
+    }
+    if (request.now >= invite.expiresAt) throw new RpcError("invite_not_found", "this invitation is unknown or expired\nnext: on the hub, cafe host invite");
+    const known = this.getHostIdentity(request.hostId);
+    let current: HostIdentity | undefined;
+    let host: string;
+    if (invite.replaceHost) {
+      host = invite.replaceHost;
+      current = this.getHostIdentityByHost(host);
+      if ((current && (current.revision ?? 1)) !== invite.expectedHostRevision || current?.keyFingerprint !== invite.expectedKeyFingerprint) {
+        throw new RpcError("conflict", `${host} changed on the hub since this invitation was made\nnext: on the hub, cafe host invite --replace ${host}`);
+      }
+      if (names.online(host)) throw new RpcError("host_online", `${host} is connected to the hub right now; stop cafe on it first (cafe daemon stop)`);
+      if (!current && known) throw this.identityInUse(host, known.host);
+    } else if (known) {
+      current = known;
+      host = known.host;
+      if (known.keyFingerprint !== request.publicKeyFingerprint) {
+        throw new RpcError("host_key_changed", `${host} is registered with another key\nnext: on the hub, cafe host invite --replace ${host}`);
+      }
+      if (names.online(host)) {
+        throw new RpcError("host_online", `${host} is already in this network and connected right now. If this is another machine, its Cafe Home is a copy of ${host}'s\nnext: ${EMPTY_HOME}`);
+      }
+      if (known.state === "revoked" && invite.createdAt <= (known.revokedAt ?? 0)) throw new RpcError("host_revoked", revokedMessage(host));
+    } else {
+      host = request.host;
+      const holder = names.holder(host, request.hostId);
+      if (holder && request.settled) throw nameTaken(host, holder);
+      for (let n = 2; names.holder(host, request.hostId); n++) host = `${request.host}-${n}`;
+    }
+    const hostId = current?.hostId ?? request.hostId;
+    if (request.settled && (hostId !== request.hostId || host !== request.host)) throw this.identityInUse(host, request.host);
+    const keyOwner = this.getHostIdentityByKeyFingerprint(request.publicKeyFingerprint);
+    if (keyOwner && keyOwner.hostId !== hostId) {
+      throw new RpcError("host_key_in_use", `this machine is already registered as ${keyOwner.host}\nnext: ${EMPTY_HOME}`);
+    }
+    return { invite, identity: { hostId, host, keyFingerprint: request.publicKeyFingerprint, state: "enrolled", revision: current ? (current.revision ?? 1) + 1 : 1 } };
+  }
+
+  private identityInUse(host: string, own: string): RpcError {
+    return new RpcError("host_identity_in_use", `this machine already has its own identity (${own}), so it cannot take the place of ${host}\nnext: on the hub, cafe host invite (it joins under its own name); or, to come back as ${host}, run the command with CAFE_HOME set to an empty folder`);
+  }
+
   /** The enrollment state transition. Statements only: `Store.commitHostEnrollment` owns the transaction. */
-  enroll(input: HostEnrollmentInput): HostEnrollmentResult {
-    const invite = this.getHostInvite(input.inviteDigest);
-    if (!invite) throw new Error("unknown Host invite");
-    const existingRedemption = this.getInviteRedemption(input.inviteDigest);
-    const sameRequest = invite.requestId === input.requestId &&
-      invite.publicKeyFingerprint === input.publicKeyFingerprint && invite.sansHash === input.sansHash;
-    const identity = this.getHostIdentity(invite.hostId);
-    if (invite.state === "superseded" || existingRedemption?.state === "superseded") {
-      if (!identity || !existingRedemption) throw new Error("credential_superseded");
-      return { identity, redemption: existingRedemption, retry: false };
+  enroll(request: EnrollmentRequest, names: NetworkNames, planned: EnrollmentPlan, certificate: string): { identity: HostIdentity; certificate: string; retry: boolean } {
+    const { invite, identity, replay } = this.plan(request, names);
+    if (replay) return { identity, certificate: replay.certificate!, retry: true };
+    if (!isDeepStrictEqual(identity, planned.identity)) {
+      throw new RpcError("conflict", "the network changed while this machine was joining; run the same command again");
     }
-    if (invite.state === "consumed") {
-      if (!sameRequest || !existingRedemption) throw new Error("invite already redeemed by a different request");
-      if (!identity || identity.keyFingerprint !== input.publicKeyFingerprint) throw new Error("credential_superseded");
-      return { identity, redemption: existingRedemption, retry: true };
-    }
-    if (input.now >= invite.expiresAt) throw new Error("Host invite expired");
-    if (invite.expectedHostRevision !== undefined || invite.replaceHostSlug) {
-      if (input.replacementHostOnline !== false) throw new Error("Host replacement requires the previous Host to be offline");
-      if (invite.expectedHostRevision !== undefined) {
-        if (!identity || identity.revision !== invite.expectedHostRevision || identity.keyFingerprint !== invite.expectedKeyFingerprint) {
-          throw new Error("Host replacement revision/fingerprint conflict");
-        }
-      } else if (identity || this.getHostIdentityByHost(invite.host)) {
-        throw new Error("legacy Host replacement precondition changed");
-      }
-    } else if (identity || this.getHostIdentityByHost(invite.host)) {
-      throw new Error("Host identity or routing slug already exists");
-    }
-    const nextRevision = invite.expectedHostRevision === undefined ? 1 : invite.expectedHostRevision + 1;
-    const nextIdentity: HostIdentity = {
-      hostId: invite.hostId,
-      host: invite.host,
-      keyFingerprint: input.publicKeyFingerprint,
-      state: "enrolled",
-      revision: nextRevision,
-    };
-    const redemption: InviteRedemptionRecord = {
-      inviteDigest: invite.inviteDigest,
-      requestId: input.requestId,
-      publicKeyFingerprint: input.publicKeyFingerprint,
-      sansHash: input.sansHash,
-      hostId: invite.hostId,
-      certificate: input.certificate,
-      state: "current",
-    };
-    const consumed: HostInviteRecord = {
-      ...invite,
-      state: "consumed",
-      requestId: input.requestId,
-      publicKeyFingerprint: input.publicKeyFingerprint,
-      sansHash: input.sansHash,
-    };
-    this.putHostIdentity(nextIdentity);
+    this.putHostIdentity(identity);
     this.db.prepare("UPDATE host_invites SET state = ?, record_json = ? WHERE invite_digest = ?")
-      .run(consumed.state, JSON.stringify(consumed), invite.inviteDigest);
-    this.db.prepare(`
-      INSERT INTO invite_redemptions(invite_digest, request_id, public_key_fingerprint, sans_hash, host_id, state, record_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(redemption.inviteDigest, redemption.requestId, redemption.publicKeyFingerprint, redemption.sansHash,
-      redemption.hostId, redemption.state, JSON.stringify(redemption));
-    if (invite.expectedHostRevision !== undefined) {
-      const oldRows = this.db.prepare("SELECT invite_digest, record_json FROM invite_redemptions WHERE host_id = ? AND invite_digest <> ? AND state = 'current'")
-        .all(invite.hostId, invite.inviteDigest) as { invite_digest: string; record_json: string }[];
-      for (const oldRow of oldRows) {
-        const oldRedemption = JSON.parse(oldRow.record_json) as InviteRedemptionRecord;
-        const tombstone: InviteRedemptionRecord = {
-          ...oldRedemption,
-          certificate: undefined,
-          state: "superseded",
-          supersededByHostId: invite.hostId,
-          supersededByRevision: nextRevision,
-        };
-        this.db.prepare("UPDATE invite_redemptions SET state = ?, record_json = ? WHERE invite_digest = ?")
-          .run(tombstone.state, JSON.stringify(tombstone), oldRow.invite_digest);
-        const oldInvite = this.getHostInvite(oldRow.invite_digest);
-        if (oldInvite) {
-          this.db.prepare("UPDATE host_invites SET state = ?, record_json = ? WHERE invite_digest = ?")
-            .run("superseded", JSON.stringify({ ...oldInvite, state: "superseded" }), oldRow.invite_digest);
-        }
-      }
-    }
-    return { identity: nextIdentity, redemption, retry: false };
+      .run("consumed", JSON.stringify({ ...invite, state: "consumed" }), invite.inviteDigest);
+    const older = this.db.prepare("SELECT invite_digest FROM invite_redemptions WHERE host_id = ? AND state = 'current'").all(identity.hostId) as { invite_digest: string }[];
+    for (const row of older) this.markInviteSuperseded(row.invite_digest, identity.hostId, identity.revision!);
+    this.putInviteRedemption({
+      inviteDigest: invite.inviteDigest, requestId: request.requestId, publicKeyFingerprint: request.publicKeyFingerprint,
+      sansHash: request.sansHash, hostId: identity.hostId, certificate, state: "current",
+    });
+    return { identity, certificate, retry: false };
+  }
+
+  /** A child's own row replaces any other it kept for its slug or key (an identity a hub has since changed). */
+  putOwnIdentity(identity: HostIdentity): void {
+    this.db.prepare("DELETE FROM host_identities WHERE host_id <> ? AND (host = ? OR key_fingerprint = ?)").run(identity.hostId, identity.host, identity.keyFingerprint);
+    this.putHostIdentity(identity);
   }
 
   putInviteRedemption(record: InviteRedemptionRecord): InviteRedemptionRecord {

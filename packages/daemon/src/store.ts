@@ -14,7 +14,7 @@ import { LogScan, THREAD_HISTORY_PREDICATE } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
-import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
+import { HostDirectory } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
 import { orderOwnerSql, ThreadRows } from "./store/threads.ts";
 import { OwnerLinks } from "./store/owner-links.ts";
@@ -1982,8 +1982,8 @@ export class Store {
   }
 
   /** Round 92 (#319 v9 C): the enrollment transition runs in one transaction the root owns. */
-  commitHostEnrollment(input: HostEnrollmentInput): HostEnrollmentResult {
-    return this.transaction(() => this.hosts.enroll(input));
+  commitHostEnrollment(...args: Parameters<HostDirectory["enroll"]>): ReturnType<HostDirectory["enroll"]> {
+    return this.transaction(() => this.hosts.enroll(...args));
   }
 
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */

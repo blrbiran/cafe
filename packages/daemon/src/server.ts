@@ -794,7 +794,7 @@ const ROUTES: Route[] = [
       ? { replaceHost: body.replaceHost }
       : { name: body.name });
     return send(res, 200, {
-      commands, inviteExpiresAt: invite.expiresAt, inviteHost: invite.host, needsInvite: false,
+      commands, inviteExpiresAt: invite.expiresAt, needsInvite: false,
       inviteOneUse: commands.length > 1, join,
     });
   } },
@@ -832,7 +832,13 @@ const ROUTES: Route[] = [
     if (!Array.isArray(body.sans) || body.sans.length === 0 || !body.sans.every((value: unknown) => typeof value === "string" && value.trim())) {
       throw new RpcError("bad_request", "sans must be a non-empty string array");
     }
-    const result = await daemon.redeemHostInvite({ inviteCode: body.inviteCode, requestId: body.requestId, publicKey: body.publicKey, sans: body.sans });
+    if (typeof body.hostId !== "string" || typeof body.host !== "string" || typeof body.settled !== "boolean" || typeof body.signature !== "string") {
+      throw new RpcError("bad_request", "the joining machine runs an older cafe that does not send its identity; update cafe on this machine, then run the command again");
+    }
+    const result = await daemon.redeemHostInvite({
+      inviteCode: body.inviteCode, requestId: body.requestId, publicKey: body.publicKey, sans: body.sans,
+      hostId: body.hostId, host: body.host, settled: body.settled, signature: body.signature,
+    });
     // The joining Host already owns its private key; the Root returns only its signed certificate.
     return send(res, 200, { cert: result.cert, hostId: result.hostId, host: result.host, caFingerprint: result.caFingerprint, retry: result.retry });
   } },

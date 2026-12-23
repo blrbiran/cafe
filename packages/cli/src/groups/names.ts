@@ -56,7 +56,7 @@ host
 host
   .command("invite")
   .description("create a one-use invitation for another machine (printed once; expires in 30 minutes); the machine that invites is the hub")
-  .option("--name <name>", "the joining Host's routing name")
+  .option("--name <name>", "what to call the joining machine (its display name; without this it goes by its own host name)")
   .option("--replace <host>", "re-enroll this Host: to let a removed machine back in, or after a key change (it must be offline)")
   .action(async (o: { name?: string; replace?: string }) => {
     // Round 165: inviting is what makes a machine the hub; nobody has to know about `--root` first.
@@ -67,13 +67,13 @@ host
     }
     const role = await hub.becomeRoot({ implicit: true });
     const roleLine = hub.becameRootLine(role);
-    const r = await api<{ inviteCode: string; hostId: string; host: string; expiresAt: number; command?: string; otherAddresses?: string[] }>("/api/host/invites", {
+    const r = await api<{ inviteCode: string; name?: string; replaceHost?: string; expiresAt: number; command?: string; otherAddresses?: string[] }>("/api/host/invites", {
       method: "POST",
       headers: { "x-cafe-operator-key": localOperatorKey() },
       body: JSON.stringify({ ...(o.name ? { name: o.name } : {}), ...(o.replace ? { replaceHost: o.replace } : {}) }),
     });
     if (!r.command) throw new CliError("invite_unconfirmed", "the serving Root did not return a runnable invitation\nnext: restart the Root on the current Cafe release, then run cafe host invite again");
-    const shown = inviteText({ host: r.host, expiresAt: r.expiresAt, command: r.command, otherAddresses: r.otherAddresses ?? [] });
+    const shown = inviteText({ ...r, command: r.command, otherAddresses: r.otherAddresses ?? [] });
     out(roleLine ? `${roleLine}\n${shown}` : shown, { ...r, ...(role.becameRoot ? { becameRoot: true } : {}) });
   });
 

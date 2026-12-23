@@ -644,6 +644,8 @@ export const HostIdentity = z.object({
   keyFingerprint: z.string().min(1),
   state: z.enum(["enrolled", "revoked"]),
   revision: z.number().int().nonnegative().optional(),
+  /** When the hub last removed it; an older ordinary invitation cannot let it back in. */
+  revokedAt: z.number().optional(),
 });
 export type HostIdentity = z.infer<typeof HostIdentity>;
 

@@ -427,18 +427,20 @@ export function loadConfig(home?: string, opts?: { persist?: boolean }): CafeCon
 export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}): CafeConfig {
   const text = readConfigText(home);
   const cfg = validatedConfig(home, CafeConfig, text ?? null);
-  if (!opts.persist || cfg.token !== undefined) return cfg;
+  // The slug is part of this Home's identity: a later change of the OS hostname must not change it.
+  const complete = (raw: ConfigMapping, current: CafeConfig) => current.token !== undefined && raw.host !== undefined;
+  if (!opts.persist || (text !== undefined && complete(rawConfig(home, text), cfg))) return cfg;
   return editConfig(home, (raw, exists) => {
     const parsed = CafeConfig.safeParse(raw);
     if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
     const current = parsed.data;
     // Another initializer may have won the lock. Keep that credential and its exact file image.
-    if (current.token !== undefined) return { value: current, unchanged: true };
-    if (usesHub(current)) {
+    if (complete(raw, current)) return { value: current, unchanged: true };
+    if (current.token === undefined && usesHub(current)) {
       throw new ConfigValidationError("bad_config", `${configPath(home)}: token is missing for this machine's configured hub`, "restore the hub's current token with cafe config set token <token>, then start this daemon");
     }
-    const value = { ...current, token: newNetworkToken() };
-    return { value, prepared: exists ? { ...raw, token: value.token } : value };
+    const value = { ...current, token: current.token ?? newNetworkToken() };
+    return { value, prepared: exists ? { ...raw, host: value.host, token: value.token } : value };
   });
 }
 const PersistedRole = CafeConfig.pick({ mode: true });

@@ -137,8 +137,8 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
-import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, resolveHostLabel } from "@cafe/protocol/names";
-import { editHostNames } from "./host-names.ts";
+import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHostId, resolveHostLabel } from "@cafe/protocol/names";
+import { editHostNames, normalizeHostDisplayName } from "./host-names.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
@@ -157,7 +157,7 @@ import type { ThreadCursor } from "./store/threads.ts";
 import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
 import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
-import type { HostInviteRecord } from "./store/hosts.ts";
+import { revokedMessage, type EnrollmentRequest, type HostInviteRecord, type NameHolder, type NetworkNames } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
 import { migrateStateFiles } from "./state-files.ts";
@@ -372,10 +372,6 @@ const WITHDRAWAL_CHUNK = 256;
 const FORWARD_LIFETIME_MS = 24 * 3600_000;
 
 /** Why a removed machine is refused, with the way back (spec 2026-12-18 host revocation). */
-function revokedMessage(host: string): string {
-  return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
-}
-
 /** #376 §3.5: the kv mark of the one replay of the Root's log after the legacy-history fix. */
 const LEGACY_REPLAY_MARK = "legacyHistoryReplay376";
 const CLOSED_HISTORY_SCAN = "closedHistoryRepair474";
@@ -1021,7 +1017,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   setLocalHostIdentity(identity: HostIdentity): void {
     if (identity.host !== this.host) throw new Error(`Host identity slug ${identity.host} does not match this Daemon (${this.host})`);
-    this.store.hosts.putHostIdentity(identity);
+    // A hub's table is its member directory; everyone else keeps only its own identity there.
+    if (this.isRoot) this.store.hosts.putHostIdentity(identity);
+    else this.store.hosts.putOwnIdentity(identity);
     this.hostId = identity.hostId;
     this.store.threadHosts.setSelf(identity.hostId);
     if (this.isRoot) {
@@ -1061,44 +1059,50 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { rotated: true };
   }
 
-  createHostInvite(input: { name?: string; replaceHost?: string }): { inviteCode: string; hostId: string; host: string; expiresAt: number } {
+  createHostInvite(input: { name?: string; replaceHost?: string }): { inviteCode: string; expiresAt: number; name?: string; replaceHost?: string } {
     if (!this.isRoot) throw new RpcError("not_root", "Host invitations can only be created on the Root");
+    if (input.name && input.replaceHost) throw new RpcError("bad_request", "a machine that comes back keeps its name; use either --name or --replace");
     const now = Date.now();
     const expiresAt = now + 30 * 60_000;
-    let host: string;
-    let hostId: string;
-    let replacement: Pick<HostInviteRecord, "expectedHostRevision" | "expectedKeyFingerprint" | "replaceHostSlug"> = {};
+    let named: Pick<HostInviteRecord, "name" | "replaceHost"> = {};
+    let expected: Pick<HostInviteRecord, "expectedHostRevision" | "expectedKeyFingerprint"> = {};
     if (input.replaceHost) {
       const current = this.daemonRecords.get(input.replaceHost);
       const identity = this.store.hosts.getHostIdentityByHost(input.replaceHost);
-      if (!current && !identity) throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
+      if (input.replaceHost === this.host || (!current && !identity)) throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
       if (current?.online) throw new RpcError("host_online", `Host '${input.replaceHost}' must be offline before re-enrollment`);
-      host = input.replaceHost;
-      if (identity) {
-        hostId = identity.hostId;
-        replacement = { expectedHostRevision: identity.revision ?? 1, expectedKeyFingerprint: identity.keyFingerprint, replaceHostSlug: host };
-      } else {
-        // Legacy peer without an identity certificate: retain its routing slug but assign a fresh Host ID.
-        hostId = ulid();
-        replacement = { replaceHostSlug: host };
+      named = { replaceHost: input.replaceHost };
+      if (identity) expected = { expectedHostRevision: identity.revision ?? 1, expectedKeyFingerprint: identity.keyFingerprint };
+    } else if (input.name !== undefined) {
+      const name = normalizeHostDisplayName(input.name);
+      if (this.store.hosts.getHostIdentityByHost(name)?.state === "revoked") {
+        throw new RpcError("conflict", `'${name}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${name}`);
       }
-    } else {
-      if (input.name && (!isAddressLabel(input.name) || input.name.length > 64 || !validSanName(input.name))) {
-        throw new RpcError("bad_request", "Host name must be a valid address label and certificate name (letters, numbers, dot, underscore, or dash)");
-      }
-      host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
-      if (this.store.hosts.getHostIdentityByHost(host)?.state === "revoked") {
-        throw new RpcError("conflict", `'${host}' was removed from the network; to let that machine back in, run: cafe host invite --replace ${host}`);
-      }
-      if (this.daemonRecords.has(host) || this.store.hosts.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
-      hostId = ulid();
+      const holder = this.hostNameHolder(name);
+      if (holder) throw new RpcError("conflict", `the name '${name}' is already used by ${holder.host}; choose another name${holder.kind === "label" ? "" : " or use --replace"}`);
+      named = { name };
     }
     const inviteCode = randomBytes(32).toString("hex");
-    this.store.hosts.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, hostId, host, state: "issued", ...replacement });
-    return { inviteCode, hostId, host, expiresAt };
+    this.store.hosts.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, ...named, ...expected, state: "issued" });
+    return { inviteCode, expiresAt, ...named };
   }
 
-  async redeemHostInvite(input: { inviteCode: string; requestId: string; publicKey: string; sans: string[] }): Promise<{ hostId: string; host: string; cert: string; caFingerprint: string; retry: boolean }> {
+  /**
+   * Who uses `name` in this network, other than the machine `hostId`. Live records alone are not enough:
+   * they miss removed machines, and members not seen since this hub started.
+   */
+  private hostNameHolder(name: string, hostId?: string): NameHolder | undefined {
+    const member = this.store.hosts.getHostIdentityByHost(name);
+    if (member) return member.hostId === hostId ? undefined : { host: name, kind: "member" };
+    if (name === this.host) return { host: name, kind: "member" };
+    if (this.daemonRecords.has(name) || this.registry.hasHost(name)) return { host: name, kind: "plaintext" };
+    const named = Object.entries(this.config.hostNames).map(([host, names]) => ({ host, ...names }));
+    const labelled = [...this.daemonRecords.values(), ...named].find((d) => hostUsesLabel(d, name));
+    return labelled && { host: labelled.host, kind: "label" };
+  }
+
+  /** Register the identity a joining machine brings (spec 2026-12-23 permanent identity §4). */
+  async redeemHostInvite(input: { inviteCode: string; requestId: string; publicKey: string; sans: string[]; hostId: string; host: string; settled: boolean; signature: string }): Promise<{ hostId: string; host: string; cert: string; caFingerprint: string; retry: boolean }> {
     if (!this.isRoot || !this.tlsContext?.issueHost) throw new RpcError("not_root", "only an enrolled Root can issue Host identity certificates");
     if (!/^[0-9a-f]{64}$/.test(input.inviteCode) || !input.requestId || !input.publicKey.includes("PUBLIC KEY")) {
       throw new RpcError("bad_request", "inviteCode, requestId, and an SPKI public key are required");
@@ -1107,32 +1111,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!sans.length || sans.length > 64 || !input.sans.every(validSanName)) {
       throw new RpcError("bad_request", "sans must contain 1–64 valid DNS names or IPv4/IPv6 addresses");
     }
-    const inviteDigest = ownershipDigest(input.inviteCode);
-    const invite = this.store.hosts.getHostInvite(inviteDigest);
-    if (!invite) throw new RpcError("invite_not_found", "Host invite is unknown or expired");
-    const publicKeyFingerprint = keyFingerprintOfPublicKey(input.publicKey);
-    const sansHash = createHash("sha256").update(JSON.stringify(sans)).digest("hex");
-    const existingRedemption = this.store.hosts.getInviteRedemption(inviteDigest);
-    // The original invitation replayed after a removal must not hand back the old certificate (review §6.5).
-    const bound = this.store.hosts.getHostIdentity(invite.hostId);
-    if (existingRedemption && bound?.state === "revoked") throw new RpcError("host_revoked", revokedMessage(bound.host));
-    const replacementHostOnline = !!(invite.replaceHostSlug && this.daemonRecords.get(invite.replaceHostSlug)?.online);
-    if (existingRedemption) {
-      const replay = this.store.commitHostEnrollment({
-        inviteDigest, now: Date.now(), requestId: input.requestId, publicKeyFingerprint, sansHash,
-        certificate: existingRedemption.certificate ?? "", replacementHostOnline,
-      });
-      if (replay.redemption.state === "superseded") throw new RpcError("credential_superseded", "this invitation's Host key was replaced; create a new invite");
-      return { hostId: replay.identity.hostId, host: replay.identity.host, cert: replay.redemption.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: true };
+    if (!isHostId(input.hostId)) throw new RpcError("bad_request", "hostId must be a ULID");
+    // Some lookups take a slug or a Host ID in one column, so a slug may not look like an ID.
+    if (!isAddressLabel(input.host) || input.host.length > 60 || !validSanName(input.host) || isHostId(input.host.toUpperCase()) || input.host === "root" || input.host === "__root__") {
+      throw new RpcError("bad_request", `the machine name '${input.host}' cannot be used in a network (letters, numbers, dot, underscore or dash, at most 60 characters)`);
     }
-    const leaf = await this.tlsContext.issueHost(sans, invite.hostId, input.publicKey);
-    // The old Host can reconnect while RSA signing yields; check online state immediately before the synchronous DB commit.
-    const stillOnline = !!(invite.replaceHostSlug && this.daemonRecords.get(invite.replaceHostSlug)?.online);
-    const result = this.store.commitHostEnrollment({
-      inviteDigest, now: Date.now(), requestId: input.requestId, publicKeyFingerprint, sansHash,
-      certificate: leaf.cert, replacementHostOnline: stillOnline,
-    });
-    if (result.redemption.state === "superseded") throw new RpcError("credential_superseded", "this invitation's Host key was replaced; create a new invite");
+    if (!verifyHostRenewal(input.publicKey, input.hostId, input.inviteCode, input.signature)) {
+      throw new RpcError("bad_signature", "the join request was not signed by the key it presents");
+    }
+    const request: EnrollmentRequest = {
+      inviteDigest: ownershipDigest(input.inviteCode), now: Date.now(), requestId: input.requestId, publicKeyFingerprint: keyFingerprintOfPublicKey(input.publicKey),
+      sansHash: createHash("sha256").update(JSON.stringify(sans)).digest("hex"), hostId: input.hostId, host: input.host, settled: input.settled,
+    };
+    const names: NetworkNames = { online: (host) => !!this.daemonRecords.get(host)?.online, holder: (name, hostId) => this.hostNameHolder(name, hostId) };
+    const plan = this.store.hosts.plan(request, names);
+    if (plan.replay) return { hostId: plan.identity.hostId, host: plan.identity.host, cert: plan.replay.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: true };
+    const leaf = await this.tlsContext.issueHost(sans, plan.identity.hostId, input.publicKey);
+    // Signing yields: a machine may have connected or a name been taken meanwhile, so the commit decides again.
+    const result = this.store.commitHostEnrollment({ ...request, now: Date.now() }, names, plan, leaf.cert);
     const previous = this.daemonRecords.get(result.identity.host);
     this.daemonRecords.set(result.identity.host, {
       host: result.identity.host,
@@ -1153,7 +1149,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const bindings = this.store.hosts.listHostIdentities();
     for (const child of this.children.values()) if (child.hostIdentity) child.notify(Methods.hostBindings, bindings);
     this.emitDaemons();
-    return { hostId: result.identity.hostId, host: result.identity.host, cert: result.redemption.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: result.retry };
+    if (plan.invite.name && plan.invite.name !== result.identity.host) {
+      // The name was free when the invitation was made; if it was taken since, the machine still joins.
+      try { this.renameHost(result.identity.host, plan.invite.name); }
+      catch (error) { this.log(`${result.identity.host} joined without the name '${plan.invite.name}': ${(error as Error).message}`); }
+    }
+    return { hostId: result.identity.hostId, host: result.identity.host, cert: result.certificate, caFingerprint: this.tlsContext.caFingerprint, retry: result.retry };
   }
 
   /** Root: short-lived nonces for enrolled Host leaf renewal (hostId → nonce/expiry). */
@@ -1400,7 +1401,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   joinHint(): { address: string; addresses: string[]; advertised: boolean; caFingerprint?: string; rootHostId?: string } {
     const fp = this.tlsStatus().caFingerprint;
     const j = joinAddresses({ advertise: this.config.advertise, port: this.config.port, tlsPort: this.tlsPort, lan: localAddresses() });
-    return { address: j.addresses[0]!, ...j, ...(fp ? { caFingerprint: `sha256:${fp}` } : {}), ...(this.isRoot && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(this.hostId) ? { rootHostId: this.hostId } : {}) };
+    return { address: j.addresses[0]!, ...j, ...(fp ? { caFingerprint: `sha256:${fp}` } : {}), ...(this.isRoot && isHostId(this.hostId) ? { rootHostId: this.hostId } : {}) };
   }
 
   /** An external forwarded port is a candidate, not a claim about what this socket accepts. */
@@ -3495,7 +3496,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.transaction(() => {
       if (identity?.state === "enrolled" || identity?.state === "revoked") {
         // A new revision invalidates even outstanding `--replace` invitations for an already revoked host.
-        this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1 });
+        this.store.hosts.putHostIdentity({ ...identity, state: "revoked", revision: (identity.revision ?? 1) + 1, revokedAt: Date.now() });
       }
       // A rejected file edit rolls back the binding before we change live registrations.
       patchConfig(this.store.home, (raw) => maps.filter((key) => Object.hasOwn(raw[key] ?? {}, host)).map((key) => {

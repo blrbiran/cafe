@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
-import { enrollTestChild } from "./tls-helpers.ts";
+import { enrollTestChild, joinRequest } from "./tls-helpers.ts";
 
 /** Authenticated links bind the CA, signed Host ID, and the Root's current key binding. */
 
@@ -201,7 +201,7 @@ describe("daemon-to-daemon Host identity", () => {
     const invite = root.daemon.createHostInvite({ replaceHost: "rekey-second" });
     const { generateHostKeyPair } = await import("../packages/daemon/src/tls/certs.ts");
     const pair = await generateHostKeyPair();
-    const replaced = await root.daemon.redeemHostInvite({ inviteCode: invite.inviteCode, requestId: "rekey-fixture", publicKey: pair.publicKey, sans: ["127.0.0.1"] });
+    const replaced = await root.daemon.redeemHostInvite(joinRequest({ inviteCode: invite.inviteCode, host: "rekey-second", keys: pair, sans: ["127.0.0.1"] }));
     expect(replaced.hostId).toBe(secondId.hostId);
     await waitFor(() => direct.isClosed, 5_000);
   }, 40_000);

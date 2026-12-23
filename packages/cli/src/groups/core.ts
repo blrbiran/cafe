@@ -1,51 +1,27 @@
 import { linkedTaskEvidenceLines, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { clock } from "../clock.ts";
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { agentAddressFormatter, channelWithoutHash, isAddressLabel, isChannelName } from "@cafe/protocol/names";
+import { agentAddressFormatter, channelWithoutHash, isChannelName } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { startAgentNext } from "../start-next.ts";
 import { Command } from "commander";
 import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
-import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT } from "../../../daemon/src/config.ts";
 import { makeDirectory } from "../../../daemon/src/path-errors.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
-import { hasPreEnrollmentHistory } from "../../../daemon/src/store/hosts.ts";
-import { acquireWriterLease } from "../../../daemon/src/writer-lease.ts";
-import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
-import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
-import { normalizeFingerprint, parseCaFingerprint } from "../../../daemon/src/tls/trust.ts";
-import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
-import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT, TLS_INVITE_NEXT } from "../../../daemon/src/net/addresses.ts";
+import { connectToHub } from "../join.ts";
 import { clarificationAnswerHint, clarificationLabel, formatThreadRow, mirrorText, openQuestionsLine, stampLine, taskStopLines } from "../thread-row.ts";
 import { apiErrorFields, CliError, PlainCliError, cancelLinkedWorkLines } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { failureGapNote } from "../order-failures.ts";
-import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, ownDaemonRunning, rootLine, stoppedAgents, time } from "../context.ts";
+import { AFTER_CANCEL, api, cancelOrder, stopTask, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, rootLine, stoppedAgents, time } from "../context.ts";
 
-
-/** Inspect existing local authority under the caller's lease without opening a writable Store. */
-function requireFreshJoinHome(home: string): void {
-  const path = join(home, "cafe.db");
-  if (!existsSync(path)) return;
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    if (hasPreEnrollmentHistory(db)) throw new CliError("join_requires_local_transition", "this Home already has a local identity or history; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
-  } finally { db.close(); }
-}
-
-function firstJoinLease(home: string): () => void {
-  const release = acquireWriterLease(home);
-  if (!release) throw new CliError("join_requires_local_transition", "this Home is still running; its active settings were not changed\nnext: finish current work, stop this Home, then retry the same invitation");
-  return release;
-}
 
 /** #413: an event line of `cafe thread` with its time: a reply heading gets it at the end, a line in front. */
 function pendingResultNote(threadId: string, orderId: string): string {
@@ -611,183 +587,6 @@ program
   .option("--ca-fingerprint <sha256>", "the Root's CA fingerprint (`cafe root show` on the Root); pins the trust anchor")
   .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
   .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
-    // The config is saved by then: a daemon of another Home on this port must not turn that into an error.
-    const applyNext = async () => (await ownDaemonRunning().catch(() => false))
-      ? "next: cafe daemon restart (the running daemon picks up the new network on restart)"
-      : "next: cafe daemon start";
-    const token = o.token;
-    if (!token) throw new Error("--token is required (cafe config get token on the Root)");
-    // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
-    // any write, or the Host records a token that can never authenticate.
-    if (isTokenPlaceholder(token)) {
-      throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
-    }
-    if (!isNetworkToken(token)) throw new CliError("bad_request", TOKEN_REQUIREMENT);
-    const clean = parseSavedRootAddress(addr);
-    if (!clean) throw new CliError("bad_request", `${ROOT_ADDRESS_REQUIREMENT}\nnext: cafe connect --help`);
-    // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
-    // write so the config cannot drift into "mode: daemon pointing at this machine".
-    const pre = loadConfig(cafeHome());
-    if (pre.mode === "root") {
-      throw new Error("this machine is a Root (config mode: root); cafe connect would demote it to a daemon pointed at another Root. To join another Root, change mode first (cafe config set mode daemon) on a machine that is not the Root.");
-    }
-    // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
-    let pin: string | undefined;
-    if (o.caFingerprint !== undefined) {
-      pin = parseCaFingerprint(o.caFingerprint);
-      if (!pin) {
-        throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
-      }
-    }
-    const saveJoin = (home: string, cert?: { host: string; hostId: string; rootHostId: string; fingerprint: string; publish: () => void }, expectedRoot?: string) => patchConfig(home, (raw) => {
-      if (raw.mode === "root") throw new CliError("bad_config", "this Home is now configured as a Root; no join settings were saved");
-      const existingRoot = raw.security?.tls?.rootHostId;
-      if ((cert || expectedRoot) && existingRoot !== expectedRoot) {
-        throw new CliError("bad_config", "this Home's Root binding changed while preparing the join; no join settings were saved");
-      }
-      if (cert && !existingRoot) {
-        requireFreshJoinHome(home);
-        const oldHost = raw.host ?? pre.host;
-        if (typeof oldHost !== "string" || !isAddressLabel(oldHost)) throw new CliError("bad_config", "this Home's Host name is invalid; no join settings were saved");
-        for (const host of new Set([oldHost, cert.host])) {
-          const leaf = readLeaf(home, host);
-          if (leaf && hostIdFromCertificate(leaf.cert) !== cert.hostId) {
-            throw new CliError("join_requires_local_transition", "this Home already has a different local certificate; no join settings or active credentials were changed\nnext: continue using Cafe locally; keep this Home and its history intact");
-          }
-        }
-      }
-      cert?.publish(); // hold the same config lock across admission and publishing credentials
-      const fingerprint = cert?.fingerprint ?? pin;
-      return [
-        [["mode"], "daemon"], [["root"], clean], [["token"], token],
-        ...(fingerprint ? [[["security", "tls", "caFingerprint"], fingerprint]] as const : []),
-        ...(cert ? [[["host"], cert.host], [["security", "mode"], "tls"], [["security", "tls", "rootHostId"], cert.rootHostId]] as const : []),
-      ];
-    });
-    let enrolledHostId: string | undefined;
-    let enrolledRootId: string | undefined;
-    if (o.invite) {
-      const home = cafeHome();
-      const config = loadConfig(home);
-      const enrolledRoot = config.security.tls.rootHostId;
-      // #247 review: a supplied pin must agree with the CA this Host already trusts. Writing a
-      // mismatched pin would "succeed" here and then fail every daemon restart (bootstrapCa).
-      if (pin && enrolledRoot) {
-        const localCa = await ensureCaAsync(home, { create: false, ...(config.security.tls.ca ? { caPath: config.security.tls.ca } : {}) });
-        if (localCa && normalizeFingerprint(localCa.fingerprint256) !== normalizeFingerprint(pin)) {
-          throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
-        }
-      }
-      // #247/#427: whether this machine may (re)join is the Root's decision, so a real code is always
-      // redeemed (a replay of the same code is idempotent at the Root). Only a code that cannot be
-      // redeemed — the Web template's placeholder, or one the Root no longer knows — falls back to
-      // re-pointing an already-enrolled machine.
-      const repoint = async (reason: string) => {
-        saveJoin(home, undefined, enrolledRoot);
-        out(`${reason}; this machine already belongs to the Root at ${clean}; saved that address and the new token\n${await applyNext()}`,
-          { mode: "daemon", root: clean, restartRequired: true, alreadyEnrolled: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
-      };
-      const placeholder = /^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim());
-      if (placeholder && enrolledRoot && config.mode === "daemon" && config.root === clean) return repoint("the invitation is still the placeholder (CODE)");
-      if (placeholder) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
-      if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
-      if (!enrolledRoot) {
-        const release = firstJoinLease(home);
-        try { requireFreshJoinHome(home); }
-        finally { release(); }
-      }
-      const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
-      if (discovered.plaintext) throw new CliError("tls_required", `the Root at ${clean} uses plaintext; Host invitations require TLS\nnext: ${TLS_INVITE_NEXT}`);
-      if (!discovered.ca || !discovered.rootHostId) throw new CliError("enrollment_unavailable", `the server at ${clean} did not provide the Root's TLS enrollment identity\nnext: check cafe doctor on the Root, then request a new invitation`);
-      const rootCa = discovered.ca;
-      const fingerprint = fingerprintOf(rootCa);
-      if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {
-        throw new Error("this Host is configured for a different Root Host identity");
-      }
-      const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
-      if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
-      if (config.mode === "daemon" && config.root && config.security.tls.rootHostId && config.security.tls.rootHostId !== discovered.rootHostId) {
-        throw new Error("this Host is configured for a different Root Host identity");
-      }
-      const rootTls = await tlsAddressOf(clean, { ca: rootCa });
-      const dir = join(home, "tls");
-      mkdirSync(dir, { recursive: true });
-      // An exact retry must use the same key and SANs, including when the first response was lost.
-      const pending = join(dir, `enroll-${createHash("sha256").update(o.invite).digest("hex")}.json`);
-      const readPending = () => JSON.parse(readFileSync(pending, "utf8")) as {
-        requestId: string; publicKey: string; privateKey: string; sans: string[]; fingerprint: string; rootHostId: string;
-      };
-      if (!existsSync(pending)) {
-        const keys = await generateHostKeyPair();
-        const sans = sanList({ host: config.host, advertise: config.advertise, lan: localAddresses(), extra: config.security.tls.sans });
-        try {
-          writeFileSync(pending, JSON.stringify({ ...keys, sans, requestId: randomBytes(32).toString("hex"), fingerprint, rootHostId: discovered.rootHostId }), { mode: 0o600, flag: "wx", flush: true });
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        }
-      }
-      const saved = readPending();
-      if (saved.fingerprint !== fingerprint || saved.rootHostId !== discovered.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
-      let enrolled: Awaited<ReturnType<typeof enrollHostFromRoot>>;
-      try {
-        enrolled = await enrollHostFromRoot(rootTls, rootCa, token, {
-          rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
-        });
-      } catch (err) {
-        if ((err as { code?: string }).code === "invite_not_found" && enrolledRoot === discovered.rootHostId && readLeaf(home, config.host)) {
-          return repoint("the Root no longer knows this invitation (used up or expired)");
-        }
-        throw err;
-      }
-      if (!isAddressLabel(enrolled.host) || enrolled.host.length > 64 || !enrolled.cert || !enrolled.hostId ||
-          hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
-          keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
-        throw new Error("the Root returned a certificate without the matching Host identity or public key");
-      }
-      // Walkthrough P3-7/P2-3: running the same command again is answered with the same certificate.
-      // Then this machine already belongs to that network and nothing is written: rewriting config.yml
-      // would put back the address typed here over the one the hub has since announced.
-      if (enrolledRoot === saved.rootHostId && config.mode === "daemon" && config.host === enrolled.host && config.token === token &&
-          config.security.tls.caFingerprint === fingerprint && readLeaf(home, config.host)?.cert === enrolled.cert) {
-        const running = await ownDaemonRunning().catch(() => false);
-        out(`this machine already belongs to that network as ${config.host}; nothing to change${running ? "" : "\nnext: cafe daemon start"}`,
-          { mode: "daemon", root: config.root ?? clean, alreadyEnrolled: true, unchanged: true, hostId: enrolled.hostId, rootHostId: saved.rootHostId });
-        return;
-      }
-      const release = !enrolledRoot ? firstJoinLease(home) : undefined;
-      try {
-        saveJoin(home, { host: enrolled.host, hostId: enrolled.hostId, rootHostId: saved.rootHostId, fingerprint, publish: () => {
-          writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
-          const caFile = loadConfig(home).security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
-          writeFileSync(caFile, rootCa, { mode: 0o644 });
-        } }, enrolledRoot);
-      } finally { release?.(); }
-      pin = fingerprint;
-      enrolledHostId = enrolled.hostId;
-      enrolledRootId = saved.rootHostId;
-    } else {
-      // #256: without an invitation we cannot enrol, so this branch is "an already-enrolled machine
-      // points at a new address/token". Writing mode/root/token for a machine that has no leaf or
-      // rootHostId would leave a config that looks configured but can never connect (no cert, no CA).
-      const home = cafeHome();
-      const config = loadConfig(home);
-      const enrolledRoot = config.security.tls.rootHostId;
-      // A leaf proves a prior enrolment even when an older config predates `rootHostId`.
-      const leaf = enrolledRoot ? readLeaf(home, config.host) : undefined;
-      if (!enrolledRoot || !leaf) {
-        throw new Error("this machine has not joined a Root yet: run `cafe host invite` on the Root, then re-run cafe connect with --invite <code>. Without an invitation there is no certificate to connect with, so nothing was written.");
-      }
-      saveJoin(home, undefined, enrolledRoot);
-    }
-    // Plain words for the person (the Host and Root IDs stay in --json); the next step depends on
-    // whether this Home's daemon is running, so a fresh machine is not told to "restart" (Round 164).
-    const next = await applyNext();
-    out(
-      enrolledHostId
-        // Round 171 (#27): joining a hub means running its release; say so once, where it is chosen.
-        ? `joined the network as ${loadConfig().host} through the Root at ${clean}\nthis machine runs its hub's cafe release and follows it by itself when the hub moves to a newer one (cafe update follow does it at once)\n${next}`
-        : `saved root ${clean}${pin ? ` with CA pin ${pin}` : ""}\n${next}`,
-      { mode: "daemon", root: clean, restartRequired: true, ...(pin ? { caFingerprint: pin } : {}), ...(enrolledHostId ? { hostId: enrolledHostId, rootHostId: enrolledRootId } : {}) },
-    );
+    await connectToHub(addr, o);
   });
 }

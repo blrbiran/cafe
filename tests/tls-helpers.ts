@@ -2,7 +2,17 @@ import { X509Certificate, createHash } from "node:crypto";
 import { Agent, request } from "node:https";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { generateHostKeyPair, hostIdFromCertificate, localAddresses, sanList } from "../packages/daemon/src/tls/certs.ts";
+import { newHostId } from "../packages/daemon/src/home-identity.ts";
+import { generateHostKeyPair, hostIdFromCertificate, localAddresses, sanList, signHostRenewal } from "../packages/daemon/src/tls/certs.ts";
+
+/** What `cafe connect` sends to redeem an invitation, for a machine that is not running yet. */
+export function joinRequest(input: { inviteCode: string; host: string; keys: { publicKey: string; privateKey: string }; sans: string[]; hostId?: string; settled?: boolean; requestId?: string }) {
+  const hostId = input.hostId ?? newHostId();
+  return {
+    inviteCode: input.inviteCode, requestId: input.requestId ?? `test-${input.host}`, publicKey: input.keys.publicKey, sans: input.sans,
+    hostId, host: input.host, settled: input.settled ?? false, signature: signHostRenewal(input.keys.privateKey, hostId, input.inviteCode),
+  };
+}
 
 /**
  * A tiny HTTPS GET that trusts exactly one CA. Used by the TLS tests instead of the global `fetch`
@@ -58,11 +68,11 @@ export async function enrollTestChild(
     inviteResponse = await requestInvite({ replaceHost: childHost });
   }
   if (inviteResponse.status !== 200) throw new Error(`invite failed: ${await inviteResponse.text()}`);
-  const invite = (await inviteResponse.json()) as { inviteCode: string; hostId: string };
+  const invite = (await inviteResponse.json()) as { inviteCode: string };
   const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
   const keys = await generateHostKeyPair();
   const sans = sanList({ host: childHost, advertise: opts.advertise ?? "127.0.0.1", lan: localAddresses(), extra: opts.sans });
-  const payload = JSON.stringify({ inviteCode: invite.inviteCode, requestId: `test-${childHost}`, publicKey: keys.publicKey, sans });
+  const payload = JSON.stringify(joinRequest({ inviteCode: invite.inviteCode, host: childHost, keys, sans }));
   const enrolled = await new Promise<{ cert: string; hostId: string; caFingerprint: string }>((resolve, reject) => {
     const req = request(
       {
@@ -86,12 +96,12 @@ export async function enrollTestChild(
     req.on("error", reject);
     req.end(payload);
   });
-  if (hostIdFromCertificate(enrolled.cert) !== invite.hostId) throw new Error("issued certificate host ID mismatch");
+  if (hostIdFromCertificate(enrolled.cert) !== enrolled.hostId) throw new Error("issued certificate host ID mismatch");
   mkdirSync(join(childHome, "tls"), { recursive: true });
   writeFileSync(join(childHome, "tls", "ca.crt"), ca, { mode: 0o644 });
   writeFileSync(join(childHome, "tls", `${childHost}.crt`), enrolled.cert, { mode: 0o644 });
   writeFileSync(join(childHome, "tls", `${childHost}.key`), keys.privateKey, { mode: 0o600 });
-  return { rootHostId, hostId: invite.hostId, caFingerprint: enrolled.caFingerprint };
+  return { rootHostId, hostId: enrolled.hostId, caFingerprint: enrolled.caFingerprint };
 }
 
 /**
