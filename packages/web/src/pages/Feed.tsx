@@ -477,6 +477,7 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
     setErr(undefined);
     try {
       const attachments = [];
+      if (files.length) await api.checkAttachments(files.map((file) => file.size));
       for (const file of files) {
         setUploading({ name: file.name, pct: 0 });
         attachments.push(await api.uploadAttachment(file, (pct) => setUploading({ name: file.name, pct })));

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
 import { runCafe } from "./cli-runner.ts";
+import { STAGED_KEEP_MS } from "../packages/daemon/src/artifacts.ts";
 
 const cleanup = useCleanup();
 
@@ -97,6 +98,26 @@ describe("attachments", () => {
     expect(got.status).toBe(404);
   });
 
+  it("#516: reports an upload no Order took, and collects it with its row once it is old; a refused send uploads nothing", async () => {
+    const d = await startDaemon("pc1", { mode: "root", config: { attachments: { maxCount: 1 } } });
+    cleanup.push(d.stop);
+    const up = await upload(d.addr, "refused.txt", "never sent");
+    expect(d.daemon.artifacts.orphans()).toMatchObject({ files: [], waiting: { files: 1, bytes: 10 } });
+    expect(d.daemon.artifacts.collectOrphans()).toEqual({ removed: 0, bytes: 0 });
+    const stored = d.daemon.store.artifacts.get(up.attachment.id)!;
+    d.daemon.store.artifacts.put({ ...stored, createdAt: Date.now() - STAGED_KEEP_MS - 1000 });
+    expect(d.daemon.artifacts.orphans()).toMatchObject({ files: [expect.stringContaining("refused.txt")], bytes: 10, waiting: { files: 0 } });
+    expect(d.daemon.artifacts.collectOrphans()).toEqual({ removed: 1, bytes: 10 });
+    expect(d.daemon.store.artifacts.all()).toEqual([]);
+
+    const asked = await d.daemon.createOrder({ kind: "order", body: "question" });
+    const file = join(d.home, "a.txt");
+    writeFileSync(file, "x");
+    const run = async (...args: string[]) => JSON.parse((await cli(d.home, d.addr, ...args, "--attach", file, "--attach", file, "--json")).stdout);
+    for (const out of await Promise.all([run("ask", "hi"), run("reply", asked.threadId, "hi", "--agent", "x#1@pc1")])) expect(out).toMatchObject({ error: "too_many_attachments" });
+    expect(d.daemon.store.artifacts.all()).toEqual([]);
+  });
+
   it("reports and collects orphan blobs, and drops a dead staged row whose blob is gone (#186)", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
@@ -104,6 +125,9 @@ describe("attachments", () => {
     const orphanPath = join(realpathSync(d.home), "artifacts", "_staging", "NO-ROW-orphan.bin");
     mkdirSync(dirname(orphanPath), { recursive: true });
     writeFileSync(orphanPath, "stray bytes");
+    // An upload that is still arriving looks the same, so a young one is left alone (#516).
+    expect(d.daemon.artifacts.orphans()).toMatchObject({ files: [], waiting: { files: 1, bytes: 11 } });
+    utimesSync(orphanPath, 0, 0);
     const report = d.daemon.artifacts.orphans();
     expect(report.files).toContain(orphanPath);
     // Reporting never deletes.

@@ -20,6 +20,12 @@ export function attachmentMetadata({ id, name, mime, size, sha256, host }: Store
   return { id, name, mime, size, sha256, host };
 }
 
+/**
+ * How long an upload may wait for the Order it belongs to. Every client uploads just before it sends,
+ * so after this the send was refused or abandoned (#516).
+ */
+export const STAGED_KEEP_MS = 3600_000;
+
 /** How long one origin download may take before `pull` gives up. */
 export const ATTACHMENT_PULL_TIMEOUT_MS = 30_000;
 
@@ -252,8 +258,8 @@ export class Artifacts {
 
   // ---- staged uploads and orphan blobs (#186) ------------------------------------------------
 
-  /** Delete staged uploads that never became part of an Order (default: older than 24 h). */
-  cleanStaged(maxAgeMs = 24 * 3600_000): number {
+  /** Delete staged uploads that never became part of an Order. */
+  cleanStaged(maxAgeMs = STAGED_KEEP_MS): number {
     const cutoff = Date.now() - maxAgeMs;
     let bytes = 0;
     for (const a of this.deps.store.artifacts.staged(cutoff)) {
@@ -274,18 +280,21 @@ export class Artifacts {
   /**
    * #186: artifact blobs no row points at (a deleted Thread, a restored backup, or a crash between
    * the write and the row). Read-only — it only reports, so a caller cannot lose a valid download by
-   * accident. A blob whose name (`<id>-...`) still matches a live artifact row is never an orphan.
+   * accident. A blob whose name (`<id>-...`) matches a Thread's artifact row is never an orphan. An
+   * upload no Order took is one once it is older than `STAGED_KEEP_MS`; until then it is `waiting` (#516).
    */
-  orphans(): { dir: string; files: string[]; bytes: number } {
-    const live = new Set(this.deps.store.artifacts.all().map((a) => a.id));
+  orphans(): { dir: string; files: string[]; bytes: number; waiting: { files: number; bytes: number } } {
+    const rows = new Map(this.deps.store.artifacts.all().map((a) => [a.id, a]));
+    const cutoff = Date.now() - STAGED_KEEP_MS;
     const files: string[] = [];
+    const waiting = { files: 0, bytes: 0 };
     let bytes = 0;
     const root = join(this.deps.store.home, "artifacts");
     let dirs: string[];
     try {
       dirs = readdirSync(root);
     } catch {
-      return { dir: root, files, bytes };
+      return { dir: root, files, bytes, waiting };
     }
     for (const sub of dirs) {
       const dir = join(root, sub);
@@ -296,20 +305,27 @@ export class Artifacts {
         continue;
       }
       for (const name of names) {
-        const id = name.split("-")[0];
-        if (id && live.has(id)) continue;
+        const row = rows.get(name.split("-")[0]!);
+        if (row?.threadId) continue;
         const path = join(dir, name);
         try {
-          if (statSync(path).isFile()) {
-            files.push(path);
-            bytes += statSync(path).size;
+          const stat = statSync(path);
+          if (!stat.isFile()) continue;
+          // An upload still arriving has no row yet; its file is as young as its last bytes.
+          const since = row?.createdAt ?? (sub === "_staging" ? stat.mtimeMs : 0);
+          if (since >= cutoff) {
+            waiting.files++;
+            waiting.bytes += stat.size;
+            continue;
           }
+          files.push(path);
+          bytes += stat.size;
         } catch {
           // vanished between listing and stat
         }
       }
     }
-    return { dir: root, files, bytes };
+    return { dir: root, files, bytes, waiting };
   }
 
   /** #186: delete the orphan blobs `orphans()` reported. Explicit (a person/cron decides). */
@@ -326,6 +342,7 @@ export class Artifacts {
         // keep going; a locked file is retried next run
       }
     }
+    this.cleanStaged(); // the rows of the uploads just removed
     // An emptied `artifacts/<threadId>/` directory is left over too (#186); `_staging` is recreated
     // on demand, so an empty one may go as well. Only directories this run emptied are touched.
     for (const dir of touched) {

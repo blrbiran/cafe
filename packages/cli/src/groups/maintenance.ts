@@ -15,13 +15,16 @@ export function registerMaintenance(program: Command): void {
 const artifacts = program
   .command("artifacts")
   .description("report and collect attachment blobs no Thread points at");
+type OrphanReport = { dir: string; files: string[]; bytes: number; waiting: { files: number; bytes: number } };
+const waitingLine = (r: OrphanReport) => r.waiting.files
+  ? `\n${r.waiting.files} upload(s) from the last hour, ${r.waiting.bytes} bytes, are not part of a conversation yet; if they are never sent, the daemon removes them by itself` : "";
 artifacts
   .command("report")
   .description("list orphan attachment files (read-only)")
   .action(async () => {
     await ensureDaemon();
-    const r = await api<{ dir: string; files: string[]; bytes: number }>("/api/artifacts/orphans");
-    out(r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes under ${r.dir}\n${r.files.join("\n")}` : `no orphan attachment files under ${r.dir}`, r);
+    const r = await api<OrphanReport>("/api/artifacts/orphans");
+    out((r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes under ${r.dir}\n${r.files.join("\n")}` : `no orphan attachment files under ${r.dir}`) + waitingLine(r), r);
   });
 artifacts
   .command("gc")
@@ -30,8 +33,8 @@ artifacts
   .action(async (o) => {
     await ensureDaemon();
     if (!o.yes) {
-      const r = await api<{ dir: string; files: string[]; bytes: number }>("/api/artifacts/orphans");
-      out(r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes would be removed; re-run with --yes` : "no orphan attachment files to remove", r);
+      const r = await api<OrphanReport>("/api/artifacts/orphans");
+      out((r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes would be removed; re-run with --yes` : "no orphan attachment files to remove") + waitingLine(r), r);
       return;
     }
     const r = await api<{ removed: number; bytes: number }>("/api/artifacts/orphans", { method: "DELETE" });

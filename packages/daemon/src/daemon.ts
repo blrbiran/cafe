@@ -988,13 +988,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version });
       this.retention.start();
       this.artifacts.start();
-      this.stagingTimer = setInterval(() => {
+      const cleanStaged = () => {
         try {
           this.artifacts.cleanStaged();
         } catch (err) {
           this.log(`staging cleanup failed: ${(err as Error).message}`);
         }
-      }, 24 * 3600_000);
+      };
+      cleanStaged(); // a daemon that is restarted often must not keep them forever
+      this.stagingTimer = setInterval(cleanStaged, 10 * 60_000);
       this.stagingTimer.unref?.();
       this.digests.start(this.timing.digestIntervalMs);
       if (this.isRoot) {
@@ -9244,7 +9246,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting").map((c) => ({ owner: c.owner, since: c.mirror!.since }));
     let artifacts: DoctorSnapshot["artifacts"];
     try {
-      artifacts = { missing: this.artifacts.missingBlobs(), orphanFiles: this.artifacts.orphans().files.length, orphanBytes: this.artifacts.orphans().bytes };
+      const orphans = this.artifacts.orphans();
+      artifacts = { missing: this.artifacts.missingBlobs(), orphanFiles: orphans.files.length, orphanBytes: orphans.bytes };
     } catch (err) {
       this.log(`artifact reconcile failed: ${(err as Error).message}`);
     }
