@@ -56,7 +56,7 @@ open http://127.0.0.1:4777/
 4. Approve the `npm` environment: open the run, **Review deployments**, tick `npm`, **Approve and deploy**. The tarball that was tested is uploaded, with provenance.
 5. The workflow then downloads the package from npm, checks that it is the tested one, installs and smoke-tests it on a clean machine, and creates the GitHub Release from `docs/releases/v<x.y.z>.md`. If npm was slow or a runner was missing, rerun the failed jobs; no new tag is needed.
 
-**Run workflow** on the Actions page rehearses it: everything except the upload and the GitHub Release. The docs on `main` describe `main`, never two versions at once, so publish when a round changes what people see.
+**Run workflow** on the Actions page rehearses it: everything except the upload and the GitHub Release. The docs on `main` describe `main`, never two versions at once. Not every round is released: collect the notes in `docs/releases/next.md`, and the maintainer decides when enough has been done and proven stable.
 
 One-time setup, by the owner:
 

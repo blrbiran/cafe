@@ -61,7 +61,7 @@ cafe doctor
 4. 批准 `npm` 环境：打开该次运行，点 **Review deployments**，勾选 `npm`，再点 **Approve and deploy**。上传的就是刚才测试过的那个包，并附带来源证明。
 5. 工作流随后从 npm 重新下载这个包，确认与测试过的包一致，在全新的机器上安装并冒烟测试，再用 `docs/releases/v<x.y.z>.md` 创建 GitHub Release。如果 npm 较慢或缺少 runner，重跑失败的任务即可，不用新 tag。
 
-在 Actions 页面点 **Run workflow** 可以演练整个过程，但不会上传，也不会创建 GitHub Release。`main` 上的文档只描述 `main`，不会同时描述两个版本，所以当一轮改动影响用户看到的内容时就应发布。
+在 Actions 页面点 **Run workflow** 可以演练整个过程，但不会上传，也不会创建 GitHub Release。`main` 上的文档只描述 `main`，不会同时描述两个版本，但不必每轮都发布：平时把说明写进 `docs/releases/next.md`，做到一定程度并稳定之后，由维护者决定何时发版。
 
 所有者需要做一次的设置：
 
