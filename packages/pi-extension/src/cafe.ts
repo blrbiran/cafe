@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -412,6 +412,8 @@ interface Working {
   dispatched?: boolean;
   /** A human message arrived after ours: later assistant text answers the human, not the Order. */
   frozen: boolean;
+  /** #495: the supervisor is stopping this run for opening this many dialogs nobody can answer. */
+  dialogLimit?: number;
   /** v4-28 (#297): every assistant text of this run, in order; the reply is composed from them. */
   texts: RunText[];
   /** v4-28: interim replies this run sent with cafe_reply (not repeated in the final reply). */
@@ -1381,6 +1383,8 @@ export default function cafe(pi: ExtensionAPI) {
     } else if (aborted) {
       reason = isTui(ctx) && !progress
         ? "stopped at the terminal before an answer was produced"
+        : w.dialogLimit
+        ? `dialog_limit (cafe stopped the run: it opened ${w.dialogLimit} dialogs that nobody can answer in a headless session)`
         : "the run was interrupted before a final answer was produced; see the member's log";
     } else if (failure) {
       reason = modelFailureReason({ errorMessage: failure.errorMessage, ...(progress ? { partial: { chars: progress.length, interimStored } } : {}) });
@@ -2003,6 +2007,14 @@ export default function cafe(pi: ExtensionAPI) {
   } catch (err) {
     // A user-owned /cafe command wins; the tools and the skill still work.
     console.warn(`cafe: /cafe command not registered: ${(err as Error).message}`);
+  }
+
+  // #495: only a supervised worker has a supervisor that sends it.
+  if (process.env.CAFE_HEADLESS === "1") {
+    pi.registerCommand(DIALOG_LIMIT_COMMAND, {
+      description: "internal: cafe records why it stops this run",
+      handler: async (args) => { if (current) current.dialogLimit = Number(args) || undefined; },
+    });
   }
 
   // Describe an explicit launch; the command must not change this session's or a future session's identity.

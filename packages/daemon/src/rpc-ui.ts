@@ -6,7 +6,7 @@
 // through cafe (escalate) instead.
 
 import { StringDecoder } from "node:string_decoder";
-import { DIALOG_STEER_TEXT } from "@cafe/protocol";
+import { DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT } from "@cafe/protocol";
 
 /**
  * #316: requests that never wait for an answer (pi and omp). Every other `extension_ui_request` with an
@@ -36,6 +36,8 @@ export class RpcDialogCanceller {
   private readonly now: () => number;
   /** When recent dialogs were cancelled (within DIALOG_WINDOW_MS). */
   private recent: number[] = [];
+  /** #495: the extension was asked to record the limit; its answer releases the abort. */
+  private recording = false;
   constructor(
     respond: (line: string) => void,
     onCancel: (d: CancelledDialog) => void,
@@ -48,19 +50,36 @@ export class RpcDialogCanceller {
     this.now = now;
   }
 
-  /** Every third cancelled dialog steers the model away; the tenth in the window aborts the run. */
+  /**
+   * Every third cancelled dialog steers the model away; the tenth in the window stops the run. The
+   * extension first records the reason on its current Order (#495): the runtimes handle stdin commands
+   * concurrently, so the abort waits for that command's response. A run that opens yet another dialog
+   * before the response is aborted without it.
+   */
   private limit(): void {
     const at = this.now();
     this.recent = [...this.recent.filter((t) => at - t < DIALOG_WINDOW_MS), at];
     const n = this.recent.length;
     if (n >= DIALOG_ABORT_AT) {
-      this.recent = [];
-      this.respond(`${JSON.stringify({ type: "abort" })}\n`);
-      this.onLimit("abort", n);
+      if (this.recording) return this.abort();
+      this.recording = true;
+      this.respond(`${JSON.stringify({ id: DIALOG_LIMIT_COMMAND, type: "prompt", message: `/${DIALOG_LIMIT_COMMAND} ${n}` })}\n`);
     } else if (n % DIALOG_STEER_EVERY === 0) {
       this.respond(`${JSON.stringify({ type: "steer", message: DIALOG_STEER_TEXT })}\n`);
       this.onLimit("steer", n);
     }
+  }
+
+  private abort(): void {
+    const n = this.recent.length;
+    this.reset();
+    this.respond(`${JSON.stringify({ type: "abort" })}\n`);
+    this.onLimit("abort", n);
+  }
+
+  private reset(): void {
+    this.recent = [];
+    this.recording = false;
   }
 
   write(chunk: Buffer | string): void {
@@ -75,9 +94,14 @@ export class RpcDialogCanceller {
       // Reset only on the terminal boundary, so that run cannot start its dialog budget over.
       if (line.startsWith('{"type":"agent_end"')) {
         if (this.recent.length) {
-          try { if (JSON.parse(line).willContinue !== true) this.recent = []; } catch { /* not an end frame */ }
+          try { if (JSON.parse(line).willContinue !== true) this.reset(); } catch { /* not an end frame */ }
         }
         continue;
+      }
+      if (this.recording && line.includes(`"${DIALOG_LIMIT_COMMAND}"`)) {
+        let frame: { type?: unknown; id?: unknown } | undefined;
+        try { frame = JSON.parse(line); } catch { /* not a response */ }
+        if (frame?.type === "response" && frame.id === DIALOG_LIMIT_COMMAND) { this.abort(); continue; }
       }
       // Cheap prefilter before JSON.parse: most frames are model output.
       if (!line.startsWith("{") || !line.includes("extension_ui_request")) continue;

@@ -609,6 +609,12 @@ export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">
  */
 export const DIALOG_STEER_TEXT = "Nobody can answer a dialog in this headless session: every dialog you open is answered as cancelled. Stop opening dialogs. If you need a decision from a person, call cafe_ask with escalate: true; otherwise finish with what you know and say what is undecided.";
 
+/**
+ * #495: before the supervisor aborts a run that keeps opening dialogs, it runs this extension command
+ * (`/cafe-dialog-limit <count>`), so the extension records why on the Order that run is working on.
+ */
+export const DIALOG_LIMIT_COMMAND = "cafe-dialog-limit";
+
 /** A Registry entry. */
 export const AgentRecord = AgentIdentity.extend({
   agentId: z.string(),

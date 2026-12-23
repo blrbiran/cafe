@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { renderTeamPlaybook } from "@cafe/protocol";
+import { DIALOG_LIMIT_COMMAND, renderTeamPlaybook } from "@cafe/protocol";
 import { DIALOG_STEER_TEXT, RpcDialogCanceller } from "../packages/daemon/src/rpc-ui.ts";
 
 // #293: a headless RPC worker's dialog used to wait forever (heartbeats kept the Order alive).
+const recorded = `${JSON.stringify({ id: DIALOG_LIMIT_COMMAND, type: "response", command: "prompt", success: true })}\n`;
+
 describe("headless dialogs are answered as cancelled (#293)", () => {
   const run = (chunks: string[]) => {
     const sent: string[] = [];
@@ -42,6 +44,10 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     const c = new RpcDialogCanceller((l) => sent.push(JSON.parse(l)), () => {}, (action, n) => limits.push(`${action}:${n}`), () => now);
     const dialog = (i: number) => `${JSON.stringify({ type: "extension_ui_request", id: `d${i}`, method: "select", title: "Pick" })}\n`;
     for (let i = 1; i <= 10; i++) { now += 1000; c.write(dialog(i)); }
+    // #495: the extension records the reason first; its response releases the abort.
+    expect(sent.at(-1)).toEqual({ id: DIALOG_LIMIT_COMMAND, type: "prompt", message: `/${DIALOG_LIMIT_COMMAND} 10` });
+    expect(limits).toEqual(["steer:3", "steer:6", "steer:9"]);
+    c.write(recorded);
     expect(limits).toEqual(["steer:3", "steer:6", "steer:9", "abort:10"]);
     expect(sent.filter((f) => f.type === "steer")).toEqual([{ type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }]);
     expect(sent.at(-1)).toEqual({ type: "abort" });
@@ -64,8 +70,20 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
       ...Array.from({ length: 6 }, (_, i) => dialog(i)),
       `${JSON.stringify({ type: "agent_end", willContinue: true, messages: [] })}\n`,
       ...Array.from({ length: 4 }, (_, i) => dialog(i + 6)),
+      recorded,
     ]);
     expect(sent.filter((frame) => frame.type === "abort")).toEqual([{ type: "abort" }]);
+  });
+
+  it("stops the run without the recorded reason when it opens another dialog first, and never the next run (#495)", () => {
+    const dialog = (id: number) => `${JSON.stringify({ type: "extension_ui_request", id: `d${id}`, method: "select" })}\n`;
+    const dialogs = (n: number) => Array.from({ length: n }, (_, i) => dialog(i));
+    const aborts = (chunks: string[]) => run(chunks).sent.filter((frame) => frame.type === "abort").length;
+    expect(aborts(dialogs(10))).toBe(0);
+    expect(aborts(dialogs(11))).toBe(1);
+    // A late response is not a second abort; one that arrives after the run ended aborts nothing.
+    expect(aborts([...dialogs(11), recorded])).toBe(1);
+    expect(aborts([...dialogs(10), `${JSON.stringify({ type: "agent_end", messages: [] })}\n`, recorded])).toBe(0);
   });
 
   it("leaves fire-and-forget requests and other frames alone", () => {

@@ -1,4 +1,4 @@
-import { Methods } from "@cafe/protocol";
+import { DIALOG_LIMIT_COMMAND, Methods } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { describe, expect, it, vi } from "vitest";
@@ -38,6 +38,27 @@ describe("pi extension run failure evidence (#347, #484, #494)", () => {
     expect(decline).toMatchObject({ unavailable: true, reason: expect.stringMatching(/interrupted/i) });
     expect(decline).not.toHaveProperty("started");
     expect(decline).not.toMatchObject({ reason: expect.stringMatching(/dialog/i) });
+  });
+
+  it.each(["pi", "omp"] as const)("records the dialog limit on the Order it stopped, not on the next one (%s, #495)", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    process.env.CAFE_HEADLESS = "1";
+    try {
+      const { pi, c } = await setup();
+      const reasonOf = async (n: number, limit?: string) => {
+        const order = await c.ask({ body: "check the tests", to: "widgets@root" });
+        await waitFor(() => orders(pi).length === n);
+        const closed = untilClosed(c, order.threadId, order.orderId);
+        if (limit) await pi.runCommand(DIALOG_LIMIT_COMMAND, limit, dir);
+        await endRun(pi, host, [asCustom(orders(pi)[n - 1]!), { role: "assistant", content: [], stopReason: "aborted" }], true);
+        const decline = (await closed).find(({ event }) => event.type === "order.declined")?.event;
+        return decline?.type === "order.declined" ? decline.reason : undefined;
+      };
+      expect(await reasonOf(1, "10")).toMatch(/^dialog_limit \(.*10 dialogs/);
+      expect(await reasonOf(2)).toMatch(/interrupted/);
+    } finally {
+      delete process.env.CAFE_HEADLESS;
+    }
   });
 
   it.each(["pi", "omp"] as const)("keeps real progress on an aborted run as interim only (%s)", async (host) => {
