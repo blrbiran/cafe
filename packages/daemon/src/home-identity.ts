@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ulid } from "ulid";
@@ -15,6 +15,27 @@ export const newHostId = (): string => ulid();
 export function homeHostId(leaf: { cert: string } | undefined, storedId: string | undefined, member: boolean): string | undefined {
   const certified = leaf ? hostIdFromCertificate(leaf.cert) : undefined;
   return member ? certified ?? storedId : storedId ?? certified;
+}
+
+/** The request `cafe connect` keeps, so that a retry after a lost answer is exactly the same request. */
+export interface PendingJoin {
+  requestId: string; publicKey: string; privateKey: string; sans: string[]; fingerprint: string; rootHostId: string; hostId: string; host: string;
+}
+
+/**
+ * The identity a Home without a certificate already presented to a hub. The hub may have registered it
+ * although the answer was lost, so the first start and any later invitation go on with it.
+ */
+export function pendingIdentity(home: string, host: string): PendingJoin | undefined {
+  const dir = join(home, "tls");
+  if (!existsSync(dir)) return undefined;
+  for (const file of readdirSync(dir).filter((name) => /^enroll-[0-9a-f]{64}\.json$/.test(name)).sort()) {
+    try {
+      const saved = JSON.parse(readFileSync(join(dir, file), "utf8")) as PendingJoin;
+      if (saved.hostId && saved.privateKey && saved.host === host) return saved;
+    } catch { /* an unfinished write was never sent */ }
+  }
+  return undefined;
 }
 
 export interface HomeRecords {

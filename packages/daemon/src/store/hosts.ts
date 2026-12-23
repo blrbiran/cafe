@@ -74,7 +74,7 @@ export function revokedMessage(host: string): string {
   return `this machine (${host}) was removed from the network by the hub, so its certificate no longer admits it; to bring it back, run \`cafe host invite --replace ${host}\` on the hub and run the command it prints on this machine`;
 }
 
-const EMPTY_HOME = "to join as a new machine, run the command with CAFE_HOME set to an empty folder; this Home keeps working on its own";
+export const EMPTY_HOME = "to join as a new machine, run the command with CAFE_HOME set to an empty folder; this Home keeps working on its own";
 
 function nameTaken(host: string, holder: NameHolder): RpcError {
   const next = holder.kind === "plaintext" ? `if that is this same machine, on the hub: cafe host invite --replace ${host}`
@@ -171,6 +171,10 @@ export class HostDirectory {
     } else if (known) {
       current = known;
       host = known.host;
+      // Registered under a free name while unused, and then used alone before the answer arrived.
+      if (request.settled && host !== request.host) {
+        throw new RpcError("host_name_taken", `the hub registered this machine as '${host}' because '${request.host}' was in use, but its conversations already use '${request.host}'\nnext: ${EMPTY_HOME}`);
+      }
       if (known.keyFingerprint !== request.publicKeyFingerprint) {
         throw new RpcError("host_key_changed", `${host} is registered with another key\nnext: on the hub, cafe host invite --replace ${host}`);
       }
@@ -182,7 +186,7 @@ export class HostDirectory {
       host = request.host;
       const holder = names.holder(host, request.hostId);
       if (holder && request.settled) throw nameTaken(host, holder);
-      for (let n = 2; names.holder(host, request.hostId); n++) host = `${request.host}-${n}`;
+      for (let n = 2; names.holder(host, request.hostId); n++) host = `${request.host.slice(0, 60)}-${n}`;
     }
     const hostId = current?.hostId ?? request.hostId;
     if (request.settled && (hostId !== request.hostId || host !== request.host)) throw this.identityInUse(host, request.host);

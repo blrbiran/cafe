@@ -157,7 +157,7 @@ import type { ThreadCursor } from "./store/threads.ts";
 import { orderStopKey, recordKey, stopKey, TaskStopControl, taskKey, withdrawalKey } from "./task-stop.ts";
 import { ForwardRetry } from "./forward-retry.ts";
 import { z } from "zod";
-import { revokedMessage, type EnrollmentRequest, type HostInviteRecord, type NameHolder, type NetworkNames } from "./store/hosts.ts";
+import { EMPTY_HOME, revokedMessage, type EnrollmentRequest, type HostInviteRecord, type NameHolder, type NetworkNames } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
 import { migrateStateFiles } from "./state-files.ts";
@@ -1071,7 +1071,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (input.replaceHost) {
       const current = this.daemonRecords.get(input.replaceHost);
       const identity = this.store.hosts.getHostIdentityByHost(input.replaceHost);
-      if (input.replaceHost === this.host || (!current && !identity)) throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
+      const holder = this.hostNameHolder(input.replaceHost);
+      if (input.replaceHost === this.host || !holder || holder.kind === "label") throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
       if (current?.online) throw new RpcError("host_online", `Host '${input.replaceHost}' must be offline before re-enrollment`);
       named = { replaceHost: input.replaceHost };
       if (identity) expected = { expectedHostRevision: identity.revision ?? 1, expectedKeyFingerprint: identity.keyFingerprint };
@@ -1097,7 +1098,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const member = this.store.hosts.getHostIdentityByHost(name);
     if (member) return member.hostId === hostId ? undefined : { host: name, kind: "member" };
     if (name === this.host) return { host: name, kind: "member" };
-    if (this.daemonRecords.has(name) || this.registry.hasHost(name)) return { host: name, kind: "plaintext" };
+    // Its own display names and saved address are keyed by slug, and outlive its live record.
+    if (this.daemonRecords.has(name) || this.registry.hasHost(name) || Object.hasOwn(this.config.hostNames, name) || Object.hasOwn(this.config.knownDaemons, name)) return { host: name, kind: "plaintext" };
     const named = Object.entries(this.config.hostNames).map(([host, names]) => ({ host, ...names }));
     const labelled = [...this.daemonRecords.values(), ...named].find((d) => hostUsesLabel(d, name));
     return labelled && { host: labelled.host, kind: "label" };
@@ -1109,14 +1111,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!/^[0-9a-f]{64}$/.test(input.inviteCode) || !input.requestId || !input.publicKey.includes("PUBLIC KEY")) {
       throw new RpcError("bad_request", "inviteCode, requestId, and an SPKI public key are required");
     }
+    if (!isHostId(input.hostId)) throw new RpcError("bad_request", "hostId must be a ULID");
+    // Some lookups take a slug or a Host ID in one column, so a slug may not look like an ID.
+    if (!isAddressLabel(input.host) || input.host.length > 64 || !validSanName(input.host) || isHostId(input.host.toUpperCase()) || input.host === "root" || input.host === "__root__") {
+      throw new RpcError("bad_request", `the machine name '${input.host}' cannot be used in a network (letters, numbers, dot, underscore or dash, at most 64 characters, and no dash at the start or end)\nnext: ${EMPTY_HOME}`);
+    }
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64 || !input.sans.every(validSanName)) {
       throw new RpcError("bad_request", "sans must contain 1–64 valid DNS names or IPv4/IPv6 addresses");
-    }
-    if (!isHostId(input.hostId)) throw new RpcError("bad_request", "hostId must be a ULID");
-    // Some lookups take a slug or a Host ID in one column, so a slug may not look like an ID.
-    if (!isAddressLabel(input.host) || input.host.length > 60 || !validSanName(input.host) || isHostId(input.host.toUpperCase()) || input.host === "root" || input.host === "__root__") {
-      throw new RpcError("bad_request", `the machine name '${input.host}' cannot be used in a network (letters, numbers, dot, underscore or dash, at most 60 characters)`);
     }
     if (!verifyHostRenewal(input.publicKey, input.hostId, input.inviteCode, input.signature)) {
       throw new RpcError("bad_signature", "the join request was not signed by the key it presents");

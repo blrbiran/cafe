@@ -2,10 +2,11 @@ import { createHash, createPublicKey, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { isAddressLabel } from "@cafe/protocol/names";
+import { hostSlug, isAddressLabel } from "@cafe/protocol/names";
 import { cafeHome, isNetworkToken, isTokenPlaceholder, loadConfig, patchConfig, TOKEN_REQUIREMENT, type CafeConfig } from "../../daemon/src/config.ts";
-import { homeHostId, newHostId, readHomeRecords } from "../../daemon/src/home-identity.ts";
+import { homeHostId, newHostId, pendingIdentity, readHomeRecords, type PendingJoin } from "../../daemon/src/home-identity.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_REQUIREMENT, TLS_INVITE_NEXT } from "../../daemon/src/net/addresses.ts";
+import { EMPTY_HOME } from "../../daemon/src/store/hosts.ts";
 import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
 import { caKeyPathOf, ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
@@ -19,11 +20,6 @@ import { captureHome, type LocalInstance } from "./local-management.ts";
 
 const RELEASE_LINE = "this machine runs its hub's cafe release and follows it by itself when the hub moves to a newer one (cafe update follow does it at once)";
 const LINK_WAIT_MS = 10_000;
-
-/** The request kept on disk, so that a retry after a lost answer is exactly the same request. */
-interface PendingJoin {
-  requestId: string; publicKey: string; privateKey: string; sans: string[]; fingerprint: string; rootHostId: string; hostId: string; host: string;
-}
 
 interface Hub { address: string; token: string; pin?: string }
 
@@ -125,7 +121,9 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   const leaf = readLeaf(home, config.host);
   const records = readHomeRecords(home, config.host);
   const ownId = homeHostId(leaf, records.storedHostId, !!member);
-  const request = await pendingJoin(home, config, { invite, fingerprint, rootHostId, member: !!member, ownId, leaf });
+  // The name of a used Home is fixed; an unused one still gets a name a network can use.
+  const host = records.settled || member ? config.host : hostSlug(config.host);
+  const request = await pendingJoin(home, config, { host, invite, fingerprint, rootHostId, member: !!member, ownId, leaf });
   let answer: Awaited<ReturnType<typeof enrollHostFromRoot>>;
   try {
     answer = await enrollHostFromRoot(rootTls, rootCa, hub.token, {
@@ -142,21 +140,31 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
       keyFingerprintOf(answer.cert) !== keyFingerprintOfPublicKey(request.publicKey)) {
     throw new Error("the Root returned a certificate without the matching Host identity or public key");
   }
+  // A repeated answer may be older than the certificate renewed since.
+  const cert = answer.retry && leaf && issuedBy(rootCa, leaf.cert) && hostIdFromCertificate(leaf.cert) === answer.hostId &&
+    keyFingerprintOf(leaf.cert) === keyFingerprintOf(answer.cert) ? leaf.cert : answer.cert;
+  const scope = captureHome(home);
   // Walkthrough P3-7/P2-3: running the same command again on a member changes nothing: rewriting
-  // config.yml would put back the address typed here over the one the hub has since announced, and
-  // the answer may be an older certificate than the one renewed since.
+  // config.yml would put back the address typed here over the one the hub has since announced.
   if (answer.retry && member && config.mode === "daemon" && config.host === answer.host && config.token === hub.token &&
       config.security.tls.caFingerprint === fingerprint && leaf && ownId === answer.hostId && keyFingerprintOf(leaf.cert) === keyFingerprintOf(answer.cert)) {
+    const already = { mode: "daemon", root: config.root ?? address, alreadyEnrolled: true, hostId: answer.hostId, rootHostId };
+    // The first run may have ended after saving and before the restart: its daemon is still on its own.
+    if (lockHolder(home) && !(await scope.probe().catch(() => undefined))?.instance?.health.rootOnline) {
+      const link = await applyJoin(scope, false);
+      out(`this machine already belongs to that network as ${config.host}; its daemon was not connected and has been restarted\n${linkLine(link)}`,
+        { ...already, restarted: link.restarted, connected: link.connected, restartRequired: !link.restarted });
+      return;
+    }
     out(`this machine already belongs to that network as ${config.host}; nothing to change${await running() ? "" : "\nnext: cafe daemon start"}`,
-      { mode: "daemon", root: config.root ?? address, alreadyEnrolled: true, unchanged: true, hostId: answer.hostId, rootHostId });
+      { ...already, unchanged: true });
     return;
   }
 
-  const scope = captureHome(home);
   const renamed = answer.host !== config.host || answer.hostId !== (ownId ?? request.hostId);
   let stopped = false;
   if (renamed) {
-    const refuse = () => new CliError("host_identity_changed", `this machine already has conversations or teams as ${config.host}, but the hub registered it as ${answer.host}; nothing was changed here\nnext: on the hub, cafe host invite, then run the new command here`);
+    const refuse = () => new CliError("host_identity_changed", `this machine already has conversations or teams as ${config.host}, but the hub registered it as ${answer.host}; nothing was changed here\nnext: ${EMPTY_HOME}`);
     if (records.settled) throw refuse();
     // The running daemon could record its first conversation under the old identity until it stops.
     if (lockHolder(home)) stopped = await scope.stop();
@@ -167,7 +175,7 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   }
   try {
     saveHub(home, { ...hub, pin: fingerprint }, member, { host: answer.host, rootHostId, publish: () => {
-      writeLeaf(home, answer.host, { cert: answer.cert, key: request.privateKey });
+      writeLeaf(home, answer.host, { cert, key: request.privateKey });
       installHubCa(loadConfig(home).security.tls.ca ?? tlsPaths(home, answer.host).caPath, rootCa);
     } });
   } catch (err) {
@@ -178,19 +186,21 @@ async function joinWithInvitation(home: string, config: CafeConfig, hub: Hub, in
   const link = await applyJoin(scope, stopped);
   const earlier = readHomeRecords(home, answer.host).conversations(answer.hostId);
   const lines = [`joined the network as ${answer.host} through the Root at ${address}`, RELEASE_LINE];
-  if (earlier) lines.push(`${earlier} earlier conversation${earlier === 1 ? "" : "s"} on this machine will also show on the hub`);
-  if (!link.restarted) lines.push("next: cafe daemon start");
-  else if (link.connected) lines.push("connected to the hub");
-  else lines.push(`${link.reason ?? "not connected to the hub yet; it keeps trying by itself"}\nnext: cafe daemon status`);
+  if (earlier && !member) lines.push(`${earlier} earlier conversation${earlier === 1 ? "" : "s"} on this machine will also show on the hub`);
+  lines.push(linkLine(link));
   out(lines.join("\n"), {
     mode: "daemon", root: address, hostId: answer.hostId, host: answer.host, rootHostId, caFingerprint: fingerprint,
     restarted: link.restarted, connected: link.connected, restartRequired: !link.restarted, earlierConversations: earlier,
   });
 }
 
+const linkLine = (link: Awaited<ReturnType<typeof applyJoin>>) => !link.restarted ? "next: cafe daemon start"
+  : link.connected ? "connected to the hub"
+  : `${link.reason ?? "not connected to the hub yet; it keeps trying by itself"}\nnext: cafe daemon status`;
+
 /** Reuse the saved request of this invitation unless this Home has since gained another identity. */
 async function pendingJoin(home: string, config: CafeConfig, now: {
-  invite: string; fingerprint: string; rootHostId: string; member: boolean; ownId: string | undefined; leaf: { cert: string; key: string } | undefined;
+  host: string; invite: string; fingerprint: string; rootHostId: string; member: boolean; ownId: string | undefined; leaf: { cert: string; key: string } | undefined;
 }): Promise<PendingJoin> {
   const dir = join(home, "tls");
   mkdirSync(dir, { recursive: true });
@@ -201,16 +211,19 @@ async function pendingJoin(home: string, config: CafeConfig, now: {
     if (saved.fingerprint !== now.fingerprint || saved.rootHostId !== now.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
     const sameKey = !now.leaf || keyFingerprintOf(now.leaf.cert) === keyFingerprintOfPublicKey(saved.publicKey);
     // A member may have been registered under another ID or slug than it asked for; its key tells.
-    const sameIdentity = now.member || (saved.host === config.host && (!now.ownId || saved.hostId === now.ownId));
+    const sameIdentity = now.member || (saved.host === now.host && (!now.ownId || saved.hostId === now.ownId));
     if (sameKey && sameIdentity && saved.hostId) return saved;
     rmSync(path);
   }
+  // An earlier invitation may have registered this Home although its answer was lost.
+  const known = now.leaf ? undefined : pendingIdentity(home, now.host);
+  const earlier = !now.ownId || known?.hostId === now.ownId ? known : undefined;
   const keys = now.leaf
     ? { privateKey: now.leaf.key, publicKey: createPublicKey(now.leaf.key).export({ format: "pem", type: "spki" }).toString() }
-    : await generateHostKeyPair();
+    : earlier ? { privateKey: earlier.privateKey, publicKey: earlier.publicKey } : await generateHostKeyPair();
   const pending: PendingJoin = {
-    ...keys, hostId: now.ownId ?? newHostId(), host: config.host, requestId: randomBytes(32).toString("hex"),
-    sans: sanList({ host: config.host, advertise: config.advertise, lan: localAddresses(), extra: config.security.tls.sans }),
+    ...keys, hostId: now.ownId ?? earlier?.hostId ?? newHostId(), host: now.host, requestId: randomBytes(32).toString("hex"),
+    sans: sanList({ host: now.host, advertise: config.advertise, lan: localAddresses(), extra: config.security.tls.sans }),
     fingerprint: now.fingerprint, rootHostId: now.rootHostId,
   };
   try { writeFileSync(path, JSON.stringify(pending), { mode: 0o600, flag: "wx", flush: true }); }

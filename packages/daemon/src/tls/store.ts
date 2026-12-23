@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { X509Certificate } from "node:crypto";
 import { join } from "node:path";
 import { fingerprintOf, generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, publicKeyOf, sanCovers, sanList, type CertPair } from "./certs.ts";
+import { replaceFileImage } from "../proc/file-image.ts";
 
 /**
  * A child Host's leaf: read `CAFE_HOME/tls/<host>.crt` + `.key`, or write a leaf the Root issued.
@@ -14,9 +15,9 @@ export function readLeaf(home: string, host: string): { cert: string; key: strin
 
 export function writeLeaf(home: string, host: string, leaf: { cert: string; key: string }): void {
   const p = tlsPaths(home, host);
-  mkdirSync(join(p.leafCertPath, ".."), { recursive: true });
-  writeFileSync(p.leafCertPath, leaf.cert, { mode: 0o644 });
-  writeFileSync(p.leafKeyPath, leaf.key, { mode: 0o600 });
+  // The key is this Home's identity: it is never left half-written, and not touched when it stays the same.
+  if (!existsSync(p.leafKeyPath) || readFileSync(p.leafKeyPath, "utf8") !== leaf.key) replaceFileImage(p.leafKeyPath, Buffer.from(leaf.key), 0o600);
+  replaceFileImage(p.leafCertPath, Buffer.from(leaf.cert), 0o644);
 }
 
 /**
@@ -129,7 +130,7 @@ export async function ensureLeaf(
   host: string,
   ca: CertPair,
   sansInput: { host: string; advertise?: string; lan?: string | string[]; extra?: string[] },
-  opts: { hostId?: string; standalone?: boolean; fetchLeaf?: (sans: string[], publicKey?: string, hostId?: string) => Promise<{ cert: string; key: string } | undefined> } = {},
+  opts: { hostId?: string; /** For a Home without a leaf that already has a key. */ key?: string; standalone?: boolean; fetchLeaf?: (sans: string[], publicKey?: string, hostId?: string) => Promise<{ cert: string; key: string } | undefined> } = {},
 ): Promise<TlsContext> {
   const sans = sanList(sansInput);
   const existing = readLeaf(home, host);
@@ -141,15 +142,16 @@ export async function ensureLeaf(
     }
   }
   let leaf: { cert: string; key: string };
+  const key = existing?.key ?? opts.key;
   if (ca.key) {
     leaf = opts.hostId
-      ? await issueHostLeaf(ca, sans, opts.hostId, existing?.key)
-      : await issueLeaf(ca, sans, 90, existing?.key);
+      ? await issueHostLeaf(ca, sans, opts.hostId, key)
+      : await issueLeaf(ca, sans, 90, key);
   } else if (opts.standalone) {
     const local = await generateCa();
     leaf = opts.hostId
-      ? await issueHostLeaf(local, sans, opts.hostId)
-      : await issueLeaf(local, sans);
+      ? await issueHostLeaf(local, sans, opts.hostId, key)
+      : await issueLeaf(local, sans, 90, key);
     ca.cert = local.cert;
     ca.key = local.key;
     ca.fingerprint256 = local.fingerprint256;

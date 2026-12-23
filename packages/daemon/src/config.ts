@@ -12,7 +12,7 @@ import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
 import { ADVERTISE_REQUIREMENT, assertRootAddress, parseAdvertiseAddress, parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
-import { isAddressLabel } from "@cafe/protocol/names";
+import { hostSlug, isAddressLabel } from "@cafe/protocol/names";
 import { parseCaFingerprint } from "./tls/trust.ts";
 import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 
@@ -44,7 +44,7 @@ const RouterSettings = RouterFields.default({});
 
 export const CafeConfig = z.object({
   mode: z.enum(["daemon", "root"]).default("daemon"),
-  host: z.string().refine(isAddressLabel, "host must use letters, digits, dot, underscore or dash").default(() => hostname().replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-") || "localhost"),
+  host: z.string().refine(isAddressLabel, "host must use letters, digits, dot, underscore or dash").default(() => hostSlug(hostname())),
   port: ListenerPort.default(DEFAULT_PORT),
   /** User-visible name for this Host (defaults to `host`). Renaming does not change Addresses. */
   displayName: z.string().optional(),
@@ -430,7 +430,7 @@ export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}):
   // The slug is part of this Home's identity: a later change of the OS hostname must not change it.
   const complete = (raw: ConfigMapping, current: CafeConfig) => current.token !== undefined && raw.host !== undefined;
   if (!opts.persist || (text !== undefined && complete(rawConfig(home, text), cfg))) return cfg;
-  return editConfig(home, (raw, exists) => {
+  const initialize = () => editConfig(home, (raw, exists) => {
     const parsed = CafeConfig.safeParse(raw);
     if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
     const current = parsed.data;
@@ -442,6 +442,13 @@ export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}):
     const value = { ...current, token: current.token ?? newNetworkToken() };
     return { value, prepared: exists ? { ...raw, host: value.host, token: value.token } : value };
   });
+  if (cfg.token === undefined) return initialize();
+  try { return initialize(); } catch (error) {
+    // A mounted, read-only config still starts; only the slug cannot be fixed in it.
+    if (!["EACCES", "EPERM", "EROFS", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    console.warn(`cannot save this machine's name in ${configPath(home)} (${(error as Error).message}); add "host: ${cfg.host}" to it, or a change of the hostname gives this machine another name`);
+    return cfg;
+  }
 }
 const PersistedRole = CafeConfig.pick({ mode: true });
 

@@ -107,7 +107,7 @@ describe("cafe daemon start --root", () => {
     const home = await scratch();
     expect(cafe(home, "daemon", "start").status).toBe(0);
     const r = cafe(home, "daemon", "start", "--root");
-    expect(r.status).toBe(0);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain("this machine is now the hub");
     expect(r.stdout).toMatch(/\(host desk, root, pid \d+\)/);
     expect((await health(home)).isRoot).toBe(true);

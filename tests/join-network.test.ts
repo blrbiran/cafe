@@ -201,4 +201,38 @@ describe("joining a network keeps what the machine already is", () => {
     delete (root.daemon as any).onChildDaemon;
     await waitFor(() => !!root.daemon.daemons().find((d) => d.host === "later")?.online, 20_000);
   }, 60_000);
+
+  it("a join interrupted before the restart is finished by the same command", async () => {
+    const root = await startHub();
+    const home = await machine("halfway");
+    const { hostId } = await workAlone(home, 1);
+    const code = invite(root);
+    // Saved, but the daemon still runs on its own: join a stopped copy, then put its files here.
+    const copy = tempDir(cleanup, "cafe-join-half-");
+    cpSync(home, copy, { recursive: true, filter: (p) => !/daemon\.lock|lease|\.sock$/.test(p) });
+    expect(await connect(root, copy, code)).toMatchObject({ hostId, restarted: false });
+    for (const f of ["config.yml", "tls"]) cpSync(join(copy, f), join(home, f), { recursive: true });
+    rmSync(join(home, "tls", "ca.key"));
+    expect(await connect(root, home, code)).toMatchObject({ alreadyEnrolled: true, restarted: true, connected: true });
+    expect(await connect(root, home, code)).toMatchObject({ unchanged: true });
+  }, 60_000);
+
+  it("a Home whose first answer was lost keeps that identity when it is used alone, and joins with a new invitation", async () => {
+    const root = await startHub();
+    const home = await machine("ghost");
+    const before = readFileSync(join(home, "config.yml"));
+    const first = await connect(root, home, invite(root));
+    writeFileSync(join(home, "config.yml"), before);
+    for (const f of readdirSync(join(home, "tls"))) if (!f.startsWith("enroll-")) rmSync(join(home, "tls", f));
+    expect(await workAlone(home, 1)).toMatchObject({ hostId: first.hostId });
+    expect(await connect(root, home, invite(root))).toMatchObject({ host: "ghost", hostId: first.hostId, connected: true, earlierConversations: 1 });
+    expect(members(root)).toHaveLength(1);
+  }, 60_000);
+
+  it("an unused machine whose hostname no network can use gets one that works", async () => {
+    const root = await startHub();
+    const home = await machine("-My-Mac-");
+    expect(await cafe(home, "daemon", "start")).not.toHaveProperty("error");
+    expect(await connect(root, home, invite(root))).toMatchObject({ host: "My-Mac", connected: true });
+  }, 60_000);
 });

@@ -116,6 +116,13 @@ describe("--replace", () => {
   });
 });
 
+it("tells a machine that was registered under a free name, and used alone since, how to go on", () => {
+  const { refused } = hub({ members: [member({ hostId: A, host: "laptop-2", keyFingerprint: "AA" })] });
+  const error = refused({ settled: true });
+  expect(error).toMatchObject({ code: "host_name_taken", message: expect.stringContaining("CAFE_HOME") });
+  expect(error.message).not.toContain("cafe host invite");
+});
+
 it("decides again when it commits: a name taken while the certificate was signed is a conflict", () => {
   const { store, names } = hub();
   const planned = store.hosts.plan(request, names);

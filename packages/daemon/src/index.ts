@@ -1,4 +1,5 @@
-import { homeHostId, newHostId } from "./home-identity.ts";
+import { hostSlug } from "@cafe/protocol/names";
+import { homeHostId, newHostId, pendingIdentity } from "./home-identity.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
@@ -414,7 +415,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           const storedHostIdentity = daemon.store.hosts.getHostIdentityByHost(config.host);
           const existingHostLeaf = readLeaf(home, config.host);
           const enrolledHostId = existingHostLeaf ? hostIdFromCertificate(existingHostLeaf.cert) : undefined;
-          const hostId = homeHostId(existingHostLeaf, storedHostIdentity?.hostId, remote) ?? newHostId();
+          const pending = existingHostLeaf ? undefined : pendingIdentity(home, hostSlug(config.host));
+          const hostId = homeHostId(existingHostLeaf, storedHostIdentity?.hostId, remote) ?? pending?.hostId ?? newHostId();
           let active: { cert: string; key: string };
           const rootHostId = config.security.tls.rootHostId ?? daemon.rootHostId;
           daemon.tlsNeedsEnrollment = remote && (!enrolledHostId || !rootHostId);
@@ -430,7 +432,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
           const issueNetworkLeaf = () => ensureLeaf(home, config.host, ca,
             { host: config.host, advertise: config.advertise, lan: localAddresses(), extra: config.security.tls.sans },
             {
-              hostId, standalone: !remote && !isRoot,
+              hostId, standalone: !remote && !isRoot, ...(pending?.hostId === hostId ? { key: pending.privateKey } : {}),
               fetchLeaf: async (sans) => {
                 if (!existingHostLeaf) return undefined;
                 const renewed = await renewFromRoot(sans, existingHostLeaf.key);

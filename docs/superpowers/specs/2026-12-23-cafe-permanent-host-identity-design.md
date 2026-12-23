@@ -54,7 +54,7 @@ The certificate names the ID, and signing is asynchronous. So the hub decides (`
 ## 5. `cafe connect`
 
 1. The Home's identity, by the same precedence startup uses: enrolled → the leaf's ID; otherwise the stored ID for its slug, then the leaf's, then a new ULID. Key: the leaf's, else a new one. One helper serves both `connect` and `startOwnedDaemon`.
-2. The pending file `tls/enroll-<digest>.json` (0600) keeps the request for an exact retry, now with `hostId` and `host`. If the Home has since gained another identity (started on its own after a failed attempt), the file is rebuilt; an invitation already consumed by the first attempt is then refused by the hub, and a new one is needed.
+2. The pending file `tls/enroll-<digest>.json` (0600) keeps the request for an exact retry, now with `hostId` and `host`. A Home has one identity from its first attempt on: without a certificate, its first start and any later invitation reuse the ID and key of that file (`pendingIdentity`), because the hub may have registered them although the answer was lost.
 3. `settled` is read from the store read-only (`SELECT 1 FROM events LIMIT 1`; no database → false). No writer lease and no stop while the identity stays the same: joining then replaces nothing a running daemon depends on.
 4. Verify the reply as today, plus: settled ⇒ the returned ID and slug equal the proposed ones.
    When the hub gave the Home another ID or slug, stop the daemon first and check `settled` again; if it became settled meanwhile, save nothing and ask for a new invitation.
@@ -62,6 +62,10 @@ The certificate names the ID, and signing is asynchronous. So the hub decides (`
    A crash between the files and `config.yml` leaves the hub's CA beside the old pin: the daemon refuses to start and says so, and running the same `connect` again completes the join.
 6. If this Home's daemon is running, restart it (`restartDaemon`, as `becomeRoot` does) and wait up to 10 s for the hub link. If it is not running, `next: cafe daemon start`, as today (a machine that was never started is not started behind the person's back). If the restart fails, the join is saved and the error says so with `next: cafe daemon restart`.
 7. Output: joined name; when settled, "N earlier conversations on this machine will also show on the hub" (Threads with an event of this ID); link state. JSON: `restarted`, `connected`, `earlierConversations`, `restartRequired` = not restarted.
+
+The same command run again on a member changes nothing, except that a running daemon which is not connected (the first run ended after saving, before the restart) is restarted. A newer certificate on disk is kept over the one in a repeated answer.
+
+A hostname can have a form no certificate accepts (`-PC`). `hostSlug` gives the default name and the name an unused Home registers; a settled Home with such a name is refused with a next step.
 
 `requireFreshJoinHome`, `firstJoinLease`, `hasPreEnrollmentHistory` and `join_requires_local_transition` are deleted.
 

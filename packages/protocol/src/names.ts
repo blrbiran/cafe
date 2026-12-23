@@ -40,6 +40,12 @@ export function isAddressLabel(value: string): boolean {
   return ADDRESS_LABEL.test(value);
 }
 
+/** The machine name a hostname gives: usable in an address and, label by label, in a certificate. */
+export function hostSlug(hostname: string): string {
+  return hostname.replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60)
+    .split(".").map((label) => label.replace(/^-+|-+$/g, "")).filter(Boolean).join(".") || "localhost";
+}
+
 export function isReservedHostLabel(d: Pick<DaemonRecord, "host" | "displayName" | "legacyAliases">, label: string): boolean {
   return d.host === label || d.displayName === label || (d.legacyAliases ?? []).includes(label);
 }

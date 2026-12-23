@@ -120,7 +120,7 @@ describe("Root Host enrollment identity", () => {
     // An older cafe sends no identity; another key's signature, or a name that reads as an ID, is not one.
     expect(await send({ hostId: undefined, host: undefined, settled: undefined })).toMatchObject({ status: 400, body: { error: "bad_request", message: expect.stringContaining("update cafe on this machine") } });
     expect((await send({ hostId: root.daemon.hostId })).body.error).toBe("bad_signature");
-    for (const host of [root.daemon.hostId, root.daemon.hostId.toLowerCase(), "root", "a b", "x".repeat(61)]) expect((await send({ host })).body.error).toBe("bad_request");
+    for (const host of [root.daemon.hostId, root.daemon.hostId.toLowerCase(), "root", "a b", "x".repeat(64)]) expect((await send({ host })).body.error).toBe("bad_request");
     const invalid = await postTls({ host: "127.0.0.1", port: root.server.tlsPort!, path: "/api/tls/leaf", ca,
       headers: { authorization: "Bearer t0k" }, body: { ...body, sans: ["bad name"] } });
     expect(invalid.status).toBe(400);
