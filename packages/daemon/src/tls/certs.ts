@@ -243,7 +243,7 @@ export async function issueLeaf(ca: CertPair, sans: string[], days = 90, key?: s
   return issueSignedLeaf(ca, sans, days, key);
 }
 
-/** Issue a dual-use certificate with a Root-assigned Host ID URI SAN. */
+/** Issue a dual-use certificate that carries the Host ID as a URI SAN. */
 export async function issueHostLeaf(ca: CertPair, sans: string[], hostId: string, key?: string): Promise<CertPair> {
   if (!isHostId(hostId)) throw new Error("hostId must be a ULID");
   return issueSignedLeaf(ca, sans, 90, key, hostId);

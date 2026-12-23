@@ -637,7 +637,7 @@ export const AgentRecord = AgentIdentity.extend({
 export type AgentRecord = z.infer<typeof AgentRecord>;
 
 export const HostIdentity = z.object({
-  /** Immutable Root-assigned identity; separate from the mutable routing/display slug. */
+  /** The machine's own permanent ID (ADR-0010); separate from the mutable routing/display slug. */
   hostId: z.string().min(1),
   host: z.string().min(1),
   /** SPKI fingerprint bound to the Host certificate by the Root. */
@@ -651,7 +651,7 @@ export type HostIdentity = z.infer<typeof HostIdentity>;
 
 export const DaemonRecord = z.object({
   host: z.string(),
-  /** Stable Root-assigned identity; absent on older Daemons. */
+  /** The machine's permanent ID; absent on older Daemons. */
   hostId: z.string().optional(),
   /** User-visible name (defaults to `host`). Renaming it does not change routing keys. */
   displayName: z.string().optional(),
@@ -1791,7 +1791,7 @@ export const InitializeParams = z.object({
   token: z.string().optional(),
   /** For kind=daemon: the connecting Daemon's host and reachable URL. */
   host: z.string().optional(),
-  /** Stable Root-assigned Host identity, authenticated by the TLS peer certificate. */
+  /** The machine's permanent ID, authenticated by the TLS peer certificate. */
   hostId: z.string().optional(),
   /** Version of the Host certificate identity protocol; a Host hello without 1 is refused (`host_auth_required`). */
   hostAuthVersion: z.number().int().optional(),

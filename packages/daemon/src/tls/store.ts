@@ -56,7 +56,7 @@ export interface TlsContext {
   ca: string;
   /** CA fingerprint, for enrolment. */
   caFingerprint: string;
-  /** Root-assigned Host identity carried by the signed leaf, when enrolled. */
+  /** The Host ID carried by the signed leaf, when enrolled. */
   hostId?: string;
   /** SANs the current leaf carries. */
   sans: string[];

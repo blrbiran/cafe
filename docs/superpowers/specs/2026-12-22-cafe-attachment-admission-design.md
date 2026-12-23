@@ -1,5 +1,7 @@
 # Attachment admission and recovery
 
+> Round 181 closed the remainder without reservations: every client uploads just before it sends, so an upload no Order took within an hour is abandoned (`STAGED_KEEP_MS`). The daemon removes it, and `cafe artifacts report`/`gc` show it. Reservations and a total cap are not planned.
+
 ## Outcome and approaches
 
 A send or reply can reserve bounded upload space for exactly its attachments, then consume the reservation at commit. Rejected input does not wake a member or leave indefinitely growing staging. All supported senders use server-verifiable state, not user cleanup. Existing artifact IDs and read behavior remain valid. Do not change cryptography or trust models.

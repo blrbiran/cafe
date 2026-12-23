@@ -1,5 +1,7 @@
 # Recoverable Home Enrollment Implementation Plan
 
+> Superseded in Round 181 by [the permanent Host identity plan](2026-12-23-cafe-permanent-host-identity.md); the remaining steps here are not to be done.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Join an already-used Home without losing old work or making old history network-readable.
