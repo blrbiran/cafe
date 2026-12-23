@@ -88,6 +88,10 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: npm install -g @earendil-works/pi-coding-agent@1.7.0 @oh-my-pi/pi-coding-agent@19.4.1 && pi --version && omp --version
+      # A person's own OMP profile knows a model (OMP does not start without one). Nothing calls it.
+      - run: |
+          mkdir -p ~/.omp/agent
+          echo '{"providers":{"ci":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"none","models":[{"id":"none"}]}}}' > ~/.omp/agent/models.yml
       - run: node scripts/check-native-service.ts --real-service --runtimes pi,omp
 
   hub-follow:
