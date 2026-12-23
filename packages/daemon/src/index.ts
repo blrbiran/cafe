@@ -2,7 +2,7 @@ import { shellWord } from "@cafe/protocol/shell";
 import { hostSlug } from "@cafe/protocol/names";
 import { homeHostId, newHostId, pendingIdentity } from "./home-identity.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { readCafeFile } from "@cafe/protocol/cafe-file";
+import { readTeamRoster } from "@cafe/protocol/cafe-file";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { join, sep } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
@@ -615,7 +615,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
       const { reaped, skipped, notes } = await supervisor.restore((rosterDir, team) => {
         // An interrupted sync finishes only if the file still says what it was applying.
         if (!rosterFileMatches(rosterDir, team)) throw new Error("roster changed since the last sync; run cafe team sync");
-        daemon.assertRosterOwner(rosterDir, readCafeFile(join(rosterDir, ".cafe")).team!);
+        daemon.assertRosterOwner(rosterDir, readTeamRoster(rosterDir).team);
       }, (rosterDir, team) => {
         // v4-31 (#298/#301): an ordinary restart restores the running team (the last sync), checked
         // against its own name and channel; a file that differs is said, not obeyed.

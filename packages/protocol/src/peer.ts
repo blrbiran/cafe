@@ -1,4 +1,4 @@
-import type { ZodIssue } from "zod";
+import type { ZodIssue, ZodTypeAny } from "zod";
 import type { Frame, Response } from "./index.ts";
 import { isNotification, isRequest, isResponse } from "./index.ts";
 import { validationFailure } from "./validation-failure.ts";
@@ -27,8 +27,8 @@ export class RpcError extends Error {
   }
 }
 
-export function invalidInput(errors: readonly ZodIssue[]): RpcError {
-  const { message, issues } = validationFailure(errors);
+export function invalidInput(errors: readonly ZodIssue[], schema?: ZodTypeAny): RpcError {
+  const { message, issues } = validationFailure(errors, schema);
   return new RpcError("bad_request", message, issues);
 }
 

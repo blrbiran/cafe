@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
+import { loadBaristaIdentity } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
 import { extractAttachments } from "./artifacts.ts";
@@ -108,10 +108,8 @@ export function buildFollowup(order: Order, attachments?: Array<{ name: string; 
 export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; stop: () => void }> {
   const log = opts.log ?? ((m: string) => console.error(`[cafe serve] ${m}`));
   const dir = resolve(opts.dir);
-  const loaded = loadAgentIdentity(dir);
-  const { file, identity } = loaded;
-  if (!file) throw new Error(`no .cafe found in ${dir} or its parents; a Barista needs an identity`);
-  if (identity.role !== "barista") throw new Error(`${file} declares role "${identity.role}"; set role: barista to receive questions`);
+  const loaded = loadBaristaIdentity(dir);
+  const { identity } = loaded;
 
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for a free slot.

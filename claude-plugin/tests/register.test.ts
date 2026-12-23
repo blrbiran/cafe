@@ -31,7 +31,11 @@ function fakeHost(on: any, opts: { refuse?: string[] } = {}) {
     }
     return { code: 0, signal: null }
   })
-  on('ui.status', () => ({ value: undefined }))
+  const statuses: string[] = []
+  on('ui.status', (_: unknown, e: any) => {
+    statuses.push(JSON.stringify(e))
+    return { value: undefined }
+  })
   on('ui.log', () => ({ value: undefined }))
   on('http.fetch', (_: unknown, e: { url: string; init: { body: string; socketPath?: string } }) => {
     expect(e.init.socketPath).toBe('/tmp/s.sock')
@@ -60,7 +64,7 @@ function fakeHost(on: any, opts: { refuse?: string[] } = {}) {
     closed = true
     wake?.()
   }
-  return { feed, close, posts, submits, aborts, spawned, registered }
+  return { feed, close, posts, submits, aborts, spawned, registered, statuses }
 }
 
 const settle = () => new Promise(r => setTimeout(r, 20))
@@ -231,5 +235,16 @@ test('/cafe-barista off and on pause and resume taking questions', async ($, on)
     ['/pause', true],
     ['/pause', false],
   ])
+  host.close()
+})
+
+test('a session that cannot answer says why, and a broken .cafe reaches the status line', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'none', reason: 'invalid .cafe at /w/.cafe: agentt: unknown field', problem: true })
+  expect(host.statuses.at(-1)).toContain('.cafe cannot be used')
+  const out = await $.command.run({ command: 'cafe-barista', args: '' } as any)
+  expect(JSON.stringify(out)).toContain('agentt: unknown field')
   host.close()
 })

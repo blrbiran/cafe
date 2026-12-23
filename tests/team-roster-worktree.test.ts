@@ -25,7 +25,9 @@ it("v4-27: a default member in its own nested git worktree can write; a plain ne
   const write = (members: string) => writeFileSync(join(root, ".cafe"), `name: lab\nteam:\n  members:\n    - { name: orch, duty: orchestrator, mode: tui, dir: . }\n${members}`);
   const members = () => readCafeFile(join(root, ".cafe")).team!.members;
   write("    - { name: dev2, duty: developer, dir: worktrees/dev2, gitTree: true }\n");
-  // A hand-written gitTree on a plain directory is ignored.
+  // gitTree is read from the disk; it is not a field of the file.
+  expect(members).toThrow(/team\.members\.1\.gitTree: unknown field/);
+  write("    - { name: dev2, duty: developer, dir: worktrees/dev2 }\n");
   expect(members().find((m) => m.name === "dev2")!.gitTree).toBeUndefined();
   expect(memberAccess(members()[1]!, members())).toMatchObject({ access: "read-only", why: "shared" });
   expect(defaultAccessNotice(members(), root)).toMatch(/Read-only by default because its directory is shared: dev2/);

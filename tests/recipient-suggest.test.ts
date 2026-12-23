@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { closeNames } from "../packages/daemon/src/suggest.ts";
+import { closeNames } from "@cafe/protocol/suggest";
 import { FAST, barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // r48: `cafe ask --to revewer` failed with "duty revewer" and nothing else; the asker (and the team's

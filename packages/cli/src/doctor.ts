@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { CafeFileError, loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolAdvice } from "@cafe/protocol/protocol-advice";
 import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { hubLink, PROTOCOL_VERSION, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
@@ -185,11 +185,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
         next: `cafe team status --dir ${quoteShellArg(roster.rosterDir)}`,
       });
     } else {
-      const detail = roster.skipped.length ? roster.skipped.join("\n") : (err as Error).message;
-      const next = roster.skipped.length
-        ? `${detail}\nrepair a listed .cafe file, then run cafe team status --dir ${quoteShellArg(opts.cwd)}`
-        : "back up the existing .cafe and fix the reported YAML or settings in place (a value with a colon must be quoted)";
-      checks.push({ name: "identity", level: "fail", detail, next });
+      const detail = roster.skipped.length ? roster.skipped.join("\n") : err instanceof CafeFileError ? err.detail : (err as Error).message;
+      checks.push({ name: "identity", level: "fail", detail, next: "fix the reported .cafe in place, then run cafe doctor again" });
     }
   }
 

@@ -1,5 +1,6 @@
 import { cafeHomeOf } from "@cafe/protocol/home";
-import { similar } from "./similar.ts";
+import { closeNames } from "@cafe/protocol/suggest";
+import { shapeOf } from "@cafe/protocol/validation";
 import { readFileSync, realpathSync, existsSync, lstatSync } from "node:fs";
 import { assertFileImage, readFileImage, replaceFileImage } from "./proc/file-image.ts";
 import { acquireSidecarLock } from "./writer-lease.ts";
@@ -159,16 +160,6 @@ export function commitRouterEdit(home: string, edit: RouterEdit, expected: unkno
 }
 
 /** The object shape under defaults/optionals, or undefined for a leaf. */
-function shapeOf(type: unknown): Record<string, unknown> | undefined {
-  let t: any = type;
-  for (let i = 0; i < 5 && t; i++) {
-    const shape = t._def?.shape;
-    if (shape) return typeof shape === "function" ? shape() : shape;
-    t = t._def?.innerType;
-  }
-  return undefined;
-}
-
 function isRecord(type: unknown): boolean {
   let t: any = type;
   for (let i = 0; i < 5 && t; i++) {
@@ -275,7 +266,7 @@ export function unknownConfigKeys(home = cafeHome()): string[] {
     if (!shape) return;
     for (const [name, inner] of Object.entries(value)) {
       if (Object.hasOwn(shape, name)) { walk(inner, shape[name], `${prefix}${name}.`); continue; }
-      const near = similar(name, Object.keys(shape))[0];
+      const near = closeNames(name, Object.keys(shape), { prefix: true })[0];
       lines.push(`unknown setting ${prefix}${name} is ignored${near ? `; did you mean ${prefix}${near}?` : ""}`);
     }
   };

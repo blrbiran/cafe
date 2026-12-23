@@ -4,8 +4,7 @@ import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdte
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
-import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
-import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CAFE_FILE_NAME, CafeFileError, parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { makeDirectory } from "../../daemon/src/path-errors.ts";
 import { CliError, PlainCliError } from "./errors.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
@@ -116,7 +115,8 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
       }
       current = parseCafeFile(original.toString("utf8"), file);
     } catch (err) {
-      throw new Error(`Repair ${file} in place before running init again. Original kept. ${(err as Error).message}`);
+      if (!(err instanceof CafeFileError)) throw err;
+      throw new PlainCliError("bad_request", `${err.detail}\nThe original is kept.\nnext: repair ${file} in place before running init again`, err.issues);
     }
     if (current.team) {
       const count = current.team.members.length;

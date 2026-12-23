@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CafeFileError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { findExecutable } from "../../daemon/src/proc/runtime-probe.ts";
 import type { StartFailure, StoppedAgent } from "../../daemon/src/supervisor.ts";
 import type { AgentRecord } from "@cafe/protocol";
@@ -44,6 +44,7 @@ export async function startAgentNext(
   }
   const at = here.dir === cwd ? "" : ` --dir ${shellWord(here.dir)}`;
   const step = (next: string) => ({ stopped: false, next });
+  if (here.broken) return name ? undefined : step(`fix this directory's .cafe first: ${here.broken.split("\n")[0]}`);
   if (here.team) return step(`start the team: cafe team start${at}`);
   if (here.role === "customer") return step(`this directory asks as ${here.name}; agents run in their own project directories: in one, \`cafe init --yes\` then \`cafe barista start --agent codex\``);
   // Asked for someone else: this directory's agent is not the answer, and init would fail here.
@@ -60,14 +61,14 @@ export async function displayNameNext(target: string | undefined): Promise<strin
   return same.length ? `"${name}" is a display name, not an address; ask it with --to ${same.map((agent) => agent.address).join(" or --to ")}` : undefined;
 }
 
-function cafeHere(cwd: string): { dir: string; real?: string; name: string; role: string; team: boolean } | undefined {
+function cafeHere(cwd: string): { dir: string; real?: string; name: string; role: string; team: boolean; broken?: string } | undefined {
   try {
     const file = findCafeFile(cwd);
     if (!file) return undefined;
     const doc = readCafeFile(file);
     return { dir: dirname(file), real: realpathSync(file), name: doc.name, role: doc.role, team: !!doc.team };
-  } catch {
-    return undefined;
+  } catch (error) {
+    return error instanceof CafeFileError ? { dir: dirname(error.file), name: "", role: "", team: false, broken: error.detail } : undefined;
   }
 }
 

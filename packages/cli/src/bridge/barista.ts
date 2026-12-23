@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { loadAgentIdentity, managedAgentResumeStore } from "@cafe/protocol/cafe-file";
+import { loadBaristaIdentity, managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { extractAttachments } from "../artifacts.ts";
@@ -47,9 +47,7 @@ const REPLY_NOTE =
 export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClient; stop: () => Promise<void> }> {
   const log = opts.log ?? ((m: string) => console.error(`[cafe ${opts.agent}] ${m}`));
   const dir = resolve(opts.dir);
-  const { file, identity } = loadAgentIdentity(dir);
-  if (!file) throw new Error(`no .cafe found in ${dir} or its parents; a Barista needs an identity`);
-  if (identity.role !== "barista") throw new Error(`${file} declares role "${identity.role}"; set role: barista to receive questions`);
+  const { identity } = loadBaristaIdentity(dir);
   const access: Access = opts.access ?? "read-only";
   const engineOpts = { dir, access, model: opts.model, bin: opts.bin, log };
   if (opts.tui && opts.agent !== "codex") throw new Error("--tui is for --agent codex; Claude Code sessions join through the cafe plugin (`cafe claude install`)");

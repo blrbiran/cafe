@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type AgentRecord, type MemberRunState, type RosterDrift, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery } from "@cafe/protocol";
-import { CAFE_FILE_NAME, CafeFileValidationError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CAFE_FILE_NAME, CafeFileError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
+import { PlainCliError } from "./errors.ts";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
 
@@ -14,7 +15,7 @@ export interface TeamRosterDiscovery {
   skipped: string[];
   /** #412: the nearest `.cafe` that is an agent identity (no team block), when no roster was found. */
   identity?: string;
-  validationError?: CafeFileValidationError;
+  validationError?: CafeFileError;
 }
 
 /** Find the nearest readable team roster, retaining diagnostics for skipped local copies. */
@@ -22,7 +23,7 @@ export function discoverTeamRoster(start: string): TeamRosterDiscovery {
   let dir = resolve(start);
   const skipped: string[] = [];
   let identity: string | undefined;
-  let validationError: CafeFileValidationError | undefined;
+  let validationError: CafeFileError | undefined;
   for (;;) {
     const file = join(dir, CAFE_FILE_NAME);
     // #283: only a regular file can be a roster. A directory named .cafe is Cafe's own data home
@@ -36,8 +37,8 @@ export function discoverTeamRoster(start: string): TeamRosterDiscovery {
         // roster to repair. Keep looking upward; a roster above may still own this directory.
         identity ??= file;
       } catch (err) {
-        skipped.push((err as Error).message);
-        if (!validationError && err instanceof CafeFileValidationError) validationError = err;
+        skipped.push(err instanceof CafeFileError ? err.detail : (err as Error).message);
+        if (!validationError && err instanceof CafeFileError) validationError = err;
       }
     }
     const parent = dirname(dir);
@@ -46,15 +47,14 @@ export function discoverTeamRoster(start: string): TeamRosterDiscovery {
   }
 }
 
-export function teamRosterNotFound(start: string, skipped: string[], validationError?: CafeFileValidationError, identity?: string): Error {
-  const none = `no team roster in this directory${identity ? ` (${identity} is an agent identity, not a team roster)` : ""}. Use cafe team status <team>, cafe team status --all, or --dir <roster directory>.`;
-  if (!skipped.length) return new Error(none);
-  const message = [
+export function teamRosterNotFound(start: string, skipped: string[], validationError?: CafeFileError, identity?: string): Error {
+  if (!skipped.length) return new PlainCliError("no_roster", `no team roster in this directory${identity ? ` (${identity} is an agent identity, not a team roster)` : ""}\nnext: cafe team status <team>, cafe team status --all, or --dir <roster directory>`);
+  if (skipped.length === 1) return new PlainCliError("bad_request", `${skipped[0]}\nnext: fix the file in place, or pass --dir <roster directory>`, validationError?.issues);
+  return new PlainCliError("bad_request", [
     `no readable team roster found from ${resolve(start)}; skipped .cafe candidate(s):`,
     ...skipped.map((item) => `  ${item}`),
     "next: repair one of these files, or pass --dir <authoritative roster directory>",
-  ].join("\n");
-  return validationError ? new CafeFileValidationError(message, validationError.validation) : new Error(message);
+  ].join("\n"), validationError?.issues);
 }
 
 export function skippedTeamRosterWarning(rosterDir: string, skipped: string[]): string | undefined {

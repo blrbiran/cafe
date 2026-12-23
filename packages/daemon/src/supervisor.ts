@@ -815,15 +815,20 @@ export class Supervisor {
     if (retiring) throw retiringError(`${dir} would overlap a write-enabled worker still stopping in ${retiring.path}`);
     const active = writeScope ? this.workers.find((worker) => !existing.includes(worker) && worker.writeScope && writeScopesOverlap(writeScope, worker.writeScope)) : undefined;
     if (active) throw overlapError(`${dir} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
-    const { cafe } = loadIdentity(writeScope?.path ?? dir);
+    // A person's start is refused over a file it cannot use. A restore is not: the worker reports the
+    // problem itself and stays listed, so the agent is not dropped from the saved list.
+    const concurrency = (() => {
+      try { return loadIdentity(writeScope?.path ?? dir).cafe.concurrency; }
+      catch (error) { if (persist) throw error; return 1; }
+    })();
     for (const w of existing) this.kill(w);
     if (existing.length) this.workers = this.workers.filter((w) => !existing.includes(w));
     const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? "barista";
     // The leaf name alone collided for /a/work and /b/work (#102): keep it for readability and add a
     // short hash of the full path so two workers never interleave in one log.
     const tag = createHash("sha256").update(dir).digest("hex").slice(0, 8);
-    const warning = cafe.concurrency > 1
-      ? `configured concurrency ${cafe.concurrency}; Cafe sessions are serial, so only one worker is running`
+    const warning = concurrency > 1
+      ? `configured concurrency ${concurrency}; Cafe sessions are serial, so only one worker is running`
       : undefined;
     if (warning) this.log(warning);
     // One process owns one Cafe identity and one serial session. Distinct workers need distinct identities and directories.

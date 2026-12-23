@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DaemonState } from "./store/daemon-state.ts";
 import { realpathSync, statSync, type BigIntStats } from "node:fs";
 import { birthOf, sameDir, type DirIdentity } from "./teams/dir-identity.ts";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { memberAccess, sameJson, type AccessMember, type TeamRestoreFailure } from "@cafe/protocol";
-import { readCafeFile } from "@cafe/protocol/cafe-file";
+import { readTeamRoster } from "@cafe/protocol/cafe-file";
 
 export class TeamPathError extends Error {
   readonly code: TeamRestoreFailure["code"];
@@ -120,10 +120,9 @@ export function trustMemberPath(store: PathGrantStore, rosterRoot: string, team:
   const stat = statSync(realPath, { bigint: true });
   if (!stat.isDirectory()) throw new Error(`member target is not a directory: ${memberDir}`);
   if (realPath === root || realPath.startsWith(root + requireSeparator())) throw new Error("path grants are only needed for directories outside the roster root");
-  const document = readCafeFile(join(root, ".cafe"));
-  const declaredTeam = document.team;
-  const declaredMember = declaredTeam?.members.find((entry) => entry.name === member);
-  if (!declaredTeam || (declaredTeam.name ?? document.name) !== team || !declaredMember) throw new Error(`member '${member}' is not declared in team '${team}' at ${root}`);
+  const { team: declaredTeam } = readTeamRoster(root);
+  const declaredMember = declaredTeam.members.find((entry) => entry.name === member);
+  if (declaredTeam.name !== team || !declaredMember) throw new Error(`member '${member}' is not declared in team '${team}' at ${root}`);
   let declaredTarget: string;
   try { declaredTarget = realpathSync(resolve(root, declaredMember.dir)); }
   catch { throw new Error(`declared member directory does not exist: ${declaredMember.dir}`); }
@@ -220,6 +219,5 @@ export function declaredMemberAccess(member: AccessMember): "read-only" | "write
  * respawning the team's headless members ("roster changed since the last sync").
  */
 export function rosterFileMatches(rosterDir: string, saved: unknown): boolean {
-  const current = readCafeFile(join(rosterDir, ".cafe")).team;
-  return current !== undefined && sameJson(current, saved);
+  return sameJson(readTeamRoster(rosterDir).team, saved);
 }

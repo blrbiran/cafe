@@ -2,11 +2,11 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
+import { CafeFileError } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
+import { closeNames } from "@cafe/protocol/suggest";
 import { ConfigValidationError } from "../../daemon/src/config.ts";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
-import { similar } from "../../daemon/src/similar.ts";
 import { initEntry, jsonOut } from "./context.ts";
 import { AskSubmittedError, CliError, cancelLinkedWorkLines, formatApiError, PlainCliError, splitNext, type AskReceipt } from "./errors.ts";
 import { buildProgram } from "./program.ts";
@@ -44,7 +44,7 @@ const commandNames = new Set(program.commands.flatMap((c) => [c.name(), ...c.ali
 const firstCommand = process.argv.slice(2).find((arg) => !arg.startsWith("-"));
 const invalidCommand = firstCommand !== undefined && firstCommand !== "help" && !commandNames.has(firstCommand);
 if (invalidCommand) {
-  const suggestions = similar(firstCommand, program.commands.map((c) => c.name()));
+  const suggestions = closeNames(firstCommand, program.commands.map((c) => c.name()), { prefix: true });
   // #460: the next step lives in the message like every other error, so --json carries it too.
   fail("unknown_command", `unknown command '${firstCommand}'\nnext: cafe --help`, {
     suggestions,
@@ -97,12 +97,9 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   }
   const receipt = err instanceof AskSubmittedError ? err.receipt : undefined;
   if (err instanceof AskSubmittedError) err = err.cause;
-  if (err instanceof CafeFileValidationError) {
-    return fail("bad_request", WANTS_JSON ? err.validation.message : err.message, { issues: err.validation.issues, receipt });
-  }
   if (err instanceof CliError || err instanceof RpcError || err instanceof ConfigValidationError) {
     const json = WANTS_JSON || jsonOut();
-    const message = json || err instanceof PlainCliError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
+    const message = json || err instanceof PlainCliError || err instanceof CafeFileError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
     const linkedWork = err instanceof CliError ? err.linkedWork : undefined;
     const advice = json ? [] : cancelLinkedWorkLines(linkedWork);
     return fail(err.code, message, { issues: "issues" in err ? err.issues : undefined, receipt, linkedWork, hint: advice.join("\n") });

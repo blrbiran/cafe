@@ -14,7 +14,7 @@ describe("roster discovery for /cafe-team (#202)", () => {
     writeFileSync(join(root, ".cafe"), "name: repo\nteam:\n  channel: repo-dev\n  members:\n    - { name: orch, duty: orchestrator, dir: . }\n");
     const member = join(root, "worktrees", "dev");
     mkdirSync(member, { recursive: true });
-    expect(discoverRoster(member)).toBe(root);
+    expect(discoverRoster(member)).toEqual({ dir: root, skipped: [] });
   });
 
   it("prefers the nearest team roster and skips a broken one", () => {
@@ -24,11 +24,11 @@ describe("roster discovery for /cafe-team (#202)", () => {
     mkdirSync(sub, { recursive: true });
     // A broken .cafe in between must not stop the walk-up.
     writeFileSync(join(root, "a", ".cafe"), "team: [unclosed\n");
-    expect(discoverRoster(sub)).toBe(root);
+    expect(discoverRoster(sub)).toEqual({ dir: root, skipped: [expect.stringContaining(join(root, "a", ".cafe"))] });
   });
 
   it("returns undefined when no team roster exists above the cwd", () => {
     const empty = mkdtempSync(join(tmpdir(), "cafe-roster-none-"));
-    expect(discoverRoster(empty)).toBeUndefined();
+    expect(discoverRoster(empty)).toEqual({ skipped: [] });
   });
 });

@@ -153,7 +153,7 @@ describe("pi extension startup failure", () => {
     expect(event.systemPromptOptions.sections.cafe).toMatch(/unavailable/i);
     expect(event.systemPromptOptions.sections.cafe).not.toContain("You can reach the cafe agent network");
 
-    await expect(pi.tools.get("cafe_agents").execute("t", {})).rejects.toThrow(/not connected[\s\S]*cafe init/);
+    await expect(pi.tools.get("cafe_agents").execute("t", {})).rejects.toThrow(/not connected[\s\S]*fix the file in place/);
   });
 });
 

@@ -21,7 +21,9 @@
     "./artifacts": "./src/artifacts.ts",
     "./protocol-advice": "./src/protocol-advice.ts",
     "./home": "./src/home.ts",
-    "./shell": "./src/shell.ts"
+    "./shell": "./src/shell.ts",
+    "./suggest": "./src/suggest.ts",
+    "./validation": "./src/validation-failure.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",

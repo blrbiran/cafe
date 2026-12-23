@@ -7,7 +7,7 @@ import type { EngineInterface, Register } from 'claude-code'
 // the reply. Tool approvals stay with the person at the terminal.
 
 type HostMessage =
-  | { type: 'none'; reason: string }
+  | { type: 'none'; reason: string; problem?: true }
   | { type: 'ready'; address: string; socket: string }
   | { type: 'status'; address?: string; paused: boolean }
   | { type: 'order'; orderId: string; marker: string; text: string }
@@ -24,6 +24,7 @@ let address: string | undefined
 let paused = false
 let current: Current | undefined
 let latestDigest: string | undefined
+let none: string | undefined
 
 const status = ($: EngineInterface) =>
   $.ui.status(address ? (paused ? `☕ ${address} (paused)` : `☕ ${address}`) : undefined)
@@ -53,7 +54,12 @@ async function submit($: EngineInterface, order: Current, text: string) {
 }
 
 async function handle($: EngineInterface, msg: HostMessage) {
-  if (msg.type === 'none') return
+  if (msg.type === 'none') {
+    // Why this session does not answer; a .cafe the person has to repair is also shown in the status line.
+    none = msg.reason
+    if (msg.problem) $.ui.status(`☕ not registered: .cafe cannot be used (/${commandName ?? 'cafe-barista'})`)
+    return
+  }
   if (msg.type === 'ready') {
     socket = msg.socket
     address = msg.address
@@ -106,7 +112,7 @@ async function host($: EngineInterface, cwd: string) {
   address = undefined
   current = undefined
   latestDigest = undefined
-  status($)
+  if (!none) status($)
 }
 
 /**
@@ -137,7 +143,7 @@ async function registerCommand($: EngineInterface) {
 async function cafeCommand($: EngineInterface, e: { args: string }) {
   try {
     const arg = e.args.trim()
-    if (!socket) return { text: 'This directory has no .cafe Barista identity, or the cafe session-host is not running.' }
+    if (!socket) return { text: none ?? 'The cafe session-host is not running.' }
     if (arg === 'digest') return { text: latestDigest ?? 'No cafe digest received yet.' }
     if (arg === 'off' || arg === 'on') {
       const r = await post($, '/pause', { paused: arg === 'off' })

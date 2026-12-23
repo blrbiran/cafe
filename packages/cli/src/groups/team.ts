@@ -6,12 +6,12 @@ import { isOrchestratorDuty, waitingText, memberAccess, renderTeamPlaybook, type
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { existingDirectory } from "../../../daemon/src/path-errors.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
-import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { CafeFileError, readTeamRoster, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
-import { PlainCliError } from "../errors.ts";
+import { PlainCliError, splitNext } from "../errors.ts";
 import { usageError } from "../usage.ts";
 
 import type { SupervisedWorker } from "@cafe/protocol/views";
@@ -22,12 +22,10 @@ export function registerTeam(program: Command): void {
 
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
-  const file = join(rosterDir, ".cafe");
-  if (!existsSync(file)) throw new PlainCliError("no_roster", `no team roster at ${file}\nnext: name the directory that holds the team's .cafe`);
+  if (!existsSync(join(rosterDir, ".cafe"))) throw new PlainCliError("no_roster", `no team roster at ${join(rosterDir, ".cafe")}\nnext: name the directory that holds the team's .cafe`);
   const ignored: string[] = [];
-  const doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
-  if (!doc.team) throw new PlainCliError("no_roster", `${file} has no team block\nnext: add one (see README), or name the directory that holds the team roster`);
-  return { rosterDir, team: doc.team, ignored };
+  const { team } = readTeamRoster(rosterDir, { onIgnoredTuiAccess: (member) => ignored.push(member) });
+  return { rosterDir, team, ignored };
 };
 const rosterAtFromCwd = (dir: string) => {
   const found = discoverTeamRoster(dir);
@@ -81,7 +79,7 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
 }
 /** The file was refused, nothing was applied: say so, with the way to stop the team at once. */
 const teamKeepsRunning = (error: Error, rosterDir: string) => new PlainCliError("bad_request",
-  `${error.message.trimEnd()}\nThe running team is unchanged: it keeps the roster of its last sync. To stop it now: cafe team stop --dir ${quoteShellArg(rosterDir)}\nnext: fix the file, then run cafe team sync --dir ${quoteShellArg(rosterDir)}`);
+  `${error instanceof CafeFileError ? error.detail : splitNext(error.message).message}\nThe running team is unchanged: it keeps the roster of its last sync. To stop it now: cafe team stop --dir ${quoteShellArg(rosterDir)}\nnext: fix the file, then run cafe team sync --dir ${quoteShellArg(rosterDir)}`, error instanceof CafeFileError ? error.issues : undefined);
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;

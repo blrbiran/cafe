@@ -194,7 +194,7 @@ describe("v4-31 drift (#301)", () => {
     const withGitTree = { ...synced, members: synced.members.map((m, i) => (i === 1 ? { ...m, gitTree: true as const } : m)) };
     expect(rosterDrift(roster, withGitTree).state).toBe("matches");
     expect(rosterDrift(roster, { ...synced, members: [...synced.members].reverse() }).state).toBe("matches");
-    const odd = { ...synced, members: synced.members.map((m, i) => (i === 0 ? { ...m, collect: "all" as const } : m)) };
+    const odd = { ...synced, members: synced.members.map((m, i) => (i === 0 ? { ...m, later: "x" } : m)) };
     const drift = rosterDrift(roster, odd);
     expect(drift.state).toBe("differs");
     expect(rosterDriftLines(drift)).toEqual(["other settings changed in the file"]);
@@ -419,7 +419,7 @@ describe("v4-32 lifecycle", () => {
       else writeFileSync(join(roster, ".cafe"), broken);
       const res = await fetch(`http://${d.addr}/api/team-sync`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rosterDir: roster }) });
       expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ error: "bad_request" });
+      expect(await res.json()).toMatchObject({ error: broken === "name: lab\n" ? "no_roster" : "bad_request" });
       expect(readState(home, "team-sync.json")).toEqual(before);
       expect(sup.list().map((worker) => worker.pid)).toEqual(pids);
     }

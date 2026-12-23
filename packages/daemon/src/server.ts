@@ -13,7 +13,7 @@ import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
 import { CreateOrderParams, DEFAULT_THREAD_PAGE, MAX_DRAIN_MS, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
-import { readCafeFile } from "@cafe/protocol/cafe-file";
+import { readCafeFile, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 import { channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
@@ -1318,9 +1318,9 @@ const ROUTES: Route[] = [
       const sourceFile = join(oldRoot, ".cafe");
       if (!existsSync(sourceFile)) throw new Error("source roster .cafe is missing");
       if (!existsSync(file)) throw new Error("destination roster .cafe is missing");
-      const sourceSpec = readCafeFile(sourceFile).team;
-      const targetSpec = readCafeFile(file).team;
-      if (!sourceSpec || !targetSpec || sourceSpec.name !== targetSpec.name || sourceSpec.channel !== targetSpec.channel) {
+      const sourceSpec = readTeamRoster(oldRoot).team;
+      const targetSpec = readTeamRoster(newRoot).team;
+      if (sourceSpec.name !== targetSpec.name || sourceSpec.channel !== targetSpec.channel) {
         throw new Error("destination must retain the exact saved team and channel identity");
       }
       const targetHash = createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -1348,11 +1348,11 @@ const ROUTES: Route[] = [
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = resolve(input.rosterDir);
     return sup.withRosterOperation(rosterDir, async () => {
-      const { team } = readRosterFile(rosterDir);
+      const { team } = readTeamRoster(rosterDir);
       daemon.assertRosterOwner(rosterDir, team);
       if (input.dryRun) return send(res, 200, sup.planTeamSync(rosterDir, team));
       const result = await sup.syncTeam(rosterDir, team, () => {
-        if (!sameJson(readRosterFile(rosterDir).team, team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+        if (!sameJson(readTeamRoster(rosterDir).team, team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
         daemon.assertRosterOwner(rosterDir, team);
       });
       if (result.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${result.pending.join(", ")}`);
@@ -1375,7 +1375,7 @@ const ROUTES: Route[] = [
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = resolve(input.rosterDir);
     return sup.withRosterOperation(rosterDir, () => {
-      const { team } = readRosterFile(rosterDir);
+      const { team } = readTeamRoster(rosterDir);
       const selected = team.members.filter((member) => names.includes(member.name));
       const unknown = names.filter((name: string) => !selected.some((member) => member.name === name));
       if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${team.members.map((member) => member.name).join(", ")}`);
@@ -1638,27 +1638,13 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
       throw new RpcError("bad_request", "rosterDir, member and path are required");
     }
     const root = existingDirectory(resolve(input.rosterDir));
-    const roster = readCafeFile(join(root, ".cafe"));
-    if (!roster.team) throw new RpcError("bad_request", "the file does not declare a team");
+    const { team } = readTeamRoster(root);
     const target = existingDirectory(resolve(root, input.path));
-    return send(res, 200, trustMemberPath(daemon.store, root, roster.team.name ?? roster.name, input.member, relative(root, target)));
+    return send(res, 200, trustMemberPath(daemon.store, root, team.name!, input.member, relative(root, target)));
   } catch (err) {
     if (err instanceof RpcError) throw err;
     throw new RpcError("bad_request", (err as Error).message);
   }
-}
-
-/** The roster file of `rosterDir`, for the routes that start or apply a team. */
-function readRosterFile(rosterDir: string) {
-  const file = join(rosterDir, ".cafe");
-  let team;
-  try {
-    team = readCafeFile(file).team;
-  } catch (error) {
-    throw new RpcError("bad_request", (error as Error).message);
-  }
-  if (!team) throw new RpcError("bad_request", `${file} has no team block`);
-  return { team };
 }
 
 /** Mutating calls that need a ready Barista supervisor, whatever route answers them. */

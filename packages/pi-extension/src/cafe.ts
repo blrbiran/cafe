@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { compactHistoryText, declineStartedNote, DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
-import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CafeFileError, loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
 import { textRows } from "./rows.ts";
@@ -1620,10 +1620,11 @@ export default function cafe(pi: ExtensionAPI) {
     } catch (err) {
       if (startup !== attempt) return;
       // A broken .cafe must be visible: pi itself only prints a generic "Extension error".
-      startupError = (err as Error).message;
+      startupError = err instanceof CafeFileError ? err.detail : (err as Error).message;
+      if (err instanceof CafeFileError) startupNext = "Next: fix the file in place, then start a new session.";
       setUiStatus(`☕ cafe: not connected (${startupError})`);
       try {
-        ctx.ui.notify(`cafe is unavailable: ${startupError}`, "warning");
+        ctx.ui.notify(`cafe is unavailable: ${startupError}${startupNext ? `\n${startupNext}` : ""}`, "warning");
       } catch {
         // best effort
       }
@@ -2023,13 +2024,15 @@ export default function cafe(pi: ExtensionAPI) {
       description: "list the team roster or show how to launch a member session",
       handler: async (args, ctx) => {
         // #202: find the roster ourselves before asking the person to memorise env vars.
-        const teamDir = process.env.CAFE_TEAM_DIR ?? discoverRoster((ctx as { cwd?: string }).cwd ?? process.cwd());
+        const found = process.env.CAFE_TEAM_DIR ? { dir: process.env.CAFE_TEAM_DIR, skipped: [] } : discoverRoster((ctx as { cwd?: string }).cwd ?? process.cwd());
+        const teamDir = found.dir;
+        // A roster further up may still own this directory, but a file that was passed over is said.
+        if (found.skipped.length) ctx.ui.notify(`cannot use ${found.skipped.join("\n")}`, "warning");
         if (!teamDir) return ctx.ui.notify('This session has no team roster. Start it from the roster directory, or with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
         const name = args.trim();
         try {
           if (!name) {
-            const doc = readCafeFile(`${teamDir}/.cafe`);
-            const members = doc.team?.members.map((m) => `${m.name} (${m.duty ?? "member"}${m.observer ? ", observer" : ""})`).join(", ");
+            const members = readTeamRoster(teamDir).team.members.map((m) => `${m.name} (${m.duty ?? "member"}${m.observer ? ", observer" : ""})`).join(", ");
             return ctx.ui.notify(`roster: ${members || "(no members)"}\nselect with /cafe-team <name>`);
           }
           const loaded = loadTeamMember(teamDir, name);

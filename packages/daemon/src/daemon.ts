@@ -142,7 +142,7 @@ import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHo
 import { editHostNames, normalizeHostDisplayName } from "./host-names.ts";
 import { rememberedMachines, savedMachines, type SavedMachine } from "./machine-list.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
-import { closeNames, didYouMean } from "./suggest.ts";
+import { closeNames, didYouMean } from "@cafe/protocol/suggest";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";

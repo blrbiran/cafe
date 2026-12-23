@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { findCafeFile, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CafeFileError, findCafeFile, loadIdentity, parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 
 const dirs: string[] = [];
 function temp(prefix: string): string {
@@ -93,5 +93,38 @@ describe("member-level collect is rejected (#170)", () => {
       "",
     ].join("\n");
     expect(() => parseCafeFile(roster, "roster")).toThrow(/collect.*asker.*cafe ask --collect/i);
+  });
+});
+
+// Round 186 (#540, #541): a dropped field changed what a member may do, and one mistake was reported at a time.
+describe("a .cafe file is valid or it is not", () => {
+  const failure = (source: string): CafeFileError => {
+    try { parseCafeFile(source, "/x/.cafe"); } catch (error) { return error as CafeFileError; }
+    throw new Error("the file was accepted");
+  };
+  const paths = (source: string) => (failure(source).issues as Array<{ path: string }>).map((issue) => issue.path);
+
+  it.each([
+    ["name: x\ndescripton: y\n", "descripton", "description"],
+    ["name: x\nteam:\n  agentt: claude\n  members:\n    - { name: o, duty: orchestrator }\n", "team.agentt", "agent"],
+    ["name: x\nteam:\n  members:\n    - { name: o, duty: orchestrator, acess: read-only }\n", "team.members.0.acess", "access"],
+    ["name: x\nteam:\n  members:\n    - { name: o, duty: orchestrator, observr: true }\n", "team.members.0.observr", "observer"],
+  ])("refuses an unknown field and names the known one", (source, path, known) => {
+    const error = failure(source);
+    expect(error).toBeInstanceOf(CafeFileError);
+    expect(error).toMatchObject({ code: "bad_request", problem: "invalid", issues: [{ path, message: `unknown field (did you mean ${known}?)` }] });
+    expect(error.message).toMatch(/\nnext: fix the file/);
+  });
+
+  it("reports every mistake of a file at once, whatever their kind", () => {
+    expect(paths([
+      "name: x", "color: red", "team:", "  members:",
+      "    - { name: a, mode: heedless, dir: /abs }",
+      "    - { name: a, channels: [other] }",
+    ].join("\n")).sort()).toEqual(["color", "team.members", "team.members.0.dir", "team.members.0.mode", "team.members.1.channels", "team.members.1.name"]);
+  });
+
+  it("gives a YAML error the same shape", () => {
+    expect(failure("name: [x\n")).toMatchObject({ code: "bad_request", problem: "invalid", message: expect.stringMatching(/line \d+[\s\S]*\nnext: /) });
   });
 });

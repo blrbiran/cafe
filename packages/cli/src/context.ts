@@ -10,7 +10,7 @@ import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { similar } from "../../daemon/src/similar.ts";
+import { closeNames } from "@cafe/protocol/suggest";
 import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configuredListenerPort, isConfigKey, configInitialized, foreignDaemonStep, homeId, loadConfig, parseRouterEdit, saveRootAddress, setConfigValue, stoppedMarker } from "../../daemon/src/config.ts";
 import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
@@ -574,7 +574,7 @@ export async function uploadAttachment(file: string) {
 /** `config get` and `config set` accept the same keys; a misspelt one fails with suggestions (#94). */
 export function assertConfigKey(key: string): void {
   if (isConfigKey(key)) return;
-  const suggestions = similar(key, [...CONFIG_KEYS]).slice(0, 3);
+  const suggestions = closeNames(key, CONFIG_KEYS, { prefix: true });
   throw new PlainCliError("bad_request", `unknown config key '${key}'${suggestions.length ? `; did you mean ${suggestions.join(", ")}?` : ""}\nnext: cafe config get lists the settings`);
 }
 

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
+import { CafeFileError, loadBaristaIdentity } from "@cafe/protocol/cafe-file";
 import { describeRosterChange, digestThreadLine, headlessDialogCancellationText } from "@cafe/protocol";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { OrderQueue } from "../queue.ts";
@@ -22,7 +22,7 @@ import { stoppedReason, transientError } from "./failure.ts";
  * start within `injectTimeoutMs` (it is busy, stopped or closed) is declined as unavailable.
  */
 export type HostMessage =
-  | { type: "none"; reason: string }
+  | { type: "none"; reason: string; problem?: true }
   | { type: "ready"; address: string; socket: string }
   | { type: "status"; address?: string; paused: boolean }
   | { type: "order"; orderId: string; marker: string; text: string }
@@ -112,11 +112,16 @@ export function isBackgroundSession(pid: number, read: (pid: number) => ProcInfo
 export async function runSessionHost(opts: SessionHostOptions): Promise<{ client?: CafeClient; socket?: string; stop: () => Promise<void> }> {
   const log = opts.log ?? ((m: string) => console.error(`[cafe session] ${m}`));
   const dir = resolve(opts.dir);
-  const { file, identity: baseIdentity } = loadAgentIdentity(dir);
-  if (!file || baseIdentity.role !== "barista") {
-    opts.send({ type: "none", reason: !file ? `no .cafe in ${dir} or its parents` : `${file} is not a barista` });
+  let loaded: ReturnType<typeof loadBaristaIdentity>;
+  try {
+    loaded = loadBaristaIdentity(dir);
+  } catch (error) {
+    if (!(error instanceof CafeFileError)) throw error;
+    // A file the person has to repair is shown in the session; no .cafe or a customer is a normal state.
+    opts.send({ type: "none", reason: error.message, ...(error.problem === "invalid" ? { problem: true } : {}) });
     return { stop: async () => {} };
   }
+  const { identity: baseIdentity } = loaded;
   const injectTimeoutMs = opts.injectTimeoutMs ?? (Number(process.env.CAFE_INJECT_TIMEOUT_MS) || 120_000);
 
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });

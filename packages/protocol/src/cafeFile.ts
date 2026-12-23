@@ -3,15 +3,22 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./client.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
-import { CafeDocument, TeamLaunchSpec, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
+import { z, type ZodIssue } from "zod";
+import { CafeDocument, CafeFile, TeamLaunchSpec, isOrchestratorDuty, isRosterRoot, type AgentIdentity, type TeamMember, type TeamSpec } from "./index.ts";
+import { RpcError } from "./peer.ts";
 import { validationFailure } from "./validation-failure.ts";
 
-/** Retain the local repair hint without putting it in structured validation replies. */
-export class CafeFileValidationError extends Error {
-  readonly validation: ReturnType<typeof validationFailure>;
-  constructor(message: string, validation: ReturnType<typeof validationFailure>) {
-    super(message);
-    this.validation = validation;
+/** Every way a `.cafe` can fail its reader, as one error: a stable code, the fields, and the next step. */
+export class CafeFileError extends RpcError {
+  readonly file: string;
+  readonly problem: "missing" | "invalid" | "no_team" | "not_barista";
+  /** The message without its `next:` line, for a caller that gives its own next step. */
+  readonly detail: string;
+  constructor(input: { file: string; problem: CafeFileError["problem"]; detail: string; next: string; issues?: unknown }) {
+    super(input.problem === "no_team" ? "no_roster" : "bad_request", `${input.detail}\nnext: ${input.next}`, input.issues);
+    this.file = input.file;
+    this.problem = input.problem;
+    this.detail = input.detail;
   }
 }
 
@@ -118,21 +125,37 @@ export function findCafeFile(start: string): string | undefined {
   }
 }
 
-const MINIMAL = "minimal file:\nname: my-agent\ndescription: what this agent can answer\n";
-
 type CafeFileReadOptions = { onIgnoredTuiAccess?: (member: string) => void };
+
+const REPAIR = "fix the file in place, then run the command again";
 
 export function readCafeFile(path: string, options?: CafeFileReadOptions): CafeDocument {
   let source: string;
   try {
     const st = statSync(path, { throwIfNoEntry: false });
-    if (!st?.isFile()) throw new Error(st?.isDirectory() ? "expected a YAML file, but this path is a directory" : "file not found");
+    if (!st) throw new CafeFileError({ file: path, problem: "missing", detail: `invalid .cafe at ${path}: file not found`, next: "name the directory that holds the .cafe" });
+    if (!st.isFile()) throw new Error("expected a YAML file, but this path is a directory");
     source = readFileSync(path, "utf8");
   } catch (err) {
-    throw new Error(`invalid .cafe at ${path}: ${(err as Error).message}`);
+    if (err instanceof CafeFileError) throw err;
+    throw new CafeFileError({ file: path, problem: "invalid", detail: `invalid .cafe at ${path}: ${(err as Error).message}`, next: "name the directory that holds a readable .cafe file" });
   }
   return parseCafeFile(source, path, options);
 }
+
+/**
+ * What a person may write. Strict at every level, because a dropped field changes what a member may do
+ * (`acess: read-only` used to leave it writing). Stored and replicated rosters use the lenient
+ * `TeamSpec`; the two are separate on purpose (docs/superpowers/specs/2026-12-24-cafe-one-input-rule-design.md).
+ */
+const LaunchMember = TeamLaunchSpec.shape.members.element;
+const AuthoredMember = LaunchMember.omit({ gitTree: true }).extend({
+  // #170: it looked like a working setting while nothing consumed it.
+  collect: z.never({ invalid_type_error: "collect belongs to the asker; use `cafe ask --collect all` instead of a roster member field" }).optional(),
+}).strict();
+const AuthoredCafe = CafeFile.extend({
+  team: TeamLaunchSpec.extend({ members: z.array(AuthoredMember).min(1) }).strict().optional(),
+}).strict();
 
 export function parseCafeFile(source: string, path: string, options?: CafeFileReadOptions): CafeDocument {
   let raw: unknown;
@@ -141,17 +164,29 @@ export function parseCafeFile(source: string, path: string, options?: CafeFileRe
   } catch (err) {
     // #204: the most common first-contact mistake is an unquoted colon in a value. Say so in plain
     // words, because the YAML library's message ("Nested mappings are not allowed...") does not.
-    const hint = /description|: /.test(source) ? " A value that contains a colon must be quoted, e.g. description: \"Owns billing: invoices\"." : "";
-    throw new Error(`invalid .cafe at ${path}: ${(err as Error).message}.${hint}`);
+    const reason = (err as Error).message;
+    const hint = /[Nn]ested mappings/.test(reason) ? " A value that contains a colon must be quoted, e.g. description: \"Owns billing: invoices\"." : "";
+    throw new CafeFileError({ file: path, problem: "invalid", detail: `invalid .cafe at ${path}: ${reason.trimEnd()}.${hint}`, next: REPAIR });
   }
-  const parsed = CafeDocument.safeParse(raw);
-  if (!parsed.success) {
-    const validation = validationFailure(parsed.error.issues);
-    throw new CafeFileValidationError(`invalid .cafe at ${path}: ${validation.message}\n${MINIMAL}`, validation);
+  const parsed = AuthoredCafe.safeParse(raw);
+  const errors = [...(parsed.success ? [] : parsed.error.issues), ...checkTeam(raw)];
+  if (!parsed.success || errors.length) {
+    const { message, issues } = validationFailure(errors, AuthoredCafe);
+    const nameless = errors.some((issue) => issue.path.join(".") === "name" && issue.code === "invalid_type");
+    throw new CafeFileError({
+      file: path, problem: "invalid", issues, next: REPAIR,
+      detail: `invalid .cafe at ${path}: ${message}${nameless ? "\nminimal file:\nname: my-agent\ndescription: what this agent can answer" : ""}`,
+    });
   }
-  const ignored = validateTeam(parsed.data, path);
-  for (const member of ignored) options?.onIgnoredTuiAccess?.(member);
-  return parsed.data;
+  return resolveDocument(parsed.data, path, options);
+}
+
+/** The roster in `rosterDir`'s `.cafe`, for a caller that needs a team there. */
+export function readTeamRoster(rosterDir: string, options?: CafeFileReadOptions): { file: string; cafe: CafeDocument; team: NonNullable<CafeDocument["team"]> } {
+  const file = join(resolve(rosterDir), CAFE_FILE_NAME);
+  const cafe = readCafeFile(file, options);
+  if (!cafe.team) throw new CafeFileError({ file, problem: "no_team", detail: `${file} has no team block`, next: "add a team block, or name the directory that holds the team roster" });
+  return { file, cafe, team: cafe.team };
 }
 
 /** Lowercase and replace anything outside `[a-z0-9_-]`; dots (valid in a name) become dashes. */
@@ -163,74 +198,83 @@ export function sanitizeChannel(name: string): string {
     .slice(0, 64);
 }
 
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const text = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
+const teamNames = (doc: Record<string, unknown>, team: Record<string, unknown>) => {
+  const name = text(team.name) ?? text(doc.name);
+  return { name, channel: text(team.channel) ?? (name && sanitizeChannel(name)) };
+};
+
 /**
- * Cross-field team rules that zod cannot express. Mutates the parsed team so callers see the
- * concrete channel and each member's effective channel list.
+ * The rules between fields. They look at the raw value and skip what they cannot read, so a wrong type in
+ * one place does not hide a finding in another (a zod refinement would not run at all then).
  */
-function validateTeam(doc: CafeDocument, path: string): string[] {
-  const team = doc.team;
-  const ignored: string[] = [];
-  if (!team) return ignored;
-  const fail = (msg: string): never => {
-    throw new Error(`invalid .cafe at ${path}: ${msg}`);
-  };
-  const teamName = team.name ?? doc.name;
-  const channel = team.channel ?? sanitizeChannel(teamName);
-  if (!/^[a-z0-9_-]{1,64}$/.test(channel) || channel === "default") {
-    fail(`team channel '${channel}' is invalid or reserved; set team.channel explicitly`);
-  }
-  team.name = teamName;
-  team.channel = channel;
+function checkTeam(raw: unknown): ZodIssue[] {
+  const doc = record(raw);
+  const team = record(doc?.team);
+  if (!doc || !team || !Array.isArray(team.members)) return [];
+  const issues: ZodIssue[] = [];
+  const add = (path: (string | number)[], message: string) => issues.push({ code: "custom", path: ["team", ...path], message });
+  const { name: teamName, channel } = teamNames(doc, team);
+  // A channel written with other characters is already an issue of the field itself.
+  if (channel !== undefined && (channel === "default" || !channel)) add(["channel"], `team channel '${channel}' is invalid or reserved; set team.channel explicitly`);
   const seen = new Set<string>();
   let orchestrators = 0;
-  for (const m of team.members) {
-    if (seen.has(m.name)) fail(`team member '${m.name}' is listed twice`);
-    seen.add(m.name);
-    if (m.mode === "tui" && m.access !== undefined) {
-      ignored.push(m.name);
-      delete m.access;
+  team.members.forEach((entry: unknown, index) => {
+    const member = record(entry);
+    if (!member) return;
+    const name = text(member.name);
+    if (name) {
+      if (seen.has(name)) add(["members", index, "name"], `team member '${name}' is listed twice`);
+      seen.add(name);
+      if (name === teamName) add(["members", index, "name"], `team member '${name}' may not have the same name as the team; \`to: ${name}\` would be ambiguous`);
     }
-    // #170: `collect` is the asker's choice (`cafe ask --collect all`), not a recipient preference.
-    // Accepting it here looked like a working setting while nothing consumed it.
-    if (m.collect !== undefined) {
-      fail(`team member '${m.name}' sets collect, but collect belongs to the asker; use \`cafe ask --collect all\` instead of a roster member field`);
+    if (channel && Array.isArray(member.channels) && member.channels.length && !member.channels.includes(channel)) {
+      add(["members", index, "channels"], `team member '${name ?? index + 1}' must include the team channel '${channel}' in channels`);
     }
-    if (m.name === teamName) fail(`team member '${m.name}' may not have the same name as the team; \`to: ${m.name}\` would be ambiguous`);
-    // v4-27 (#288): a disk fact every reader of this file shares (CLI, daemon sync/start, extension):
-    // the member's own dir is a git worktree/repository. Never taken from the file itself.
-    delete m.gitTree;
-    if (!isRosterRoot(m.dir) && existsSync(resolve(dirname(path), m.dir, ".git"))) m.gitTree = true;
-    m.channels = m.channels?.length ? m.channels : [channel];
-    if (!m.channels.includes(channel)) fail(`team member '${m.name}' must include the team channel '${channel}' in channels`);
-    if (m.observer && !m.channels.includes(channel)) fail(`observer '${m.name}' must include the team channel '${channel}'`);
-    // v4-13: the orchestrator is structural. Normalise the spelling once so every consumer
-    // (`teams()`, the playbook, `to: <team>`) sees the same value.
-    if (m.duty && m.duty.trim().toLowerCase() === "orchestrator") {
-      m.duty = "orchestrator";
+    if (isOrchestratorDuty(text(member.duty))) {
       orchestrators++;
-      if (m.observer) fail(`'${m.name}' cannot be both the orchestrator and an observer`);
+      if (member.observer === true) add(["members", index, "observer"], `'${name ?? index + 1}' cannot be both the orchestrator and an observer`);
     }
-  }
+  });
   if (orchestrators !== 1) {
-    fail(`team '${teamName}' must list exactly one member with duty: orchestrator (found ${orchestrators}); the orchestrator is the team's front door (v4-13)`);
+    add(["members"], `team${teamName ? ` '${teamName}'` : ""} must list exactly one member with duty: orchestrator (found ${orchestrators}); the orchestrator is the team's front door`);
   }
-  return ignored;
+  return issues;
+}
+
+/** What the file means here: names and channels filled in, plus the one fact taken from the disk. */
+function resolveDocument(authored: z.infer<typeof AuthoredCafe>, path: string, options?: CafeFileReadOptions): CafeDocument {
+  if (!authored.team) return authored as CafeDocument;
+  const { name, channel } = teamNames(authored, authored.team);
+  return { ...authored, team: { ...authored.team, name, channel, members: authored.team.members.map(({ collect: _retired, ...member }) => {
+    if (member.mode === "tui" && member.access !== undefined) {
+      options?.onIgnoredTuiAccess?.(member.name);
+      delete member.access;
+    }
+    return {
+      ...member,
+      channels: member.channels?.length ? member.channels : [channel!],
+      // v4-13: the orchestrator is structural; one spelling for `teams()`, the playbook and `to: <team>`.
+      ...(isOrchestratorDuty(member.duty) ? { duty: "orchestrator" } : {}),
+      // v4-27 (#288): the member's own dir is a git worktree/repository.
+      ...(!isRosterRoot(member.dir) && existsSync(resolve(dirname(path), member.dir, ".git")) ? { gitTree: true as const } : {}),
+    };
+  }) } };
 }
 
 /** Load a team roster member by name. `teamDir` is the directory holding the roster `.cafe`. */
 export function loadTeamMember(teamDir: string, memberName: string): { file: string; cafe: CafeDocument; team: TeamSpec; member: TeamMember } {
-  const file = join(resolve(teamDir), CAFE_FILE_NAME);
-  const cafe = readCafeFile(file);
-  return memberFromDocument(file, cafe, memberName);
+  return memberOf(readTeamRoster(teamDir), memberName);
 }
 
-function memberFromDocument(file: string, cafe: CafeDocument, memberName: string): ReturnType<typeof loadTeamMember> {
-  if (!cafe.team) throw new Error(`${file} has no team block`);
-  const member = cafe.team.members.find((m) => m.name === memberName);
+function memberOf(roster: { file: string; cafe: CafeDocument; team: TeamSpec }, memberName: string): ReturnType<typeof loadTeamMember> {
+  const member = roster.team.members.find((m) => m.name === memberName);
   if (!member) {
-    throw new Error(`unknown team member '${memberName}' in ${file}; roster: ${cafe.team.members.map((m) => m.name).join(", ")}`);
+    throw new RpcError("not_found", `unknown team member '${memberName}' in ${roster.file}; roster: ${roster.team.members.map((m) => m.name).join(", ")}`);
   }
-  return { file, cafe, team: cafe.team, member };
+  return { ...roster, member };
 }
 
 /** Opaque, advisory identity for a local retry suggestion. Never a credential. */
@@ -276,10 +320,9 @@ export function loadAgentIdentity(cwd: string): {
   if (memberName) {
     const rosterDir = teamDir ?? cwd;
     const managed = process.env.CAFE_HEADLESS === "1" ? process.env.CAFE_TEAM_LAUNCH_SPEC : undefined;
-    const loaded = managed
-      ? memberFromDocument(join(resolve(rosterDir), CAFE_FILE_NAME), CafeDocument.parse({
-        name: memberName, role: "barista", team: TeamLaunchSpec.parse(JSON.parse(managed)),
-      }), memberName)
+    const launched = managed ? CafeDocument.parse({ name: memberName, role: "barista", team: TeamLaunchSpec.parse(JSON.parse(managed)) }) : undefined;
+    const loaded = launched?.team
+      ? memberOf({ file: join(resolve(rosterDir), CAFE_FILE_NAME), cafe: launched, team: launched.team }, memberName)
       : loadTeamMember(rosterDir, memberName);
     const { team, member, file } = loaded;
     return {
@@ -319,6 +362,16 @@ export function loadAgentIdentity(cwd: string): {
     identity: { name: cafe.name, description: cafe.description, tags: cafe.tags, scope: cafe.scope, role: cafe.role, concurrency: cafe.concurrency },
   };
 }
+
+/** `loadAgentIdentity` for a program that only answers questions: there must be a Barista identity. */
+export function loadBaristaIdentity(dir: string): ReturnType<typeof loadAgentIdentity> & { file: string } {
+  const loaded = loadAgentIdentity(dir);
+  const { file, identity } = loaded;
+  if (!file) throw new CafeFileError({ file: join(resolve(dir), CAFE_FILE_NAME), problem: "missing", detail: `no .cafe found in ${resolve(dir)} or its parents; a Barista needs an identity`, next: "run cafe init --yes in that directory" });
+  if (identity.role !== "barista") throw new CafeFileError({ file, problem: "not_barista", detail: `${file} declares role "${identity.role}"`, next: "set role: barista to receive questions" });
+  return { ...loaded, file };
+}
+
 export function tuiAccessNotice(members: string[]): string {
   return `Ignored TUI access settings for ${members.join(", ")}. Your terminal controls their permissions. You can remove these access settings.`;
 }

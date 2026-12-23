@@ -400,8 +400,8 @@ describe("team setup guidance", () => {
     const doctorBothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "--json", "doctor");
     const identity = JSON.parse(doctorBothBad.stdout).checks.find((check: { name: string }) => check.name === "identity");
     expect(identity.level).toBe("fail");
-    expect(identity.next).toContain("--dir");
-    expect(identity.next).toMatch(/line \d+, column \d+/);
+    expect(identity.detail).toMatch(/line \d+, column \d+/);
+    expect(identity.next).toBe("fix the reported .cafe in place, then run cafe doctor again");
     expect(readFileSync(join(memberDir, ".cafe"), "utf8")).toBe(broken);
   });
 

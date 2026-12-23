@@ -141,6 +141,21 @@ describe("supervisor", () => {
     expect(sup.list()).toHaveLength(1);
   });
 
+  // Round 186: a `.cafe` that cannot be read is the worker's to report; the agent is not forgotten over it.
+  it("restore() keeps an agent whose .cafe became invalid, across two restarts", async () => {
+    const { home, dir } = setup();
+    writeState(home, "baristas.json", [{ dir, access: "workspace-write" }]);
+    writeFileSync(join(dir, ".cafe"), "name: x\ndescripton: typo\n");
+    for (let restart = 0; restart < 2; restart++) {
+      const sup = supervisor(home);
+      expect((await sup.restore()).skipped).toEqual([]);
+      expect(sup.list()).toHaveLength(1);
+      await sup.shutdown();
+      expect(readState(home, "baristas.json")).toEqual([{ dir, access: "workspace-write" }]);
+    }
+    expect(() => supervisor(home).start({ dir })).toThrow(/descripton: unknown field \(did you mean description\?\)/);
+  });
+
   it("restore() never signals a pid whose start time does not match (pid reuse)", async () => {
     const { home, pidfile } = setup();
     const other = spawn(FAKE_PI, [], { detached: true, stdio: "ignore", env: process.env });
