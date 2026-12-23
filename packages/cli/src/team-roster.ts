@@ -3,7 +3,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type AgentRecord, type MemberRunState, type RosterDrift, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery } from "@cafe/protocol";
 import { CAFE_FILE_NAME, CafeFileValidationError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { quoteShellArg, shellWord } from "./shell.ts";
+import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
 
@@ -291,7 +291,7 @@ export function rosterDriftBlock(rosterDir: string, drift: RosterDrift, team?: s
     ? "the .cafe file differs from the running team"
     : drift.state === "missing" ? "the running team's .cafe file is missing" : "the running team's .cafe file cannot be read";
   return [
-    `${head} (a daemon restart keeps the running team; \`cafe team sync --dir ${rosterDir}\` applies the file):`,
+    `${head} (a daemon restart keeps the running team; \`cafe team sync --dir ${shellWord(rosterDir)}\` applies the file):`,
     ...(drift.state === "differs" ? lines.map((line) => `  ${line}`) : drift.state === "unreadable" ? [`  ${drift.error ?? ""}`] : []),
   ];
 }

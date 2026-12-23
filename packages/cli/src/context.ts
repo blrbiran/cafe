@@ -92,6 +92,9 @@ type RequestOptions = { probe?: boolean; readOnly?: boolean };
 
 export async function daemonRequest(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<Response> {
   init.signal?.throwIfAborted();
+  // A name or ID of only dots survives encodeURIComponent, and the URL parser then drops path segments.
+  const dots = path.split("?")[0]!.split("/").find((part) => part === "." || part === "..");
+  if (dots) throw new CliError("bad_request", `"${dots}" is not a name or ID\nnext: cafe threads, cafe agents and cafe channel list show the ones in use`);
   // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
   // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
   // every audit found the next missing one. A local request now proves the answering daemon belongs

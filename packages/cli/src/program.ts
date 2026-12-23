@@ -22,19 +22,30 @@ import { registerSessions } from "./groups/sessions.ts";
 import { registerIntegrations } from "./groups/integrations.ts";
 import { registerMaintenance } from "./groups/maintenance.ts";
 
+/** Values a person may leave empty on purpose: a setting, and the free text of an identity. */
+const MAY_BE_EMPTY = new Set(["value", "description", "tags", "scope"]);
+/** A message made of words: its command says what is missing. */
+const MESSAGE = new Set(["body", "text"]);
+
 /**
- * An empty name or ID (often an unset shell variable) reached the daemon as a path without that segment
- * and came back as "no such API route". One check for every command; a setting's value may be empty,
- * and a message made of words has its own wording.
+ * An empty name, ID or option is most often an unset shell variable. An empty argument became a path
+ * without that segment ("no such API route"); an empty option read as "not given", so `ask --to ""`
+ * went to whoever the router chose. One check for every command, before it does anything.
  */
-function assertNoBlankArgument(action: Command): void {
-  action.registeredArguments.forEach((argument, i) => {
-    const value: unknown = action.processedArgs[i];
-    if (typeof value !== "string" || value.trim() || argument.name() === "value") return;
+function assertNothingBlank(action: Command): void {
+  const refuse = (what: string) => {
     const path = [];
     for (let at: Command | null = action; at; at = at.parent) path.unshift(at.name());
-    throw new CliError("bad_request", `<${argument.name()}> must not be empty\nnext: ${path.join(" ")} --help`);
+    throw new CliError("bad_request", `${what} must not be empty\nnext: ${path.join(" ")} --help`);
+  };
+  const blank = (value: unknown): boolean => typeof value === "string" ? !value.trim() : Array.isArray(value) && value.some(blank);
+  action.registeredArguments.forEach((argument, i) => {
+    if (!MAY_BE_EMPTY.has(argument.name()) && !MESSAGE.has(argument.name()) && blank(action.processedArgs[i])) refuse(`<${argument.name()}>`);
   });
+  for (const option of action.options) {
+    const name = option.attributeName();
+    if (action.getOptionValueSource(name) === "cli" && !MAY_BE_EMPTY.has(name) && blank(action.getOptionValue(name))) refuse(option.long ?? option.flags);
+  }
 }
 
 export function buildProgram(): Command {
@@ -51,7 +62,7 @@ export function buildProgram(): Command {
     } })
     .hook("preAction", (_root, action) => {
       setJsonOut(!!action.optsWithGlobals().json);
-      assertNoBlankArgument(action);
+      assertNothingBlank(action);
     });
 
   program.addHelpText(

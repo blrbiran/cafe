@@ -119,6 +119,19 @@ export function captureHome(path = cafeHome()): HomeManagement {
     if (rejected) throw rejected;
     return previous ?? { holder };
   }
+  /**
+   * A live daemon that does not answer yet is starting, or replacing itself in place to follow its hub
+   * (same process, port closed for a moment). Give it that moment before calling it unconfirmed.
+   */
+  async function settled(): Promise<LocalProbe> {
+    const until = Date.now() + 15_000;
+    for (;;) {
+      const state = await probe();
+      const pending = state.holder && (state.instance ? !state.instance.ready : [undefined, "ECONNREFUSED", "ECONNRESET", "identity_changed"].includes(state.code));
+      if (!pending || Date.now() >= until) return state;
+      await sleep(100);
+    }
+  }
   function uncertain(state: LocalProbe): CliError {
     const at = state.target ? ` at ${state.target}` : "";
     const pid = state.holder ? ` (pid ${state.holder})` : "";
@@ -250,7 +263,7 @@ export function captureHome(path = cafeHome()): HomeManagement {
     const mark = stdoutLogMark(home);
     const managed = await (await import("./service.ts")).restartManagedService(home, {
       verifyRunning: async (expectedPid) => {
-        checked = await probe();
+        checked = await settled();
         if (expectedPid !== undefined && checked.instance?.health.pid !== expectedPid) throw uncertain(checked);
         if (!checked.instance && (checked.holder || (checked.code && checked.code !== "ECONNREFUSED") || hasWriter())) throw uncertain(checked);
         if (checked.instance) await checkPendingPorts(checked.instance);
@@ -265,7 +278,7 @@ export function captureHome(path = cafeHome()): HomeManagement {
       await awaitManagedStart(home, mark, `the autostart job for ${home} was restarted`, async () => !!(instance = await managedReady()), () => localUrl(config().port));
       return instance!;
     }
-    const state = await probe();
+    const state = await settled();
     if (state.instance) {
       await checkPendingPorts(state.instance);
       await shutdown(state);

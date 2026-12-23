@@ -1,3 +1,4 @@
+import { shellWord } from "@cafe/protocol/shell";
 import { workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -25,7 +26,7 @@ import { observeRuntimeLaunch, runtimeChange, runtimeOf, type RuntimeChange, typ
 // #506: a start refused because of another worker has a code a script can branch on, and the way out.
 const overlapError = (message: string) => new RpcError("write_scope_overlap", `${message}\nnext: cafe barista list shows who works where; use another directory, start it read-only, or stop the other one`);
 const retiringError = (message: string) => new RpcError("writer_retiring", `${message}\nnext: retry in a few seconds`);
-const syncRequired = (message: string, dir: string) => new RpcError("team_sync_required", `${message}\nnext: cafe team sync --dir ${dir}`);
+export const syncRequired = (message: string, dir: string) => new RpcError("team_sync_required", `${message}\nnext: cafe team sync --dir ${shellWord(dir)}`);
 
 export interface BaristaSpec {
   /** Directory the headless pi runs in (its `.cafe` decides identity). */
@@ -814,7 +815,7 @@ export class Supervisor {
     if (live) {
       const who = live.cafe ? readCafeName(live.cafe) ?? "this agent" : "a barista";
       const joined = live.spec.session && live.spec.thread ? ` (joined from Codex session ${live.spec.thread}; \`cafe barista stop\` frees it)` : "";
-      throw new RpcError("already_running", `${who} is already running in ${live.spec.dir}${joined}\nnext: ask it (cafe agents shows its address), or stop it first: cafe barista stop --dir ${live.spec.dir}`);
+      throw new RpcError("already_running", `${who} is already running in ${live.spec.dir}${joined}\nnext: ask it (cafe agents shows its address), or stop it first: cafe barista stop --dir ${shellWord(live.spec.dir)}`);
     }
     const writeScope = !spec.tui && spec.access === "workspace-write" ? captureWriteScope(realpathSync(dir)) : undefined;
     const configured = writeScope && this.rosterWriteScopes.find((entry) => writeScopesOverlap(writeScope, entry.scope));

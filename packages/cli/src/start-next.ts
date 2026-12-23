@@ -6,7 +6,7 @@ import type { StartFailure, StoppedAgent } from "../../daemon/src/supervisor.ts"
 import type { AgentRecord } from "@cafe/protocol";
 import { isAddressLabel } from "@cafe/protocol/names";
 import { api, localDaemon } from "./context.ts";
-import { shellWord } from "./shell.ts";
+import { shellWord } from "@cafe/protocol/shell";
 
 /**
  * #458/#461 (spec 2026-12-20 remembered agents §3.4): the one rule for "how do I get an agent to

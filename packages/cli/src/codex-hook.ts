@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { quoteShellArg } from "./shell.ts";
+import { quoteShellArg } from "@cafe/protocol/shell";
 
 /**
  * Round 162 (spec 2026-12-19 codex session join §3.2, §3.4): `cafe codex install` makes a person's Codex TUI

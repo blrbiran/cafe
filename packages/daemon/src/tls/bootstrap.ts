@@ -207,7 +207,11 @@ export async function discoverTls(addr: string, opts: { ca?: string; timeoutMs?:
   };
   try {
     return await viaTls(addr, port);
-  } catch {
+  } catch (err) {
+    // It is a Cafe on our network that does not name this address: the reason to show, not the plaintext one.
+    if ((err as NodeJS.ErrnoException).code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+      throw new Error(`the machine at ${addr} answers, but its certificate does not name ${host}; set that address there (cafe config set advertise ${host}) and restart its daemon`, { cause: err });
+    }
     // Fall through to the default TLS port.
   }
   const candidates = opts.fallbackPorts ?? (loopbackHost(host) ? [] : [DEFAULT_TLS_PORT]);

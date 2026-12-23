@@ -68,9 +68,9 @@ export function formatApiError(body: { error?: unknown; message?: unknown }, sta
 
 /** Preserve the scoped diagnostic without treating an arbitrary proxy body as a daemon error. */
 export async function orderWaitHttpError(res: Response, context: string): Promise<Error> {
-  if (res.status === 400) {
+  if (res.status === 400 || res.status === 404) {
     const body = await res.json().catch(() => undefined) as { error?: unknown; message?: unknown } | undefined;
-    if (body?.error === "order_not_in_thread" && typeof body.message === "string") {
+    if (typeof body?.error === "string" && typeof body.message === "string") {
       return Object.assign(new CliError(body.error, apiErrorFields(body, body.error).message), { status: res.status });
     }
   }

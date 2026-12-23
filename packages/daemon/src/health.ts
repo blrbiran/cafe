@@ -13,6 +13,7 @@
  * at the call site and keeps the cleanup ordering in the one place that owns it.
  */
 
+import { shellWord } from "@cafe/protocol/shell";
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { refusedMachineNext } from "@cafe/protocol/protocol-advice";
@@ -255,7 +256,7 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
 
   // #82: a supervised Barista that gave up says why, instead of only failing in its own log.
   for (const w of snap.failedBaristas) {
-    checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${w.dir}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
+    checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${shellWord(w.dir)}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
   }
 
   if (snap.runtimeChanges?.length) {

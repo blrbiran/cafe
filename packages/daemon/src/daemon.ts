@@ -3043,7 +3043,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     try {
       this.supervisor?.commitRosterWriteScopes(canonical, team, options);
     } catch (err) {
-      throw new RpcError("bad_request", (err as Error).message);
+      throw err instanceof RpcError ? err : new RpcError("bad_request", (err as Error).message);
     }
     owners.set(key, canonical);
     this.store.setKv("rosterOwners", Object.fromEntries(owners));
@@ -3421,7 +3421,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (host === this.host) throw new RpcError("bad_request", "this is the Root itself; set `advertise` instead");
     // A Host known only from config.yml (not seen since the Root started) has no live record.
     const view = (): DaemonRecord => this.daemons().find((d) => d.host === host) ??
-      { host, displayName: host, aliases: [], legacyAliases: [], url: this.config.pinnedDaemons[host] ?? this.config.knownDaemons[host] ?? "", isRoot: false, online: false, lastSeenAt: 0 };
+      { host, displayName: this.config.hostNames[host]?.displayName ?? host, aliases: this.config.hostNames[host]?.aliases ?? [], legacyAliases: this.config.hostNames[host]?.legacyAliases ?? [], url: this.config.pinnedDaemons[host] ?? this.config.knownDaemons[host] ?? "", isRoot: false, online: false, lastSeenAt: 0 };
     if (pin === null) {
       patchConfig(this.store.home, [[["pinnedDaemons", host], undefined]]);
       delete this.config.pinnedDaemons[host];
@@ -3463,7 +3463,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private resolveHostId(name: string): string | undefined {
     const n = name.trim();
     if (!n) return undefined;
-    if (this.daemonRecords.has(n) || n in this.config.knownDaemons || n in this.config.pinnedDaemons || n in this.config.hostNames) return n;
+    if (this.daemonRecords.has(n) || [this.config.knownDaemons, this.config.pinnedDaemons, this.config.hostNames].some((map) => Object.hasOwn(map, n))) return n;
     for (const d of this.daemonRecords.values()) {
       if (d.host === "__root__") continue;
       if (d.displayName === n || d.aliases.includes(n) || (d.legacyAliases ?? []).includes(n)) return d.host;
@@ -6829,7 +6829,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
-  replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): { threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean } {
+  replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): { threadId: string; orderId: string; eventId: string; targetAgentId: string; final: boolean; attachments?: Array<{ name: string; size: number }> } {
     const meta = this.metaOf(threadId);
     if (!meta) throw this.unknownThread(threadId);
     const orderId = p.orderId;
@@ -6842,6 +6842,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const targetId = ids[0]!;
     if (t.state.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
     if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
+    // A blank final answer would close the Order with nothing in it.
+    if (!p.text.trim() && !p.attachments?.length) throw new RpcError("empty_body", "the reply is empty\nnext: give the answer as text, or attach a file");
     const attachments = p.attachments?.length ? this.artifacts.commit(p.attachments, threadId) : undefined;
     const actor = { kind: "operator" as const, principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     const final = p.final ?? true;
@@ -6852,7 +6854,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       final,
       ...(attachments?.length ? { attachments } : {}),
     }, { actor });
-    return { threadId, orderId, eventId: saved.eventId, targetAgentId: targetId, final };
+    return {
+      threadId, orderId, eventId: saved.eventId, targetAgentId: targetId, final,
+      ...(attachments?.length ? { attachments: attachments.map(({ name, size }) => ({ name, size })) } : {}),
+    };
   }
 
   // -------------------------------------------------------------------------

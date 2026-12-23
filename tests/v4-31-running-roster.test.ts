@@ -273,7 +273,7 @@ describe("v4-31 daemon API and team start", () => {
     const start = () => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: roster, members: ["dev2"] }) });
     const refused = await start();
     expect(refused.status).toBe(409);
-    expect(await refused.text()).toMatch(/the \.cafe file differs from the running team .*run cafe team sync --dir/);
+    expect(await refused.json()).toMatchObject({ error: "team_sync_required", message: expect.stringMatching(/the \.cafe file differs from the running team .*\nnext: cafe team sync --dir /) });
     write(five);
     // The refused start changed nothing; dev2's old process may still be stopping, so retry briefly.
     let ok = await start();
@@ -283,6 +283,13 @@ describe("v4-31 daemon API and team start", () => {
     }
     expect(ok.status, await ok.clone().text()).toBe(200);
     await waitFor(() => running(sup).includes("dev2"));
+  });
+
+  it("a refused write directory keeps its code through a team start (#506)", async () => {
+    const { d, roster } = await daemonWithTeam();
+    const team = TeamSpec.parse({ name: "lab", channel: "lab", members: five.concat([{ name: "dev3", dir: "dev2/inner", access: "write" }]) });
+    mkdirSync(join(roster, "dev2", "inner"), { recursive: true });
+    expect(() => d.daemon.publishRoster(roster, team)).toThrow(expect.objectContaining({ code: "write_scope_overlap", message: expect.stringContaining("\nnext: ") }));
   });
 
   it.each([{ members: ["dev2"] }, { member: "dev2" }])("team start with %j leaves a replaced write directory for explicit sync (#335)", async (selection) => {

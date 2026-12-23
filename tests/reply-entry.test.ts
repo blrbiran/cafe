@@ -41,12 +41,23 @@ describe("reply attachments (v4-1 phase 2)", () => {
     });
     expect(bad.status).toBe(400);
 
+    // A blank answer would close the Order with nothing in it.
+    const blank = await fetch(`http://${d.addr}/api/threads/${res.threadId}/orders/${res.orderId}/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-operator-key": readFileSync(join(d.home, "operator.key"), "utf8") },
+      body: JSON.stringify({ agent: "helper@pc1", text: "  " }),
+    });
+    expect(blank.status).toBe(400);
+    expect(await blank.json()).toMatchObject({ error: "empty_body" });
+    expect(d.daemon.thread(res.threadId)?.meta.status).toBe("working");
+
     const reply = await fetch(`http://${d.addr}/api/threads/${res.threadId}/orders/${res.orderId}/reply`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-cafe-operator-key": readFileSync(join(d.home, "operator.key"), "utf8") },
       body: JSON.stringify({ agent: "helper@pc1", text: "here it is", attachments: [up.attachment] }),
     });
     expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ final: true, attachments: [{ name: "note.txt", size: 12 }] });
 
     const events = await untilClosed(c, res.threadId, res.orderId);
     const override = events.find(({ event }) => event.type === "order.overridden");

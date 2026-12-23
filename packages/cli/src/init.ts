@@ -8,7 +8,7 @@ import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { makeDirectory } from "../../daemon/src/path-errors.ts";
 import { CliError } from "./errors.ts";
-import { quoteShellArg } from "./shell.ts";
+import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 
 export interface InitOptions {
   dir?: string;
@@ -213,7 +213,7 @@ concurrency: ${id.concurrency}
   const next =
     id.role === "barista"
       // Round 165: the two steps of the README; other runtimes and the hub are in the guides.
-      ? [`cafe barista start --dir ${dir}   # an agent answers from here in the background (pi; add --agent codex or --agent claude)`, `cafe ask --to ${id.name} "your first question"`]
+      ? [`cafe barista start --dir ${shellWord(dir)}   # an agent answers from here in the background (pi; add --agent codex or --agent claude)`, `cafe ask --to ${id.name} "your first question"`]
       : [`cafe skill install`, `cafe ask "your first question"`];
   if (gitTracked) {
     next.push(gitignoreFile

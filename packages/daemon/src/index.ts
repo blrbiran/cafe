@@ -1,3 +1,4 @@
+import { shellWord } from "@cafe/protocol/shell";
 import { hostSlug } from "@cafe/protocol/names";
 import { homeHostId, newHostId, pendingIdentity } from "./home-identity.ts";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
@@ -616,7 +617,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
         daemon.assertRosterOwner(rosterDir, team);
         const drift = rosterDrift(rosterDir, team);
         return drift.state === "matches" ? undefined
-          : `${rosterDir}: the .cafe file differs from the running team (${rosterDriftSummary(drift)}); restored the members from the last sync; run cafe team sync --dir ${rosterDir} to apply the file`;
+          : `${rosterDir}: the .cafe file differs from the running team (${rosterDriftSummary(drift)}); restored the members from the last sync; run cafe team sync --dir ${shellWord(rosterDir)} to apply the file`;
       }, (team, interrupted) => daemon.skipSavedTeam(team, interrupted));
       await daemon.recoverTeamRelocation();
       if (reaped) daemon.log(`reaped ${reaped} barista worker group(s) left by a previous daemon`);

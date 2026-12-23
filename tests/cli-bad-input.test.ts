@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { stringify } from "yaml";
@@ -32,8 +32,21 @@ describe("CLI input errors", () => {
     const all = await Promise.all([
       ["channel", "hide", ""], ["channel", "unhide", " "], ["channel", "threads", ""], ["team", "revoke-path", ""],
       ["team", "release-tui", "", "--closed"], ["thread", ""],
+      // An option given empty is not an option left out: `--to ""` used to go to whoever the router chose.
+      ["ask", "hi", "--to", ""], ["ask", "hi", "--thread", " "], ["inbox", "--as", ""], ["threads", "--channel", ""], ["search", "x", "--channel", ""],
+      ["cancel", "t", "--order", ""], ["thread", "t", "--download", "a", "--out", " "], ["team", "start", ""], ["init", "x", "-y", "--name", ""],
     ].map((args) => run(...args)));
     for (const r of all) expect(r).toMatchObject({ code: 1, json: { error: "bad_request", message: expect.stringContaining("must not be empty"), next: expect.stringMatching(/^cafe .+ --help$/) } });
+  });
+
+  it("keeps an empty description, and refuses an ID of dots", async () => {
+    const d = await startDaemon("dots", { mode: "root" });
+    cleanup.push(d.stop);
+    const run = runner(d.home, d.addr);
+    expect((await run("init", join(d.home, "a"), "-y", "--description", "", "--tags", "")).code).toBe(0);
+    for (const args of [["channel", "threads", ".."], ["thread", "."], ["delete", ".."]]) {
+      expect((await run(...args)).json).toMatchObject({ error: "bad_request", message: expect.stringContaining("is not a name or ID"), next: expect.any(String) });
+    }
   });
 
   it("#522/#524 refuses numbers no timer or listener can use, without starting anything", async () => {
@@ -53,7 +66,7 @@ describe("CLI input errors", () => {
   it("#508 validates cafe init before it creates the directory", async () => {
     const dir = tempDir(cleanup);
     const run = runner(tempDir(cleanup));
-    for (const args of [["--name", ""], ["--role", "bogus"], ["--concurrency", "0"]]) {
+    for (const args of [["--role", "bogus"], ["--concurrency", "0"]]) {
       const r = await run("init", join(dir, "new"), "-y", ...args);
       expect(r).toMatchObject({ code: 1, json: { error: "bad_request", issues: expect.any(Array), next: "cafe init --help" } });
       expect(existsSync(join(dir, "new"))).toBe(false);
@@ -82,10 +95,15 @@ describe("CLI input errors", () => {
     const messages = await Promise.all([["thread", "nope"], ["delete", "nope"], ["abandon-copy", "nope"], ["ask", "hi", "--thread", "nope"]].map((args) => run(...args)));
     for (const r of messages) expect(r.json).toMatchObject({ error: "not_found", message: "no Thread nope here (unknown ID, or not on this Host)" });
 
+    // An unknown Thread is the first thing wrong, whatever Order is named with it.
+    const withOrder = await Promise.all([["wait", "nope", "--order", "x"], ["stop", "nope", "--order", "x"], ["cancel", "nope", "--order", "x"], ["tail", "--thread", "nope"]].map((args) => run(...args)));
+    for (const r of withOrder) expect(r.json).toMatchObject({ error: "not_found", message: expect.stringContaining("no Thread nope here") });
+    expect((await run("host", "address", "toString", "--clear")).json).toMatchObject({ error: "not_found" });
+
     const team = join(d.home, "team");
     mkdirSync(team);
     writeFileSync(join(team, ".cafe"), stringify({ name: "mini", description: "", role: "barista", team: { name: "mini", channel: "mini", members: [{ name: "lead", duty: "orchestrator" }] } }));
-    expect((await run("team", "status", "--dir", team)).json).toEqual({ team: "mini", channel: "mini", published: false, next: "cafe team start" });
+    expect((await run("team", "status", "--dir", team)).json).toEqual({ team: "mini", channel: "mini", published: false, next: `cafe team start --dir ${team}` });
   }, 60_000);
 });
 
@@ -98,6 +116,9 @@ describe("shared wording", () => {
     }
     makeDirectory(join(dir, "a", "b"));
     makeDirectory(join(dir, "a", "b"));
+    chmodSync(join(dir, "a", "b"), 0o555);
+    if (process.getuid?.() !== 0) expect(() => makeDirectory(join(dir, "a", "b"))).toThrow(/no permission to use[\s\S]*\nnext: choose a directory/);
+    chmodSync(join(dir, "a", "b"), 0o755);
   });
 
   it("#511 keeps the code out of a wait error's message", async () => {

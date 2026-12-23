@@ -115,8 +115,14 @@ host
   .action(async (hostName: string, url: string | undefined, o: { clear?: boolean }) => {
     if (!(await healthy())) throw new Error("cafe daemon is not running");
     if (!o.clear && !url) throw new Error("give a host:port address, or pass --clear");
-    const rec = await api<DaemonRecord>("/api/hosts/address", { method: "POST", body: JSON.stringify({ host: hostName, url: o.clear ? null : url }) });
-    out(`${rec.host}: ${rec.url || "(no address)"}`, rec);
+    const rec = await api<DaemonRecord & { verified?: boolean; error?: string }>("/api/hosts/address", { method: "POST", body: JSON.stringify({ host: hostName, url: o.clear ? null : url }) });
+    const now = `${rec.host}: ${rec.url || "(no address)"}`;
+    if (o.clear || rec.verified) return out(now, rec);
+    const why = `${url} did not answer as ${rec.host}: ${rec.error ?? "not reachable from the hub"}`;
+    // An offline machine keeps the address for when it returns; a connected one keeps the one that works.
+    if (!rec.online) return out(`${now} (saved, not verified: ${why})`, rec);
+    process.exitCode = 1;
+    out(`not saved: ${why}\nstill using ${now}`, rec);
   });
 
 host

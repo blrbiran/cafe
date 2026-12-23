@@ -8,7 +8,7 @@ import { describeRosterChange, digestThreadLine, headlessDialogCancellationText 
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { OrderQueue } from "../queue.ts";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
-import { quoteShellArg } from "../shell.ts";
+import { quoteShellArg } from "@cafe/protocol/shell";
 import { stoppedReason, transientError } from "./failure.ts";
 
 /**

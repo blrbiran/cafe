@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { RpcError } from "@cafe/protocol/peer";
 
 /** Say what is wrong with a path a person gave, in one wording for the CLI and the daemon; Node's text names a syscall instead. */
@@ -26,12 +26,15 @@ export function existingDirectory(path: string): string {
   throw pathProblem({ code: "EEXIST" }, path, next);
 }
 
-/** Create a directory a person asked for, with its parents. */
+/** Create a directory a person asked for, with its parents, ready to put a file in. */
 export function makeDirectory(path: string): void {
+  const next = "choose a directory you can write to, then retry";
   try { mkdirSync(path, { recursive: true }); }
   catch (error) {
     // A recursive mkdir reports ENOENT only when a parent cannot be created (macOS, under `/`).
     const e = (error as NodeJS.ErrnoException).code === "ENOENT" ? { code: "EACCES" } : error;
-    throw pathProblem(e, path, "choose a directory you can write to, then retry");
+    throw pathProblem(e, path, next);
   }
+  // One that already exists may still be closed to us.
+  try { accessSync(path, constants.W_OK | constants.X_OK); } catch (error) { throw pathProblem(error, path, next); }
 }

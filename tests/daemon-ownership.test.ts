@@ -99,6 +99,18 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     expect(d.hits).not.toContain("POST /api/shutdown");
   });
 
+  it("restart waits for a daemon that is just replacing itself in place, instead of calling it unconfirmed", async () => {
+    const home = scratch();
+    const health: Record<string, unknown> = { host: "mine", homeId: homeId(home), pid: process.pid, orderRecovery: "recovering" };
+    const d = await decoy(health, () => ({}));
+    writeFileSync(join(home, "daemon.lock"), String(process.pid));
+    writeFileSync(join(home, "config.yml"), stringify({ host: "mine", port: d.port, token: "t", security: { mode: "plaintext" } }));
+    const settle = setTimeout(() => { health.orderRecovery = "complete"; }, 1_500);
+    cleanup.push(() => clearTimeout(settle));
+    await cafe(home, "daemon", "restart");
+    expect(d.hits).toContain("POST /api/shutdown");
+  });
+
   it("stops the daemon whose homeId matches this CAFE_HOME", async () => {
     const home = scratch();
     const lock = join(home, "daemon.lock");

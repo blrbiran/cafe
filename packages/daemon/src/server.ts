@@ -19,7 +19,7 @@ import { channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName }
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import { SAN_REQUIREMENT, validSanName } from "./tls/certs.ts";
 import type { Daemon } from "./daemon.ts";
-import { resumeOptions } from "./supervisor.ts";
+import { resumeOptions, syncRequired } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
 import { parseSavedRootAddress, ROOT_ADDRESS_NEXT, ROOT_ADDRESS_REQUIREMENT } from "./net/addresses.ts";
@@ -407,7 +407,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       }
       if (e.code === "not_ready" || e.code === "release_unavailable") return send(res, 503, { error: e.code, message: e.message });
       // #391: an RpcError carrying structured validation detail keeps it on the HTTP body too.
-      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" || e.code === "host_revoked" || e.code === "host_auth_required" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
+      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "team_sync_required" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" || e.code === "host_revoked" || e.code === "host_auth_required" ? 403 : 400, { error: e.code ?? "error", message: e.message, ...(e.issues !== undefined ? { issues: e.issues } : {}) });
     } finally {
       if (timed) daemon.ops.observeHttp(timed, performance.now() - started, res.statusCode >= 400);
     }
@@ -657,6 +657,7 @@ function hostNameEdit({ displayName, aliases, removeAliases }: Record<string, un
 
 /** Use only after the HTTP read gate; Agent and Observer have separate, narrower scopes. */
 function wrongOrderInThread(daemon: Daemon, threadId: string, orderId: string) {
+  if (!daemon.metaOf(threadId)) throw daemon.unknownThread(threadId);
   const latestOrderId = daemon.currentOrderId(threadId);
   if (!latestOrderId || latestOrderId === orderId || daemon.hasOrder(threadId, orderId)) return;
   return {
@@ -1437,7 +1438,7 @@ const ROUTES: Route[] = [
       if (!synced) return;
       const drift = rosterDrift(canonicalPathOrMissing(resolve(rosterDir)), synced);
       if (drift.state === "matches") return;
-      throw new RpcError("conflict", `the .cafe file differs from the running team (${rosterDriftSummary(drift)}); run cafe team sync --dir ${rosterDir} to apply it, then start`);
+      throw syncRequired(`the .cafe file differs from the running team (${rosterDriftSummary(drift)}); apply it first, then start`, rosterDir);
     };
     if (m !== "POST" && !sup) throw new RpcError("unavailable", "barista supervisor disabled");
     if (m === "GET") return send(res, 200, sup!.list());
@@ -1496,7 +1497,7 @@ const ROUTES: Route[] = [
           if (!reconciliation) {
             refuseStartInDrift(rosterDir);
             const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
-            if (held.length) throw new RpcError("conflict", `${held.join(", ")} held after a safety stop; run cafe team sync --dir ${rosterDir} first`);
+            if (held.length) throw syncRequired(`${held.join(", ")} held after a safety stop`, rosterDir);
           }
           daemon.publishRoster(rosterDir, doc.team, undefined, { preserveCommittedWriterIdentity: !reconciliation });
           if (reconciliation) {
@@ -1523,7 +1524,7 @@ const ROUTES: Route[] = [
           })();
           if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
           refuseStartInDrift(rosterDir);
-          if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
+          if (sup.heldMembers(rosterDir).includes(member)) throw syncRequired(`${member} is held after a safety stop`, rosterDir);
           daemon.publishRoster(rosterDir, loaded.team, undefined, { preserveCommittedWriterIdentity: true });
           const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
           return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members).filter((worker) => worker.member === member));
@@ -1953,7 +1954,7 @@ async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: 
   const filter = parseEventFilter(url);
   checkEventFilter(filter, {
     hosts: () => [...new Set([daemon.host, ...daemon.daemons().map((d) => d.host)])],
-    hasThread: (threadId) => daemon.metaOf(threadId) !== undefined,
+    missingThread: (id) => daemon.metaOf(id) !== undefined ? undefined : daemon.unknownThread(id),
   });
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;

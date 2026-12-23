@@ -16,7 +16,7 @@ import {
 } from "../extension.ts";
 import { COMMAND_AGENTS, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
-import { PlainCliError } from "../errors.ts";
+import { CliError, PlainCliError } from "../errors.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
@@ -149,14 +149,24 @@ claudeCmd
   .description("remove the cafe plugin from Claude Code")
   .action(() => {
     const results: string[] = [];
+    let failed = 0;
     for (const cmd of [
       ["claude", "plugin", "uninstall", `${CLAUDE_PLUGIN}@${CLAUDE_MARKETPLACE}`],
       ["claude", "plugin", "marketplace", "remove", CLAUDE_MARKETPLACE],
     ]) {
       const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
-      results.push(`${r.status === 0 ? "ok" : `failed: ${(r.stderr || r.stdout || String(r.error)).trim().split("\n").at(-1)}`}  ${cmd.join(" ")}`);
+      if (r.error) throw new CliError("not_found", `${cmd[0]} not found on PATH, so the plugin was not removed\nnext: put ${cmd[0]} on PATH, then retry`);
+      const msg = (r.stderr || r.stdout || "").trim().split("\n").at(-1) ?? "";
+      // Nothing left to remove is what the person asked for.
+      const ok = r.status === 0 || /not (?:installed|found)|no such/i.test(msg);
+      if (!ok) failed++;
+      results.push(`${ok ? (r.status === 0 ? "ok" : "ok (already removed)") : `failed: ${msg}`}  ${cmd.join(" ")}`);
     }
-    out(results.join("\n"), results);
+    if (failed) {
+      process.exitCode = 1;
+      results.push("Check `claude plugin list`, then rerun `cafe claude uninstall`.");
+    }
+    out(results.join("\n"), { results, failed });
   });
 
 // Round 162 (spec 2026-12-19 codex session join): a person's Codex TUI sessions join cafe by themselves.

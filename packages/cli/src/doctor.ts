@@ -19,7 +19,7 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { claudeCommandState } from "./commands.ts";
 import { agentHostProblems, hostRunner, type Runner } from "./agent-hosts.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
-import { quoteShellArg } from "./shell.ts";
+import { quoteShellArg } from "@cafe/protocol/shell";
 import { copyOfSyncedRoot, discoverTeamRoster, rosterDriftNext, teamRestoreNotes, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type SyncedRoster } from "./team-roster.ts";
 
 /**

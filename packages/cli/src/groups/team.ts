@@ -10,7 +10,7 @@ import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
-import { quoteShellArg } from "../shell.ts";
+import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 import { PlainCliError } from "../errors.ts";
 
 import type { SupervisedWorker } from "@cafe/protocol/views";
@@ -285,11 +285,12 @@ team
       t = matchingRoster.find((entry) => entry.host === localHost) ?? matchingRoster[0];
       if (!t) {
         const notes = running ? teamRestoreNotes(running) : [];
+        const start = `cafe team start${statusRosterDir && statusRosterDir !== process.cwd() ? ` --dir ${shellWord(statusRosterDir)}` : ""}`;
         return out([
-          `team ${name}: no roster published yet${notes.length ? "" : " (run cafe team sync or cafe team start)"}`,
+          `team ${name}: no roster published yet${notes.length ? "" : ` (run ${start})`}`,
           ...notes.map((note) => `${note.detail}\n  next: ${note.next}`),
         ].join("\n"), {
-          team: name, channel, published: false, next: notes[0]?.next ?? "cafe team start",
+          team: name, channel, published: false, next: notes[0]?.next ?? start,
           ...(notes.length ? { restoreFailures: running?.restoreFailures, syncRecovery: running?.syncRecovery } : {}),
         });
       }
