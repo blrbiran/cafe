@@ -346,9 +346,16 @@ try {
   }
 
   if (withOptional) {
-    check("LLM router loads from the optional dependency", () => {
-      const log = readFileSync(join(home, "daemon.log"), "utf8");
-      assert(/router: (llm|rules)/.test(log) && !/Cannot find package '@earendil-works\/pi-coding-agent'/.test(log), "router could not load pi-coding-agent");
+    // The model runtime loads after the daemon answers. `none/none` is looked up only once it has loaded,
+    // so "unknown model" is the proof; without the package the daemon reports that instead.
+    await checkAsync("LLM router loads from the optional dependency", async () => {
+      let h;
+      for (let i = 0; i < 60; i++) {
+        h = JSON.parse(execFileSync("curl", ["-s", `http://127.0.0.1:${port}/api/health`], { encoding: "utf8" }));
+        if (!h.routerLoading) break;
+        await sleep(500);
+      }
+      assert(h.error === "unknown model none/none", `the router reports: ${h.error ?? (h.routerLoading ? "still loading" : h.router)}`);
     });
   }
   // #232: the read-only probe against the person's installed pi/omp is host-dependent, so the
