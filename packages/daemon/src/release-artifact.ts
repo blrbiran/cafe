@@ -51,7 +51,7 @@ export class ReleaseArtifact {
   /** At daemon start (a TLS hub only): remember what this process runs. Asynchronous; never delays the start. */
   recordStart(): void {
     const install = installRoot();
-    this.started = install?.kind === "checkout" ? fingerprint(install.root).catch(() => undefined) : Promise.resolve(undefined);
+    this.started = install?.kind === "checkout" ? this.checkoutState(install.root) : Promise.resolve(undefined);
   }
 
   /** The release and its file; RpcError `release_unavailable` (503) when it cannot honestly be served. */
@@ -62,9 +62,10 @@ export class ReleaseArtifact {
     if (install.kind === "checkout") {
       atStart = await (this.started ?? Promise.resolve(undefined));
       if (!atStart) throw unavailable("this hub cannot tell which source it runs (git is needed in its checkout)");
-      if ((await this.currentFingerprint(install.root)) !== atStart) {
+      const now = await this.currentFingerprint(install.root);
+      if (now !== atStart) {
         this.pending = undefined;
-        throw changed();
+        throw now ? changed() : uncheckable();
       }
     }
     this.pending ??= this.make(install, atStart).catch((error: unknown) => {
@@ -80,8 +81,21 @@ export class ReleaseArtifact {
    */
   private currentFingerprint(root: string): Promise<string | undefined> {
     const now = Date.now();
-    if (!this.recent || now - this.recent.at > 10_000) this.recent = { at: now, value: fingerprint(root).catch(() => undefined) };
-    return this.recent.value;
+    if (!this.recent || now - this.recent.at > 10_000) {
+      const run = { at: now, value: this.checkoutState(root) };
+      this.recent = run;
+      // Only an answer is shared: the next request checks again after a failure.
+      void run.value.then((value) => { if (!value && this.recent === run) this.recent = undefined; });
+    }
+    return this.recent!.value;
+  }
+
+  /** The fingerprint, or undefined with the reason logged: a failed check is not a changed checkout. */
+  private checkoutState(root: string): Promise<string | undefined> {
+    return fingerprint(root).catch((error: unknown) => {
+      this.log(`could not check this checkout's files: ${(error as Error).message}`);
+      return undefined;
+    });
   }
 
   private async make(install: { kind: "release" | "checkout"; root: string }, atStart?: string): Promise<ReleaseInfo & { file: string }> {
@@ -93,7 +107,8 @@ export class ReleaseArtifact {
         tree = join(scratch, "package");
         await run(process.execPath, [join(install.root, "scripts", "build-release.mjs"), "--build-id", "--out", tree], { cwd: install.root, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
         // The build takes seconds; a checkout edited meanwhile may have been half read.
-        if ((await fingerprint(install.root).catch(() => undefined)) !== atStart) throw changed();
+        const after = await this.checkoutState(install.root);
+        if (after !== atStart) throw after ? changed() : uncheckable();
         include = () => true;
       } else {
         const files = (JSON.parse(readFileSync(join(tree, "package.json"), "utf8")) as { files?: unknown }).files;
@@ -138,6 +153,10 @@ function unavailable(message: string): RpcError {
 
 function changed(): RpcError {
   return unavailable("this hub's files changed since its daemon started; restart it there (cafe daemon restart) to serve them");
+}
+
+function uncheckable(): RpcError {
+  return unavailable("this hub could not check its checkout's files just now (see its daemon.log); it checks again on the next request");
 }
 
 /** HEAD, the diff against it, the untracked inputs and the installed dependencies of a checkout. */

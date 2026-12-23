@@ -3,9 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { request } from "node:https";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { generateHostKeyPair, localAddresses, sanList } from "../packages/daemon/src/tls/certs.ts";
+import { ReleaseArtifact } from "../packages/daemon/src/release-artifact.ts";
 import { startDaemon, tempDir, useCleanup } from "./helpers.ts";
 
 // Round 171 (#27): the hub serves the release it runs to an enrolled machine, and only to one.
@@ -57,3 +58,19 @@ it("serves the running release to an enrolled machine's certificate and refuses 
   // Made once per process: a second request serves the same bytes without building again.
   expect((await get(port, "/api/release", client)).body.toString()).toBe(info.body.toString());
 }, 180_000);
+
+it("says it could not check its files when git fails, not that they changed", async () => {
+  const log: string[] = [];
+  const artifact = new ReleaseArtifact(tempDir(cleanup, "cafe-release-check-"), "0.0.0", (line) => log.push(line));
+  artifact.recordStart();
+  expect(await priv(artifact).started).toMatch(/^[0-9a-f]{64}$/);
+  vi.stubEnv("PATH", "/nonexistent");
+  try {
+    await expect(artifact.get()).rejects.toMatchObject({ code: "release_unavailable", message: expect.stringContaining("could not check") });
+    expect(log.join("\n")).toContain("could not check this checkout's files");
+    // The failure is not kept: the next request checks again.
+    expect(priv(artifact).recent).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
