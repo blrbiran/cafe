@@ -23,18 +23,25 @@ async function prepare(model) {
   });
   /** Calls that arrive while the prompt loads wait for the same load. */
   const use = (text) => {
-    if (text !== system) { system = text; loaded = loader.reload(); }
+    if (text !== system) {
+      system = text;
+      loaded = loader.reload();
+      // A failed load is tried again by the next call, not remembered.
+      loaded.catch(() => { system = undefined; });
+    }
     return loaded;
   };
   return { found, runtime, loader, use };
 }
 
 const operations = {
-  async prepare({ model }) {
-    prepared.set(model, await prepare(model));
+  async prepare({ model, system }) {
+    const ready = await prepare(model);
+    await ready.use(system);
+    prepared.set(model, ready);
   },
   async complete({ model, system, prompt }, signal) {
-    if (!prepared.has(model)) await operations.prepare({ model });
+    if (!prepared.has(model)) await operations.prepare({ model, system });
     const { found, runtime, loader, use } = prepared.get(model);
     await use(system);
     const { session } = await pi.createAgentSession({

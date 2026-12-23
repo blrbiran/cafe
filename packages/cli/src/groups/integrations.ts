@@ -158,7 +158,7 @@ claudeCmd
       if (r.error) throw new CliError("not_found", `${cmd[0]} not found on PATH, so the plugin was not removed\nnext: put ${cmd[0]} on PATH, then retry`);
       const msg = (r.stderr || r.stdout || "").trim().split("\n").at(-1) ?? "";
       // Nothing left to remove is what the person asked for.
-      const ok = r.status === 0 || /not (?:installed|found)|no such/i.test(msg);
+      const ok = r.status === 0 || (r.status === 1 && /\b(?:plugin|marketplace)\b.*\bnot (?:installed|found)\b/i.test(msg));
       if (!ok) failed++;
       results.push(`${ok ? (r.status === 0 ? "ok" : "ok (already removed)") : `failed: ${msg}`}  ${cmd.join(" ")}`);
     }

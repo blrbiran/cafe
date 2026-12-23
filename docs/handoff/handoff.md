@@ -83,37 +83,48 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 182 — 真实 OMP 冷启动、对话框上限的归因、自启任务锁、handoff 拆分
+### Round 183 — 预验全部待复验条目，路由模型独立线程，发布改为工作流
 
-**接续入口。** 没有遗留的开发项。下一步取决于测试者复验，之后发布 0.2.0。协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
+**接续入口。** 没有遗留的开发项。下一步：测试者抽查，然后按 [`CONTRIBUTING_zh.md`](../../CONTRIBUTING_zh.md#发布) 发布 0.2.0；发布后一次性删除旧数据迁移代码（§7 第一条）。协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
 
-**#473 找到了产品缺陷。** CI 的 `native-service` 现在用真实 Pi 1.7.0 和 OMP 19.4.1，由 launchd/systemd 管理的 daemon 在空 Home 里启动只读成员，再重启一次复查。第一次运行时 Pi 通过，OMP 两个平台都失败：只读检查用的隔离目录里没有模型，OMP 没有模型就退出。本机以前能通过，是因为 OMP 自动发现了正在运行的 Ollama。成员指定自定义模型时，Pi 和 OMP 的检查也会失败。现在检查脚本自带一个不会被调用的占位模型，成员的真实启动参数不变。代价：成员的模型名写错时，检查不再提前发现，由成员启动时报错。原报障现场的超时没有再现，根因仍不能确定。
+**维护者的决定（2026-12-23）。** 旧数据迁移代码等 0.2.0 发布后再删。#376/#474 按隔离证据结案。npm 由 CI 发布，维护者点批准。
 
-**#495。** 对话框到上限被中断的订单，拒绝原因以 `dialog_limit` 开头并写明次数。标记由扩展写在当时正在处理的订单上，不靠时间或最近订单推断。真实 Pi 和 OMP 配脚本模型各跑通一次。
+**预验。** 对 27 条待复验条目，在隔离 Home 里按台账的现象和判据逐条实跑当前 `main`，再加两三个相邻输入。主判据都满足，或与已记录的决定一致；相邻处发现十几个缺口，本轮已修：
 
-**自启任务锁。** `hub-by-invite` 偶发失败的根因：自启任务按系统账号共用一把锁，两个 Home 同时启动时，后来的直接报 `service_job_busy`。现在最多等 15 秒。修复前 8 组并行 7 组失败，修复后 8 组全过。
+- 空选项等于没写：`ask --to ""` 会发给路由器挑的 agent，`inbox --as ""` 返回全部。现在所有命令的空参数和空选项都直接报错。
+- 空白的 `cafe reply` 会用空答案结束订单，现在拒绝。
+- 子机正在原地换版本的瞬间执行 `daemon restart`，会误报失败，现在会等它。
+- 错误码和下一步：团队启动保留 `write_scope_overlap`；名册有改动时返回 `team_sync_required`；未知 Thread 加 `--order` 统一为 `not_found`；提示里的路径带引号、带 `--dir`，可直接粘贴。
+- 只读目录不再露出 Node 原文；`claude uninstall` 失败时退出码非 0；`host address` 核对失败会说明；证书不含该地址时直接说原因；回执带附件名。
 
-**其他偶发失败。** `web-settings` 等到的是上一次操作的提示，`team-worker-permissions` 的等待比产品自己的时限还短，都已修。`release-route` 会把 git 检查失败说成“文件已变化”，已改为如实提示并在下次请求重查；那次失败当时的确切原因没有证据，全量测试期间监视源码目录，没有测试写入。
+**启动慢。** 本机日志有过 20、54、72 秒的启动。路由模型的 SDK 加载时会占住整个进程，而且发生在监听端口之前。现在它在独立线程里加载：开始监听的时间从 0.43–0.90 秒降到 0.02–0.11 秒，加载期间主线程最长停 7 毫秒。那三次慢启动没有分段记录，所以只能说这很可能是原因；以后超过 5 秒的启动会在日志里写明时间花在哪里。
 
-**文档。** 本文件从 145 KB 降到约 30 KB：§2 移到 [`code-map.md`](code-map.md)，§4 和 §8 按主题移到 [`rules/`](rules)。除四条已更新的规则外逐行保留。0.2.0 发布说明补上了最近几轮的行为变化。
+**依赖。** Pi SDK 从 1.5.2 升到 1.11.0，其余只取补丁。真实 Pi 1.11.0 和 OMP 19.8.11 通过只读检查，并各跑通一次对话框上限的订单（脚本模型）。zod 4、vite 8 等大版本没有升级。
 
-**维护者的决定（2026-12-23）。** 0.2.0 等测试者复验后再发布。机器加入网络后，以前的对话在中心节点可见，保留这个默认。ssh1 无法连接，#376/#474 的现场核对做不了。
+**发布工作流。** `.github/workflows/release.yml`：推送 `v*` tag 后跑 CI 和 `gate:release`，维护者批准后上传测试过的那个包。手动运行是演练，不上传。@@R@@
 
-**验证。** 本地全量测试 3242 通过、3 跳过、0 失败；typecheck、`routing:eval`（74/74）、`test:release` 通过。合并前在临时分支试跑 CI（51273324018），8 个任务全绿，含 macOS 和 Ubuntu、Node 22 和 24 的 `native-service`。试跑之后又改了评审提出的三处小问题（只标记已开始的订单、拒绝符号链接的检查目录、daemon 启动时 git 失败的提示），由上面的本地测试和合并后的 `main` CI 覆盖。没有运行页面和压力检查：复制、存储和网页产品代码未改。
+**文档。** §7 逐条对照代码核实，删掉已完成的，只留真正没做的。
 
-**需要人处理。** #376/#474：ssh1 连不上，要么接受隔离测试证据结案，要么继续开放，待维护者决定。#457：复验通过后发布 0.2.0。外部台账仍有 190 个 E134 错误，且缺少 `issue-20261119.archive.md`，需台账维护者处理。
+**验证。** @@V@@
 
-**给台账维护者（只读，以下是建议；Round 181 的建议除下列各条外仍有效，见 [`history.md`](history.md)）。**
+**需要人处理。** 发布前由所有者做一次设置：GitHub 新建 `npm` 环境并指定审批人，npmjs.com 登记可信发布（步骤见 `CONTRIBUTING_zh.md`）。外部台账仍缺 `issue-20261119.archive.md`，需台账维护者处理。
+
+**给台账维护者（只读，以下是建议，取代前两轮的建议）。**
 
 ```text
-#473｜建议可复验。真实 systemd（Ubuntu）和 launchd（macOS）管理的 daemon，在空 Home 冷启动只读 Pi 1.7.0 和 OMP 19.4.1 成员均上线，重启后再次上线；每次提交由 CI 的 native service 任务检查。另修一处缺陷：没有本地 Ollama 的机器上，只读 OMP 成员一律起不来，报 No default model selected；复验时请停掉 Ollama，或用没有 Ollama 的机器。成员指定自定义模型时的同类失败一并修复。原现场的超时没有再现，根因不作结论。
-#495｜建议可复验，不再延后。对话框到上限被中断时，订单的拒绝原因以 dialog_limit 开头，写明对话框次数；普通中断、重启和断线的文案不变，worker 日志保留完整细节。
-新增（已修，请按需记账）｜同一系统账号下两个 Home 同时执行 cafe daemon start，后来的一个直接失败并报 service_job_busy。现在会等待，最多 15 秒。
-#376/#474｜ssh1 无法连接，不能做现场核对。等维护者决定按隔离测试结案还是继续开放。
-#457｜维护者决定复验后发布 0.2.0。
+以下条目已在隔离 Home 用当前 main 实跑，原判据满足，建议抽查后关闭：
+#499 #502 #503 #504 #505 #506 #507 #508 #509 #510 #511 #514 #516 #517 #519 #520 #521 #522 #523 #524 #525 #527 #528 #529
+#495｜建议复验后关闭。真实 Pi 1.7.0/1.11.0 和 OMP 19.4.1/19.8.11 的订单拒绝原因均以 dialog_limit 开头。
+#473｜建议复验后关闭。CI 在真实 launchd 和 systemd 下冷启动只读 Pi/OMP 并重启复查，持续通过。复验请停掉 Ollama。原现场的超时没有再现，根因不作结论。
+#376/#474｜维护者决定按隔离证据结案。未核对的部分：ssh1 上原来的四笔订单（ssh1 无法连接）。再遇到同样现象请重开并附 cafe doctor 输出。
+#482｜决定不改：旧身份的行 7 天后自然消失。约 12-25 之后复验。
+#492｜决定不改：cafe daemon status 是查询，未运行也返回 0。
+#457｜等 0.2.0 发布后关闭。
+新增（均已修，请按需记账）｜空选项被当成没写，ask --to "" 会发给别的 agent；空白 cafe reply 会结束订单；子机换版本瞬间 daemon restart 误报失败；cafe claude uninstall 失败仍返回 0；配置了路由模型时 daemon 启动被模型运行时加载阻塞。
+复验时请注意新行为：任何命令的空参数或空选项都返回 bad_request；名册与运行中的团队不一致时 team start 返回 team_sync_required（原为 conflict）。
 ```
 
-Earlier rounds (Round 181 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 182 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 

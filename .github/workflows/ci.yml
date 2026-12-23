@@ -13,7 +13,8 @@ on:
   workflow_call: # release.yml runs the same gate on the commit it publishes
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Called from release.yml, github.workflow is the caller: the prefix keeps this group apart from its own.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

@@ -492,7 +492,7 @@ export class LlmRouter implements Router {
  * (`pi-models.ts`). `model` is `provider/modelId`, e.g. `anthropic/claude-haiku-4-5`.
  */
 export async function piComplete(model: string): Promise<CompleteFn> {
-  await piModels("prepare", { model });
+  await piModels("prepare", { model, system: SYSTEM_PROMPT });
   return (system, prompt, signal) => piModels("complete", { model, system, prompt }, signal);
 }
 

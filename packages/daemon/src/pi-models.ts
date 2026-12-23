@@ -7,7 +7,7 @@ import { Worker } from "node:worker_threads";
  * it does not keep the process alive when idle, and one that died is started again by the next call.
  */
 interface Operations {
-  prepare: { input: { model: string }; output: void };
+  prepare: { input: { model: string; system: string }; output: void };
   complete: { input: { model: string; system: string; prompt: string }; output: string };
   list: { input: undefined; output: string[] };
 }

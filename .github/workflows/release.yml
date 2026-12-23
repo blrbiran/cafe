@@ -76,7 +76,8 @@ jobs:
 
   publish:
     needs: [ci, gate]
-    if: github.ref_type == 'tag'
+    # A run by hand stays a rehearsal, also on a tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
