@@ -121,6 +121,10 @@ try {
   const fakeHome = join(work, "fakehome");
   mkdirSync(home);
   mkdirSync(fakeHome);
+  // OMP does not start without a model. A developer machine may offer one by accident (OMP finds a local
+  // Ollama by itself), a clean one has none. Nothing calls this one.
+  mkdirSync(join(fakeHome, ".omp", "agent"), { recursive: true });
+  writeFileSync(join(fakeHome, ".omp", "agent", "models.yml"), JSON.stringify({ providers: { smoke: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "none", models: [{ id: "none" }] } } }));
   const port = await freePort();
   writeFileSync(join(home, "config.yml"), `port: ${port}\nhost: release-test\nmode: root\ndiscovery: false\nsecurity:\n  mode: plaintext\n${withOptional ? "router:\n  model: none/none\n" : ""}`);
   const codexState = join(work, "codex-state");
