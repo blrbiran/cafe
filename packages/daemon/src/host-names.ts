@@ -5,7 +5,7 @@ import { RpcError } from "@cafe/protocol/peer";
 export function normalizeHostDisplayName(value: string): string {
   const name = value.trim();
   if (!name) throw new RpcError("bad_request", "displayName must not be empty");
-  if (/[@#]/.test(name)) throw new RpcError("bad_request", "displayName must not contain '@' or '#'");
+  if (/[@#]/.test(name)) throw new RpcError("bad_request", "displayName must not contain '@' or '#', which separate the parts of an address\nnext: choose a name without them");
   return name;
 }
 

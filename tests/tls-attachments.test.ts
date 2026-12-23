@@ -28,6 +28,18 @@ async function upload(addr: string) {
   return ((await res.json()) as { attachment: { id: string; name: string; mime: string; size: number; sha256: string } }).attachment;
 }
 
+it("a hub downloads from an online machine whose pin never answered", async () => {
+  const root = await startDaemon("atthub", { mode: "root", config: { pinnedDaemons: { attkid: "127.0.0.1:1" }, security: { mode: "tls", tls: { port: 0 } } } });
+  cleanup.push(root.stop);
+  const child = await startEnrolledChild(root, "attkid");
+  cleanup.push(child.stop);
+  await waitFor(() => root.daemon.daemons().some((d) => d.host === "attkid" && d.online && d.url.startsWith("wss://")), 10_000);
+  const attachment = await upload(child.addr);
+  root.daemon.store.artifacts.put({ ...attachment, host: "attkid", createdAt: Date.now() });
+  const res = await fetch(`http://${root.addr}/api/artifacts/${attachment.id}`);
+  expect(await res.text()).toBe(FILE);
+});
+
 /**
  * #535: the child knew its hub as `ws://…`, so a download went to `http://`: refused by the TLS port, and
  * on the main port it carried the network token and the file in the clear.

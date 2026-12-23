@@ -165,7 +165,7 @@ export function assertRootAddress(input: string): string {
 
 /** What the hub saves for another machine: `host:port`, or the URL that machine announced. */
 export function isDialableAddress(addr: string): boolean {
-  return /:\d+\/?$/.test(addr) && URL.canParse(/^wss?:\/\//.test(addr) ? addr : `ws://${addr}`);
+  return /:\d+/.test(addr) && URL.canParse(/^wss?:\/\//.test(addr) ? addr : `ws://${addr}`);
 }
 
 /** A peer address is accepted only when it can become a WebSocket URL. */
@@ -180,7 +180,7 @@ export function assertDaemonAddress(addr: string): string {
   }
   if (!url.hostname || !url.port) throw new RpcError("bad_request", `'${addr}' must be host:port (for example 192.168.1.20:4777)`);
   if (url.pathname !== "/" || url.search || url.hash) throw new RpcError("bad_request", `'${addr}' must be host:port, without a path`);
-  return trimmed;
+  return url.host;
 }
 
 /**

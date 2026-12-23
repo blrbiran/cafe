@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { runDoctor } from "../packages/cli/src/doctor.ts";
 import { loadConfig, setConfigValue } from "../packages/daemon/src/config.ts";
+import { assertDaemonAddress } from "../packages/daemon/src/net/addresses.ts";
 import { startDaemon, tempDir, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -38,6 +39,10 @@ it("#537: machine addresses are not set by hand in config, and a bad one in the 
     writeFileSync(join(home, "config.yml"), `knownDaemons:\n  pc1: "${good}"\n`);
     expect(loadConfig(home).knownDaemons.pc1).toBe(good);
   }
+  // An older release saved what a person typed; that Home must still start.
+  writeFileSync(join(home, "config.yml"), 'pinnedDaemons:\n  pc1: "10.0.0.2:4777?"\n');
+  expect(loadConfig(home).pinnedDaemons.pc1).toBe("10.0.0.2:4777?");
+  expect(assertDaemonAddress(" 10.0.0.2:4777? ")).toBe("10.0.0.2:4777");
   writeFileSync(join(home, "config.yml"), "pinnedDaemons:\n  pc1: not an address\n");
   expect(() => loadConfig(home)).toThrow(/pinnedDaemons\.pc1: expected the address of a machine/);
 });

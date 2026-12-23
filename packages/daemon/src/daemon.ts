@@ -1535,7 +1535,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * to a hub's plaintext port (#535).
    */
   async hostRequest(host: string, path: string, init: HostRequestInit = {}): Promise<Response> {
-    const address = this.dialAddress(host, this.daemons().find((d) => d.host === host));
+    // The listed address first: a pin that never answered does not replace the one a machine is online with (#103).
+    const rec = this.daemons().find((d) => d.host === host);
+    const address = rec?.url || this.dialAddress(host, rec);
     if (!address) throw new Error(`no address is known for ${host}`);
     return this.requestAt(address, path, init);
   }

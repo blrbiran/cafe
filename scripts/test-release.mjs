@@ -355,7 +355,8 @@ try {
   // default `npm test` skips it and the release gate runs it (the bundled extension exists now).
   // #273: a skipped real-runtime case is not a pass. Each must actually run (or the person opts
   // out explicitly with CAFE_RELEASE_SKIP_RUNTIMES=1, which is printed).
-  check("read-only probe against the installed pi/omp", () => {
+  // It tests this checkout's code, so a package from elsewhere (--from) says nothing about it.
+  if (!from) check("read-only probe against the installed pi/omp", () => {
     const report = join(home, "runtime-probe.json");
     try {
       execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts"], {

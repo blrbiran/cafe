@@ -593,8 +593,8 @@ Options:
   --download <attachmentId>     download this attachment
   --children                    include linked tasks and a preview of their
                                 latest results (open a task for its full text)
-  --children-cursor <threadId>  with --children: fetch the next page of linked
-                                tasks
+  --children-cursor <threadId>  fetch the next page of linked tasks (implies
+                                --children)
   --order <orderId>             show this exact Order's replies and task result
   --out <dir>                   download directory; an existing file is never
                                 replaced (default: ".")

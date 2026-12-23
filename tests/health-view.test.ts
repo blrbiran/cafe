@@ -83,6 +83,6 @@ describe("machines check names a protocol refusal", () => {
   it("keeps the plain offline line for a machine that was not refused", () => {
     const c = machines({ offlineMachines: [{ host: "desk", displayName: "Desk" }] });
     expect(c.detail).toBe("offline: Desk");
-    expect(c.next).toBe("cafe daemon status");
+    expect(c.next).toMatch(/^start cafe there, or remove .*: cafe host forget <host>$/);
   });
 });

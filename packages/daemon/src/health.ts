@@ -285,15 +285,15 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   return checks;
 }
 
-/**
- * Round 171 (walkthrough P2-2): offline machines, and for one this machine refused for running another
- * protocol, why and what to do (`refusedMachineNext`, the shared protocol wording).
- */
 /** Shared with a doctor that finds no daemon and reads config.yml itself. */
 export function configKeysCheck(unknown: string[]): Check[] {
   return unknown.length ? [{ name: "config-keys", level: "warn", detail: unknown.join("; "), next: "correct or remove them in config.yml" }] : [];
 }
 
+/**
+ * Round 171 (walkthrough P2-2): offline machines, and for one this machine refused for running another
+ * protocol, why and what to do (`refusedMachineNext`, the shared protocol wording).
+ */
 function machinesCheck(offline: DoctorSnapshot["offlineMachines"], encrypted: boolean): Check {
   const name = (d: DoctorSnapshot["offlineMachines"][number]) => d.displayName ?? d.host;
   const refused = offline.filter((d) => d.refused);

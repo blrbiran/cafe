@@ -201,8 +201,9 @@ export class Artifacts {
     if (!a.host || a.host === this.deps.host) return;
     const existing = this.deps.store.artifacts.get(a.id);
     if (existing?.threadId === threadId && existsSync(this.path(existing, threadId))) return;
-    // Written beside the uploads first: a blob appears in its Thread complete or not at all.
-    const part = join(this.ensureDir(), `${a.id}-${randomUUID()}.part`);
+    // Written beside the uploads first: a blob appears in its Thread complete or not at all. Named after
+    // no attachment, so what a crash leaves behind counts as an orphan.
+    const part = join(this.ensureDir(), `pull-${randomUUID()}.part`);
     const path = this.path(a, threadId);
     try {
       const got = await receiveUpload(Readable.fromWeb(await this.open({ id: a.id, host: a.host })), createWriteStream(part), a.size);

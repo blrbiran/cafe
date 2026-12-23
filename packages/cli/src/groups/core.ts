@@ -377,8 +377,8 @@ program
   .option("--limit <n>", "events per page", integerOption(1))
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
-  .addOption(new DependentOption("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks").needs("children"))
-  .addOption(new Option("--order <orderId>", "show this exact Order's replies and task result").conflicts(["download", "children", "before", "limit", "heartbeat"]))
+  .option("--children-cursor <threadId>", "fetch the next page of linked tasks (implies --children)")
+  .addOption(new Option("--order <orderId>", "show this exact Order's replies and task result").conflicts(["download", "children", "childrenCursor", "before", "limit", "heartbeat"]))
   .addOption(new DependentOption("--out <dir>", "download directory; an existing file is never replaced").default(".").needs("download"))
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
   .action(async (id: string, o) => {
