@@ -72,9 +72,11 @@ export function git(args, cwd) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-/** The merge base with main (or the given ref). */
+/** The merge base with main (or the given ref). A checkout of a tag, as in a release run, has no local
+ *  `main`, only `origin/main`. */
 export function mergeBase(cwd, ref = "main") {
-  return git(["merge-base", "HEAD", ref], cwd);
+  const local = git(["for-each-ref", "--format=%(refname)", `refs/heads/${ref}`, `refs/remotes/origin/${ref}`], cwd).split("\n")[0];
+  return git(["merge-base", "HEAD", local || ref], cwd);
 }
 
 /** The commit an A/B script compares against: the merge base with `ref`, or, on that branch itself
