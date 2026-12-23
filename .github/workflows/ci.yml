@@ -83,7 +83,12 @@ jobs:
       - if: runner.os == 'Linux'
         # The runner's user manager is up; linger keeps it from going away between steps.
         run: sudo loginctl enable-linger "$USER" && echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-      - run: node scripts/check-native-service.ts --real-service
+      # #473: the versions Cafe's read-only table is tested with (READONLY_RUNTIMES); OMP runs on Bun.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: npm install -g @earendil-works/pi-coding-agent@1.7.0 @oh-my-pi/pi-coding-agent@19.4.1 && pi --version && omp --version
+      - run: node scripts/check-native-service.ts --real-service --runtimes pi,omp
 
   hub-follow:
     # Round 171/172 (#27): a child follows its hub's release by itself, on real releases built from this

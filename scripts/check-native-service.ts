@@ -5,12 +5,15 @@
 //
 //   node scripts/check-native-service.ts --real-service     # refuses when a cafe service is installed
 //
+// With `--runtimes pi,omp` it also starts a read-only member on each named runtime (which must be on PATH)
+// from the job's daemon in an empty Home, and again after a restart (#473). No model is called.
+//
 // Each check prints one `ok`/`FAIL` line; the exit code is non-zero when any check failed.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,6 +24,10 @@ if (!process.argv.includes("--real-service")) {
   console.error("This check installs the real cafe autostart job (dev.cafe.daemon / cafe.service).\nRun it only on a CI runner or a throwaway VM: node scripts/check-native-service.ts --real-service");
   process.exit(2);
 }
+
+const runtimesAt = process.argv.indexOf("--runtimes");
+const runtimes = runtimesAt < 0 ? [] : (process.argv[runtimesAt + 1] ?? "").split(",").filter(Boolean);
+if (runtimesAt >= 0 && (!runtimes.length || runtimes.some((name) => name !== "pi" && name !== "omp"))) throw new Error("--runtimes takes pi, omp or pi,omp");
 
 const uid = process.getuid!();
 const label = platform === "darwin" ? "dev.cafe.daemon" : "cafe.service";
@@ -120,6 +127,51 @@ try {
     if (platform === "linux") expect(job().enabled, "the unit is not enabled at login");
     return `pid ${h.pid}`;
   });
+
+  if (runtimes.length) {
+    const dirOf = (runtime: string) => join(work, `${runtime}-member`);
+    /** Every member online under the job's daemon, with the supervisor's own seconds and worker PIDs. */
+    const online = async () => {
+      const from = Date.now();
+      const { pid } = await managed();
+      const pids = new Map<string, number>();
+      try {
+        await until("the read-only members to register", 90_000, async () => {
+          const agents = await (await fetch(`http://127.0.0.1:${port}/api/agents`)).json() as Array<{ name: string; status: string }>;
+          return runtimes.every((r) => agents.some((a) => a.name === `${r}-member` && a.status !== "offline")) || undefined;
+        });
+        const list = cafe("--json", "barista", "list");
+        const workers = JSON.parse(list.stdout) as Array<{ dir: string; pid?: number; state?: string }>;
+        for (const runtime of runtimes) {
+          const worker = workers.find((w) => basename(w.dir) === `${runtime}-member`);
+          expect(worker?.state === "running" && worker.pid, `${runtime}: ${list.out}`);
+          pids.set(runtime, worker.pid);
+        }
+      } catch (err) {
+        throw new Error(`${(err as Error).message}: ${cafe("barista", "list").out}`);
+      }
+      expect((await managed()).pid === pid, "the daemon was replaced meanwhile");
+      return { pids, seconds: Math.round((Date.now() - from) / 100) / 10 };
+    };
+    await check(`read-only ${runtimes.join(" and ")} members start from the job's daemon, and again after a restart`, async () => {
+      for (const runtime of runtimes) {
+        mkdirSync(dirOf(runtime));
+        writeFileSync(join(dirOf(runtime), ".cafe"), `name: ${runtime}-member\ndescription: read-only runtime under the service job\nrole: barista\n`);
+        const r = cafe("barista", "start", "--dir", dirOf(runtime), "--agent", runtime);
+        expect(r.code === 0, show(r));
+      }
+      const cold = await online();
+      const restarted = cafe("daemon", "restart");
+      expect(restarted.code === 0, show(restarted));
+      const again = await online();
+      for (const runtime of runtimes) expect(again.pids.get(runtime) !== cold.pids.get(runtime), `${runtime} kept its old process`);
+      for (const runtime of runtimes) {
+        const r = cafe("barista", "stop", "--dir", dirOf(runtime));
+        expect(r.code === 0, show(r));
+      }
+      return `online after ${cold.seconds} s, after the restart ${again.seconds} s`;
+    });
+  }
 
   await check("a crashed daemon is restarted by the service manager", async () => {
     const before = (await managed()).pid;
