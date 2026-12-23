@@ -1,10 +1,15 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream } from "node:stream/web";
 import type { Attachment, Order } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
 import type { Store } from "./store.ts";
 import type { StoredArtifact } from "./store/artifacts.ts";
+import { receiveUpload } from "./api/artifact-upload.ts";
+import { describeFetchError } from "./net-errors.ts";
+import type { HostRequestInit } from "./net/host-fetch.ts";
 
 /**
  * Round 88 (#319 v6 P1.2): attachments, one owner.
@@ -12,7 +17,7 @@ import type { StoredArtifact } from "./store/artifacts.ts";
  * Moved verbatim out of `daemon.ts` (`attachmentLimits` … `pullAttachment`, plus the staged/pull
  * queue and the orphan GC). The rules did not change; what changed is that the 9k-line class no
  * longer carries blob lifecycles. Everything here depends on the Store and on three injections
- * from the daemon: where to write logs, which URL another Host is reachable at, and whether the
+ * from the daemon: where to write logs, how to send another Host a request, and whether the
  * daemon is stopping (a network completion must not modify a successor's Home).
  */
 
@@ -51,9 +56,8 @@ export interface ArtifactDeps {
   store: Store;
   host: string;
   attachments: { maxMb: number; threadMaxMb: number; maxCount: number };
-  token?: string;
-  /** The HTTP base another Host can download from, or undefined when that Host is unknown. */
-  originOf(host: string): string | undefined;
+  /** One HTTP request to another Host; address, encryption and token are the daemon's business. */
+  request(host: string, path: string, init: HostRequestInit): Promise<Response>;
   log(message: string): void;
   isStopping(): boolean;
 }
@@ -177,28 +181,40 @@ export class Artifacts {
     for (const a of order.attachments ?? []) await this.pull(a, order.threadId);
   }
 
+  /** Open the download of a blob another Host holds. Every failure is `attachment_unavailable`, with the reason. */
+  async open(a: { id: string; host: string }): Promise<ReadableStream> {
+    const unavailable = (why: string) => new RpcError("attachment_unavailable", `cannot download the attachment from ${a.host}: ${why}`);
+    let res: Response;
+    try {
+      res = await this.deps.request(a.host, `/api/artifacts/${encodeURIComponent(a.id)}`, { signal: AbortSignal.timeout(ATTACHMENT_PULL_TIMEOUT_MS) });
+    } catch (err) {
+      throw unavailable(describeFetchError(err, a.host).error);
+    }
+    if (res.ok && res.body) return res.body as ReadableStream;
+    await res.body?.cancel();
+    throw unavailable(res.status === 404 ? "it no longer has the file" : `it answered HTTP ${res.status}`);
+  }
+
   /** Pull one remote attachment into this Thread's directory (also used by the pull-later queue). */
   async pull(a: Attachment, threadId: string): Promise<void> {
     if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
     if (!a.host || a.host === this.deps.host) return;
     const existing = this.deps.store.artifacts.get(a.id);
     if (existing?.threadId === threadId && existsSync(this.path(existing, threadId))) return;
-    const base = this.deps.originOf(a.host);
-    if (!base) throw new Error(`origin host ${a.host} is not known to this daemon`);
-    const res = await fetch(`${base}/api/artifacts/${encodeURIComponent(a.id)}`, {
-      headers: this.deps.token ? { authorization: `Bearer ${this.deps.token}` } : {},
-      signal: AbortSignal.timeout(ATTACHMENT_PULL_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`origin ${a.host} returned HTTP ${res.status}`);
-    const bytes = Buffer.from(await res.arrayBuffer());
-    // Network completion from a stopped daemon must not modify a successor's Home.
-    if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
-    if (bytes.length !== a.size) throw new Error(`attachment ${a.id}: expected ${a.size} bytes, got ${bytes.length}`);
-    const sha = createHash("sha256").update(bytes).digest("hex");
-    if (sha !== a.sha256) throw new Error(`attachment ${a.id}: sha256 mismatch`);
+    // Written beside the uploads first: a blob appears in its Thread complete or not at all.
+    const part = join(this.ensureDir(), `${a.id}-${randomUUID()}.part`);
     const path = this.path(a, threadId);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, bytes);
+    try {
+      const got = await receiveUpload(Readable.fromWeb(await this.open({ id: a.id, host: a.host })), createWriteStream(part), a.size);
+      // Network completion from a stopped daemon must not modify a successor's Home.
+      if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
+      if (got.size !== a.size) throw new Error(`attachment ${a.id}: expected ${a.size} bytes, got ${got.size}`);
+      if (got.sha256 !== a.sha256) throw new Error(`attachment ${a.id}: sha256 mismatch`);
+      mkdirSync(dirname(path), { recursive: true });
+      renameSync(part, path);
+    } finally {
+      rmSync(part, { force: true });
+    }
     this.deps.store.artifacts.put({ id: a.id, threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: Date.now() });
   }
 

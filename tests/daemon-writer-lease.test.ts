@@ -377,7 +377,7 @@ it("does not let a predecessor save an in-flight attachment after the Home has a
   const opts = { home: dir, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {} };
   const first = await runDaemon(opts);
   cleanups.push(first.stop);
-  vi.spyOn(first.daemon, "artifactOrigin").mockReturnValue(`http://127.0.0.1:${address.port}`);
+  vi.spyOn(first.daemon, "hostRequest").mockImplementation((_host, path) => fetch(`http://127.0.0.1:${address.port}${path}`));
   const text = "body held until after restart";
   const pull = first.daemon.artifacts.pull({ id: "held", host: "origin", name: "test.txt", mime: "text/plain",
     size: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") }, "test-thread");

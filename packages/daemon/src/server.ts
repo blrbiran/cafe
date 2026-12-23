@@ -998,15 +998,9 @@ const ROUTES: Route[] = [
     const stored = daemon.store.artifacts.get(id);
     if (!stored) throw new RpcError("not_found", `unknown attachment ${id}`);
     if (stored.host === daemon.host) throw new RpcError("not_found", `attachment ${id} is no longer on this host`);
-    const base = daemon.artifactOrigin(stored.host);
-    if (!base) throw new RpcError("attachment_unavailable", `origin host ${stored.host} is not known`);
-    const r = await fetch(`${base}/api/artifacts/${encodeURIComponent(id)}`, {
-      headers: daemon.config.token ? { authorization: `Bearer ${daemon.config.token}` } : {},
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!r.ok || !r.body) throw new RpcError("attachment_unavailable", `origin ${stored.host} returned HTTP ${r.status}`);
+    const body = await daemon.artifacts.open(stored);
     res.writeHead(200, artifactHeaders(stored));
-    await pipeline(Readable.fromWeb(r.body as import("node:stream/web").ReadableStream), res);
+    await pipeline(Readable.fromWeb(body), res);
     return;
   } },
   // Spec 2026-12-19 one person §4.2: link a browser to the person on this Home. Minting needs the

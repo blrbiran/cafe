@@ -56,6 +56,7 @@ import {
   pinnedDialAddress,
   verifiedDialAddress,
 } from "./net/addresses.ts";
+import { hostFetch, type HostRequestInit } from "./net/host-fetch.ts";
 import { discoverRoots } from "./discovery.ts";
 import type { TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
@@ -843,8 +844,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         store: this.store,
         host: this.host,
         attachments: this.config.attachments,
-        ...(this.config.token ? { token: this.config.token } : {}),
-        originOf: (host) => this.artifactOrigin(host),
+        request: (host, path, init) => this.hostRequest(host, path, init),
         log: (m) => this.log(m),
         isStopping: () => this.stopped,
       });
@@ -1517,44 +1517,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * `fetch` for another Daemon's API. An `https://` target is verified against *this network's* CA
-   * explicitly (and its SAN, by Node's default identity check), not the process-wide trust store,
-   * which holds one extra CA at a time and would make a probe depend on whichever Daemon set it last.
+   * One HTTP request to another machine. The caller names the machine, never an address: which address,
+   * whether it is encrypted and the network token are decided here only. An attachment download that
+   * built its own `http://` address failed on the TLS port, and sent the token and the file in the clear
+   * to a hub's plaintext port (#535).
    */
-  private async daemonFetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {}): Promise<{ ok: boolean; status: number; json(): Promise<any> }> {
-    if (!url.startsWith("https://") || !this.tlsContext) return fetch(url, init);
-    const { request } = await import("node:https");
-    const u = new URL(url);
-    return new Promise((resolve, reject) => {
-      const req = request(
-        { host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port), path: u.pathname + u.search, method: init.method ?? "GET", headers: init.headers, ca: this.tlsContext!.ca, servername: /^[\d.]+$|:/.test(u.hostname) ? undefined : u.hostname },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("end", () => {
-            // Round 91 (#319 v8 A1): this hand-built request deliberately does NOT send
-            // `accept-encoding`, so the response is never compressed and `text` is always plain JSON.
-            // If that ever changes, decompress here the way `pinnedRootRequest` does — a gzipped body
-            // would reach `JSON.parse` as binary and fail as an opaque syntax error.
-            const text = Buffer.concat(chunks).toString("utf8");
-            const status = res.statusCode ?? 0;
-            resolve({ ok: status >= 200 && status < 300, status, json: async () => JSON.parse(text) });
-          });
-          res.on("error", reject);
-        },
-      );
-      req.on("error", reject);
-      if (init.signal) {
-        if (init.signal.aborted) req.destroy(init.signal.reason as Error);
-        init.signal.addEventListener("abort", () => req.destroy(init.signal!.reason as Error), { once: true });
-      }
-      req.end(init.body);
-    });
+  async hostRequest(host: string, path: string, init: HostRequestInit = {}): Promise<Response> {
+    const address = this.dialAddress(host, this.daemons().find((d) => d.host === host));
+    if (!address) throw new Error(`no address is known for ${host}`);
+    return this.requestAt(address, path, init);
   }
 
-  /** `http(s)://host:port` for a Daemon's HTTP API, following the same rule as `resolveDaemonUrl`. */
-  private async httpBase(addr: string): Promise<string> {
-    return (await this.resolveDaemonUrl(addr)).replace(/^ws/, "http");
+  /** `hostRequest` for an address that is still being proven, or that must be exactly this one. */
+  private async requestAt(address: string, path: string, init: HostRequestInit = {}): Promise<Response> {
+    const url = `${(await this.resolveDaemonUrl(address)).replace(/^ws/, "http")}${path}`;
+    const headers = { ...(this.config.token ? { authorization: `Bearer ${this.config.token}` } : {}), ...init.headers };
+    return hostFetch(url, { ...init, headers }, this.tlsContext?.ca);
   }
 
   /** `ws` client options for a Daemon link: trust exactly the network's CA, never disable verification. */
@@ -3565,7 +3543,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The pinned address if a person set one; also the only child address worth broadcasting. */
   private pinnedAddress(host: string): string | undefined {
-    return pinnedDialAddress(this.config.pinnedDaemons[host], !!this.tlsContext?.network, this.tlsEndpoints);
+    return this.shownAddress(this.config.pinnedDaemons[host]);
+  }
+
+  /** A main address as it may be shown and dialled: its `wss://` endpoint once that is known (#92). */
+  private shownAddress(address: string | undefined): string | undefined {
+    return pinnedDialAddress(address, !!this.tlsContext?.network, this.tlsEndpoints);
   }
 
   /** A child address proven reachable from this Host (see `verifiedDialAddress`). */
@@ -3573,10 +3556,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return verifiedDialAddress(this.pinnedAddress(host), this.config.knownDaemons[host], !!this.tlsContext?.network);
   }
 
-  /** Where to dial `host` directly: its pin, its record, the configured Root, then the last known address. */
+  /** Where to dial `host` directly: its pin, its record, the configured Root, then an address learned earlier. */
   private dialAddress(host: string, rec: DaemonRecord | undefined): string | undefined {
     const root = host === "root" ? this.rootAddressSetting.address : undefined;
-    return this.pinnedAddress(host) || rec?.url || (root ? `ws://${root}` : undefined) || this.config.knownDaemons[host];
+    return this.pinnedAddress(host) || rec?.url || this.shownAddress(root) || this.config.knownDaemons[host] || this.linkTable.urlOf(host);
   }
 
   /** What another Host actually remembered for `host`, for tests and diagnosis. */
@@ -3609,10 +3592,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const address = url.replace(/^wss?:\/\//, "");
     const started = Date.now();
     try {
-      const res = await this.daemonFetch(`${await this.httpBase(url)}/api/health`, {
-        headers: { authorization: `Bearer ${this.config.token}` },
-        signal: AbortSignal.timeout(2500),
-      });
+      const res = await this.requestAt(url, "/api/health", { signal: AbortSignal.timeout(2500) });
       if (!res.ok) {
         const failure = { error: res.status === 401 ? "unauthorized: the hosts use different tokens" : `HTTP ${res.status}`, code: res.status === 401 ? "UNAUTHORIZED" : `HTTP_${res.status}` };
         return (await this.uplinkAlive(host)) ? viaUplink(failure, address) : { host, online: false, address, ...failure };
@@ -3650,9 +3630,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!url) throw new RpcError("not_found", `no daemon '${host}'`);
     const me = this.mainAddress();
     try {
-      await this.daemonFetch(`${await this.httpBase(url)}/api/root`, {
+      await this.requestAt(url, "/api/root", {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${this.config.token}` },
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({ root: me }),
         signal: AbortSignal.timeout(2000),
       });
@@ -8510,10 +8490,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Remember the address in the form it is dialled: a pin on a TLS network becomes `wss://` (#92).
       url = await this.resolveDaemonUrl(url);
       if (this.config.knownDaemons[host] === url) return { verified: true };
-      const res = await this.daemonFetch(`${url.replace(/^ws/, "http")}/api/health`, {
-        headers: { authorization: `Bearer ${this.config.token}` },
-        signal: AbortSignal.timeout(2000),
-      });
+      const res = await this.requestAt(url, "/api/health", { signal: AbortSignal.timeout(2000) });
       if (!res.ok) {
         const error = res.status === 401 ? "unauthorized: the hosts use different tokens" : `HTTP ${res.status}`;
         this.log(`not saving ${host} address ${url}: ${error}`);
@@ -8553,9 +8530,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (let next = targets.shift(); next; next = targets.shift()) {
         const [host, url] = next;
         try {
-          const res = await this.daemonFetch(`${await this.httpBase(url)}/api/root`, {
+          const res = await this.requestAt(url, "/api/root", {
             method: "POST",
-            headers: { "content-type": "application/json", authorization: `Bearer ${this.config.token}` },
+            headers: { "content-type": "application/json" },
             body: JSON.stringify({ root: me }),
             signal: AbortSignal.timeout(1500),
           });
@@ -8901,14 +8878,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Review (Round 98 #3): an acknowledgement is the Root's, on this connection; a later Root (or the
     // same one after a restore) is published to again on connect, and only its answer counts.
     if (!online) this.rosterAcked.clear();
-    const rootAddr = this.rootConnectedAddr ?? this.rootAddressSetting.address;
-    const rec: DaemonRecord = this.daemonRecords.get("__root__") ?? { host: this.rootHost ?? "root", hostId: this.rootHost, aliases: [], legacyAliases: [], url: rootAddr ? `ws://${rootAddr}` : "", isRoot: true, online, lastSeenAt: Date.now() };
+    const url = this.shownAddress(this.rootConnectedAddr ?? this.rootAddressSetting.address) ?? "";
+    const rec: DaemonRecord = this.daemonRecords.get("__root__") ?? { host: this.rootHost ?? "root", hostId: this.rootHost, aliases: [], legacyAliases: [], url, isRoot: true, online, lastSeenAt: Date.now() };
     rec.online = online;
     if (this.rootHost) rec.host = this.rootHost;
     if (this.rootDisplayName) rec.displayName = this.rootDisplayName;
     if (online) rec.version = this.rootVersion;
     // Show where the uplink actually is, not only what the file says: after a move they differ (#104).
-    rec.url = rootAddr ? `ws://${rootAddr}` : "";
+    rec.url = url;
     rec.lastSeenAt = Date.now();
     if (online) rec.connectedAt = Date.now();
     else this.rootConnectedAddr = undefined;
@@ -9207,14 +9184,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         child.notify(Methods.rootMoved, movedParams, movedJson);
       }
     }
-  }
-
-  /** Where another Host can be reached for an artifact download (or undefined when unknown). */
-  artifactOrigin(host: string): string | undefined {
-    if (host === this.host) return `http://127.0.0.1:${this.config.port}`;
-    const d = this.daemons().find((x) => x.host === host || x.displayName === host || x.aliases.includes(host));
-    const url = d?.url ?? this.linkTable.urlOf(host);
-    return url?.replace(/^ws(s?):\/\//, "http$1://").replace(/\/ws$/, "");
   }
 
   /** What the running process is actually using (for `cafe config diff`); never includes the token. */

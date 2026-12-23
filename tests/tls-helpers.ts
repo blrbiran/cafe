@@ -129,7 +129,7 @@ export async function startEnrolledChild(
     ...(opts.timing ? { timing: opts.timing } : {}),
     ...(opts.log ? { log: opts.log } : {}),
     home,
-    config: { ...(opts.config ?? {}), root: root.addr, security },
+    config: { root: root.addr, ...(opts.config ?? {}), security },
   });
 }
 /** SHA-256 of a certificate's public key (SPKI DER): the identity a renewal must keep. */
