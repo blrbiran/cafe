@@ -4,6 +4,32 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 180 — 扩展与启动诊断、入网防护和附件限流
+
+**接续入口。** 优先完成 #519 的已使用 Home 切换；见[独立评审规格及 §3 裁定](../superpowers/specs/2026-12-22-cafe-recoverable-join-design.md)和[实施计划](../superpowers/plans/2026-12-22-cafe-recoverable-join.md)。#516 独立见[规格](../superpowers/specs/2026-12-22-cafe-attachment-admission-design.md)和[计划](../superpowers/plans/2026-12-22-cafe-bounded-attachment-upload.md)。协议仍为 10、schema v14；未发布 npm，未修改外部台账，未调用付费模型。代码提交、远端、服务是否部署要分别核对，不用版本号猜构建。
+
+**已实施。** #519 检查从同名冲突扩到已用明文/TLS Home、改名邀请以及只余删除或日志证据的库：首次入网在兑换前和发布前通过 Home 写者租约检查，拒绝时不覆盖活跃 TLS 或 config；正常新 Home 和已认证重登保留。#528 默认 TLS 尝试双栈并在缺少系统支持时退回 IPv4，明文和本机管理不扩展；邀请、Web、root show、doctor 按实际监听解释不兼容的直连地址，显式转发端口仍是候选。#529 托管和直接启动保留同一条最新有界诊断的修复建议。#527/#521 默认安装/卸载检测到的 Pi/OMP，显式请求逐目标结算，失败非零并保留成功项，未知命令 Agent 拒绝。#502 频道搜索在连接前校验并复用服务端过滤。#510 CLI 空白参数、文件/标准输入和 notice 在创建或上传前拒绝。#504 覆写回执带准确 Thread/Order/event/target/final，旧服务没给完整回执时提示先查原单，不建议盲重试。#517 HTTP 精确目标错配走同一提示，保留已关闭、其他 Host 和权限分支。
+
+**未完成 / 未处理。** #519 未启用任何已用 Home 的成功切换或自动交接。下一步先实现凭据代际准备和 durable 选择点、已验证历史命名空间、旧写者/回退栅栏，再启用同一发布的原地交接，不能仅靠 slug 推断归属或按名字覆盖。#516 已落地 HTTP 上传背压和 CLI 提交前的附件清单预检（使用 SQLite 聚合现存大小，真实提交仍校验）；没有持久预约、总暂存上限和过期/孤儿报告回收的统一保障。并发或传输中断仍可能留下暂存，不能凭失败回包删文件。其余未处理：#499 剩余路由诊断、#503、#505、#506、#507、#508、#509、#511、#514、#520、#522、#523、#524、#525。其余低优先级入口不要顺手扩大范围。
+
+**验证。** 最初整套的帮助快照、端口竞争夹具及显式 API 路由清单已按新增行为更新。后续一轮的 `release-route` 报运行期间文件发生变化，单文件重跑通过；最终源码的全量测试 3210 通过、3 跳过、0 失败。附件审查补了一条可读特殊文件兼容用例，定向 36/36；类型检查、Web 构建和规则路由 74/74 通过。写页门禁 182.642 页/单、无增长；多主机三轮各 211 例，两侧均零失败；隔离安装包冒烟通过，实际验证 Pi 1.7.0、OMP 19.4.1 只读注册。以上均无付费模型。远端 CI 的 verify（Node 22/24）、Ubuntu 原生服务、hub-follow、claude-plugin 均通过；两个 macOS 原生服务 job 起初因 GitHub 托管 `macos-latest` arm64 runner 容量不足一直未分配到机器而取消（GitHub 注解：`The job was not acquired by Runner of type hosted even after multiple attempts`，没有执行任何步骤，不是本批代码失败）。已把 macOS 原生服务矩阵固定到 `macos-15-intel`，修正后的完整 CI 全绿，包括两个 macOS 原生服务 job。
+
+**继续等现场。** #376/#474 等双端闭库副本、读取授权和原 Thread/Order ID：先含取消的一单，再核其余三单的原路由和终态；诊断和游标不能替代事件实存。#473 等获准的隔离 Linux systemd 用同一包和空 Home 验证真实 Pi/OMP、MainPID、health 与精确注册实例。#457 随维护者发布后做干净安装及两机复验。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#519｜继续部分解决。拒绝发生在旧配置及活跃凭据被覆盖之前；复验同名、改名、旧 leaf 缺失、明文 Home 有旧历史或已删除旧单，以及新 Home 首次和已认证 Host 重登。完整切换、原地自动完成及旧历史隔离仍待实现；不要把按名字替换旧行作为验收。
+#516｜建议部分解决。ask/reply 在确知数量、单文件或本机 Thread 累计超限时先拒绝，服务器写入支持背压。并发变化、失败后有界回收及 artifacts report/gc 可查待后续；按实际传输、磁盘和行数验收。
+#528｜建议可复验。IPv6 明确公布地址走真实 TLS，IPv4 管理保留；不兼容直连或只能生成 loopback 的 IPv6 自动候选给提示，不产生不可用邀请。外部转发按显式配置，双机 IPv6 LAN 待现场验收。
+#529｜建议可复验。直接和托管启动包含同一故障原因、日志路径和修复步骤，JSON 使用 next 字段；不读本次启动前的错误。
+#527/#521｜建议可复验。缺显式 OMP 或子进程失败非零，JSON 逐目标列结果；只装 Pi 时默认不因缺 OMP 失败；命令安装/卸载拒绝未知 Agent，预览不写。
+#504｜建议可复验。覆写返回实际记录的 Thread、Order、事件、目标、是否最终；旧服务无精确回执时返回 invalid_receipt，提示读原单确认而非重复执行。
+#502/#510｜建议可复验。裸频道名与 #name 在 CLI 搜索同义，非法名连接前拒绝；空白正文统一 empty_body，不唤醒 worker，非空正文原样保存。
+#517｜建议按 HTTP 范围可复验。目标错配统一 order_not_in_thread，显示原双 ID 和当前 Order，不自动改写目标；合法历史单和已关闭语义不变。#511/#525 独立保留。
+#376/#474/#473｜保持原状态等待已约定现场证据。#457 随发布复验。#482 自然窗口观察。#492 不改退出码。#495 不猜 Order，等稳定现场。
+```
+
 ### Round 179 — 入网保护、有效凭据和报告回执
 
 **接续入口。** 本轮已验证改动按维护者后续指示快进合入本地 `main`，保留 `round-179`，未推送或部署。继续按 [实施计划](../superpowers/plans/2026-12-22-cafe-join-and-receipts.md) 和 [独立评审规格](../superpowers/specs/2026-12-22-cafe-join-and-receipts-design.md) 完成 #519 的旧身份切换。协议 10、schema v14 不变；线上 daemon 仍是 Round 178。外部台账未改，未发布 npm。

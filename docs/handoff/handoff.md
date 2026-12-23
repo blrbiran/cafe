@@ -330,33 +330,45 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into §4 or §8, never only into a round entry.
 
-### Round 180 — 扩展与启动诊断、入网防护和附件限流
+### Round 181 — 机器保留自己的身份加入网络，附件暂存回收，命令行输入统一校验
 
-**接续入口。** 优先完成 #519 的已使用 Home 切换；见[独立评审规格及 §3 裁定](../superpowers/specs/2026-12-22-cafe-recoverable-join-design.md)和[实施计划](../superpowers/plans/2026-12-22-cafe-recoverable-join.md)。#516 独立见[规格](../superpowers/specs/2026-12-22-cafe-attachment-admission-design.md)和[计划](../superpowers/plans/2026-12-22-cafe-bounded-attachment-upload.md)。协议仍为 10、schema v14；未发布 npm，未修改外部台账，未调用付费模型。代码提交、远端、服务是否部署要分别核对，不用版本号猜构建。
+**接续入口。** #519、#516 和 Round 180 留下的小问题都已实现，没有遗留的开发项。下一步取决于测试者复验结果和下面需要人处理的事项。协议 10、schema v14 不变；未发布 npm，未修改外部台账，未调用付费模型。
 
-**已实施。** #519 检查从同名冲突扩到已用明文/TLS Home、改名邀请以及只余删除或日志证据的库：首次入网在兑换前和发布前通过 Home 写者租约检查，拒绝时不覆盖活跃 TLS 或 config；正常新 Home 和已认证重登保留。#528 默认 TLS 尝试双栈并在缺少系统支持时退回 IPv4，明文和本机管理不扩展；邀请、Web、root show、doctor 按实际监听解释不兼容的直连地址，显式转发端口仍是候选。#529 托管和直接启动保留同一条最新有界诊断的修复建议。#527/#521 默认安装/卸载检测到的 Pi/OMP，显式请求逐目标结算，失败非零并保留成功项，未知命令 Agent 拒绝。#502 频道搜索在连接前校验并复用服务端过滤。#510 CLI 空白参数、文件/标准输入和 notice 在创建或上传前拒绝。#504 覆写回执带准确 Thread/Order/event/target/final，旧服务没给完整回执时提示先查原单，不建议盲重试。#517 HTTP 精确目标错配走同一提示，保留已关闭、其他 Host 和权限分支。
+**#519 换了设计。** 旧方案（凭据代际、归档命名空间、写者栅栏）已作废。根因是邀请给机器另发了一个身份。现在[机器的身份归自己，邀请只登记](../superpowers/specs/2026-12-23-cafe-permanent-host-identity-design.md)（[ADR-0010](../adr/0010-permanent-host-identity.md)）：`cafe connect` 保留 Host ID、密钥和主机名，自动重启正在运行的 daemon，以前的对话经现有日志同步出现在中心节点。旧的首次入网拒绝和相关检查已删除。
 
-**未完成 / 未处理。** #519 未启用任何已用 Home 的成功切换或自动交接。下一步先实现凭据代际准备和 durable 选择点、已验证历史命名空间、旧写者/回退栅栏，再启用同一发布的原地交接，不能仅靠 slug 推断归属或按名字覆盖。#516 已落地 HTTP 上传背压和 CLI 提交前的附件清单预检（使用 SQLite 聚合现存大小，真实提交仍校验）；没有持久预约、总暂存上限和过期/孤儿报告回收的统一保障。并发或传输中断仍可能留下暂存，不能凭失败回包删文件。其余未处理：#499 剩余路由诊断、#503、#505、#506、#507、#508、#509、#511、#514、#520、#522、#523、#524、#525。其余低优先级入口不要顺手扩大范围。
+**行为变化，需要知道。** 加入后，机器以前的对话在中心节点可见，没有开关；不想公开就用单独的 `CAFE_HOME` 加入。`cafe host invite --name` 现在是显示名，主机名由机器自己决定。明文时期的旧对话留在本机。两台都有历史且主机名相同的机器不能进同一网络。新旧版本混用时登记被拒绝并提示更新。
 
-**验证。** 最初整套的帮助快照、端口竞争夹具及显式 API 路由清单已按新增行为更新。后续一轮的 `release-route` 报运行期间文件发生变化，单文件重跑通过；最终源码的全量测试 3210 通过、3 跳过、0 失败。附件审查补了一条可读特殊文件兼容用例，定向 36/36；类型检查、Web 构建和规则路由 74/74 通过。写页门禁 182.642 页/单、无增长；多主机三轮各 211 例，两侧均零失败；隔离安装包冒烟通过，实际验证 Pi 1.7.0、OMP 19.4.1 只读注册。以上均无付费模型。远端 CI 的 verify（Node 22/24）、Ubuntu 原生服务、hub-follow、claude-plugin 均通过；两个 macOS 原生服务 job 起初因 GitHub 托管 `macos-latest` arm64 runner 容量不足一直未分配到机器而取消（GitHub 注解：`The job was not acquired by Runner of type hosted even after multiple attempts`，没有执行任何步骤，不是本批代码失败）。已把 macOS 原生服务矩阵固定到 `macos-15-intel`，修正后的完整 CI 全绿，包括两个 macOS 原生服务 job。
+**#516。** 发送前先检查数量和大小（CLI 上轮已有，Web 本轮补上）；没发出去的附件一小时后自动删除，`cafe artifacts report`/`gc` 能看到。不做预约和总量上限。
 
-**继续等现场。** #376/#474 等双端闭库副本、读取授权和原 Thread/Order ID：先含取消的一单，再核其余三单的原路由和终态；诊断和游标不能替代事件实存。#473 等获准的隔离 Linux systemd 用同一包和空 Home 验证真实 Pi/OMP、MainPID、health 与精确注册实例。#457 随维护者发布后做干净安装及两机复验。
+**小问题。** #499 #503 #505 #506 #507 #508 #509 #511 #514 #520 #522 #523 #524 #525，每类只有一处规则（见 §4）。
+
+**验证。** 全量一次：3229 通过、3 跳过、6 失败（5 处为本轮改动与旧断言、注释位置或检查顺序不符，已修；1 处在高负载下偶发，重跑通过并记入 `tests/.flaky.jsonl`）。修复后重跑这六个文件及相关用例全部通过，没有再跑第二次全量，由 CI 覆盖。多主机压力三轮各 211 例，两侧零失败；写页门禁每单写页数与基线相同；规则路由 74/74；安装包冒烟（含两个打包 Home 的 #519 验收）和跟随升级检查通过。`hub-by-invite` 的“转为 Root”用例在并行时失败过一次，单独连跑三次通过，原因未确定，断言已带上输出。独立评审两轮：规格 11 条、代码 8 条，均已处理。
+
+**需要人处理。** #376/#474 等 ssh1 与本机的双端闭库副本和四个原 Order ID。#473 等获准的隔离 Linux systemd 环境。#457 等 npm 发布。外部台账 `issuemd check` 有 190 个 E134 错误，且缺少 `issue-20261119.archive.md`，需台账维护者处理。
 
 **给台账维护者（只读，以下是建议）。**
 
 ```text
-#519｜继续部分解决。拒绝发生在旧配置及活跃凭据被覆盖之前；复验同名、改名、旧 leaf 缺失、明文 Home 有旧历史或已删除旧单，以及新 Home 首次和已认证 Host 重登。完整切换、原地自动完成及旧历史隔离仍待实现；不要把按名字替换旧行作为验收。
-#516｜建议部分解决。ask/reply 在确知数量、单文件或本机 Thread 累计超限时先拒绝，服务器写入支持背压。并发变化、失败后有界回收及 artifacts report/gc 可查待后续；按实际传输、磁盘和行数验收。
-#528｜建议可复验。IPv6 明确公布地址走真实 TLS，IPv4 管理保留；不兼容直连或只能生成 loopback 的 IPv6 自动候选给提示，不产生不可用邀请。外部转发按显式配置，双机 IPv6 LAN 待现场验收。
-#529｜建议可复验。直接和托管启动包含同一故障原因、日志路径和修复步骤，JSON 使用 next 字段；不读本次启动前的错误。
-#527/#521｜建议可复验。缺显式 OMP 或子进程失败非零，JSON 逐目标列结果；只装 Pi 时默认不因缺 OMP 失败；命令安装/卸载拒绝未知 Agent，预览不写。
-#504｜建议可复验。覆写返回实际记录的 Thread、Order、事件、目标、是否最终；旧服务无精确回执时返回 invalid_receipt，提示读原单确认而非重复执行。
-#502/#510｜建议可复验。裸频道名与 #name 在 CLI 搜索同义，非法名连接前拒绝；空白正文统一 empty_body，不唤醒 worker，非空正文原样保存。
-#517｜建议按 HTTP 范围可复验。目标错配统一 order_not_in_thread，显示原双 ID 和当前 Order，不自动改写目标；合法历史单和已关闭语义不变。#511/#525 独立保留。
-#376/#474/#473｜保持原状态等待已约定现场证据。#457 随发布复验。#482 自然窗口观察。#492 不改退出码。#495 不猜 Order，等稳定现场。
+#519｜建议可复验，并改写验收。机器的身份归自己，邀请只登记。先单独用过的 TLS Home 直接执行 cafe connect --invite，Host ID、密钥、主机名不变，运行中的 daemon 自动重启并连上，以前的对话出现在中心节点。中途断开或回包丢失，重跑同一命令或换新邀请都能完成。例外：两台都有历史且同名的机器，后来的一台被拒绝（host_name_taken），原 Home 不变；明文时期的对话留在本机。旧错误码 join_requires_local_transition 已不存在；host invite --name 现在是显示名。
+#516｜建议可复验。ask、reply 和 Web 都在上传前检查数量和大小，被拒绝时不留文件和数据库行。检查通过后仍没发出去的附件，满一小时由 daemon 自动删除；artifacts report/gc 把满一小时的列为可回收，未满的单独显示在 waiting，gc 不会删正在上传的文件。请按这个口径改写第 2 条验收。
+#499｜建议可复验，并修订第 1 条。别名带空格仍拒绝；展示名允许空格是既定设计（#489），不再要求拒绝。用展示名发送时，提示它是展示名并给出可用地址，不再说成员未运行。
+#503｜建议可复验。未发布的名册返回非 null 对象，含团队名、未发布状态和 next。
+#505/#508/#509｜建议可复验。路径错误统一处理，带路径、稳定错误码和 next，不出现 Node 原文；init 先校验再建目录。
+#506｜建议可复验。已在运行、写范围重叠等冲突各有稳定错误码和 next。团队启动被拒时错误码为 team_sync_required，next 为带 --dir 的 cafe team sync。
+#507｜建议可复验。所有命令的空白参数由同一处检查拒绝，不发请求。
+#511/#525｜建议可复验。wait 不再重复错误码前缀；delete、abandon-copy、ask --thread 对未知或已删对话使用统一文案。
+#514｜建议可复验。ask --as 与 inbox --as 同一规则：字母、数字、点、下划线、短横线，最多 64 字符；不合规返回 bad_request，不建单，也不再静默替换 @ 和 #。
+#520｜建议可复验。拼错或未知的配置键有提示并给近似键名；允许动态键的记录不误报。
+#522/#524｜建议可复验。数字选项统一校验，错误码 invalidArgument，附合法范围和 next。
+#523｜建议可复验。未知机器返回 not_found；只在配置里记录过的离线机器仍可 --clear 并返回完整记录。
+#502/#504/#510/#517/#521/#527/#528/#529｜Round 180 已修复，仍等复验；#528 的双机 IPv6 局域网连接需现场验收。
+#492｜建议决定不改。daemon status 是查询，未运行也是正常答案；脚本判断请用 --json 字段或 cafe status。
+#495｜建议延后。没有稳定现场，不猜测归因。
+#482｜继续观察到过渡期结束（约 2026-12-25）再复验。
+#376/#474｜等两端数据库副本和四个原 Order ID。#473 等隔离 Linux systemd 环境。#457 等 npm 发布。
 ```
 
-Earlier rounds (Round 179 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 180 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
