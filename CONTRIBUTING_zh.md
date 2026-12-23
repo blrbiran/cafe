@@ -58,9 +58,10 @@ cafe doctor
 1. 在发布提交里：设置版本号（`npm version <x.y.z> --no-git-tag-version`），写好 `docs/releases/v<x.y.z>.md`，并删除所有 `<!-- until-published -->` 标记之间的说明（用 `git grep -n until-published` 查找）。这些说明标出 `main` 已有、npm 还没有的内容，不会进入发布包。
 2. 合并到 `main`，然后推送 tag：`git tag v<x.y.z> && git push origin v<x.y.z>`。包内 README 的链接指向这个 tag。
 3. 如果 tag 与版本号不符、不在 `main` 上，或者还留有上述说明，工作流会拒绝发布。通过后，它运行 CI 的全部检查和 `npm run gate:release`：打包、安装并冒烟测试，分别使用全新的 Home 和由上一个 npm 版本创建的 Home。
-4. 在该次运行页面批准 `npm` 环境。上传的就是刚才测试过的那个包，并附带来源证明。
+4. 批准 `npm` 环境：打开该次运行，点 **Review deployments**，勾选 `npm`，再点 **Approve and deploy**。上传的就是刚才测试过的那个包，并附带来源证明。
+5. 工作流随后从 npm 重新下载这个包，确认与测试过的包一致，在全新的机器上安装并冒烟测试，再用 `docs/releases/v<x.y.z>.md` 创建 GitHub Release。如果 npm 较慢或缺少 runner，重跑失败的任务即可，不用新 tag。
 
-在 Actions 页面点 **Run workflow** 可以演练整个过程，但不会上传。`main` 上的文档只描述 `main`，不会同时描述两个版本，所以当一轮改动影响用户看到的内容时就应发布。
+在 Actions 页面点 **Run workflow** 可以演练整个过程，但不会上传，也不会创建 GitHub Release。`main` 上的文档只描述 `main`，不会同时描述两个版本，所以当一轮改动影响用户看到的内容时就应发布。
 
 所有者需要做一次的设置：
 

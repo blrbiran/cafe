@@ -12,10 +12,6 @@ The main listener defaults to 4777 and the TLS listener to 4778. The sending dae
 
 Use fresh Cafe Homes on both machines (a Cafe Home is the directory cafe keeps its state in: `~/.cafe`, or the path in `CAFE_HOME`). Install the same Cafe on both (`npm install -g @blrbiran/cafe`) and check that `cafe --version` prints the same version, 0.2.0 or later: machines on different versions cannot connect, and the one-use invitation below needs 0.2.0.
 
-<!-- until-published -->
-> **0.2.0 is not on npm yet.** Until it is, `npm install -g @blrbiran/cafe` installs 0.1.5, which cannot follow this guide: install from source on both machines ([CONTRIBUTING.md](../../CONTRIBUTING.md)).
-<!-- /until-published -->
-
 ### Machine B · Start the Hub and agent
 
 With a signed-in Codex CLI, run these commands from a repo with no `.cafe` file.

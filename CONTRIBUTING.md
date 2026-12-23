@@ -53,9 +53,10 @@ open http://127.0.0.1:4777/
 1. In the release commit: set the version (`npm version <x.y.z> --no-git-tag-version`), write `docs/releases/v<x.y.z>.md`, and delete every note between `<!-- until-published -->` markers (`git grep -n until-published`). Those notes mark what `main` has and npm does not yet; the package never ships them.
 2. Merge it to `main`, then push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`. The packaged README links to that tag.
 3. The workflow refuses a tag that does not match, is not on `main` or still has those notes. It runs the CI gate and `npm run gate:release`, which packs, installs and smoke-tests the package on a fresh Home and on a Home the newest older npm release made.
-4. Approve the `npm` environment in the run. The tarball that was tested is uploaded, with provenance.
+4. Approve the `npm` environment: open the run, **Review deployments**, tick `npm`, **Approve and deploy**. The tarball that was tested is uploaded, with provenance.
+5. The workflow then downloads the package from npm, checks that it is the tested one, installs and smoke-tests it on a clean machine, and creates the GitHub Release from `docs/releases/v<x.y.z>.md`. If npm was slow or a runner was missing, rerun the failed jobs; no new tag is needed.
 
-**Run workflow** on the Actions page rehearses all of it without uploading. The docs on `main` describe `main`, never two versions at once, so publish when a round changes what people see.
+**Run workflow** on the Actions page rehearses it: everything except the upload and the GitHub Release. The docs on `main` describe `main`, never two versions at once, so publish when a round changes what people see.
 
 One-time setup, by the owner:
 

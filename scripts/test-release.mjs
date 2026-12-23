@@ -6,6 +6,7 @@
 //   npm run test:release                  # skip the optional pi-coding-agent dependency (offline, fast)
 //   npm run test:release -- --with-optional   # also install it and check the LLM router loads
 //   npm run test:release -- --skip-build      # reuse an existing release/
+//   npm run test:release -- --from <tgz>      # test this package instead of building one
 //   npm run test:release -- --upgrade-from published   # run everything on a Home the newest older
 //                                             # npm release made (or --upgrade-from 0.1.5)
 import { execFileSync, spawn } from "node:child_process";
@@ -20,6 +21,12 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const args = new Set(argv);
 const withOptional = args.has("--with-optional");
+const fromIndex = argv.indexOf("--from");
+const from = fromIndex < 0 ? null : argv[fromIndex + 1];
+if (fromIndex >= 0 && (!from || !existsSync(from))) {
+  console.error("--from needs the .tgz to test");
+  process.exit(2);
+}
 const upgradeIndex = argv.indexOf("--upgrade-from");
 const upgradeFrom = upgradeIndex < 0 ? null : argv[upgradeIndex + 1];
 if (upgradeIndex >= 0 && (!upgradeFrom || upgradeFrom.startsWith("--"))) {
@@ -80,13 +87,15 @@ function previousRelease(name, version) {
 }
 
 try {
-  if (!args.has("--skip-build")) execFileSync("node", [join(root, "scripts/build-release.mjs")], { cwd: root, stdio: "inherit" });
-  const pkg = JSON.parse(readFileSync(join(root, "release/package.json"), "utf8"));
-
-  const packDir = join(work, "pack");
-  mkdirSync(packDir);
-  execFileSync("npm", ["pack", join(root, "release"), "--pack-destination", packDir], { stdio: "pipe" });
-  const tgz = join(packDir, readdirSync(packDir).find((f) => f.endsWith(".tgz")));
+  let tgz = from && realpathSync(from);
+  if (!tgz) {
+    if (!args.has("--skip-build")) execFileSync("node", [join(root, "scripts/build-release.mjs")], { cwd: root, stdio: "inherit" });
+    const packDir = join(work, "pack");
+    mkdirSync(packDir);
+    execFileSync("npm", ["pack", join(root, "release"), "--pack-destination", packDir], { stdio: "pipe" });
+    tgz = join(packDir, readdirSync(packDir).find((f) => f.endsWith(".tgz")));
+  }
+  const pkg = JSON.parse(execFileSync("tar", ["xOzf", tgz, "package/package.json"], { encoding: "utf8" }));
   const files = execFileSync("tar", ["tzf", tgz], { encoding: "utf8" }).split("\n").filter(Boolean);
   check("tarball contents", () => {
     for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/launch.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "dist/pi-models-worker.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])

@@ -3,7 +3,8 @@ name: release
 # Publishes @blrbiran/cafe. Push the tag `v<version>` of a commit on main; when every check has passed,
 # a maintainer approves the `npm` environment and the checked tarball is uploaded. npm trusts this
 # workflow (OIDC), so there is no token to store or rotate, and it attaches provenance by itself.
-# Running it by hand (workflow_dispatch) is a rehearsal: everything except the upload.
+# Then the package is downloaded from npm again and tested, and the GitHub Release is written.
+# Running it by hand (workflow_dispatch) is a rehearsal: everything except the upload and the Release.
 #
 # One-time setup is in CONTRIBUTING.md ("Release").
 
@@ -92,3 +93,48 @@ jobs:
           node-version: 24.22.3
           registry-url: https://registry.npmjs.org
       - run: npm publish ./*.tgz --access public
+
+  verify:
+    # What people now get from npm, on a machine that has nothing of ours. A rehearsal has uploaded
+    # nothing, so it tests the package that would have been.
+    needs: [ci, gate, publish]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.gate.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.publish.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - uses: ./.github/actions/agent-runtimes
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: tested
+      - if: needs.publish.result == 'success'
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          mkdir published
+          # npm shows a new version after a while.
+          for _ in $(seq 60); do
+            npm pack "@blrbiran/cafe@$version" --prefer-online --pack-destination published && break
+            sleep 10
+          done
+          cmp tested/*.tgz published/*.tgz || { echo "::error::npm does not serve the package that was tested"; exit 1; }
+      - run: npm run test:release -- --with-optional --from "$(ls tested/*.tgz)"
+
+  announce:
+    needs: [publish, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      # The notes start with their own title. A rerun leaves an existing Release alone.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
+          tail -n +2 "docs/releases/$GITHUB_REF_NAME.md" \
+            | gh release create "$GITHUB_REF_NAME" --verify-tag --title "Cafe ${GITHUB_REF_NAME#v}" --notes-file -

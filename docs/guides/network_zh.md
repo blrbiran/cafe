@@ -12,10 +12,6 @@
 
 两台机器都用新的 Cafe Home（Cafe Home 是 cafe 存放状态的目录：`~/.cafe`，或 `CAFE_HOME` 指定的路径）。两台都安装同一个 Cafe（`npm install -g @blrbiran/cafe`），确认 `cafe --version` 打印的版本相同且不低于 0.2.0：版本不同的机器连不上，下面的一次性邀请需要 0.2.0。
 
-<!-- until-published -->
-> **0.2.0 还没发布到 npm。** 在那之前，`npm install -g @blrbiran/cafe` 装到的是 0.1.5，走不通本指南：请在两台机器上都从源码安装（[CONTRIBUTING_zh.md](../../CONTRIBUTING_zh.md)）。
-<!-- /until-published -->
-
 ### 机器 B · 启动中心节点和 agent
 
 登录 Codex CLI 后，在还没有 `.cafe` 文件的待提问仓库中执行下面的命令。

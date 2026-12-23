@@ -20,10 +20,6 @@ For agents handling a request, use the tools already connected to your host. Kee
 
 You'll need **Node.js 22.19+** and a **signed-in Codex CLI** for this example. Go to a repo you want to ask about that doesn't have a `.cafe` file yet. The agent starts read-only.
 
-<!-- until-published -->
-> **0.2.0 is not on npm yet.** Until it is, `npm install -g @blrbiran/cafe` installs 0.1.5, which these instructions do not describe: install from source ([CONTRIBUTING.md](CONTRIBUTING.md)), or follow the [0.1.5 README](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README.md).
-<!-- /until-published -->
-
 ```bash
 npm install -g @blrbiran/cafe
 cafe init --yes --name project-agent --description "Answers questions about this project"

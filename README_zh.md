@@ -20,10 +20,6 @@ Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览�
 
 这个例子需要 **Node.js 22.19 或更新版本**，以及**已登录的 Codex CLI**。进入一个你想提问、还没有 `.cafe` 文件的仓库。这里启动的 agent 默认只读。
 
-<!-- until-published -->
-> **0.2.0 还没发布到 npm。** 在那之前，`npm install -g @blrbiran/cafe` 装到的是 0.1.5，和本文的说明对不上：请从源码安装（[CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)），或者按 [0.1.5 的 README](https://github.com/blrbiran/cafe/blob/eef4ac92b8666a46b837f9250d9207291a8bc2b3/README_zh.md) 操作。
-<!-- /until-published -->
-
 ```bash
 npm install -g @blrbiran/cafe
 cafe init --yes --name project-agent --description "回答这个项目的问题"
