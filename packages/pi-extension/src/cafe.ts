@@ -400,7 +400,7 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
 function finalReplyWasRejected(error: unknown): boolean {
   const code = (error as { code?: string } | undefined)?.code;
   return code === "not_registered" || code === "not_a_target" || code === "not_found" || code === "bad_assignment" || code === "bad_request" ||
-    code === "defer_unsupported" || code === "defer_conflict" || code === "order_closed" || code === "not_ready" || code === "unknown_method";
+    code === "defer_unsupported" || code === "defer_conflict" || code === "order_closed" || code === "order_inactive" || code === "not_ready" || code === "unknown_method";
 }
 
 interface Working {
@@ -596,7 +596,7 @@ export default function cafe(pi: ExtensionAPI) {
   const runningTools = new Map<string, string>();
   let ompAskCallId: string | undefined;
   let dialogTimer: ReturnType<typeof setTimeout> | undefined;
-  const pendingDialogDeclines = new Map<string, { reason: string; sending: boolean; replay?: OrderHandle }>();
+  const pendingDialogDeclines = new Map<string, { reason: string; sending: boolean; held?: true; replay?: OrderHandle }>();
   let draining = false;
   /**
    * #410: with a daemon that grants starts, every Order injection and every Cafe wake asks first.
@@ -671,9 +671,11 @@ export default function cafe(pi: ExtensionAPI) {
   let lastDelegationWake: string | undefined;
   /** #552: work this session handed out and still waits for, or a wake about it that has not run yet. */
   const underWay = () => asked.size > 0 || [...delegations.values()].some((d) => !d.closed);
+  /** Only an Order the model never saw is certainly not started; it may have begun one it then put off. */
+  const notStarted = (x: { held?: true }): { started?: false } => (x.held ? {} : { started: false });
   /** The next Order to start: new ones first, one that was put off only when nothing is under way. */
   function takeNext(): QueuedOrder | undefined {
-    const i = queue.findIndex((q) => !q.held);
+    const i = queue.findIndex((q) => !q.held || q.resumed); // an announced start is not taken back
     if (i >= 0) return queue.splice(i, 1)[0];
     if (wakes.length || underWay() || [...grants.values()].some((g) => g.run === undefined)) return undefined;
     return queue.shift();
@@ -686,7 +688,7 @@ export default function cafe(pi: ExtensionAPI) {
       q.resumed = true;
       return "ready";
     } catch (error) {
-      return finalReplyWasRejected(error) && (error as { code?: string }).code !== "not_registered" || (error as { code?: string }).code === "order_inactive" ? "ended" : "retry";
+      return finalReplyWasRejected(error) && (error as { code?: string }).code !== "not_registered" ? "ended" : "retry";
     }
   }
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
@@ -1077,6 +1079,27 @@ export default function cafe(pi: ExtensionAPI) {
     for (const env of buf ?? []) onThreadEvent(env);
   }
 
+  /** Subscribe again to an Order this session asked. Until that works its close cannot arrive, and Orders put off behind it wait (#552). */
+  function catchUp(c: CafeClient, threadId: string, orderId: string, retryMs = 1_000): void {
+    void c.resumeOrderResults(threadId, orderId).then((events) => {
+      for (const event of events) onThreadEvent(event);
+      void drain();
+    }).catch((error: { code?: string }) => {
+      if (shuttingDown || asked.get(threadId)?.orderId !== orderId) return;
+      if (retryMs === 1_000) ctxRef?.ui.notify(`cafe: could not resume results for ${threadId}; use /cafe thread ${threadId} to check`, "warning");
+      if (error.code === "not_found") {
+        // Not this Agent's Order any more: nothing about it will ever arrive.
+        asked.delete(threadId);
+        const del = delegations.get(threadId);
+        if (del) del.closed = true;
+        void drain();
+        return;
+      }
+      // A lost connection catches up on its own reconnect.
+      setTimeout(() => { if (client === c && c.connected && !shuttingDown && asked.get(threadId)?.orderId === orderId) catchUp(c, threadId, orderId, Math.min(retryMs * 2, 60_000)); }, retryMs).unref?.();
+    });
+  }
+
   async function drain(): Promise<void> {
     const c = client;
     if (shuttingDown || draining || current || !c || reload.pending) return;
@@ -1252,7 +1275,7 @@ export default function cafe(pi: ExtensionAPI) {
             : `the session stayed busy without processing this Order for ${Math.round(hardMs / 1000)}s`;
           withdraw(w, reason);
           // v4-30: pi never processed it (`!w.seen`), so the member did not start.
-          void persist(() => w.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
+          void persist(() => w.handle.decline(reason, { unavailable: true, ...notStarted(w) }), 3).catch(() => {});
           void drain();
           return;
         }
@@ -1280,7 +1303,7 @@ export default function cafe(pi: ExtensionAPI) {
     pending.sending = true;
     try {
       await persist(() => pendingDialogDeclines.get(id) === pending
-        ? handle.decline(pending.reason, { unavailable: true, started: false })
+        ? handle.decline(pending.reason, { unavailable: true, ...notStarted(pending) })
         : Promise.resolve(), 3);
       if (pendingDialogDeclines.get(id) === pending) pendingDialogDeclines.delete(id);
     } catch {
@@ -1295,9 +1318,9 @@ export default function cafe(pi: ExtensionAPI) {
     }
   }
 
-  function declineBehindDialog(handle: OrderHandle, open: WaitingFor): string {
+  function declineBehindDialog(handle: OrderHandle, open: WaitingFor, held?: true): string {
     const reason = waitingText(client?.record?.name ?? "this member", open).replace(/ \(since [^)]*\)$/, "");
-    pendingDialogDeclines.set(handle.order.orderId, { reason, sending: false });
+    pendingDialogDeclines.set(handle.order.orderId, { reason, sending: false, held });
     void sendDialogDecline(handle);
     return reason;
   }
@@ -1325,7 +1348,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (!declineNow && due > now) next = Math.min(next, due);
       else {
         release(w);
-        withdraw(w, declineBehindDialog(w.handle, open));
+        withdraw(w, declineBehindDialog(w.handle, open, w.held));
       }
     }
     if (next < Infinity) dialogTimer = setTimeout(checkDialog, Math.max(50, next - now));
@@ -1401,7 +1424,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!canWrite()) return;
     if (w.putOff) {
       // #552: not an answer; the Order goes on waiting. A session that is closing hands it back instead.
-      if (shuttingDown) await w.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
+      if (shuttingDown) await w.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {});
       else queue.push({ handle: w.handle, stopHeartbeat: keepAlive(w.handle, heartbeatMs()), arrivedAt: Date.now(), held: true });
       return;
     }
@@ -1453,7 +1476,7 @@ export default function cafe(pi: ExtensionAPI) {
       reason = progress || ending?.text ? "the run ended without a verified final answer" : "no answer produced";
     }
     if (progress && !failure) reason += interimStored ? " (partial answer posted as interim progress)" : " (interim progress could not be confirmed)";
-    const started = !w.seen ? false : w.sawToolWork || w.interims.length || progress ? true : undefined;
+    const started = !w.seen ? notStarted(w).started : w.sawToolWork || w.interims.length || progress ? true : undefined;
     await persist(async () => {
       if (canWrite()) await w.handle.decline(reason, { unavailable: true, started });
     }, shuttingDown ? 1 : 30).catch(() => {});
@@ -1560,7 +1583,7 @@ export default function cafe(pi: ExtensionAPI) {
         if (known.has(h.order.orderId)) return;
         known.add(h.order.orderId);
         if (dialog && cancelledManualDialog(dialog)) {
-          declineBehindDialog(h, dialog);
+          declineBehindDialog(h, dialog, h.held);
           return;
         }
         // Ack on receipt (delivery confirmation) and heartbeat while queued, so an Order
@@ -1665,14 +1688,7 @@ export default function cafe(pi: ExtensionAPI) {
         }
         // Round 97 (v13 D6): every Order still awaited — a plain or `wait: true` ask too, not only
         // collect-all — is re-subscribed and caught up; `seenIds` drops what was already handled.
-        for (const [threadId, entry] of asked) {
-          void c.resumeOrderResults(threadId, entry.orderId).then((events) => {
-            for (const event of events) onThreadEvent(event);
-            void drain();
-          }).catch(() => {
-            ctxRef?.ui.notify(`cafe: could not resume results for ${threadId}; use /cafe thread ${threadId} to check`, "warning");
-          });
-        }
+        for (const [threadId, entry] of asked) catchUp(c, threadId, entry.orderId);
       });
       try {
         await c.connect({
@@ -1771,7 +1787,7 @@ export default function cafe(pi: ExtensionAPI) {
     wakes.length = 0;
     const settlements = pending.map((q) => {
       q.stopHeartbeat();
-      return q.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
+      return q.handle.decline("agent session shutting down", { unavailable: true, ...notStarted(q) }).catch(() => {});
     });
     if (w) {
       clearTimeout(w.watchdog);
@@ -2440,9 +2456,16 @@ export default function cafe(pi: ExtensionAPI) {
     if (w.putOff) return text("This Order is already in your queue. End your turn.");
     if (w.settlement || w.finalSubmission || w.declineSubmission) throw new Error("The active Cafe Order is already settling.");
     if (w.held) throw new Error("This Order already waited and it is its turn: do it now.");
+    const from = w.handle.order.parentThreadId;
+    if (from && (asked.has(from) || (delegations.has(from) && !delegations.get(from)!.closed))) throw new Error("This question comes from the work you are waiting for: answer it now.");
     if (w.ownThreads.size) throw new Error("You already asked others for this Order, so it has started: finish it.");
     if (!underWay()) throw new Error("Nothing you delegated or asked for is unfinished, so there is nothing to wait for: do it now.");
-    await w.handle.hold(note);
+    try {
+      await w.handle.hold(note);
+    } catch (error) {
+      // A lost receipt: the asker may already read "queued", so it waits. Its start marker corrects either case.
+      if (finalReplyWasRejected(error) || (error as { code?: string }).code === "queue_unsupported") throw error;
+    }
     w.putOff = true;
     const { deadlineMs, createdAt } = w.handle.order;
     return text(`Queued. Cafe gives you this Order again when the work you handed out is finished; do nothing for it before that. End your turn.${deadlineMs === undefined ? "" : ` Its asker set a deadline (${new Date(createdAt + deadlineMs).toISOString()}); it fails if its turn has not come by then.`}`);

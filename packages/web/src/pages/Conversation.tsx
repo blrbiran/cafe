@@ -114,6 +114,7 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
     const waiting = pending.filter((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId));
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
+    if (meta.queued && meta.orderId === turn.orderId) return { tone: "info", text: t.queuedAt(names(pending.length ? pending : targets)) };
     return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
   }
   if (turn.closed?.status === "cancelled") return { tone: undefined, text: t.cancelled };

@@ -1479,7 +1479,9 @@ export class Supervisor {
     if (!members.length) return [];
     const dir = canonicalPathOrMissing(rosterDir);
     await this.teamGroupsGone(dir, members);
-    return leftoverProcesses(dir, members, this.env.CAFE_DAEMON!);
+    const found = await leftoverProcesses(dir, members, this.env.CAFE_DAEMON!);
+    // Started again meanwhile: its processes are at work.
+    return found?.filter(({ member }) => !this.workers.some((w) => w.rosterDir === dir && w.member === member));
   }
 
   holdAfterSafetyStop(rosterDir: string, member: string): void {

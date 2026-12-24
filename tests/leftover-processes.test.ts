@@ -66,6 +66,16 @@ setInterval(() => {}, 1000);
     expect(await sup.leftover(root, ["dev"])).toEqual([{ member: "dev", pid, command: "node preview.js" }]);
   });
 
+  it("does not repeat an argument that is not a script's path", async () => {
+    const ps = join(tempDir(cleanup), "ps");
+    writeFileSync(ps, `#!/bin/sh
+printf '77 curl https://user:hunter2@host'
+[ "$1" = axeww ] && printf ' CAFE_HEADLESS=1 CAFE_DAEMON=a CAFE_TEAM_DIR=/t CAFE_TEAM_MEMBER=dev'
+echo
+`, { mode: 0o755 });
+    expect(await leftoverProcesses("/t", ["dev"], "a", ps)).toEqual([{ member: "dev", pid: 77, command: "curl" }]);
+  });
+
   it("says it does not know when the process table cannot be read", async () => {
     expect(await leftoverProcesses("/nowhere", ["dev"], "127.0.0.1:1", "/nonexistent/ps")).toBeUndefined();
   });

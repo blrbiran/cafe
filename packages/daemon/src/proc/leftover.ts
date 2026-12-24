@@ -38,7 +38,8 @@ export async function leftoverProcesses(teamDir: string, members: readonly strin
       const member = pid && owner.get(Number(pid));
       if (!member || !text) return [];
       const [program, first] = text.split(/\s+/);
-      const command = [program!, ...(first && !first.startsWith("-") && !first.includes("=") ? [first] : [])].map((word) => basename(word)).join(" ");
+      // The first argument only when it reads like a script's path: a URL can carry a password.
+      const command = [program!, ...(first && /^[\w./][\w./+-]*$/.test(first) ? [first] : [])].map((word) => basename(word)).join(" ");
       return [{ member, pid: Number(pid), command }];
     });
   } catch {

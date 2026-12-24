@@ -1,5 +1,7 @@
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Methods } from "@cafe/protocol";
+import { Peer, RpcError } from "@cafe/protocol/peer";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, waitFor } from "./helpers.ts";
@@ -28,7 +30,7 @@ async function withGoal() {
   await untilClosed(s.c, goal.threadId);
   await waitFor(() => held.length === 1);
   const wake = () => s.pi.sent.find((m) => m.message.customType === "cafe-reply" && m.options?.triggerTurn && String(m.message.content).includes(`Delegated child ${child}`));
-  return { ...s, goal, child, wake, finish: (step = 0) => held[step]!.reply("done") };
+  return { ...s, goal, child, wake, workerClient: worker.client, finish: (step = 0) => held[step]!.reply("done") };
 }
 const injected = (pi: Pi, n: number) => waitFor(() => orders(pi).length === n);
 const bodyOf = (pi: Pi, i: number) => orders(pi)[i]!.message.details.order.body as string;
@@ -147,6 +149,62 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await untilClosed(s.c, later.threadId);
   }, 30_000);
 
+  it("refuses to put off a question from the very work it would wait for", async () => {
+    const { pi, root, child, workerClient } = await withGoal();
+    await workerClient.ask({ body: "which parser?", to: "widgets", parentThreadId: child, parentOrderId: root.daemon.thread(child)!.meta.orderId });
+    await injected(pi, 2);
+    await expect(putOff(pi)).rejects.toThrow(/answer it now/);
+  }, 20_000);
+
+  it("starts an Order it announced, also when the person's own run came first and asked others", async () => {
+    const { pi, c, root, wake, finish } = await withGoal();
+    const later = await c.ask({ body: "dark theme", to: "widgets" });
+    await injected(pi, 2);
+    await putOff(pi);
+    const request = Peer.prototype.request;
+    const spy = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method: string, params: any, timeoutMs?: number) {
+      const r = await request.call(this, method, params, timeoutMs);
+      if (params?.queued === false) pi.setIdle(false);
+      return r;
+    } as any);
+    try {
+      await finish();
+      await waitFor(() => !!wake());
+      await run(pi, [asCustom(wake()!), assistant("ok")]);
+      await waitFor(() => root.daemon.thread(later.threadId)!.meta.queued === undefined);
+    } finally { spy.mockRestore(); }
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.tools.get("cafe_ask").execute("x", { body: "other work", to: "worker" });
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await injected(pi, 3);
+    expect(bodyOf(pi, 2)).toBe("dark theme");
+  }, 20_000);
+
+  it("catches up after a reconnect whose first catch-up failed, so nothing waits behind finished work", async () => {
+    process.env.CAFE_AGENT_RESUME_FILE = join(tempDir(cleanup), "agent.json");
+    cleanup.push(() => { delete process.env.CAFE_AGENT_RESUME_FILE; });
+    const { pi, c, root, wake, finish } = await withGoal();
+    await c.ask({ body: "dark theme", to: "widgets" });
+    await injected(pi, 2);
+    await putOff(pi);
+    const request = Peer.prototype.request;
+    let failed = 0;
+    const spy = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method: string, params: any, timeoutMs?: number) {
+      if (method === Methods.orderResumeResults) { failed++; throw new RpcError("timeout", "no answer"); }
+      return request.call(this, method, params, timeoutMs);
+    } as any);
+    try {
+      const me = root.daemon.registry.all().find((r) => r.name === "widgets")!.agentId;
+      (root.daemon as any).agents.get(me).close();
+      await waitFor(() => failed > 0);
+    } finally { spy.mockRestore(); }
+    await finish();
+    await waitFor(() => !!wake(), 10_000);
+    await run(pi, [asCustom(wake()!), assistant("ok")]);
+    await injected(pi, 3);
+  }, 30_000);
+
   it("does not start a queued Order that failed while it waited", async () => {
     const { pi, c, root, wake, finish } = await withGoal();
     const failed = await c.ask({ body: "add a dark theme", to: "widgets" });
@@ -185,6 +243,8 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir);
     await waitFor(() => root.daemon.thread(left.threadId)!.meta.closedAt !== undefined);
     expect(root.daemon.thread(left.threadId)!.meta).toMatchObject({ status: "failed", declines: [{ unavailable: true }] });
+    // The model saw it before it put it off, so nobody can say that nothing was done.
+    expect(root.daemon.thread(left.threadId)!.meta.declines[0]).not.toHaveProperty("started");
   }, 40_000);
 });
 

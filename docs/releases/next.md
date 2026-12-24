@@ -14,7 +14,8 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - A background pi or oh-my-pi that runs without joining the network points to its log.
 - **Cafe knows which agent asked.** When pi, oh-my-pi or Claude Code runs `cafe ask` in its shell, the Order names that agent, and routing by itself, to its team or to its duty no longer gives the question back to it. That shell can also report on and delegate from the Orders of its own machine's person.
 - **Stop or start a team by name.** `cafe team stop shop` and `cafe team start shop` work from any directory, and the Teams page has both buttons. `cafe team stop` in a directory whose team was never started now says so instead of reporting success.
-- **A new request does not interrupt a goal.** The team's front door records an unrelated request in the project's backlog and does it after the current goal, unless you say it is urgent. See the team goals guide.
+- **A new request does not interrupt a goal.** A pi or oh-my-pi front door puts an unrelated request in its queue, unless you say it is urgent. The request shows as queued, starts by itself when the work under way is finished, and is answered in the same conversation. See the team goals guide.
+- **Stopping a team names what its members left running**, such as a preview server that still holds a port. Cafe does not end these programs.
 - **Every setting that waits for a restart is shown** by `cafe config diff` and on the Settings page.
 - **A lost or damaged operator key no longer keeps the daemon down.** Restore the file, or run `cafe operator rotate --reset --yes`. A key file whose permissions let other users in is tightened and still counts.
 

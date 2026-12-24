@@ -30,13 +30,15 @@ Explain each material test change by the behavior it protects. An authorized beh
 
 ## When a new request arrives mid-goal
 
-One team works on one goal at a time. The front door queues an unrelated request that is not urgent: it answers that the request waits and behind which goal, and returns to it when the current goal ends. A Pi/OMP front door marks the result as pending and reports it on the original Order; a Codex or Claude Code one asks you to follow up in the same conversation.
+One team works on one goal at a time. The front door queues an unrelated request that is not urgent: it answers that the request waits and behind which goal, and the request shows as **queued**. When the work under way is finished, Cafe gives it back to the front door, which does it and answers in the same conversation. You do not have to remind anyone. A request can wait for a day; then it fails and you see that. To change a queued request or make it urgent, cancel it and ask again.
 
-Keep the queue in your project, where people already plan: a backlog file or your issue tracker, with three groups. **Now** is the goal in progress, **next** is what follows it, **backlog** is everything else. Name that file in the front door's `description` in `.cafe`, and give a member write access to it. Cafe keeps no backlog of its own.
+This needs a Pi or oh-my-pi front door. Codex and Claude Code members take one request at a time, so a later one waits in line until the current run ends.
+
+Keep your longer plans in your project, where people already plan: a backlog file or your issue tracker, with three groups. **Now** is the goal in progress, **next** is what follows it, **backlog** is everything else. Name that file in the front door's `description` in `.cafe`, and give a member write access to it. Cafe keeps the order of requests you already sent, not a backlog.
 
 The front door handles one Order at a time and cannot see a new message while it is working. To interrupt the current goal, a person runs `cafe stop <thread>` with the goal's Thread and then sends the new request.
 
-For something short-lived, such as a preview server for a review, add a member with its own directory and a duty such as `preview`, and say in its `description` what it runs and when to shut it down. Stop it with `cafe team stop <team> <member>`. Cafe starts and stops the agent, not the servers the agent starts.
+For something short-lived, such as a preview server for a review, add a member with its own directory and a duty such as `preview`, and say in its `description` what it runs and when to shut it down. Stop it with `cafe team stop <team> <member>`. Cafe stops the agent and names the programs it left running, so you can end the ones you do not need.
 
 ## Settle a genuine disagreement
 
