@@ -4,7 +4,7 @@ import type { ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
 export function orderCloseView(env: ThreadEnvelope, orderId: string): ThreadEnvelope | undefined {
   if (env.event.type === "order.closed" && env.orderId === orderId) return env;
   if (env.event.type === "order.replaced" && env.event.previousOrderId === orderId) {
-    return { ...env, eventId: `${env.eventId}:previous`, orderId, event: { type: "order.closed", status: "cancelled" } };
+    return { ...env, eventId: `${env.eventId}:previous`, orderId, event: { type: "order.closed", status: "cancelled", replacedBy: env.orderId } };
   }
   return undefined;
 }

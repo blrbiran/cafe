@@ -67,6 +67,8 @@ export interface ThreadDetailView {
 export interface ViewerFacts {
   /** May cancel the conversation's current Order. */
   cancel: boolean;
+  /** May put another request in the place of the current Order. The Web offers it while `meta.queued` (#552). */
+  replace: boolean;
   /** May stop the whole task (its root began on this Host and is this viewer's). */
   stop: boolean;
   /** The task began on this other Host, so it is stopped there. */

@@ -256,7 +256,7 @@ describe("restart & reconnect", () => {
     const d = await startDaemon("replacing", { home, mode: "root", timing: { ...FAST, ackTimeoutMs: 60_000 } });
     cleanup.push(d.stop);
     expect(d.daemon.thread(old.threadId)?.meta).toMatchObject({ orderId: next.orderId, status: "delivering", turns: 2 });
-    expect(d.daemon.closingEvent(old.threadId, old.orderId)?.event).toEqual({ type: "order.closed", status: "cancelled" });
+    expect(d.daemon.closingEvent(old.threadId, old.orderId)?.event).toMatchObject({ type: "order.closed", status: "cancelled", replacedBy: expect.any(String) });
     expect(d.daemon.hasOrder(old.threadId, next.orderId)).toBe(true);
   });
 

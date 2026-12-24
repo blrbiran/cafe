@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { orderReplyView } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { HISTORY_ROWS_SQL } from "../packages/daemon/src/store/log-scan.ts";
 import { openStore } from "./harness/store.ts";
 import { useCleanup } from "./helpers.ts";
 
@@ -44,18 +45,20 @@ function seed(s: Store, file: string): ThreadEnvelope[] {
     // An operator override that is final counts as a final answer; a non-final one does not.
     env("e6", { type: "order.overridden", targetAgentId: "a", text: "override text", final: true }),
     env("e7", { type: "order.overridden", targetAgentId: "a", text: "not final", final: false }),
-    EnvCreatedSecond(),
+    // Asked, then replaced before anyone answered: only the replacement is part of the conversation.
+    { ...env("e8", { type: "order.created", order: order("o2", 2) }, 8), orderId: "o2" },
+    replacement(),
   ];
   for (const e of events) s.appendEvent(file, e);
   return events;
 }
 
 /** A replacement creation, which is a turn row like `order.created`. */
-function EnvCreatedSecond(): ThreadEnvelope {
+function replacement(): ThreadEnvelope {
   return {
-    eventId: "e9", threadId: "t", orderId: "o2", host: "root", at: at + 9,
+    eventId: "e9", threadId: "t", orderId: "o3", host: "root", at: at + 9,
     event: {
-      type: "order.replaced", previousOrderId: "o1", order: order("o2", 2),
+      type: "order.replaced", previousOrderId: "o2", order: order("o3", 3),
       decision: { targets: ["a"], mode: "unicast", reason: "test", router: "rules", candidates: [] },
       assignments: [],
     },
@@ -66,8 +69,8 @@ describe("#319 v18 §3.B.2: indexed prompt history", () => {
   it("returns exactly the rows the general predicate returns, oldest first", () => {
     const { store: s, file } = store();
     seed(s, file);
-    const expected = s.readMatchingEvents(file, 12, ({ event }) =>
-      event.type === "order.created" || event.type === "order.replaced" || orderReplyView(event)?.final === true,
+    const expected = s.readMatchingEvents(file, 12, ({ event, orderId }) => orderId !== "o2" && (
+      event.type === "order.created" || event.type === "order.replaced" || orderReplyView(event)?.final === true),
       ["order.created", "order.replaced", "order.replied", "order.final-accepted", "order.overridden"],
     );
     const actual = s.readHistoryEvents(file, 12);
@@ -90,13 +93,27 @@ describe("#319 v18 §3.B.2: indexed prompt history", () => {
     expect(actual.map((e) => e.eventId)).toEqual(["e6", "e9"]);
   });
 
+  it("leaves out the Order that is being replaced right now", () => {
+    const { store: s, file } = store();
+    seed(s, file);
+    expect(s.readHistoryEvents(file, 2, "o3").map((e) => e.eventId)).toEqual(["e4", "e6"]);
+  });
+
+  it("keeps a replaced question that somebody had answered, with its answer", () => {
+    const { store: s, file } = store();
+    seed(s, file);
+    s.appendEvent(file, { eventId: "e10", threadId: "t", orderId: "o2", host: "root", at: at + 10, event: { type: "order.replied", agentId: "b", text: "bug X", final: true } });
+    expect(s.readHistoryEvents(file, 12).map((e) => e.eventId)).toEqual(["e1", "e4", "e6", "e8", "e9", "e10"]);
+  });
+
   it("uses the partial indexes, not a Thread scan", () => {
     const { store: s } = store();
     const db = (s as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): Array<{ detail: string }> } } }).db;
-    const plan = (sql: string) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("t", 12).map((r) => r.detail).join(" | ").replace(/\s+/g, " ");
-    expect(plan(`SELECT seq, json FROM events WHERE thread_id = ?
-      AND (type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
-        OR (type = 'order.overridden' AND final = 1))
-      ORDER BY seq DESC LIMIT ?`)).toMatch(/events_thread_history/);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${HISTORY_ROWS_SQL}`).all("t", null, 12).map((r) => r.detail).join(" | ").replace(/\s+/g, " ");
+    expect(plan).toMatch(/events_thread_history/);
+    expect(plan).toMatch(/SEARCH later USING (COVERING )?INDEX events_previous/);
+    expect(plan).toMatch(/SEARCH said USING (COVERING )?INDEX events_final_answer/);
+    expect(plan).toMatch(/SEARCH said USING (COVERING )?INDEX events_order_type_seq/);
+    expect(plan).not.toMatch(/SCAN|TEMP B-TREE/);
   });
 });

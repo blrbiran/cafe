@@ -217,3 +217,19 @@ it("stops reading at the limit without needing stdin EOF", async () => {
   expect(result).toMatchObject({ status: 1, json: { error: "body_too_large" } });
   expect(existsSync(join(home, "config.yml"))).toBe(false);
 });
+
+it("--replace keeps the files, says so, and a wait on the old question names the new one (Round 193)", async () => {
+  const d = await startDaemon("cli-ask-replace", { mode: "root", bind: "127.0.0.1" });
+  cleanup.push(d.stop);
+  const agent = await barista(d.addr, identity("review"), async (h) => { await h.ack(); });
+  cleanup.push(() => agent.client.close());
+  const file = join(d.home, "spec.txt");
+  writeFileSync(file, "the spec");
+  const old = await run(d.home, d.addr, ["ask", "--to", "review", "--attach", file, "--async", "dark theme"]);
+  const { threadId, orderId } = old.json;
+  // CAFE_DAEMON is this machine's own, which --replace asks for.
+  const edited = await run(d.home, d.addr, ["ask", "--thread", threadId, "--replace", "--async", "blue theme"]);
+  expect(edited.json).toMatchObject({ threadId, warnings: ["the files of the replaced question stay with the new one: spec.txt"] });
+  const waited = await run(d.home, d.addr, ["wait", threadId, "--order", orderId]);
+  expect(waited.json).toMatchObject({ status: "cancelled", replacedBy: edited.json.orderId });
+});

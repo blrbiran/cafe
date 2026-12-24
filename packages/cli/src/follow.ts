@@ -385,6 +385,7 @@ async function followStream(
   let closedOrder: string | undefined;
   /** #336: the followed close's historical count; an earlier turn's close never sets it. */
   let closeLinkedOpen: number | undefined;
+  let replacedBy: string | undefined;
   const repliesByOrder = new Map<string, WaitReply[]>();
   const seenFinals = new Set<string>();
   const seenFailures = new Set<string>();
@@ -428,7 +429,9 @@ async function followStream(
         if (env.orderId === targetOrderId || !targetOrderId) state.closedStatus = status;
         // #336: the count is evidence only for the Order this wait follows. Earlier turns are
         // replayed for context; their close counts must not annotate this Order's result.
-        closeLinkedOpen = !targetOrderId || env.orderId === targetOrderId ? env.event.linkedOpen : undefined;
+        const followed = !targetOrderId || env.orderId === targetOrderId;
+        closeLinkedOpen = followed ? env.event.linkedOpen : undefined;
+        replacedBy = followed ? env.event.replacedBy : undefined;
       }
       if (!deps.jsonOut && !opts.quiet && env.event.type !== "order.closed") {
         const line = deps.describe(env, agents);
@@ -522,7 +525,7 @@ async function followStream(
     : pending.length ? "working" : status;
   if (deps.jsonOut) writeResult(deps, opts, {
     threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
-    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(unanswered.length ? { unanswered } : {}), ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), ...(replacedBy ? { replacedBy } : {}), replies, ...(unanswered.length ? { unanswered } : {}), ...(state.evidencePartial ? { evidencePartial: true } : {}), ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
     ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
@@ -551,6 +554,7 @@ async function followStream(
     }
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
     else if (statusLine && !pending.length) deps.log(statusLine);
+    if (replacedBy) deps.log(`A newer question took the place of this one. Follow it with \`${waitCommand(threadId, { orderId: replacedBy })}\``);
     // The current snapshot may now show the linked tasks running: that is today's state, while the
     // note stays a fact about the close. Show both rather than letting either replace the other.
     if (statusLine && closeNote && (pending.length > 0 || taskStatus === "awaiting_report")) deps.log(statusLine);

@@ -10,7 +10,7 @@ import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
 import { PendingRelays } from "./store/pending-relays.ts";
 import { LogReceived, ThreadRepairs, type LinkMode } from "./store/log-links.ts";
-import { LogScan, THREAD_HISTORY_PREDICATE } from "./store/log-scan.ts";
+import { HISTORY_ROWS_SQL, LogScan } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
@@ -1879,12 +1879,10 @@ export class Store {
    * decoding every reply of a long Thread. `readMatchingEvents` below remains the general form for
    * predicates that cannot be indexed.
    */
-  readHistoryEvents(file: string, limit: number): ThreadEnvelope[] {
+  readHistoryEvents(file: string, limit: number, replacing?: string): ThreadEnvelope[] {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);
-    const rows = (this.db.prepare(`SELECT seq, json FROM events WHERE thread_id = ?
-      AND (${THREAD_HISTORY_PREDICATE})
-      ORDER BY seq DESC LIMIT ?`).all(threadId, limit)) as { seq: number; json: string }[];
+    const rows = (this.db.prepare(HISTORY_ROWS_SQL).all(threadId, replacing ?? null, limit)) as { seq: number; json: string }[];
     const events: ThreadEnvelope[] = [];
     for (const row of rows.reverse()) {
       const parsed = parseEnvelope(row.json);
