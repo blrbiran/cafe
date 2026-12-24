@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { AGENT_HOST_MARKERS } from "../caller.ts";
 import type { Access, Engine, EngineOptions, TurnRequest, TurnResult } from "./engine.ts";
 
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -100,8 +101,8 @@ export class ClaudeEngine implements Engine {
   private exec(args: string[], stdin: string, signal: AbortSignal): Promise<RunOutcome> {
     return new Promise((resolve) => {
       const env: NodeJS.ProcessEnv = { ...process.env, CAFE_HEADLESS: "1" };
-      // A Barista started from inside a Claude Code session must not look like a nested one.
-      delete env.CLAUDECODE;
+      // A Barista started from inside an agent's session must not look like a nested one.
+      for (const marker of AGENT_HOST_MARKERS) delete env[marker];
       const child = spawn(this.bin, args, { cwd: this.opts.dir, env, stdio: ["pipe", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";

@@ -42,6 +42,17 @@ export async function readProcessGroup(pid: number): Promise<number | undefined>
   } catch { return undefined; }
 }
 
+/** The ancestors of a live process, nearest first, without PID 1 (everything descends from it). Empty when unknown. */
+export async function readAncestors(pid: number): Promise<number[]> {
+  try {
+    const { stdout } = await execFileAsync("/bin/ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 1000, maxBuffer: 4 * 1024 * 1024 });
+    const parents = new Map(stdout.trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number) as [number, number]));
+    const out: number[] = [];
+    for (let at = parents.get(pid); at !== undefined && at > 1 && !out.includes(at); at = parents.get(at)) out.push(at);
+    return out;
+  } catch { return []; }
+}
+
 /** "present" while any member of process group `pgid` exists. Copied from ccloop reapRunProcesses defaultProbe. */
 export function probeGroup(pgid: number): "gone" | "present" | { error: string } {
   try {

@@ -62,7 +62,7 @@ import type { TLSSocket } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
 import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, pinnedServerIdentity, sanCovers, sanList, validSanName, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
-import { readProcessGroup } from "./proc/processStart.ts";
+import { readAncestors, readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { observeCancelLinkedWork, observeDeleteDependencies, retainDependencyThreads, StaleOrderWithLinkedWork } from "./order-dependencies.ts";
@@ -1939,6 +1939,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
         if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
         peer.meta.agentId = record.agentId;
+        peer.meta.loopback = local;
         peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
         peer.meta.rosterMember = !!teamRec?.authoritative && !teamRec.removed && isTeamMember(record, teamRec, true);
         this.agents.set(record.agentId, peer);
@@ -3758,6 +3759,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * Spec 2026-12-24 caller identity §1: the online agent of this machine whose shell runs process `pid`
+   * (the nearest registered ancestor). Attribution only. An agent that did not register over loopback may
+   * count its PIDs in another namespace.
+   */
+  async agentOfProcess(pid: number): Promise<{ id: string; address: string } | undefined> {
+    const byPid = new Map([...this.local.values()]
+      .filter((r) => r.pid !== undefined && this.agents.get(r.agentId)?.meta.loopback)
+      .map((r) => [r.pid!, r]));
+    if (!byPid.size) return undefined;
+    const agent = (await readAncestors(pid)).map((ancestor) => byPid.get(ancestor)).find(Boolean);
+    return agent && { id: agent.agentId, address: agent.address };
+  }
+
   private resolveCallerPrincipal(
     peer?: Peer,
     ownerKey?: string,
@@ -4563,8 +4578,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return host === this.host ? this.agents.has(agentId) : this.hasOrderRoute(host);
   }
 
+  /**
+   * The agent waiting for the answer: the sender, or the registered agent whose shell sent it (`via`).
+   * Routing never hands a question back to it. Only a routing fact: `via` may be the caller's own claim.
+   */
+  private askingParty(order: Order): Party {
+    const via = order.via?.id ? this.registry.get(order.via.id) : undefined;
+    return via ? { id: via.agentId, address: via.address, host: via.host } : order.from;
+  }
+
   private eligible(order: Order, channel: string | null = order.channel ?? DEFAULT_CHANNEL): AgentRecord[] {
-    const excluded = new Set([order.from.id, ...order.chain]);
+    const excluded = new Set([order.from.id, this.askingParty(order).id, ...order.chain]);
     return this.registry
       .all()
       .filter((r) => r.role === "barista" && r.status !== "offline" && !excluded.has(r.agentId))
@@ -4739,7 +4763,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one of them by name`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
       }
       const owner = owners[0];
-      if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
+      if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, this.askingParty(order)));
     }
     return undefined;
   }
@@ -4806,7 +4830,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const owners = view.rosters.filter((r) => r.channel === name);
       if (!owners.length) return true;
       if (owners.length !== 1) return false;
-      const [target] = teamFrontDoor(view, owners[0]!, order.from).ids;
+      const [target] = teamFrontDoor(view, owners[0]!, this.askingParty(order)).ids;
       return members.some((r) => r.agentId === target);
     }).map(([name]) => name).sort((a, b) => Number(b === preferred) - Number(a === preferred) || a.localeCompare(b));
   }
@@ -4820,7 +4844,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const dir = owners[rosterKey(team)];
       return dir !== undefined && rosterSuggestionKey(dir, team.team, team.channel) === hint;
     });
-    if (!own || !teamFrontDoor(view, own, order.from).ids.length) return decision;
+    if (!own || !teamFrontDoor(view, own, this.askingParty(order)).ids.length) return decision;
     const channel = order.channel ?? DEFAULT_CHANNEL;
     const ordered = this.alternativeChannels(order, channel, broadcast, own.channel);
     return ordered[0] === own.channel ? withChannelAlternatives(decision, channel, ordered) : decision;
@@ -4906,7 +4930,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // roster and reads the registry; this block used to rebuild it up to seven times per route.
       const view = roster ? undefined : this.teamView();
       if (view) {
-        const team = resolveTeamTarget(view, parsed.name, parsed.host, order.from);
+        const team = resolveTeamTarget(view, parsed.name, parsed.host, this.askingParty(order));
         if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
       }
       // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
@@ -7923,8 +7947,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return !peer && principal?.kind === "human" && this.ownsHumanOrder(order, ownerKey);
   }
 
+  /** `human-owner` is written only for an Order sent with that owner key, also when an agent's shell sent it. */
   private ownsHumanOrder(order: Order, ownerKey?: string): boolean {
-    if (!order.from.id.startsWith("cli:") || order.origin === "agent") return false;
+    if (!order.from.id.startsWith("cli:")) return false;
     return this.ownerMatches(this.store.getKv<string>(`human-owner:${order.orderId}`), ownerKey);
   }
 
@@ -9000,7 +9025,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!order || order.threadId !== threadId) throw new RpcError("not_found", `no Order ${orderId} in thread ${threadId}`);
     if (!order.from.id.startsWith("cli:")) throw new RpcError("not_owner", "only a human Order can receive a result report");
     const humanOwner = auth.ownerKey !== undefined && this.ownsHumanOrder(order, auth.ownerKey);
-    if (!humanOwner && (!auth.operator || order.from.host !== this.host)) throw new RpcError("not_owner", "report with the Order owner's key, or as the local operator on the Order's Host");
+    if (!humanOwner && (!auth.operator || order.from.host !== this.host)) throw new RpcError("not_owner", "this question was asked from another Cafe home or browser\nnext: report from there, or on the Order's Host with `cafe report --as <member>`");
     if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
     const meta = this.metaOf(threadId)!;
     const duplicate = this.existingResultReport(order, meta.file, text, { source: "operator" });

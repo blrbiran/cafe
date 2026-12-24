@@ -4,27 +4,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadBaristaIdentity } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
-import { compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
+import { CLARIFY_IN_REPLY, compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
 import { extractAttachments } from "./artifacts.ts";
-import { CodexEngine } from "./bridge/codex.ts";
-import type { Engine } from "./bridge/engine.ts";
-import { turnFailure } from "./bridge/failure.ts";
 import { OrderQueue } from "./queue.ts";
 import { SelfReplacement } from "./self-replace.ts";
-
-export const PRESETS = ["claude", "codex"] as const;
-
-/**
- * What `--preset` runs, with the same read-only default as `cafe barista start --agent …`; `write` widens it.
- * Codex goes through the Bridge's engine (Round 188): `codex exec` cannot leave out the MCP servers of the
- * person's configuration, which run outside its sandbox.
- */
-export function preset(name: string, dir: string, write = false): string | Engine | undefined {
-  if (name === "codex") return new CodexEngine({ dir: resolve(dir), access: write ? "workspace-write" : "read-only", log: (m) => console.error(`[cafe serve] ${m}`) });
-  if (name !== "claude") return undefined;
-  const tools = `Read,Grep,Glob${write ? ",Edit,Write" : ""}`;
-  return `claude -p --permission-mode dontAsk${write ? "" : " --strict-mcp-config"} --tools ${tools} --allowedTools ${tools}`;
-}
 
 /** The command as shown on the Agents page (the identity field holds at most 80 characters). */
 export function commandLabel(exec: string): string {
@@ -36,11 +19,8 @@ export const DECLINE_MARKER = "CAFE_DECLINE:";
 const MAX_OUTPUT = 1024 * 1024;
 
 export interface ServeOptions {
-  /**
-   * What answers an Order: a shell command (prompt on stdin, or in the file named by `{prompt_file}`), or
-   * an engine, which gets a new session per Order.
-   */
-  exec: string | Engine;
+  /** The shell command that answers an Order: the prompt is on stdin, or in the file named by `{prompt_file}`. */
+  exec: string;
   dir: string;
   daemon: string;
   token?: string;
@@ -90,7 +70,7 @@ export function buildPrompt(
     "",
     replyNote,
     `If this question is clearly outside your responsibility, print a single line \`${DECLINE_MARKER} <short reason>\` instead.`,
-    "If you need clarification or linked work, use Agent tools available to this same runtime and recipient; a separate CLI, Pi or OMP process does not inherit this Order's authority. If this runtime has no such tools, use the response mechanism above to answer or decline. Do not set a parent for an unrelated new question; to delegate, use an explicit target or broadcast.",
+    `${CLARIFY_IN_REPLY} A separate CLI, Pi or OMP process does not inherit this Order's authority. Do not set a parent for an unrelated new question; to delegate, use an explicit target or broadcast.`,
   );
   return lines.join("\n");
 }
@@ -108,7 +88,7 @@ export function buildFollowup(order: Order, attachments?: Array<{ name: string; 
 }
 
 /**
- * Turn any prompt-in/answer-out command (claude -p, a script) or a one-shot agent session into a Barista.
+ * Turn any prompt-in/answer-out command into a Barista.
  * Orders run concurrently up to the `.cafe` concurrency; the rest queue.
  */
 export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; stop: () => void }> {
@@ -124,8 +104,6 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   const queue = new OrderQueue();
   const running = new Map<string, () => void>(); // orderId → kill
   let active = 0;
-  const label = typeof opts.exec === "string" ? opts.exec : `${opts.exec.kind} (one session per question)`;
-  const answer = typeof opts.exec === "string" ? commandAnswer(opts.exec, dir) : engineAnswer(opts.exec);
   // v4-13: the team playbook is delivered once per process, before the first Order; roster
   // changes ride the next Order. Neither creates an extra turn.
   let teamNote: string | undefined;
@@ -146,14 +124,14 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     const stopBeat = keepAlive(h);
     const notes = [teamNote, ...rosterNotes.splice(0)].filter(Boolean) as string[];
     teamNote = undefined;
-    const prompt = `${notes.length ? `${notes.join("\n\n")}\n\n` : ""}${buildPrompt(h.order, { address: client.record?.address ?? identity.name, description: identity.description }, typeof opts.exec === "string" ? undefined : REPLY_NOTE, h.attachments)}`;
+    const prompt = `${notes.length ? `${notes.join("\n\n")}\n\n` : ""}${buildPrompt(h.order, { address: client.record?.address ?? identity.name, description: identity.description }, undefined, h.attachments)}`;
     log(`→ ${h.order.from.address}: ${h.order.body.slice(0, 80)}`);
     try {
-      const result = await answer(prompt, opts.timeoutMs ?? 0, (kill) => running.set(h.order.orderId, kill));
+      const result = await answerWith(opts.exec, dir, prompt, opts.timeoutMs ?? 0, (kill) => running.set(h.order.orderId, kill));
       if ("cancelled" in result) return log(`✗ cancelled ${h.order.orderId}`);
       const text = "text" in result ? result.text : "";
       if ("failed" in result) {
-        await h.decline(result.failed, { unavailable: true, ...(result.started === undefined ? {} : { started: result.started }) });
+        await h.decline(result.failed, { unavailable: true, started: true });
       } else if (text.startsWith(DECLINE_MARKER)) {
         await h.decline(text.slice(DECLINE_MARKER.length).trim() || "not mine");
       } else {
@@ -196,43 +174,29 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   const stop = () => {
     queue.drain("barista is shutting down");
     for (const kill of running.values()) kill();
-    if (typeof opts.exec !== "string") void opts.exec.close();
     client.close();
   };
 
-  if (opts.exec instanceof CodexEngine) await opts.exec.preflight().catch((err) => { stop(); throw err; });
-
-  const rec = await replacement.connect(client, { ...identity, mode: "cli", agent: "command", command: commandLabel(label), cwd: dir, pid: process.pid });
-  if (rec) log(`serving as ${rec.address} with: ${label}`);
+  const rec = await replacement.connect(client, { ...identity, mode: "cli", agent: "command", command: commandLabel(opts.exec), cwd: dir, pid: process.pid });
+  if (rec) log(`serving as ${rec.address} with: ${opts.exec}`);
   return { client, stop };
 }
 
-type Answer = { text: string } | { failed: string; started?: boolean } | { cancelled: true };
-type Answerer = (prompt: string, timeoutMs: number, onKill: (kill: () => void) => void) => Promise<Answer>;
+type Answer = { text: string } | { failed: string } | { cancelled: true };
 
-const commandAnswer = (command: string, dir: string): Answerer => async (prompt, timeoutMs, onKill) => {
+async function answerWith(command: string, dir: string, prompt: string, timeoutMs: number, onKill: (kill: () => void) => void): Promise<Answer> {
   const tmp = command.includes("{prompt_file}") ? mkdtempSync(join(tmpdir(), "cafe-prompt-")) : undefined;
   try {
     if (tmp) writeFileSync(join(tmp, "prompt.md"), prompt);
     const cmd = tmp ? command.replaceAll("{prompt_file}", JSON.stringify(join(tmp, "prompt.md"))) : command;
     const r = await exec(cmd, dir, tmp ? undefined : prompt, timeoutMs, onKill);
     if (r.cancelled) return { cancelled: true };
-    if (r.code !== 0) return { failed: `command failed (exit ${r.code}${r.timedOut ? ", timed out" : ""}): ${r.stderr.trim().slice(-300) || "no output"}`, started: true };
+    if (r.code !== 0) return { failed: `command failed (exit ${r.code}${r.timedOut ? ", timed out" : ""}): ${r.stderr.trim().slice(-300) || "no output"}` };
     return { text: r.stdout.trim() };
   } finally {
     if (tmp) rmSync(tmp, { recursive: true, force: true });
   }
-};
-
-const engineAnswer = (engine: Engine): Answerer => async (prompt, timeoutMs, onKill) => {
-  const cancel = new AbortController();
-  onKill(() => cancel.abort());
-  const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-  const r = await engine.run({ prompt, followup: prompt, oneShot: true, signal: timeout ? AbortSignal.any([cancel.signal, timeout]) : cancel.signal });
-  if (cancel.signal.aborted) return { cancelled: true };
-  if (r.status === "completed") return { text: r.text };
-  return { failed: timeout?.aborted ? `${engine.kind} timed out` : r.status === "interrupted" ? `${engine.kind} was interrupted` : turnFailure(engine.kind, r), started: r.started };
-};
+}
 
 interface ExecResult {
   code: number;

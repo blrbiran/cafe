@@ -295,6 +295,9 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
 /** #296: a description is free text written for people; keep the playbook bounded. */
 const SELF_DESCRIPTION_CHARS = 1000;
 
+/** How an agent without the `cafe_ask` tool gets a clarification (#546): the next turn is the answer. */
+export const CLARIFY_IN_REPLY = "Need a decision or a clarification before you can go on? Say exactly what you need in your answer and end the turn there; the asker's follow-up in this conversation brings the answer.";
+
 /**
  * The team playbook (v4-13). One template for every client, so pi/Claude/CLI see the same words.
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
@@ -313,6 +316,10 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   const observers = roster.filter((m) => m.observer && m.name !== self.name).map((m) => m.name);
   // v4-24 (#282): a read-only headless member has no shell; never ask it to run a command.
   const readOnly = self.access === "read-only";
+  // #200/#546: name a tool parameter only to a member that has it: what it declared, or for one that has
+  // declared nothing (an offline member's `cafe team context`) what its runtime comes with.
+  const hasTool = (feature: string) => self.toolFeatures?.length ? self.toolFeatures.includes(feature) : !["codex", "claude", "command"].includes(input.runtime ?? "");
+  const canEscalate = hasTool("escalate");
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
     who,
@@ -329,7 +336,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     `- Sending to "${team}" (or sending in #${channel} without a target) reaches the ORCHESTRATOR, not everyone.`,
     "- Assign one member with to: \"<member>\". Ask whoever owns a duty with to: \"<duty>\" (if that is ambiguous, use a name).",
     "- broadcast: true is the only way to reach every member. Use it only when the person explicitly asked everyone.",
-    "- A question about an assignment goes back to the asker with escalate: true; never broadcast a clarification.",
+    canEscalate
+      ? "- A question about an assignment goes back to the asker with escalate: true; never broadcast a clarification."
+      : "- A question about an assignment goes back to the asker in your reply; never broadcast a clarification.",
     "- Use collect: \"all\" only when you need every target's answer; otherwise the first final answer closes the turn.",
     readOnly
       ? "- The roster can change while you work. The team roster note is authoritative before a big assignment."
@@ -424,10 +433,12 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // #304: "I'll reply later" closed the Order as done and the result never arrived. Only pi/omp
       // have the report tool for a result that comes after the close.
       `- Never end your turn with a promise to reply later: when your answer depends on something that has not happened yet (a background task, CI, another agent), wait for it within this run, or say plainly that this run has no result yet.${confined ? "" : " If the result arrives after the Order closed, send it with cafe_reply({ reportThreadId, reportOrderId, text })."}`,
-      "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
+      canEscalate
+        ? "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team."
+        : `- ${CLARIFY_IN_REPLY}`,
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.
-      "- Never ask through an interactive dialog tool (such as ask_user_question): nobody may be at this terminal, and the asker cannot see it. Use escalate: true instead.",
+      "- Never ask through an interactive dialog tool (such as ask_user_question): nobody may be at this terminal, and the asker cannot see it." + (canEscalate ? " Use escalate: true instead." : ""),
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",

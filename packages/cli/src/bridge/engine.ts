@@ -10,8 +10,6 @@ export interface TurnRequest {
   followup: string;
   /** External session to continue (Codex thread id, Claude session id). */
   resume?: string;
-  /** Nobody will resume this session: free what it holds after the turn. */
-  oneShot?: boolean;
   signal: AbortSignal;
   /** Called once the session id is known, before the turn finishes (so a crash mid-turn still resumes). */
   onSession?: (sessionId: string) => void;
@@ -31,7 +29,7 @@ export interface TurnResult {
   started?: boolean;
 }
 
-/** One coding agent. A bridge runs one turn at a time; `serve` runs several, each in a session of its own (Codex). */
+/** One coding agent. A bridge runs one turn at a time. */
 export interface Engine {
   readonly kind: AgentKind;
   run(req: TurnRequest): Promise<TurnResult>;

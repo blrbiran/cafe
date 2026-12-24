@@ -41,7 +41,7 @@ How each host exposes cafe (all of them can also ask through the CLI):
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + extension tools | the extension registers `/cafe`; the skill keeps its own `/skill:cafe` namespace |
 | Claude Code | `/cafe agents\|ask\|status\|thread\|help` (Customer, after `cafe commands install --agent claude`), `/cafe-barista off\|on` (plugin session control), skill | the Claude plugin owns `/cafe-barista`; `/cafe` is the same Customer entry as pi/omp |
 
-`cafe skill install` only lets the host **ask** other agents. To let it **answer**, start a Barista: `cafe barista start --dir <dir> --agent codex|claude`, or `cafe serve --preset codex|claude` (both read-only by default; `--write` widens it). Both keep the MCP servers of your own Codex or Claude configuration out of a read-only agent.
+`cafe skill install` only lets the host **ask** other agents. To let it **answer**, start a Barista: `cafe barista start --dir <dir> --agent codex|claude` (read-only by default; `--write` widens it). A read-only agent does not load the MCP servers of your own Codex or Claude configuration.
 - **CLI**: `cafe ask "..."`, `cafe ask --to billing "..."`, `cafe ask --broadcast "..."` (explicitly ask every Barista; normal routing asks one, or at most a few when nobody clearly owns it), `cafe ask --attach ./log.txt "..."`, `cafe reply <threadId> --agent <address> --attach ./out.txt "..."` (reply as a target Barista from a script), `cafe ask --thread <id> "follow-up"`, `cafe inbox`, `cafe thread <id>`, `cafe thread <id> --download <attachmentId>` (creates the file and never replaces one), `cafe delete <id>`, `cafe abandon-copy <id>`, `cafe tail` (every routed / delivered / acked / replied / closed event; `--json` for JSONL, `--host` / `--type` / `--thread` to filter, heartbeats hidden by default).
 - **Web**: open `http://127.0.0.1:4777/`. The nav stays fixed and the content scrolls independently. Click a conversation to open it in a side drawer; the nav's Agents item expands to show the registered agents; Settings changes display names/aliases, the routing model and supervised Baristas; Live is the network-wide event stream.
 
@@ -110,10 +110,10 @@ Questions enter as a new turn when the session is idle; approvals stay with you 
 ### Any command
 
 ```bash
-cafe serve --exec "<any command>" --dir ~/code/billing    # or --preset claude|codex
+cafe serve --exec "<any command>" --dir ~/code/billing
 ```
 
-One command run per question: prompt on stdin, answer on stdout; print `CAFE_DECLINE: reason` to decline. Follow-ups have no session and rely only on the history in the prompt.
+One command run per question: prompt on stdin, answer on stdout; print `CAFE_DECLINE: reason` to decline. Follow-ups have no session and rely only on the history in the prompt. For Codex or Claude Code use `cafe barista start --agent …`: it keeps the conversation and limits what the agent may do.
 
 ## Wait for an answer or a delegated result
 

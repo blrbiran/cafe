@@ -6,7 +6,7 @@ import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOf, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, lockHolder, orderOf, orderOwnerKey, out, preflightAttachments, requireProtocol, stoppedAgents, uploadAttachment } from "../context.ts";
 import { displayNameNext, startAgentNext } from "../start-next.ts";
 import { DependentOption, usageError } from "../usage.ts";
 import { AskSubmittedError, CliError, PlainCliError, type AskReceipt } from "../errors.ts";
@@ -27,8 +27,7 @@ program
   .option("--thread <threadId>", "follow-up in an existing thread (goes to whoever answered there)")
   .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
   .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
-  .option("--escalate", "clarification needs the registered Barista runtime's cafe_ask tool")
-  .addOption(new DependentOption("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)").conflicts(["thread", "broadcast", "escalate"]).needs("to", "parentThread"))
+  .addOption(new DependentOption("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)").conflicts(["thread", "broadcast"]).needs("to", "parentThread"))
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
   .addOption(new DependentOption("--replace", "with --thread: cancel the thread's still-open question and ask this one instead").needs("thread"))
@@ -39,8 +38,8 @@ program
   .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", secondsOption(false))
   .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
   .addOption(new Option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report").argParser(secondsOption(true)).default(120_000, "120"))
-  .option("--as <name>", "customer name shown to others (default: cli, or codex / claude-code inside those agents)")
-  .option("--origin <kind>", "human or agent: who actually asked (default: agent inside Codex or Claude Code, else human)")
+  .option("--as <name>", "customer name shown to others (default: cli, or the agent whose shell runs this: codex, omp, pi, claude-code)")
+  .option("--origin <kind>", "human or agent: who actually asked (default: agent inside an agent's shell, else human)")
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
@@ -67,7 +66,6 @@ program
       to: o.to,
       broadcast: o.broadcast || undefined,
       threadId: o.thread,
-      ...(o.escalate ? { escalate: true } : {}),
       ...(o.channel ? { channel: o.channel } : {}),
       collect,
       kind: o.notice ? "notice" : "order",
@@ -113,8 +111,12 @@ program
     await preflightAttachments(o.attach as string[], o.thread);
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
     const headers: Record<string, string> = { "x-cafe-order-owner": orderOwnerKey() };
+    // Lets this Home's own daemon name the agent whose shell runs this command. A PID means nothing to another machine.
+    if (o.origin === "agent" && !o.via && isLocalDaemon() && health.homeId === homeId(cafeHome()) && health.pid === lockHolder(cafeHome())) {
+      headers["x-cafe-caller-pid"] = String(process.pid);
+    }
     // The hint is diagnostic only. Never send a local directory, or a hint about a different Home.
-    if (!o.to && !o.thread && !parentOrderId && !o.escalate && !o.notice && isLocalDaemon() && health.homeId === homeId(cafeHome())) {
+    if (!o.to && !o.thread && !parentOrderId && !o.notice && isLocalDaemon() && health.homeId === homeId(cafeHome())) {
       try {
         const { team, rosterDir } = discoverTeamRoster(process.cwd());
         const hint = rosterDir && team?.name && team.channel ? rosterSuggestionKey(rosterDir, team.name, team.channel) : undefined;

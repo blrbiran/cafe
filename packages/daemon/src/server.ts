@@ -1150,8 +1150,10 @@ const ROUTES: Route[] = [
       throw new RpcError("bad_request", "send only one caller capability");
     }
     const hint = req.headers["x-cafe-roster-hint"];
+    const pid = isLoopback(req) && !order.via ? Number(req.headers["x-cafe-caller-pid"]) : NaN;
+    const via = Number.isSafeInteger(pid) && pid > 1 ? await daemon.agentOfProcess(pid) : undefined;
     return send(res, 200, await daemon.createOrder(
-      order,
+      via ? { ...order, via } : order,
       undefined,
       typeof ownerKey === "string" ? ownerKey : undefined,
       typeof connectorKey === "string" ? { kind: "connector", credential: connectorKey } : undefined,

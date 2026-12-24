@@ -28,4 +28,17 @@ describe("playbook renders only declared tool capabilities (#200)", () => {
       expect(text).not.toMatch(/older build|no delegate option/);
     }
   });
+
+  // #546: a Codex or Claude Code member was told to use a parameter it does not have.
+  it("tells a member without the tool to ask in its answer, and names escalate only to one that has it", () => {
+    const text = (runtime?: string, toolFeatures?: string[]) => renderTeamPlaybook({ ...base, runtime, self: { name: "dev", duty: "developer", online: true, ...(toolFeatures ? { toolFeatures } : {}) } });
+    for (const without of [text("codex"), text("claude"), text("command"), text("pi", ["ask"])]) {
+      expect(without).not.toContain("escalate: true");
+      expect(without).toContain("end the turn there");
+    }
+    for (const having of [text(), text("pi"), text("omp"), text("/opt/bin/omp"), text("pi", ["ask", "escalate"])]) {
+      expect(having).toContain("escalate: true");
+      expect(having).not.toContain("end the turn there");
+    }
+  });
 });

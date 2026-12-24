@@ -18,7 +18,6 @@ cafe team stop [member…]                                 # only supervised mem
 cafe team remove <team>                                  # stop managed workers and remove the roster; close open TUIs first
 cafe ask --channel <name> "..."                          # post to a channel instead of your home channel
 cafe ask --collect all "..."                             # multicast: wait for every target or the deadline
-cafe ask --escalate --parent <orderId> --parent-thread <threadId> "..."  # ask the sender of the Order you are handling
 cafe channel list                                        # channels, Thread counts, teams (and channel conflicts)
 cafe channel threads <name> [--after <ms>]               # one channel's Threads (observer catch-up)
 ```
@@ -36,6 +35,9 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
 - A registering member receives a team playbook (its duty, the roster, how to
   assign/report/escalate). A roster change pushes one short `team/roster` note
   to online members; it is not an Order and does not trigger a turn.
+- To ask the sender of the Order you are handling: with the `cafe_ask` tool (pi/omp)
+  use `escalate: true`; without it, say what you need in your answer, and their
+  follow-up in the same Thread brings it.
 - A sub-Thread (`escalate`) is linked by `parentThreadId`; it never falls back
   to routing or an implicit broadcast. Use `to:` to delegate, `broadcast: true`
   to address the whole channel. The Web shows the parent/child links and the

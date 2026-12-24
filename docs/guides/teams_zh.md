@@ -81,7 +81,8 @@ targets）；若上一轮有多个收件人可接续，请明确指定收件人�
 
 - `escalate`：Barista 可以就“正在处理的那张单”向当前 Order 的发单方追问。这会创建同一
   channel 下、带 `parentThreadId` 的子 Thread，绝不退回路由或隐式广播。
-  Pi/OMP 成员在处理当前单时可调用 `cafe_ask({ body, escalate: true })`。
+  Pi/OMP 成员在处理当前单时可调用 `cafe_ask({ body, escalate: true })`。Codex 和 Claude Code 成员没有这个工具：
+  它会把需要你决定的事写在回答里，你在同一对话追问，它就接着原来的会话继续。
 - `collect: all`：`cafe ask --collect all` 会让多播 Thread 等到所有 target
   交活或到 deadline；沉默的 target 记为 skipped，不算婉拒。
 - **observer**（`observer: true`）不参与自动路由，但可以回答明确发给它的单。它每个周期收一条

@@ -116,7 +116,9 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
 - `escalate`: a Barista can ask the sender of the Order it is handling a
   clarifying question. It creates a linked sub-Thread in the same channel and
   never falls back to routing or an implicit broadcast. A Pi/OMP member can use
-  `cafe_ask({ body, escalate: true })` while handling the current Order.
+  `cafe_ask({ body, escalate: true })` while handling the current Order. A Codex
+  or Claude Code member has no such tool: it says what it needs in its answer,
+  and your follow-up in the same Thread continues its session.
 - `collect: all`: `cafe ask --collect all` keeps a multicast Thread open until
   every target answers or the deadline; silent targets are skipped, not
   counted as declines.

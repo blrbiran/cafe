@@ -18,17 +18,25 @@ export interface CallerDefaults {
 
 type Env = Record<string, string | undefined>;
 
-export function callerDefaults(env: Env = process.env): CallerDefaults {
-  const waitTimeoutMs = Number(env.CAFE_TEST_AGENT_WAIT_MS) || AGENT_WAIT_MS;
-  // Codex sets CODEX_THREAD_ID for every command it runs (CLI, desktop app, IDE; verified on 0.176.1).
-  if (env.CODEX_THREAD_ID) return { origin: "agent", as: "codex", waitTimeoutMs, handBackOnQuestion: true };
-  // Claude Code sets CLAUDECODE=1 in its Bash tool.
-  if (env.CLAUDECODE === "1") return { origin: "agent", as: "claude-code", waitTimeoutMs, handBackOnQuestion: true };
-  return { origin: "human", as: "cli" };
-}
+/**
+ * What each agent runtime sets for the commands its shell runs, the most specific first: omp also sets
+ * Claude Code's marker. Checked on Codex 0.176.1, omp 19.4.1, pi 1.7.0 and Claude Code 2.1.
+ */
+const AGENT_HOSTS: ReadonlyArray<{ as: string; marker: string; is?: string }> = [
+  { as: "codex", marker: "CODEX_THREAD_ID" },
+  { as: "omp", marker: "OMPCODE", is: "1" },
+  { as: "pi", marker: "PI_CODING_AGENT" },
+  { as: "claude-code", marker: "CLAUDECODE", is: "1" },
+];
 
 /** The variables `callerDefaults` reads. Only these are markers; the rest (CODEX_HOME, provider settings) is user config. */
-const AGENT_HOST_MARKERS = ["CODEX_THREAD_ID", "CLAUDECODE"] as const;
+export const AGENT_HOST_MARKERS: readonly string[] = AGENT_HOSTS.map((host) => host.marker);
+
+export function callerDefaults(env: Env = process.env): CallerDefaults {
+  const host = AGENT_HOSTS.find(({ marker, is }) => is === undefined ? env[marker] : env[marker] === is);
+  if (!host) return { origin: "human", as: "cli" };
+  return { origin: "agent", as: host.as, waitTimeoutMs: Number(env.CAFE_TEST_AGENT_WAIT_MS) || AGENT_WAIT_MS, handBackOnQuestion: true };
+}
 
 /**
  * A daemon spawned by an agent's first `cafe ask` must not pass the host's markers to the workers it

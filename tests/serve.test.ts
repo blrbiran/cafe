@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { preset, serve } from "@cafe/cli/serve";
+import { describe, expect, it } from "vitest";
+import { serve } from "@cafe/cli/serve";
 import { customer, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -40,7 +40,7 @@ describe("cafe serve --exec", () => {
     const prompt = events.find((e) => e.event.type === "order.replied")?.event as { text: string };
     expect(prompt.text).toContain("entire stdout is sent back as the reply");
     expect(prompt.text).toContain("this shell command does not");
-    expect(prompt.text).toContain("If this runtime has no such tools, use the response mechanism above");
+    expect(prompt.text).toContain("the asker's follow-up in this conversation brings the answer");
     expect(prompt.text).not.toContain("use the registered Agent tools available to Pi or OMP runtimes");
     expect(prompt.text).not.toContain("cafe ask --escalate");
   });
@@ -92,83 +92,6 @@ describe("cafe serve --exec", () => {
     const events = await untilClosed(c, first.threadId, second.orderId);
     expect(events.filter((e) => e.event.type === "order.replied" && e.orderId === second.orderId).at(-1)?.event).toMatchObject({ text: "1" });
   });
-
-  it("pins read-only preset defaults and widens them only with --write (#40)", () => {
-    expect(preset("claude", "/w")).toMatch(/--permission-mode dontAsk --strict-mcp-config --tools Read,Grep,Glob /);
-    expect(preset("claude", "/w", true)).toContain("Edit,Write");
-    expect(preset("nope", "/w")).toBeUndefined();
-  });
-
-  // Round 188: `codex exec` could not leave out the person's MCP servers, so the preset uses the engine.
-  it("--preset codex: one read-only session per question without MCP servers, side by side, and cancel or timeout interrupts it", async () => {
-    const work = barDir("name: cx\ndescription: codex\nconcurrency: 2\n");
-    const logFile = join(work, "codex.log");
-    process.env.FAKE_CODEX_STATE = work;
-    process.env.FAKE_CODEX_LOG = logFile;
-    process.env.CAFE_CODEX_BIN = join(import.meta.dirname, "fixtures/fake-codex.mjs");
-    cleanup.push(() => { for (const k of ["FAKE_CODEX_STATE", "FAKE_CODEX_LOG", "CAFE_CODEX_BIN", "FAKE_CODEX_AUTH"]) delete process.env[k]; });
-    const logged = () => readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const s = await serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, log: () => {} });
-    cleanup.push(s.stop);
-    const c = await customer(root.addr);
-    cleanup.push(() => c.close());
-    const answer = async (body: string, threadId?: string) => {
-      const o = await c.ask({ body, ...(threadId ? { threadId } : { to: "cx" }) });
-      return { ...o, events: (await untilClosed(c, o.threadId, o.orderId)).filter((e) => e.orderId === o.orderId).map((e) => e.event as any) };
-    };
-    // One question waits; the second slot answers meanwhile, and a follow-up gets a session of its own.
-    const slow = await c.ask({ body: "SLOW", to: "cx" });
-    await waitFor(() => root.daemon.thread(slow.threadId)?.meta.status === "working");
-    const first = await answer("one");
-    expect(first.events.find((e) => e.type === "order.replied").text).toBe("turn=1 kind=fresh q=one");
-    const second = await answer("two", first.threadId);
-    expect(second.events.find((e) => e.type === "order.replied").text).toBe("turn=1 kind=fresh q=two");
-    await c.cancel(slow.threadId);
-    await waitFor(() => logged().some((m) => m.method === "turn/interrupt"));
-    const bad = await answer("BADMODEL");
-    expect(bad.events.find((e) => e.type === "order.declined")).toMatchObject({ reason: expect.stringContaining("modelNotFound"), started: false });
-
-    const starts = logged().filter((m) => m.method === "thread/start");
-    expect(starts).toHaveLength(4);
-    // Each session is let go afterwards, whatever its outcome: that ends its commands and MCP servers.
-    await waitFor(() => logged().filter((m) => m.method === "thread/archive").length === 4);
-    for (const m of starts) expect(m.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "never", config: { mcp_servers: { "can.ary": { enabled: false } } } });
-    s.stop();
-
-    const t = await serve({ exec: preset("codex", work, true)!, dir: work, daemon: root.addr, timeoutMs: 300, log: () => {} });
-    cleanup.push(t.stop);
-    const late = await answer("SLOW");
-    expect(late.events.find((e) => e.type === "order.declined").reason).toBe("codex timed out");
-    expect(logged().findLast((m) => m.method === "thread/start").params).toMatchObject({ sandbox: "workspace-write" });
-    t.stop();
-
-    process.env.FAKE_CODEX_AUTH = "none";
-    await expect(serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, log: () => {} })).rejects.toThrow("codex login");
-  });
-});
-
-describe("a Codex app-server that stopped answering", () => {
-  it.each(["thread/start", "turn"])("--timeout and cancel still end the question (%s), and the next one gets a new app-server", async (hang) => {
-    const work = barDir("name: cx\ndescription: codex\n");
-    vi.stubEnv("FAKE_CODEX_STATE", work);
-    vi.stubEnv("CAFE_CODEX_BIN", join(import.meta.dirname, "fixtures/fake-codex.mjs"));
-    if (hang === "thread/start") vi.stubEnv("FAKE_CODEX_HANG", hang);
-    cleanup.push(() => { vi.unstubAllEnvs(); });
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const s = await serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, timeoutMs: 300, log: () => {} });
-    cleanup.push(s.stop);
-    const c = await customer(root.addr);
-    cleanup.push(() => c.close());
-    const o = await c.ask({ body: "STUCK", to: "cx" });
-    const events = await untilClosed(c, o.threadId, o.orderId);
-    expect(events.map((e) => e.event as any).find((e) => e.type === "order.declined").reason).toBe("codex timed out");
-    vi.stubEnv("FAKE_CODEX_HANG", "");
-    const next = await c.ask({ body: "one", to: "cx" });
-    expect((await untilClosed(c, next.threadId, next.orderId)).map((e) => e.event as any).find((e) => e.type === "order.replied").text).toContain("q=one");
-  }, 30_000);
 });
 
 // Round 90 (#319 v7 C2): the shared queue skeleton must not silently serialize `serve`. With

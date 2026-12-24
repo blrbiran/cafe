@@ -348,7 +348,7 @@ The current Order id must reach the tool that sends the clarification:
 |---|---|---|
 | pi / omp extension | in-process `current` OrderHandle | `cafe_ask` gains `escalate?: boolean`; the handler fills `parentOrderId`/`parentThreadId` from `current`. The injected prompt says: unrelated question → no parent; delegate → `to:`; clarify with the asker → `escalate: true`. |
 | Claude session-host / plugin | `current.orderId` in the hook; the injected prompt includes the order id and thread id | the prompt tells the model to call `cafe_ask` with `parent_order_id: "<id>", parent_thread_id: "<threadId>", escalate: true`; the MCP server passes them through. |
-| CLI | `cafe ask --parent <orderId> --parent-thread <threadId> --escalate` | explicit flags. |
+| CLI | none (Round 189: removed, an HTTP request carries no agent identity) | the member asks in its answer. |
 | MCP | `cafe_ask` gains `parent_order_id`, `parent_thread_id`, `escalate`, `channel`, `collect` | passed through to `/api/orders`. |
 | Codex bridge | no cafe tool surface today | **out of scope this round**: a Codex Barista cannot escalate; document it in the bridge prompt and README. |
 

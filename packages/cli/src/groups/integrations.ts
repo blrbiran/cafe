@@ -2,14 +2,14 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, sep } from "node:path";
-import { Argument, Command, Option } from "commander";
+import { Argument, Command } from "commander";
 import { MAX_TIMER_MS, type AgentRecord } from "@cafe/protocol";
 import { cafeHome } from "../../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { findExecutable } from "../../../daemon/src/proc/executable.ts";
 import { homeLinkPaths, refreshHomeLinks } from "../home-links.ts";
 import { hostPaths } from "./maintenance.ts";
-import { PRESETS, preset, serve } from "../serve.ts";
+import { serve } from "../serve.ts";
 import { replacedItself } from "../self-replace.ts";
 import {
   type ExtensionAction, type ExtensionOutcome, describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
@@ -18,7 +18,6 @@ import {
 import { COMMAND_AGENTS, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "../commands.ts";
 import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "../claude-plugin.ts";
 import { CliError, PlainCliError } from "../errors.ts";
-import { DependentOption, usageError } from "../usage.ts";
 import { integerOption } from "../numeric-options.ts";
 
 import { api, base, cafeVersion, ensureDaemon, out } from "../context.ts";
@@ -228,16 +227,12 @@ codexCmd
 program
   .command("serve")
   .description("be a Barista by running a command per question (prompt on stdin, answer on stdout)")
-  .addOption(new Option("--exec <cmd>", "shell command; use {prompt_file} to get the prompt as a file instead of stdin").conflicts("preset"))
-  .option("--preset <name>", `ready-made command: ${PRESETS.join(", ")} (read-only unless --write)`)
+  .requiredOption("--exec <cmd>", "shell command; use {prompt_file} to get the prompt as a file instead of stdin")
   .option("--dir <dir>", "directory whose .cafe gives the identity (and where the command runs)", process.cwd())
-  .addOption(new DependentOption("--write", "with --preset: let the agent edit files in --dir (default: read-only)").needs("preset"))
   .option("--timeout <ms>", "kill the command after this long (0 or not given: no limit)", integerOption(0, MAX_TIMER_MS))
-  .action(async (o, command: Command) => {
-    const cmd = o.exec ?? (o.preset ? preset(o.preset, o.dir, !!o.write) : undefined);
-    if (!cmd) throw usageError(command, `give --exec "<cmd>" or --preset ${PRESETS.join("|")}`);
+  .action(async (o) => {
     if (!replacedItself()) await ensureDaemon(); // see session-host
-    const { stop } = await serve({ exec: cmd, dir: o.dir, daemon: base().replace(/^https?:\/\//, ""), token: process.env.CAFE_TOKEN, timeoutMs: o.timeout });
+    const { stop } = await serve({ exec: o.exec, dir: o.dir, daemon: base().replace(/^https?:\/\//, ""), token: process.env.CAFE_TOKEN, timeoutMs: o.timeout });
     const quit = () => {
       stop();
       process.exit(0);

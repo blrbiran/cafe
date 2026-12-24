@@ -63,13 +63,11 @@ cafe connector install packages/connector/discord      # Discord: set `token`, a
                                                       # attachments are opt-in: allowAttachments true; only https URLs on
                                                       # attachmentHosts (Discord CDN) are fetched, capped by attachmentMaxMb
                                                       # one channel = one Thread; quiet for newThreadAfterHours (6) or `/new` starts a new one
-cafe serve --preset claude --dir ~/code/billing       # one session per question (or --preset codex)
-                                                      # presets are read-only by default; --write widens them
 cafe serve --exec "./answer.sh" --dir .               # any command: prompt on stdin (or {prompt_file}), answer on stdout;
                                                       # print `CAFE_DECLINE: <reason>` to decline
 ```
 
-`cafe skill install` makes a host a **Customer** (it can ask). A **Barista** (it can answer) is `cafe barista start --agent …`, `cafe serve --preset …`, or a running pi / omp / Claude Code session with the extension or plugin loaded.
+`cafe skill install` makes a host a **Customer** (it can ask). A **Barista** (it can answer) is `cafe barista start --agent …`, `cafe serve --exec …`, or a running pi / omp / Claude Code session with the extension or plugin loaded.
 
 A `.cafe` file in a directory gives agents started there an identity:
 

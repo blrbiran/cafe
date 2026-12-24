@@ -2,6 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig } from "vitest/config";
+import { AGENT_HOST_MARKERS } from "./packages/cli/src/caller.ts";
 
 // #235: one knob enlarges every FAST daemon timer and the test-side waits together, so a busy
 // machine fails fewer tests while the daemon is correctly slow (scripts/test.mjs reads this too).
@@ -19,15 +20,14 @@ if (process.env.CAFE_TEST_ISOLATED !== "1") {
 delete process.env.CAFE_TOKEN;
 // Round 160: the CLI reads its caller from these (packages/cli/src/caller.ts). A run from inside
 // Codex or Claude Code must test the plain-terminal defaults; caller tests set them explicitly.
-delete process.env.CODEX_THREAD_ID;
-delete process.env.CLAUDECODE;
+for (const name of AGENT_HOST_MARKERS) delete process.env[name];
 
 // #265: files that spawn real child processes (the CLI, `pi`, TLS tooling, bridges) are the ones
 // whose budgets broke when they shared the machine with ~200 in-process daemon tests. They run as
 // their own group, after the in-process group and with fewer workers, so a full run is
 // reproducible at the default concurrency. A new test that spawns a process belongs here.
 const PROCESS_TESTS = [
-  "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-defaults", "cli-follow-timeout", "cli-issue-followups", "first-run-hints", "cli-init", "cli-usage-errors", "cli",
+  "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-agent", "caller-defaults", "cli-follow-timeout", "cli-issue-followups", "first-run-hints", "cli-init", "cli-usage-errors", "cli", "codex-engine",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
 "host-names-cli", "lan-https", "maintenance-lock", "maintenance-wait", "release-route", "release-stage", "handover-exec", "release-contract", "release-tar", "mcp-retired", "readonly-runtime", "self-reload-runtime", "self-replace", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",

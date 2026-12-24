@@ -15,12 +15,15 @@ describe("callerDefaults (Round 160, spec one Customer entry §3.2)", () => {
     expect(callerDefaults({})).toEqual({ origin: "human", as: "cli" });
     expect(callerDefaults({ CODEX_THREAD_ID: "01abc" })).toEqual({ origin: "agent", as: "codex", waitTimeoutMs: AGENT_WAIT_MS, handBackOnQuestion: true });
     expect(callerDefaults({ CLAUDECODE: "1" })).toEqual({ origin: "agent", as: "claude-code", waitTimeoutMs: AGENT_WAIT_MS, handBackOnQuestion: true });
+    // omp gives its shell Claude Code's marker too; pi has one of its own.
+    expect(callerDefaults({ CLAUDECODE: "1", OMPCODE: "1" }).as).toBe("omp");
+    expect(callerDefaults({ PI_CODING_AGENT: "true" })).toMatchObject({ origin: "agent", as: "pi" });
     expect(callerDefaults({ CLAUDECODE: "0" })).toEqual({ origin: "human", as: "cli" });
     expect(AGENT_WAIT_MS).toBeLessThan(120_000); // under Claude Code's default Bash timeout
   });
 
   it("keeps user configuration but drops the markers from a spawned daemon's environment", () => {
-    const env = daemonSpawnEnv({ CLAUDECODE: "1", CODEX_THREAD_ID: "t", CODEX_HOME: "/h", CLAUDE_CODE_USE_BEDROCK: "1", PATH: "/bin" });
+    const env = daemonSpawnEnv({ CLAUDECODE: "1", OMPCODE: "1", PI_CODING_AGENT: "true", CODEX_THREAD_ID: "t", CODEX_HOME: "/h", CLAUDE_CODE_USE_BEDROCK: "1", PATH: "/bin" });
     expect(env).toEqual({ CODEX_HOME: "/h", CLAUDE_CODE_USE_BEDROCK: "1", PATH: "/bin" });
   });
 });

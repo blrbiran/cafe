@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, relayUnverified, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { CafeFileError, loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, strictTool, strictToolProblem } from "./params.ts";
@@ -337,7 +337,7 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
   // #149: an unverified `via` is a display claim, not authenticated provenance. Say so plainly
   // instead of passing it on as if a relaying Agent had been confirmed.
   const relay = order.via
-    ? [order.provenanceVerified !== true
+    ? [relayUnverified(order)
         ? `Note: ${order.via.address} claims to relay this; the relay is unverified (no authenticated actor).`
         : `Relayed by ${order.via.address}.`, ""]
     : [];

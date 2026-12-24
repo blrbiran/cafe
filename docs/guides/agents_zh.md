@@ -41,7 +41,7 @@ concurrency: 1       # headless worker 进程数
 | pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + 扩展工具 | 扩展注册 `/cafe`，skill 仍走自己的 `/skill:cafe` 命名空间 |
 | Claude Code | `/cafe agents\|ask\|status\|thread\|help`（Customer，需 `cafe commands install --agent claude`）、`/cafe-barista off\|on`（插件会话控制）、skill | Claude 插件占用 `/cafe-barista`；`/cafe` 与 pi/omp 是同一套 Customer 入口 |
 
-`cafe skill install` 只让宿主**提问**。要让它**回答**，启动 Barista：`cafe barista start --dir <dir> --agent codex|claude`，或 `cafe serve --preset codex|claude`（默认只读，`--write` 才放开写入）。两种方式都不会让只读 agent 加载你自己 Codex 或 Claude 配置里的 MCP 服务器。
+`cafe skill install` 只让宿主**提问**。要让它**回答**，启动 Barista：`cafe barista start --dir <dir> --agent codex|claude`（默认只读，`--write` 才放开写入）。只读 agent 不加载你自己 Codex 或 Claude 配置里的 MCP 服务器。
 - **CLI**：`cafe ask "..."`、`cafe ask --to billing "..."`、`cafe ask --thread <id> "追问"`、`cafe inbox`、`cafe thread <id>`、`cafe thread <id> --download <附件 ID>`（只新建文件，不覆盖已有文件）、`cafe delete <id>`、`cafe abandon-copy <id>`、`cafe tail`（全网 routed / delivered / acked / replied / closed 事件；`--json` 输出 JSONL，`--host` / `--type` / `--thread` 过滤，默认隐藏心跳）。
 - **Web**：打开 `http://127.0.0.1:4777/`。导航固定、内容独立滚动；点对话从右侧打开，列表位置不变；导航里的 Agents 可展开看已注册 agent；设置里改显示名/别名、路由模型和后台 Barista；实况页是全网事件流。
 
@@ -110,10 +110,10 @@ cafe barista start --dir ~/code/billing --agent codex --tui   # 不装钩子时�
 ### 任意命令
 
 ```bash
-cafe serve --exec "<任意命令>" --dir ~/code/billing    # 或 --preset claude|codex
+cafe serve --exec "<任意命令>" --dir ~/code/billing
 ```
 
-每个问题跑一次命令，prompt 走 stdin，stdout 即回答；输出 `CAFE_DECLINE: 原因` 表示婉拒。追问没有会话，只靠 prompt 里的历史。
+每个问题跑一次命令，prompt 走 stdin，stdout 即回答；输出 `CAFE_DECLINE: 原因` 表示婉拒。追问没有会话，只靠 prompt 里的历史。Codex 或 Claude Code 请用 `cafe barista start --agent …`：它会接着原来的对话，并限制 agent 能做什么。
 
 ## 等待回答或委派结果
 

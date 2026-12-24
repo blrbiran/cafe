@@ -234,13 +234,13 @@ export class CodexEngine implements Engine {
     }
 
     const first = await this.attempt(server, req, req.resume);
-    if (first.sessionId) this.cleanUp(server, first.sessionId, req, first);
+    if (first.sessionId) this.cleanUp(server, first.sessionId, first);
     // A resumed thread the server no longer knows (turn/start refused, no model call made): start over.
     if (first.rejected && first.resumed) {
       this.log(`codex: thread ${first.sessionId} refused the turn (${first.error}); starting a new one`);
       if (first.sessionId) this.loaded.delete(first.sessionId);
       const { rejected: _r, resumed: _s, ...again } = await this.attempt(server, req, undefined);
-      if (again.sessionId) this.cleanUp(server, again.sessionId, req, again);
+      if (again.sessionId) this.cleanUp(server, again.sessionId, again);
       return again;
     }
     const { rejected: _r, resumed: _s, ...result } = first;
@@ -248,14 +248,11 @@ export class CodexEngine implements Engine {
   }
 
   /**
-   * An interrupt ends the turn, not a command it started; a loaded thread also keeps its own MCP servers.
-   * Archiving ends both and keeps the transcript. A thread that will be resumed only loses its commands,
-   * and only when it was interrupted.
+   * An interrupt ends the turn, not a command it started. The thread stays loaded: it will be resumed.
    */
-  private cleanUp(server: AppServer, threadId: string, req: TurnRequest, r: TurnResult): void {
-    if (!req.oneShot && r.status !== "interrupted") return;
-    if (req.oneShot) this.loaded.delete(threadId);
-    const method = req.oneShot ? "thread/archive" : "thread/backgroundTerminals/clean";
+  private cleanUp(server: AppServer, threadId: string, r: TurnResult): void {
+    if (r.status !== "interrupted") return;
+    const method = "thread/backgroundTerminals/clean";
     server.request(method, { threadId }).catch((e) => { if (!server.exited) this.log(`codex: ${method} failed: ${(e as Error).message}`); });
   }
 
