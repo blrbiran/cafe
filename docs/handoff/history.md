@@ -4,6 +4,49 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 186 — `.cafe` 和 API 只收认识的字段，0.3.0 待发布
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 5` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. npm 上还不是 0.3.0：打开 `v0.3.0` 的 release 运行，看是在等审批还是有任务失败。缺少 runner 或 npm 较慢时重跑失败任务，不用新 tag。
+2. npm 上已是 0.3.0：确认运行里的 `verify` 和 `announce` 通过，再用一台真实的 0.2.0 子机确认它会自动跟随升级。
+3. 测试者按下面的台账建议复验；有新问题先修。
+
+协议是 **11**，schema 仍是 15。未修改外部台账。真实模型只用了一次 Codex 提问。
+
+**设计。** 见[设计文档](../superpowers/specs/2026-12-24-cafe-one-input-rule-design.md)，规则在 [`rules/teams.md`](rules/teams.md) 和 [`rules/core.md`](rules/core.md)。
+
+- 人写的 `.cafe` 只有一份严格的 schema：不认识的字段直接拒绝并给出近似的字段名，文件里的错误一次列全，所有入口用同一种错误。
+- `.cafe` 写坏时不改变任何东西：团队继续用上次同步的名册，`team stop` 照常可用。以前 `team sync` 会因此停掉整个团队的后台成员。
+- 启动单个 agent、启动团队成员、同步名册是三个独立接口，不再用一个接口加开关。
+- 每个 API 请求体都经过 `readBody` 和 `api/bodies.ts` 里的严格 schema。新增写接口必须在 `tests/api-bodies.test.ts` 登记，否则测试失败。
+
+**维护者的决定（2026-12-24）。** Q129 随 0.3.0 发布；Q130 名册写坏不停团队；Q131 不认识的字段一律拒绝；Q132 检查全过后由 agent 推 `v0.3.0` tag，维护者只点批准（只限这一次）。之后不要频繁打 tag 或发版：做到一定程度、稳定之后，由维护者提出再考虑；平时把说明攒在 `docs/releases/next.md`。npm 包设置保持现状，不要再提 2FA 的事。
+
+**已接受的代价。** 在同一次编辑里既收紧权限又写错字段时，旧权限会保留到文件改对为止；命令会失败，并给出立即停止团队的命令。
+
+**评审。** 设计评审 15 条，代码评审 6 处小问题，均已处理。
+
+**验证。** `gate:release` 八项全部通过：全量测试、多机压力、页面写入量（与 0.2.0 相比 +0.00%）、路由评测 74/74、权威演练、打包冒烟、子机跟随、从 npm 上的 0.2.0 升级。全量测试首轮有 2 个失败（`operator-key` 端口被占用，`team-worker-permissions` 探测瞬时失败），当时本机负载 141，单独重跑通过，已记入 `tests/.flaky.jsonl`。Web 检查与构建、Claude 插件测试通过。用真实 Codex 进程走过：写坏名册后同步、停止、改对后收紧权限，以及 `.cafe` 写坏后连续两次重启 daemon。没有实测：两台真实机器。
+
+**需要人处理。**
+
+- 批准 `npm` 环境的发布（`v0.3.0` 的 release 运行里点 Review deployments）。
+- 升级后重启已打开的 pi、oh-my-pi 和 Claude Code 会话：协议变了，旧会话连不上。
+- 外部台账缺两个归档文件，见下面给测试者的说明。
+- 是否删除已合并的本地分支 `round-186` 和工作目录 `cafe-round-186`。
+
+**给台账维护者（只读，以下是建议；Round 185 的建议除下列各条外仍有效，见 [`history.md`](history.md)）。**
+
+```text
+新增一条｜建议 P1，标题“.cafe 写坏后执行 team sync 会停掉整个团队”。已修，建议复验后关闭。复验：团队运行时写错一个字段再 team sync，应返回 1，成员进程不变，提示 team stop 命令；此时 cafe team stop 仍能停止团队。
+#540｜建议改为 P1 并改判据，复验后关闭。已修：不认识的字段一律拒绝（不是警告），给出近似字段名。拼错 access 会让限制悄悄失效，所以不是小问题。判据 2 里“向旧版本前向兼容”建议删除：所有机器一起升级，不支持新旧混用。
+#539｜建议改为 P2，扩大范围并改判据，复验后关闭。已修：所有写接口都拒绝错误类型和不认识的字段，不只列出的四个。team-sync 的 discoverInvalidOwner 已删除，传它会得到 400 unknown field。判据 3 的“不改协议”建议删除，协议现在是 11。/api/drain 仍接受小数毫秒，是有意保留。
+#541｜建议复验后关闭。已修，与 #540 是同一处改动：重复成员、保留频道、collect 等错误都返回 bad_request，带 issues 和 next；没有 team 段的文件返回 no_roster。同一文件里的多处错误一次列全。
+#482｜不改，不值得做。旧统计约 12-25 过期，之后看一次 cafe stats，旧行消失即可关闭。
+台账文件｜目录里缺 issue-20261119.archive.md 和 expunged-closed-20261221-r198.md，所以 issuemd check 报 W278、W291。如果你有，请放到台账同一目录一起提交；如果确实丢了，先运行 issuemd sync issue-20261119.md --archive-lost --dry-run 预览再决定。修复工作不依赖它们。
+```
+
 ### Round 185 — 0.2.0 已发布，旧数据代码已删除
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
