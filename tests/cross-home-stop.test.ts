@@ -62,8 +62,8 @@ it("a stop on the task's Home cancels work another Home created and refuses new 
   const workerPerson = "e".repeat(64);
   writeFileSync(join(worker.home, "order-owner.key"), workerPerson, { mode: 0o600 });
   const childMeta = worker.daemon.metaOf(child.threadId)!;
-  expect(worker.daemon.viewerOf(childMeta, workerPerson)).toEqual({ cancel: true, stop: false, stopHost: owner.daemon.host });
-  expect(worker.daemon.viewerOf(childMeta, "c".repeat(64))).toEqual({ cancel: false, stop: false, stopHost: owner.daemon.host });
+  expect(worker.daemon.viewerOf(childMeta, workerPerson)).toEqual({ cancel: true, replace: false, stop: false, stopHost: owner.daemon.host });
+  expect(worker.daemon.viewerOf(childMeta, "c".repeat(64))).toEqual({ cancel: false, replace: false, stop: false, stopHost: owner.daemon.host });
 
   const stopped = await stop();
   expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);

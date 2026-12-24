@@ -29,11 +29,11 @@ it("lets the Home's person cancel and stop other local clients' work, and nobody
 
   // An MCP client's Order: the person cancels it; an unlinked browser cannot; MCP cannot touch the person's.
   const fromMcp = await longJob(mcp);
-  expect(viewer(fromMcp.threadId, cli)).toEqual({ cancel: true, stop: true });
-  expect(viewer(fromMcp.threadId, browser)).toEqual({ cancel: false, stop: false });
+  expect(viewer(fromMcp.threadId, cli)).toEqual({ cancel: true, replace: false, stop: true });
+  expect(viewer(fromMcp.threadId, browser)).toEqual({ cancel: false, replace: false, stop: false });
   await expect(d.daemon.cancel(fromMcp.threadId, fromMcp.orderId, { ownerKey: browser, loopback: true })).rejects.toMatchObject({ code: "not_order_owner" });
   const fromCli = await longJob(cli);
-  expect(viewer(fromCli.threadId, mcp)).toEqual({ cancel: false, stop: false });
+  expect(viewer(fromCli.threadId, mcp)).toEqual({ cancel: false, replace: false, stop: false });
   await expect(d.daemon.cancel(fromCli.threadId, fromCli.orderId, { ownerKey: mcp, loopback: true })).rejects.toMatchObject({ code: "not_order_owner" });
   await expect(d.daemon.stopTask(fromCli.threadId, fromCli.orderId, { ownerKey: mcp, loopback: true })).rejects.toMatchObject({ code: "not_order_owner" });
   await d.daemon.cancel(fromMcp.threadId, fromMcp.orderId, { ownerKey: cli, loopback: true });
@@ -49,26 +49,26 @@ it("lets the Home's person cancel and stop other local clients' work, and nobody
 
   // A linked browser is the person: it stops the MCP client's task; unlinked, it is refused again.
   expect(d.daemon.store.ownerLinks.link(digest(browser), digest(cli))).toBe("linked");
-  expect(viewer(mcpOpen.threadId, browser)).toEqual({ cancel: true, stop: true });
+  expect(viewer(mcpOpen.threadId, browser)).toEqual({ cancel: true, replace: false, stop: true });
   await d.daemon.stopTask(mcpOpen.threadId, mcpOpen.orderId, { ownerKey: browser, loopback: true });
   await closed(mcpOpen);
   expect(d.daemon.store.readEvents(d.daemon.metaOf(mcpOpen.threadId)!.file).find((e) => e.event.type === "order.cancelled")?.event)
     .toMatchObject({ by: `the person at ${d.daemon.host}`, reason: "task_stopped" });
   const third = await longJob(mcp, "mcp job 3");
   expect(d.daemon.store.ownerLinks.unlink(digest(browser))).toBe(true);
-  expect(viewer(third.threadId, browser)).toEqual({ cancel: false, stop: false });
+  expect(viewer(third.threadId, browser)).toEqual({ cancel: false, replace: false, stop: false });
   await expect(d.daemon.cancel(third.threadId, third.orderId, { ownerKey: browser, loopback: true })).rejects.toMatchObject({ code: "not_order_owner" });
 
   // A device linked to some other key is not the person here, and does not read as linked.
   expect(d.daemon.store.ownerLinks.link(digest(phone), digest(mcp))).toBe("linked");
-  expect(viewer(fromCli.threadId, phone)).toEqual({ cancel: false, stop: false });
-  expect(viewer(third.threadId, phone)).toEqual({ cancel: true, stop: true }); // its own person's work
+  expect(viewer(fromCli.threadId, phone)).toEqual({ cancel: false, replace: false, stop: false });
+  expect(viewer(third.threadId, phone)).toEqual({ cancel: true, replace: true, stop: true }); // its own person's work
   expect(d.daemon.ownerStatus(phone)).toEqual({ linked: false });
   // Only this Home's CLI key mints codes; the Home's code replaces such a stale link.
   expect(() => d.daemon.mintPairCode(mcp)).toThrow(expect.objectContaining({ code: "not_owner" }));
   d.daemon.redeemPairCode(d.daemon.mintPairCode(cli).code, phone);
   expect(d.daemon.ownerStatus(phone)).toEqual({ linked: true });
-  expect(viewer(fromCli.threadId, phone)).toEqual({ cancel: true, stop: true });
+  expect(viewer(fromCli.threadId, phone)).toEqual({ cancel: true, replace: true, stop: true });
   expect(d.daemon.store.ownerLinks.unlink(digest(phone))).toBe(true);
 
   // Work an agent started on this Home: the person cancels it.
@@ -95,17 +95,17 @@ it("lets the Home's person cancel and stop other local clients' work, and nobody
 
   // The key file decides who the person is: a loose mode is repaired (#548), no file or a link means owners only; a new key counts at once.
   chmodSync(keyFile, 0o644);
-  expect(viewer(third.threadId, cli)).toEqual({ cancel: true, stop: true });
+  expect(viewer(third.threadId, cli)).toEqual({ cancel: true, replace: false, stop: true });
   expect(statSync(keyFile).mode & 0o777).toBe(0o600);
   renameSync(keyFile, `${keyFile}.real`);
   symlinkSync(`${keyFile}.real`, keyFile);
-  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, stop: false });
+  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, replace: false, stop: false });
   rmSync(keyFile);
-  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, stop: false });
+  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, replace: false, stop: false });
   const fresh = "f".repeat(64);
   writeFileSync(keyFile, fresh, { mode: 0o600 });
-  expect(viewer(third.threadId, fresh)).toEqual({ cancel: true, stop: true });
-  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, stop: false });
+  expect(viewer(third.threadId, fresh)).toEqual({ cancel: true, replace: false, stop: true });
+  expect(viewer(third.threadId, cli)).toEqual({ cancel: false, replace: false, stop: false });
   await d.daemon.cancel(third.threadId, third.orderId, { ownerKey: fresh, loopback: true });
   await closed(third);
   await d.daemon.cancel(fromCli.threadId, fromCli.orderId, { ownerKey: cli, loopback: true });

@@ -34,8 +34,8 @@ it("lets a linked browser cancel, answer, see the inbox and stop as the person, 
   expect(view.questions.map((q) => q.question.threadId)).toEqual([question.threadId]);
   expect(view.threads.map((t) => t.threadId)).toEqual([parent.threadId]);
   expect(d.daemon.answerableChildren([d.daemon.metaOf(question.threadId)!], browser)).toEqual([question.threadId]);
-  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, browser)).toEqual({ cancel: true, stop: true });
-  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, stranger)).toEqual({ cancel: false, stop: false });
+  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, browser)).toEqual({ cancel: true, replace: true, stop: true });
+  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, stranger)).toEqual({ cancel: false, replace: false, stop: false });
 
   // Answer from the browser: accepted, and recorded with the parent Order's actor (replication checks it).
   const answer = await d.daemon.answerClarification(parent.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "Friday" }, browser);
@@ -55,7 +55,7 @@ it("lets a linked browser cancel, answer, see the inbox and stop as the person, 
 
   // Unlinked: the browser is itself again (reverse check), its own Orders stay its own.
   expect(d.daemon.store.ownerLinks.unlink(digest(browser))).toBe(true);
-  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, browser)).toEqual({ cancel: false, stop: false });
+  expect(d.daemon.viewerOf(d.daemon.metaOf(parent.threadId)!, browser)).toEqual({ cancel: false, replace: false, stop: false });
   expect((await d.daemon.inbox(browser)).threads.map((t) => t.threadId)).toEqual([fromWeb.threadId]);
   const again = await d.daemon.createOrder({ kind: "order", body: "another long job", to: "slow" }, undefined, cli);
   await expect(d.daemon.cancel(again.threadId, again.orderId, { ownerKey: browser, loopback: true })).rejects.toMatchObject({ code: "not_order_owner" });
