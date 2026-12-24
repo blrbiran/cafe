@@ -68,7 +68,7 @@ export class OperatorCredentials {
     try {
       priorDigest = this.load(log);
     } catch (error) {
-      if (!opts.reset) throw error;
+      if (!opts.reset) throw error instanceof KeyFileError ? new RpcError(`operator_key_${error.reason}`, `${error.message}\nnext: ${OPERATOR_KEY_NEXT}`) : error;
       log?.(`resetting the operator key: ${(error as Error).message}`);
     }
     if (!opts.reset && (!priorDigest || !timingSafeEqual(Buffer.from(operatorDigest(opts.currentKey ?? ""), "hex"), Buffer.from(priorDigest, "hex")))) {

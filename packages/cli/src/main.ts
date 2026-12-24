@@ -64,7 +64,7 @@ if (WANTS_JSON) {
 }
 
 /** Codes scripts already know from cafe itself; every other parse error keeps Commander's own. */
-const PARSE_CODES: Record<string, string> = { "commander.unknownCommand": "unknown_command", "commander.conflictingOption": "conflicting_options" };
+const PARSE_CODES: Record<string, string> = { "commander.unknownCommand": "unknown_command", "commander.conflictingOption": "conflicting_options", "commander.missingMandatoryOptionValue": "missing_option" };
 
 /** `cafe barista` for `barista lsit …`: the deepest known command the arguments name. */
 function commandPath(args: string[]): string {

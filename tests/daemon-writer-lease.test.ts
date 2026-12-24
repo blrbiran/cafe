@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -240,19 +242,23 @@ it("restores saved Supervisor state using one business connection per daemon sta
   }
 });
 
-it.each(["database", "operator key"] as const)("closes initialized SQLite connections when startup rejects its %s", async (fault) => {
+it.each(["database", "port"] as const)("closes initialized SQLite connections when startup rejects its %s", async (fault) => {
   const dir = home();
   configure(dir);
-  writeFileSync(join(dir, fault === "database" ? "cafe.db" : "operator.key"), "invalid fixture");
+  if (fault === "database") writeFileSync(join(dir, "cafe.db"), "invalid fixture");
+  const holder = createServer().listen(0, "127.0.0.1");
+  await once(holder, "listening");
+  const port = fault === "port" ? (holder.address() as AddressInfo).port : 0;
   const close = vi.spyOn(DatabaseSync.prototype, "close");
   try {
-    await expect(runDaemon({ home: dir, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {} }))
-      .rejects.toThrow(fault === "database" ? /not a database/i : /invalid Cafe operator key/);
+    await expect(runDaemon({ home: dir, port, bind: "127.0.0.1", noSupervisor: true, log: () => {} }))
+      .rejects.toThrow(fault === "database" ? /not a database/i : /EADDRINUSE|in use/);
     // Initialization closes its config lock, then the failed business database and writer lease.
     expect(close).toHaveBeenCalledTimes(3);
     expect(existsSync(join(dir, "daemon.lock"))).toBe(false);
   } finally {
     close.mockRestore();
+    holder.close();
   }
 });
 

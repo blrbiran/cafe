@@ -39,20 +39,21 @@ const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((
 /**
  * v4-31 (#302): find the roster for a team command. An explicit --dir is used as given. Otherwise the
  * nearest .cafe upward, unless it is a copy of a running team's roster (a git worktree inside it): then
- * `read` uses the running roster with a note; `change` and `stop` refuse with both --dir choices. The
- * synced (running) team is returned too; only `change` needs a file it can read.
+ * `read` uses the running roster with a note; the others refuse with both --dir choices. The synced
+ * (running) team is returned too; only `change` and `sync` need a file they can read.
  *
  * #551: the first of `args` may name a team this Host synced, from any directory; `names` is the rest.
  */
-async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop", args: readonly string[] = []): Promise<LocatedRoster & { names: string[] }> {
+async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: Purpose, args: readonly string[] = []): Promise<LocatedRoster & { names: string[] }> {
   const synced = await fetchSyncedRosters();
   const current = (() => { try { return rosterHere(o, purpose, synced); } catch (error) { return error as Error; } })();
   const [first, ...rest] = args;
-  // A member's name wins over a team's: `cafe team stop dev1` means this roster's dev1.
-  const isMember = !(current instanceof Error) && [...(current.running?.members ?? []), ...current.team.members].some((member) => member.name === first);
+  // A member's name wins over a team's: `cafe team stop dev1` means this roster's dev1. A sync takes no member.
+  const isMember = purpose !== "sync" && !(current instanceof Error) && [...(current.running?.members ?? []), ...current.team.members].some((member) => member.name === first);
   if (first !== undefined && !isMember) {
-    if (!(current instanceof Error) && current.team.name === first) return { ...current, names: rest };
     const named = o.teamDir ?? o.dir ? [] : synced.filter((roster) => roster.team === first);
+    // Another clone's file of the same name is not the running team.
+    if (!(current instanceof Error) && current.team.name === first && (current.running || !named.length)) return { ...current, names: rest };
     if (named.length > 1) throw new PlainCliError("ambiguous_team", `team ${first} matches several rosters\nnext: name one with ${named.map((roster) => `--dir ${quoteShellArg(roster.rosterDir)}`).join(" or ")}`);
     if (named[0]) {
       console.error(`note: using team ${first} (roster ${named[0].rosterDir})`);
@@ -62,9 +63,10 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
   if (current instanceof Error) throw current;
   return { ...current, names: [...args] };
 }
+type Purpose = "read" | "change" | "sync" | "stop";
 type LocatedRoster = { rosterDir: string; team: LocalTeamRoster; ignored: string[]; running?: SyncedRoster };
 /** The roster of a given directory. A stop needs only the running team, so it never reads the file. */
-function rosterIn(dir: string, purpose: "read" | "change" | "stop", synced: readonly SyncedRoster[]): LocatedRoster {
+function rosterIn(dir: string, purpose: Purpose, synced: readonly SyncedRoster[]): LocatedRoster {
   const running = syncedRosterAt(dir, synced);
   const fromRunning = () => ({ rosterDir: resolve(dir), team: { name: running?.team, channel: running?.channel, agent: running?.agent, members: running?.members ?? [] } as LocalTeamRoster, ignored: [], ...(running ? { running } : {}) });
   if (purpose === "stop") return fromRunning();
@@ -72,12 +74,12 @@ function rosterIn(dir: string, purpose: "read" | "change" | "stop", synced: read
     return { ...rosterAt(dir), running };
   } catch (error) {
     if (!running) throw error;
-    if (purpose === "change") throw teamKeepsRunning(error as Error, running.rosterDir);
+    if (purpose !== "read") throw teamKeepsRunning(error as Error, running.rosterDir);
     return fromRunning();
   }
 }
 /** The roster of `--dir`, or of the current directory. */
-function rosterHere(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop", synced: readonly SyncedRoster[]): LocatedRoster {
+function rosterHere(o: { dir?: string; teamDir?: string }, purpose: Purpose, synced: readonly SyncedRoster[]): LocatedRoster {
   const explicit = o.teamDir ?? o.dir;
   if (explicit) return rosterIn(explicit, purpose, synced);
   const real = (dir: string) => { try { return realpathSync(dir); } catch { return resolve(dir); } };
@@ -428,7 +430,7 @@ team
       method: "POST", body: JSON.stringify({ rosterDir, ...(names.length ? { members: names } : {}) }),
     });
     out([
-      `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "it has no background members"}`,
+      `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "no background member to stop"}`,
       ...(r.stillOnline.length ? [`still open in a terminal: ${r.stillOnline.join(", ")} (close it there)`] : []),
     ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline });
   });
@@ -441,7 +443,7 @@ team
   .action(async (name: string | undefined, o) => {
     if (!o.dryRun) await ensureDaemon();
     await requireProtocol();
-    const { rosterDir, team: spec, ignored, running, names } = await locateRoster(o, "change", name === undefined ? [] : [name]);
+    const { rosterDir, team: spec, ignored, running, names } = await locateRoster(o, "sync", name === undefined ? [] : [name]);
     if (names.length) throw new PlainCliError("not_found", `no team ${names[0]} was synced on this machine\nnext: run cafe team sync --dir <the directory with its .cafe>`);
     if (o.dryRun) {
       const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/team-sync", {

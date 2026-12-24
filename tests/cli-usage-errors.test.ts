@@ -37,7 +37,7 @@ it.each([
   ["missing_option", ["barista", "start", "--agent", "codex", "--thread", "x"]],
   ["bad_request", ["barista", "start", "--agent", "pi", "--model", "m"]],
   ["bad_request", ["barista", "run", "--agent", "pi"]],
-  ["missingMandatoryOptionValue", ["serve"]],
+  ["missing_option", ["serve"]],
   ["bad_request", ["host", "address", "pc1"]],
   ["bad_request", ["host", "address", "pc1", "1.2.3.4:4777", "--clear"]],
   ["bad_request", ["team", "paths", ".", "--stale"]],

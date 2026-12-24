@@ -123,8 +123,8 @@ export function rosterRecipient(team: TeamRecord, name: string, agents: Iterable
   return { member, known: names.size > 0, candidates: liveMembers(agents, team, names) };
 }
 
-/** A duty is a roster label in the current team scope. */
-export function resolveDuty(view: TeamView, order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster"; choices?: string[] } | { ids: string[]; failure?: undefined } {
+/** A duty is a roster label in the current team scope. The agent that asks is never its own answer. */
+export function resolveDuty(view: TeamView, order: Order, sender: Party, duty: string, host?: string): { ids: string[]; failure: "self_delivery" | "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster"; choices?: string[] } | { ids: string[]; failure?: undefined } {
   const want = duty.trim().toLowerCase();
   const matchesDuty = (member: { duty?: string }) => member.duty?.trim().toLowerCase() === want;
   const holdingTeams = (channel?: string) => view.rosters.filter((team) => team.authoritative &&
@@ -159,7 +159,9 @@ export function resolveDuty(view: TeamView, order: Order, duty: string, host?: s
   }
   const names = dutyNames(target, want);
   // Explicit `to: <duty>` can also reach an online observer (#117/#192).
-  const candidates = liveMembers(view.agents, target, names).filter((record) => view.canAddress?.(record) !== false);
+  const holders = liveMembers(view.agents, target, names).filter((record) => view.canAddress?.(record) !== false);
+  const candidates = holders.filter((record) => record.agentId !== sender.id);
+  if (holders.length && !candidates.length) return { ids: [], failure: "self_delivery" };
   if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty", choices: candidates.map((agent) => agent.address) };
   if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
   if (!names.size) return { ids: [], failure: "unknown_duty" };

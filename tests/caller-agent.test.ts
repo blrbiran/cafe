@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { resolve } from "node:path";
+import { mkdirSync } from "node:fs";
+import { networkInterfaces } from "node:os";
+import { join, resolve } from "node:path";
+import { TeamSpec } from "@cafe/protocol";
 import { expect, it } from "vitest";
 import { barista, identity, startDaemon, useCleanup } from "./helpers.ts";
 
@@ -20,6 +23,45 @@ function cafe(home: string, args: string[], extra: Record<string, string>) {
     p.on("close", (code) => done({ code, out, err }));
   });
 }
+it("never hands a question addressed to a team or a duty back to the agent that asks", async () => {
+  const d = await startDaemon("caller3", { mode: "root" });
+  cleanup.push(d.stop);
+  for (const dir of ["a", "b"]) mkdirSync(join(d.home, dir));
+  d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "shop", channel: "shop", members: [
+    { name: "orch", duty: "orchestrator", dir: "." }, { name: "dev1", duty: "developer", dir: "a" }, { name: "dev2", duty: "developer", dir: "b" },
+  ] }));
+  const member = (name: string, duty: string, pid?: number) => barista(d.addr, identity(name, { duty, member: name, team: "shop", teamChannel: "shop", channels: ["shop"], ...(pid ? { pid } : {}) }));
+  const orch = await member("orch", "orchestrator", process.pid);
+  cleanup.push(() => orch.client.close());
+  const ask = async (...args: string[]) => JSON.parse((await cafe(d.home, ["--json", "ask", "--async", ...args, "hi"], OMP)).out);
+  for (const args of [["--to", "shop"], ["--to", "shop", "--channel", "brandnew"], ["--to", "orchestrator"]]) {
+    expect(JSON.stringify(await ask(...args)), args.join(" ")).toContain("self_delivery");
+  }
+  orch.client.close();
+  await expect.poll(() => d.daemon.registry.get(orch.rec.agentId)?.status ?? "offline").toBe("offline");
+  const dev1 = await member("dev1", "developer", process.pid);
+  const dev2 = await member("dev2", "developer");
+  cleanup.push(() => dev1.client.close(), () => dev2.client.close());
+  const { threadId } = await ask("--to", "developer");
+  expect(d.daemon.thread(threadId)!.meta.targets).toEqual([dev2.rec.agentId]);
+}, 60_000);
+
+it("ignores a caller process id that comes from another machine", async () => {
+  const d = await startDaemon("caller4", { mode: "root" });
+  cleanup.push(d.stop);
+  const seen: number[] = [];
+  d.daemon.agentOfProcess = async (pid) => { seen.push(pid); return undefined; };
+  const address = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address;
+  const post = (host: string) => fetch(`http://${host}:${d.addr.split(":").pop()}/api/orders`, {
+    method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "a".repeat(64), "x-cafe-caller-pid": "4242", ...(d.daemon.config.token ? { authorization: `Bearer ${d.daemon.config.token}` } : {}) },
+    body: JSON.stringify({ body: "hi" }),
+  }).then((r) => r.status, () => undefined);
+  await post("127.0.0.1");
+  expect(seen).toEqual([4242]);
+  if (address) await post(address);
+  expect(seen).toEqual([4242]);
+});
+
 /** omp gives its shell both markers. */
 const OMP = { OMPCODE: "1", CLAUDECODE: "1" };
 

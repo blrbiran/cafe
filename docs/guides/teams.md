@@ -31,7 +31,7 @@ cafe team status <team>    # look up a published team from any directory
 cafe team status --all     # list published teams, including offline teams
 cafe team context <member> # print the playbook that member receives at registration
 cafe team stop             # stop supervised members; TUI sessions are untouched
-cafe team stop repo        # from any directory, by the team's name (also start and sync); a member's name wins
+cafe team stop repo        # from any directory, by the team's name (also start and sync); for stop and start, a member's name wins
 cafe team remove <team>    # stop managed workers and remove the roster; close open TUIs first
 ```
 

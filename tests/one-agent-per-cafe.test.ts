@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import { TeamSpec } from "@cafe/protocol";
+import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
 import { resumeOptions } from "../packages/daemon/src/supervisor.ts";
 import { runCafe } from "./cli-runner.ts";
-import { startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 /**
  * #469 (spec 2026-12-20 one agent per .cafe): an agent is its `.cafe`. A worker is found by that file
@@ -109,7 +110,7 @@ describe("resume includes the directory (§2.2)", () => {
       return res;
     };
     const run = (...args: string[]) => runCafe(args, { addr: d.addr, home: d.home });
-    return { sup, call, run, startWhenFree };
+    return { d, sup, call, run, startWhenFree };
   }
 
   it.each([["missing", /working directory does not exist/i], ["plain-file", /working directory is not a directory/i], ["plain-file/subdir", /working directory is not a directory/i]])(
@@ -166,6 +167,22 @@ describe("resume includes the directory (§2.2)", () => {
       expect.objectContaining({ dir: plain, running: true }),
     ]));
     expect(remaining.body).not.toEqual(expect.arrayContaining([expect.objectContaining({ rosterDir: red, member: "mon", running: true })]));
+  });
+
+  it("a team stop names the members still open in a terminal, and does not mark them stopped", async () => {
+    const { d, sup, call } = await daemonWithSupervisor();
+    const root = realpathSync(tempDir(cleanup, "cafe-team-stop-tui-"));
+    for (const dir of ["a", "b"]) mkdirSync(join(root, dir));
+    writeFileSync(join(root, ".cafe"), JSON.stringify({ name: "shop", team: { name: "shop", channel: "shop", members: [{ name: "orch", duty: "orchestrator", mode: "tui", dir: "a" }, { name: "dev", dir: "b" }] } }));
+    const synced = await call("POST", "/api/team-sync", { rosterDir: root });
+    expect(synced.status, JSON.stringify(synced.body)).toBe(200);
+    const team = readCafeFile(join(root, ".cafe")).team!;
+    const orch = await barista(d.addr, identity("orch", { mode: "tui", member: "orch", team: "shop", teamChannel: "shop", channels: ["shop"], cwd: join(root, "a"), memberLaunchHash: memberLaunchHash(root, team, team.members[0]!) }));
+    cleanup.push(() => orch.client.close());
+    expect((await call("POST", "/api/team-stop", { team: "shop", channel: "shop", members: ["orch"] })).body).toEqual({ team: "shop", channel: "shop", stopped: 0, members: [], stillOnline: ["orch"] });
+    expect(sup.syncedRosters()[0]!.run?.orch).not.toBe("stopped");
+    expect((await call("POST", "/api/team-stop", { rosterDir: root })).body).toMatchObject({ members: ["dev"], stillOnline: ["orch"] });
+    expect((await call("POST", "/api/team-stop", { rosterDir: join(root, "a") })).body.error).toBe("not_found");
   });
 
   it("directs a plain stop at a roster file to team stop even with no worker running (#486)", async () => {

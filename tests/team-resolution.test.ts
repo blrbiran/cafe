@@ -39,9 +39,10 @@ describe("duty resolution over one snapshot", () => {
   it("resolves a duty in the sender's authoritative team", () => {
     const saved = new Map<string, TeamRecord>([["h/lab/lab", { ...loose(), authoritative: true, members: [{ name: "rev", duty: "reviewer", mode: "headless" }, { name: "me", duty: "orchestrator", mode: "headless" }] } as TeamRecord]]);
     const v = view(saved, [agent("rev", { duty: "reviewer" }), agent("me")]);
-    const order = { channel: "lab", from: { id: "id-me", address: "me@h", host: "h" } } as never;
+    const from = { id: "id-me", address: "me@h", host: "h" };
+    const order = { channel: "lab", from } as never;
     expect(teamScope(v, order).team?.team).toBe("lab");
-    expect(resolveDuty(v, order, "Reviewer")).toEqual({ ids: ["id-rev"] });
-    expect(resolveDuty(v, order, "tester").failure).toBe("unknown_duty");
+    expect(resolveDuty(v, order, from, "Reviewer")).toEqual({ ids: ["id-rev"] });
+    expect(resolveDuty(v, order, from, "tester").failure).toBe("unknown_duty");
   });
 });

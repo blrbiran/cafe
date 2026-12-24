@@ -72,7 +72,7 @@ it("refuses after a failed verifier commit until explicit operator repair", () =
   expect(() => identity.rotate({ currentKey: oldKey })).toThrow("synthetic verifier commit failure");
   expect(readFileSync(file, "utf8")).toBe(nextKey);
   expect(identity.digest).toBe(hash(oldKey));
-  expect(() => identity.rotate({ currentKey: oldKey })).toThrow(/does not match/);
+  expect(() => identity.rotate({ currentKey: oldKey })).toThrow(expect.objectContaining({ code: "operator_key_invalid", message: expect.stringMatching(/does not match[\s\S]*next: .*rotate --reset --yes/) }));
   // The daemon still starts, and neither key counts more than before.
   const reloaded = load();
   expect(reloaded.verify(nextKey)).toBe(false);

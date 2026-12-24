@@ -87,7 +87,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id: m.id, result: process.env.FAKE_CODEX_AUTH === "none" ? { account: null, requiresOpenaiAuth: true } : { account: { type: "apiKey" }, requiresOpenaiAuth: true } });
     case "config/read":
       return send({ id: m.id, result: { config: { mcp_servers: { "can.ary": { command: "x", enabled: true } } } } });
-    case "thread/archive":
     case "thread/backgroundTerminals/clean":
       return send({ id: m.id, result: {} });
     case "thread/start": {

@@ -422,7 +422,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
       // #300 (r57): the self-correction of a 2017-char reply sat in the part the preview leaves out.
-      `- Before you say a member did or did not do something, read that exact Order in full with ${confined ? "`cafe thread <threadId> --order <orderId>`" : "cafe_result({ threadId, orderId })"}: a digest shows only the start and end of a long reply. Cite the Thread, Order and reply ID when available. If you could not read the cited reply, say what evidence is missing. Treat a member's statement as their report until you can verify it.`,
+      `- Before you say a member did or did not do something, read that exact Order in full with ${hasTool("result") ? "cafe_result({ threadId, orderId })" : "`cafe thread <threadId> --order <orderId>`"}: a digest shows only the start and end of a long reply. Cite the Thread, Order and reply ID when available. If you could not read the cited reply, say what evidence is missing. Treat a member's statement as their report until you can verify it.`,
     );
   } else {
     lines.push(
@@ -436,7 +436,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
       // #304: "I'll reply later" closed the Order as done and the result never arrived. Only pi/omp
       // have the report tool for a result that comes after the close.
-      `- Never end your turn with a promise to reply later: when your answer depends on something that has not happened yet (a background task, CI, another agent), wait for it within this run, or say plainly that this run has no result yet.${confined ? "" : " If the result arrives after the Order closed, send it with cafe_reply({ reportThreadId, reportOrderId, text })."}`,
+      `- Never end your turn with a promise to reply later: when your answer depends on something that has not happened yet (a background task, CI, another agent), wait for it within this run, or say plainly that this run has no result yet.${hasTool("report") ? " If the result arrives after the Order closed, send it with cafe_reply({ reportThreadId, reportOrderId, text })." : ""}`,
       canEscalate
         ? "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team."
         : `- ${CLARIFY_IN_REPLY}`,
@@ -955,8 +955,8 @@ export function orderDeliveryFailure(result: {
  * Round 165: the one rule for "an agent says it asks for someone, and nobody accountable vouches for
  * it". An authenticated Agent or the Home's own person sending it is not a claim to warn about.
  */
-export function relayUnverified(o: { origin?: string; provenanceVerified?: boolean; personSent?: true }): boolean {
-  return o.origin === "agent" && o.provenanceVerified !== true && !o.personSent;
+export function relayUnverified(o: { origin?: string; via?: unknown; provenanceVerified?: boolean; personSent?: true }): boolean {
+  return (o.origin === "agent" || !!o.via) && o.provenanceVerified !== true && !o.personSent;
 }
 
 /** Round 160: how a person gets a first agent that can answer (the README quick start, in one line). */

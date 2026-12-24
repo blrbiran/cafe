@@ -30,7 +30,7 @@ cafe team status <team>    # 在任意目录按名称查已发布的团队
 cafe team status --all     # 列出已发布的团队，包括没有成员在线的团队
 cafe team context <成员>   # 打印成员注册时收到的 playbook
 cafe team stop             # 停掉被托管的成员；你的 TUI 会话不受影响
-cafe team stop repo        # 在任何目录按团队名操作（start、sync 也可以）；与成员重名时按成员处理
+cafe team stop repo        # 在任何目录按团队名操作（start、sync 也可以）；stop 和 start 遇到同名成员时按成员处理
 cafe team remove <team>    # 停掉托管成员并删除名册；请先关闭仍打开的团队终端
 ```
 

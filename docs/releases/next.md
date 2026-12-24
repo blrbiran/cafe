@@ -6,9 +6,20 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 
 - **Open sessions survive an update.** When this machine's Cafe moves to a new protocol, open pi and Claude Code sessions, `cafe serve` and `cafe barista run` load the new version by themselves once they are idle. The conversation stays, and answers a pi session still waits for arrive as usual. oh-my-pi cannot reload an extension; its status line asks you to restart it. **Sessions opened with 0.3.0 or older need one last restart.**
 - **A read-only pi or oh-my-pi member can call only the read-only tools.** Cafe now refuses every other call inside the member. Before, a read-only oh-my-pi member could call the tools of MCP servers in your own configuration, also ones that change things.
-- **A read-only Codex or Claude Code agent no longer loads the MCP servers of your own configuration.** They run outside the agent's sandbox. Give an agent `--write` (or `access: write`) if it needs them. This includes `cafe serve --preset codex`, which now checks that Codex is signed in before it joins, and no longer runs `codex exec`.
+- **A read-only Codex or Claude Code agent no longer loads the MCP servers of your own configuration.** They run outside the agent's sandbox. Give an agent `--write` (or `access: write`) if it needs them.
 - **Read-only pi and oh-my-pi members start as fast as any other.** Cafe no longer runs a trial copy first, which on a busy machine could keep a member offline for minutes.
 - `cafe barista list --json`: `probeCode`, `probeRetries` and `probeRetryLimit` are gone; `failureCode` says `not_found` or `unsupported_runtime`.
 - **Cancelling a question to a Codex agent also stops the command it was running.** Before, `cafe barista start --agent codex` left it running. A Codex that stops answering is restarted instead of holding its question forever.
 - **A reconnect no longer repeats an answer.** After a daemon restart or a dropped link, a pi or oh-my-pi session was given the final answers of its last day's closed questions again as "a later answer", and started a model turn for each.
 - A background pi or oh-my-pi that runs without joining the network points to its log.
+- **Cafe knows which agent asked.** When pi, oh-my-pi or Claude Code runs `cafe ask` in its shell, the Order names that agent, and routing by itself, to its team or to its duty no longer gives the question back to it. That shell can also report on and delegate from the Orders of its own machine's person.
+- **Stop or start a team by name.** `cafe team stop shop` and `cafe team start shop` work from any directory, and the Teams page has both buttons. `cafe team stop` in a directory whose team was never started now says so instead of reporting success.
+- **A new request does not interrupt a goal.** The team's front door records an unrelated request in the project's backlog and does it after the current goal, unless you say it is urgent. See the team goals guide.
+- **Every setting that waits for a restart is shown** by `cafe config diff` and on the Settings page.
+- **A lost or damaged operator key no longer keeps the daemon down.** Restore the file, or run `cafe operator rotate --reset --yes`. A key file whose permissions let other users in is tightened and still counts.
+
+## Removed
+
+- `cafe serve --preset` and `--write`. Use `cafe barista start --agent codex` or `--agent claude`; `cafe serve --exec "<command>"` stays for your own command.
+- `cafe ask --escalate`. To ask who sent you an Order, put the question in your reply, or use `cafe_ask` with `escalate: true` in pi and oh-my-pi.
+- `DELETE /api/baristas?team=…`. Use `POST /api/team-stop`.

@@ -1337,6 +1337,7 @@ const ROUTES: Route[] = [
         ...(spec?.members ?? []).filter((member) => member.mode !== "tui").map((member) => member.name),
         ...sup.list().flatMap((worker) => worker.rosterDir === dir && worker.member ? [worker.member] : []),
       ]);
+      if (!spec && !background.size) throw new RpcError("not_found", `no team was started from ${rosterDir} on this machine\nnext: cafe team status --all lists the teams and their directories`);
       const names = input.members;
       if (names) assertMembers(names, [...new Set([...(spec?.members ?? []).map((member) => member.name), ...background])]);
       // Read before the stop: a member whose terminal took over reads as stopped afterwards.
@@ -1344,10 +1345,11 @@ const ROUTES: Route[] = [
       const roster = spec ? daemon.teams().find((t) => t.host === daemon.host && t.team === spec.name && t.channel === spec.channel)?.roster ?? [] : [];
       const stillOnline = roster.filter((member) => (!names || names.includes(member.name)) &&
         (member.mode === "tui" || run[member.name] === "terminal") && member.status && member.status !== "offline").map((member) => member.name);
+      const members = [...background].filter((name) => !names || names.includes(name));
       return send(res, 200, {
         ...(spec ? { team: spec.name, channel: spec.channel } : {}),
-        stopped: sup.personStop(rosterDir, ...(names ?? [])),
-        members: [...background].filter((name) => !names || names.includes(name)),
+        stopped: members.length ? sup.personStop(rosterDir, ...members) : 0,
+        members,
         stillOnline,
       });
     });

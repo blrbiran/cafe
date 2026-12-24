@@ -322,6 +322,12 @@ it("start, stop and sync take a team's name from any directory; a member's name 
   const plan = await run(elsewhere, d.home, d.addr, "--json", "team", "start", "ops", "dev", "--dry-run");
   expect(JSON.parse(plan.stdout)).toMatchObject({ rosterDir: ops, team: "ops", tui: ["dev"] });
   expect((await run(elsewhere, d.home, d.addr, "team", "sync", "ops")).status).toBe(0);
+  // A sync takes no member, so lab's member `ops` does not hide the team.
+  expect((await run(lab, d.home, d.addr, "team", "sync", "ops", "--dry-run")).stderr).toContain(`using team ops (roster ${ops})`);
+  // Another clone with the same .cafe, never synced: the name means the running team, and its own directory runs nothing.
+  const clone = make("clone", "lab", "ops");
+  expect((await stop(clone, "lab")).body.rosterDir).toBe(lab);
+  expect((await stop(clone)).body.error).toBe("not_found");
   expect((await run(lab, d.home, d.addr, "team", "sync", "nothing")).stderr).toContain("no team nothing was synced on this machine");
 
   const second = make("second", "ops", "dev");

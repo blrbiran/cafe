@@ -4003,7 +4003,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
       };
       if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone by name" });
-      const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
+      const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, via: p.via, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
       preRouted = this.explicitDecision(probe);
       if (!preRouted.targets.length) refuse(preRouted);
     }
@@ -5007,7 +5007,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rosterMember) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
-      const duty = resolveDuty(view, order, parsed.name, parsed.host);
+      const duty = resolveDuty(view, order, this.askingParty(order), parsed.name, parsed.host);
       if (duty.ids.length) return routeDuty(duty.ids, person, `duty ${parsed.name}`);
       if (person) return personFailure(person);
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
@@ -5017,7 +5017,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (duty.failure) {
         const names = duty.choices?.length ? `: ${duty.choices.join(", ")}; choose a recipient explicitly` : "";
         // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
-        const why = duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online`
+        const why = duty.failure === "self_delivery" ? ": only the asker holds it; address someone else"
+          : duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online`
           : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster (${this.registry.all()
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
