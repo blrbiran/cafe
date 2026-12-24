@@ -4,6 +4,42 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 187 — 只读在进程内生效，升级后会话自己换新版本
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 测试者按下面的台账建议复验；有新问题先修。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+
+npm 上是 0.3.0，本轮改动不在其中。协议 11、schema 15，本轮未变。未修改外部台账，未调用付费模型。
+
+**只读的 pi/oh-my-pi 成员（[设计](../superpowers/specs/2026-12-24-cafe-read-only-enforced-in-worker-design.md)）。** 以前启动前先试跑一个副本，看它的工具表；真正的成员并不受约束，oh-my-pi 会连上个人配置里的 MCP 服务，能写东西。现在由成员进程里的扩展拦下名单以外的每次调用，试跑整个删除。忙的机器上成员不再晚几分钟上线。只读的 Codex 和 Claude 也不再加载个人配置里的 MCP。`cafe serve --preset codex` 做不到这一点，指南已写明。
+
+**升级后会话自己换新版本（[设计](../superpowers/specs/2026-12-24-cafe-sessions-replace-themselves-design.md)）。** 本机 daemon 拒绝会话时带上自己的协议号；比会话的新，就说明本机已有新代码。Claude Code 的 session-host、`cafe serve`、前台 `cafe barista run` 在原进程里换成新代码，pi 空闲时重新加载扩展，对话都保留。oh-my-pi 做不到，只提示人重启。规则在 [`rules/clients.md`](rules/clients.md)。
+
+**CI。** Claude 插件测试以前因为缺命令一直没有真正运行，现在装固定版本后运行。GitHub Actions 升到当前版本。CI 机器没有 pi/omp，发布冒烟测试在那里明确跳过真实运行时的 3 个用例并打印 `skip`，所以它们只在本机验证。测试用的空闲端口统一由 `tests/harness/ports.ts` 分配，避开系统自动分配的范围。
+
+**评审。** 两份设计各由独立评审看过；代码评审查出 3 处要紧的问题，都在“新代码第一次连接失败”的路径上（daemon 还没起来、回退到旧版本、尝试次数用完），以前会让会话退出或不再重连，现在都会继续重连，并各有测试。全量测试还查出一处本轮引入的回归（PATH 里含 `链接/..` 时找不到 omp），已修。
+
+**验证。** 全量测试 3277 通过、4 跳过、0 失败；发布冒烟测试、Claude 插件测试、路由评测 74/74、Web 检查、类型检查通过。没有改复制和存储，所以没跑多机压力和页面写入量。 真实进程走过：session-host 和 serve 被拒后在同一 PID 里恢复并回答问题；本机安装的 pi 1.7.0 从旧协议的扩展自动加载新扩展，没有触发模型；pi 与 omp 19.4.1 的只读成员调用写工具和 MCP 工具都无效，可写成员同样的调用有效（本地假模型，不花钱）。没有实测：真实的 Claude Code 界面里跨版本更换；两台真实机器。
+
+**需要人处理。**
+
+- 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要最后手动重启一次，它们没有自动更换的代码。
+- 两台真实机器上从 0.2.0 自动跟随升级到 0.3.0，仍未验证。
+- 外部台账缺两个归档文件，见下面的说明。
+- 是否删除已合并的本地分支 `round-187` 和工作目录 `cafe-round-187`。
+
+**给台账维护者（只读，以下是建议；Round 186 的建议除 #482 外仍有效，见 [`history.md`](history.md)）。**
+
+```text
+新增一条｜建议 P1，标题“只读的 oh-my-pi 成员能调用个人配置里的 MCP 工具”。已修，未发布。复验：在 oh-my-pi 的个人配置里放一个能写文件的 MCP 服务，向只读成员提问并要求调用它，应被拒绝，文件不出现；同一成员改成 access: write 后可以调用。
+新增一条｜建议 P2，标题“机器忙时只读成员要几分钟才上线”。已修，未发布：启动前的试跑已删除。复验：机器繁忙时 team start，成员上线时间应与可写成员相近；cafe barista list --json 里不再有 probeCode、probeRetries、probeRetryLimit。
+新增一条｜建议 P1，标题“升级后已打开的会话一直连不上，要人重启”。已修，未发布，omp 除外。复验要等下一次协议变化：升级后不重启，空闲的 pi 和 Claude Code 会话应自己恢复，对话保留；oh-my-pi 的状态栏应提示重启。用 0.3.0 或更早版本打开的会话仍需手动重启一次。
+#482｜不改，不值得做。旧统计约 12-25 过期，之后看一次 cafe stats，旧行消失即可关闭。
+台账文件｜目录里缺 issue-20261119.archive.md 和 expunged-closed-20261221-r198.md，所以 issuemd check 报 W278、W291、W287。如果你有，请放到台账同一目录一起提交；如果确实丢了，先运行 issuemd sync issue-20261119.md --archive-lost --dry-run 预览再决定。
+```
+
 ### Round 186 — `.cafe` 和 API 只收认识的字段，0.3.0 待发布
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 5` 和 `npm view @blrbiran/cafe version` 看当前状态。
