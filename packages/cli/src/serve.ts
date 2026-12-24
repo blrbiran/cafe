@@ -172,7 +172,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   });
 
   const stop = () => {
-    queue.drain("barista is shutting down");
+    void queue.drain("barista is shutting down");
     for (const kill of running.values()) kill();
     client.close();
   };

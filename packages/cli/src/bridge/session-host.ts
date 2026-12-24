@@ -219,9 +219,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     paused = p;
     if (p) {
       // Leave the network: queued Orders go back unanswered, the running one finishes.
-      for (let next = queue.take(); next; next = queue.take()) {
-        await next.h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
-      }
+      await queue.drain("the session stopped taking questions");
       if (!current) client.close();
     } else {
       await replacement.connect(client, identity());
@@ -297,9 +295,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   const stop = async () => {
     if (stopped) return;
     stopped = true;
-    for (let next = queue.take(); next; next = queue.take()) {
-      await next.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
-    }
+    await queue.drain("the session closed");
     if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
     if (current) finish();
     server.close();

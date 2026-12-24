@@ -52,6 +52,7 @@ function saveAgentState(file: string, state: unknown): void {
 export function managedAgentResumeStore(file = process.env.CAFE_AGENT_RESUME_FILE): AgentResumeStore | undefined {
   if (!file) return undefined;
   const queueFile = `${file}.queue`;
+  const workFile = `${file}.work`;
   type Entry = { item: AgentAssignment; claimed: boolean; held?: true };
   const readQueue = () => loadAgentState<Entry[]>(queueFile, 64 * 1024 * 1024) ?? [];
   const storeQueue = (entries: Entry[]) => {
@@ -76,6 +77,7 @@ export function managedAgentResumeStore(file = process.env.CAFE_AGENT_RESUME_FIL
       return saved;
     },
     save: (state) => saveAgentState(file, state),
+    work: { load: () => loadAgentState<unknown>(workFile, 64 * 1024 * 1024), save: (work) => saveAgentState(workFile, work) },
     queue: {
       put(item) {
         const entries = readQueue();

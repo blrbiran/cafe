@@ -132,7 +132,7 @@ describe("read-only worker launch", () => {
       await waitForWorker(sup, dir, "running");
       await waitForArgv(argsFile, 1);
       expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual([
-        "--mode", "rpc", "--no-session", "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
+        "--mode", "rpc", "--session-dir", expect.stringContaining(join(root, "alias-home", "agent-identities")), "--continue", "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
         "--no-mcp", "--no-extensions", "-e", ext, "--model", "fixture", `ALLOWED=${READONLY_TOOLS.pi}`,
       ]);
     } finally {

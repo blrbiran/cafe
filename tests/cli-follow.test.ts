@@ -82,6 +82,22 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.cancelled).toEqual([{ threadId: "T2", orderId: "O2" }]);
   });
 
+  // Round 192: a request waiting behind a member's goal can wait for hours; Ctrl-C used to cancel it.
+  it("Ctrl-C while the Order is queued behind a goal only stops waiting", async () => {
+    let fire!: () => void;
+    const queued = async <T>(path: string) => (path === "/api/agents" || path.includes("?parent=") ? [] : { meta: { threadId: "T2", orderId: "O2", status: "working", queued: true } }) as T;
+    const d = deps({ stream: stuckStream(), api: queued, sigint: (fn) => ((fire = fn), () => {}) });
+    const run = follow("T2", { orderId: "O2" }, d);
+    setTimeout(() => fire(), 50);
+    expect(await run).toBe("working");
+    expect(d.cancelled).toEqual([]);
+    expect(d.errors.join("\n")).toMatch(/queued[\s\S]*nothing was cancelled[\s\S]*cafe wait T2[\s\S]*cafe cancel T2 --order O2/);
+    // --timeout says the asker no longer wants it.
+    const timed = deps({ stream: stuckStream(), api: queued });
+    await expect(follow("T2", { orderId: "O2", timeoutMs: 50 }, timed)).rejects.toThrow(/cancelled now/);
+    expect(timed.cancelled).toEqual([{ threadId: "T2", orderId: "O2" }]);
+  });
+
   it("--wait-timeout stops waiting, reports still running, and does not cancel", async () => {
     const d = deps({ stream: stuckStream() });
     const status = await follow("T3", { orderId: "O3", waitTimeoutMs: 150 }, d);

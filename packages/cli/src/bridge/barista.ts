@@ -157,11 +157,8 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
   }
   const stop = async () => {
     stopped = true;
-    // Drain the waiters and await each decline: this stop then waits for the interrupted turn to
-    // report back, so the queued declines must be in flight too before the connection closes.
-    for (let next = queue.take(); next; next = queue.take()) {
-      await next.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
-    }
+    // Before the connection closes: a decline still in flight would be lost.
+    await queue.drain("barista is shutting down");
     current?.abort.abort();
     // Let the interrupted turn report back before the connection goes.
     for (let i = 0; i < 50 && current; i++) await new Promise((r) => setTimeout(r, 100));

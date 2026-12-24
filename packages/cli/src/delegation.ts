@@ -10,8 +10,10 @@ export function delegationLine(meta: Pick<ThreadMeta, "delegationTarget" | "dele
   const tasks = `${n} sub-task${n === 1 ? "" : "s"}`;
   if (meta.delegationTarget === "delegated") return `front door: delegated ${tasks} (cafe thread <id> --children)`;
   // r57: "self" only means no sub-task so far; while the Order runs the front door may still delegate.
-  if (meta.delegationTarget === "self") return open(meta.status) ? "front door: no sub-tasks so far" : "front door: finished it alone (no sub-tasks)";
+  // Round 192: and an Order that failed was finished by nobody.
+  if (meta.delegationTarget === "self") {
+    if (isOpenStatus(meta.status)) return "front door: no sub-tasks so far";
+    return meta.status === undefined || meta.status === "done" ? "front door: finished it alone (no sub-tasks)" : undefined;
+  }
   return n > 0 ? `sub-tasks: ${n} (cafe thread <id> --children)` : undefined;
 }
-
-const open = (status: ThreadMeta["status"] | undefined) => isOpenStatus(status);

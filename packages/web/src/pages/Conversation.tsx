@@ -364,7 +364,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             <div className="cap">{t.ctxRouter}</div>
             <div className="text-fg-strong">{routerText}</div>
             {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
-            {meta.delegationTarget && (
+            {meta.delegationTarget && (meta.delegationTarget === "delegated" || meta.status === "done" || isOpenStatus(meta.status)) && (
               <div className="mt-1 text-muted">
                 {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : isOpenStatus(meta.status) ? t.delegatedNoneYet : t.delegatedAlone}
               </div>

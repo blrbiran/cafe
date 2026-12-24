@@ -32,6 +32,8 @@ Explain each material test change by the behavior it protects. An authorized beh
 
 One team works on one goal at a time. The front door queues an unrelated request that is not urgent: it answers that the request waits and behind which goal, and the request shows as **queued**. When the work under way is finished, Cafe gives it back to the front door, which does it and answers in the same conversation. You do not have to remind anyone. A request can wait for a day; then it fails and you see that. To change a queued request or make it urgent, replace it: `cafe ask --thread <id> --replace "<the new request>"`. On the Web page, stop it and ask again in the same conversation.
 
+If Cafe restarts in the meantime, for an update or a changed setting, the waiting requests, the conversation and the work already handed out all continue. A step that was being worked on fails, and the front door hands out what is missing. If you stop the member, its waiting requests come back to you at once, and it starts a new conversation next time.
+
 This needs a Pi or oh-my-pi front door. Codex and Claude Code members take one request at a time, so a later one waits in line until the current run ends.
 
 Keep your longer plans in your project, where people already plan: a backlog file or your issue tracker, with three groups. **Now** is the goal in progress, **next** is what follows it, **backlog** is everything else. Name that file in the front door's `description` in `.cafe`, and give a member write access to it. Cafe keeps the order of requests you already sent, not a backlog.
@@ -56,4 +58,4 @@ When verified, blocked, stopped or out of budget, the front door stops assigning
 
 If the round surfaced a reusable lesson, add one line to the original conclusion with the finding and the proposed repository issue, ledger entry or check. The owner decides whether to apply it to project rules.
 
-These are team rules, not enforcement of a goal deadline across processes. [`--wait-timeout`, cancellation and team process stop](teams.md) are different actions; do not infer interruption from ending a wait or closing the front door. Do not promise supervisor restart will recover the agent’s decision or safely resume a closed goal. A standing schedule or cross-goal plan belongs outside Cafe.
+These are team rules, not enforcement of a goal deadline across processes. [`--wait-timeout`, cancellation and team process stop](teams.md) are different actions; do not infer interruption from ending a wait or closing the front door. A restart of Cafe continues a goal in progress, but no one looks for the next goal. A standing schedule or cross-goal plan belongs outside Cafe.

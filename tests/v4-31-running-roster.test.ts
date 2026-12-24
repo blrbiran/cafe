@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rosterDriftLines, TeamLaunchSpec, type TeamSpec } from "@cafe/protocol";
-import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
+import { managedAgentResumeStore, memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
+import { CafeClient } from "@cafe/protocol/client";
+import { MemberFiles } from "../packages/daemon/src/proc/member-files.ts";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { rosterDrift } from "../packages/daemon/src/team-drift.ts";
 import { FAST, barista, customer, identity, readState, startDaemon, waitFor, writeState } from "./helpers.ts";
@@ -457,19 +459,24 @@ describe("v4-32 lifecycle", () => {
   });
 
   it("hands an active member to a terminal and restores its worker after the terminal closes", async () => {
-    const { roster, write, make, pidfile } = fixture();
+    const { home, roster, write, make, pidfile } = fixture();
     const spec = write([five[0]!, five[2]!]);
     const d = await startDaemon("v432-takeover", { mode: "root", timing: { ...FAST, terminalReconnectMs: 200 } });
     cleanup.push(d.stop);
     const sup = make();
     d.daemon.supervisor = sup;
+    // The queue file the supervisor gives this member: what it was handed is read from there.
+    const store = managedAgentResumeStore(new MemberFiles(home).state(MemberFiles.id([roster, "dev2"])));
+    (sup as any).onMemberLeft = (file: string, reason: string) => d.daemon.memberLeft(file, reason);
     d.daemon.publishRoster(roster, spec);
     sup.startTeam(roster, spec);
     await waitFor(() => existsSync(pidfile) && !!readFileSync(pidfile, "utf8").trim());
     const pid = Number(readFileSync(pidfile, "utf8").trim());
     const member = spec.members.find((entry) => entry.name === "dev2")!;
     const id = identity("dev2", { team: "lab", teamChannel: "lab", member: "dev2", channels: ["lab"], cwd: join(roster, member.dir), pid });
-    const worker = await barista(d.addr, id, async (h) => { await h.ack(); });
+    const client = new CafeClient({ daemon: d.addr, resumeStore: store });
+    client.onOrder((h) => { h.markDispatched!(); void h.ack(); });
+    const worker = { client, rec: (await client.connect(id))! };
     cleanup.push(() => worker.client.close());
     const asker = await customer(d.addr);
     cleanup.push(() => asker.close());

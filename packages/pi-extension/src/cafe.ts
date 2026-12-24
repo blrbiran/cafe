@@ -4,7 +4,7 @@ import { isOpenStatus } from "@cafe/protocol/status";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -18,6 +18,7 @@ import { objectParams, strictTool, strictToolProblem } from "./params.ts";
 import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
 import { selfReload, takeHandover, typing, type Handover, type Pair } from "./self-reload.ts";
+import { CUT_OFF_WAKE, isBackground, onTerminate, savedWork, useDefaultModel, workFile } from "./restart.ts";
 import { ownGroups, reapRunGroups } from "./reap.ts";
 import { reloads } from "@cafe/protocol/self-reload";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
@@ -305,11 +306,13 @@ export function formatHistory(history: Order["history"]): string {
 }
 
 /** v4-29: an Order pi had already started when it was cancelled. */
-export interface CancelledOrder { orderId: string; threadId: string; from: string; by: string; frozen: boolean }
+export interface CancelledOrder { orderId: string; threadId: string; from: string; by: string; frozen: boolean; /** Round 192: not cancelled; a restart ended its run. */ interrupted?: true }
 
 /** v4-29: the note put at the top of the next Order's prompt, so the model stops owing the old one. */
 export function cancelledNote(cancelled: readonly CancelledOrder[]): string {
-  return cancelled.map((c) => c.frozen
+  return cancelled.map((c) => c.interrupted
+    ? `Note: Cafe restarted while you were on the Order from ${c.from} (thread ${c.threadId}), so that Order has ended and its asker knows. Do not go on with it or report on it unless you are asked again.`
+    : c.frozen
     ? `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no cafe reply; continue its work only if the person at this terminal asks.`
     : `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no answer, report or decline from you. Answer only the Order below.`).join("\n");
 }
@@ -461,11 +464,11 @@ function heartbeatMs(): number | undefined {
  * same agentId and can still report on / answer for its earlier Order. Non-team sessions stay
  * per-process random. A mismatched scope starts a fresh identity instead of failing to boot.
  */
-export function teamResumeStore(identity: { team?: string; member?: string; name?: string }): ReturnType<typeof managedAgentResumeStore> | undefined {
+export function teamResumeStore(identity: { team?: string; member?: string; name?: string }, cwd = process.cwd()): ReturnType<typeof managedAgentResumeStore> | undefined {
   if (!identity.team || !identity.member) return undefined;
   const home = process.env.CAFE_HOME || join(homedir(), ".cafe");
   const safe = (s: string) => s.replace(/[^a-zA-Z0-9_.-]/g, "_");
-  const file = join(home, "agent-identities", `team-${safe(identity.team)}-${safe(identity.member)}.json`);
+  const file = join(home, "agent-identities", `team-${safe(identity.team)}-${safe(identity.member)}-${createHash("sha256").update(cwd).digest("hex").slice(0, 8)}.json`);
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const store = managedAgentResumeStore(file);
@@ -613,8 +616,13 @@ export default function cafe(pi: ExtensionAPI) {
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   /** A wake about several Orders rebuilds its message from the granted ones. */
-  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string };
+  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string; again?: true };
   const wakes: Wake[] = [];
+  /** Round 192: the wake whose run has not ended. A background member that is restarted in it is woken once more. */
+  let waking: Wake | undefined;
+  /** This process is ending: start nothing more, and leave the work of others alone. */
+  let closing = false;
+  const exiting = () => shuttingDown || closing;
   /** #410: the Order between its grant request and its injection (a cancel can arrive meanwhile). */
   let starting: { order: QueuedOrder; cancelled: boolean } | undefined;
   /** #410: the Cafe event that woke the current run, for provenance of asks made in it. */
@@ -648,6 +656,7 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     wakes.push({ message, pairs, notice });
+    work.changed();
     void drain();
   }
   /**
@@ -703,7 +712,7 @@ export default function cafe(pi: ExtensionAPI) {
     onEvent?: (env: ThreadEnvelope) => void;
     collected?: Map<string, string>;
     /** Interim replies and declines waiting for the coalescing window; one wake for the batch. */
-    pending?: Array<{ text: string; kind: "final" | "interim" | "other" }>;
+    pending?: Array<{ text: string; kind: "final" | "interim" | "other"; eventId: string }>;
     /** Event type of the last buffered reply, used only for the message details. */
     lastEvent?: string;
     /**
@@ -959,7 +968,7 @@ export default function cafe(pi: ExtensionAPI) {
             `☕ Delegated child ${env.threadId} finished (${env.event.status}).`,
             ...(body ? [body] : []),
             `Parent Thread ${del.parentThreadId} · parent Order ${del.parentOrderId}.`,
-            `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
+            `${env.event.status === "failed" ? "The step did not finish, and nobody else sends it again: if it is still needed, look at what it already did and hand out the rest. " : ""}When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
           ];
           const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
           const content = lines.join("\n\n");
@@ -988,7 +997,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     if (env.orderId !== entry.orderId) return;
     if (entry.seenIds?.has(env.eventId)) return;
-    (entry.seenIds ??= new Set()).add(env.eventId);
+    if (env.event.type !== "order.heartbeat") (entry.seenIds ??= new Set()).add(env.eventId);
     if (entry.onEvent) return entry.onEvent(env);
     const text = describeThreadEvent(env, addrOf);
     const closed = env.event.type === "order.closed";
@@ -1047,7 +1056,7 @@ export default function cafe(pi: ExtensionAPI) {
     const pending = entry.pending ?? [];
     const isFinal = orderReplyView(env.event)?.final === true;
     const conclusion = env.event.type === "order.declined" || isFinal;
-    entry.pending = [...pending, { text, kind: isFinal ? "final" : conclusion ? "other" : "interim" }];
+    entry.pending = [...pending, { text, kind: isFinal ? "final" : conclusion ? "other" : "interim", eventId: env.eventId }];
     if (conclusion) entry.concluded = true;
     entry.lastEvent = env.event.type;
     // A batch stays "interim only" while every item in it is an interim; one conclusion clears it.
@@ -1074,6 +1083,7 @@ export default function cafe(pi: ExtensionAPI) {
     lastAskedOrder.set(threadId, entry.orderId);
     while (lastAskedOrder.size > 256) lastAskedOrder.delete(lastAskedOrder.keys().next().value!);
     asked.set(threadId, entry);
+    work.changed();
     const buf = early.get(threadId);
     early.delete(threadId);
     for (const env of buf ?? []) onThreadEvent(env);
@@ -1083,6 +1093,7 @@ export default function cafe(pi: ExtensionAPI) {
   function catchUp(c: CafeClient, threadId: string, orderId: string, retryMs = 1_000): void {
     void c.resumeOrderResults(threadId, orderId).then((events) => {
       for (const event of events) onThreadEvent(event);
+      work.changed();
       void drain();
     }).catch((error: { code?: string }) => {
       if (shuttingDown || asked.get(threadId)?.orderId !== orderId) return;
@@ -1102,7 +1113,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   async function drain(): Promise<void> {
     const c = client;
-    if (shuttingDown || draining || current || !c || reload.pending) return;
+    if (exiting() || draining || current || !c || reload.pending) return;
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
@@ -1129,13 +1140,13 @@ export default function cafe(pi: ExtensionAPI) {
       const attempt = { order: next, cancelled: false };
       starting = attempt;
       let grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
-      const held = grant?.granted && !attempt.cancelled && !shuttingDown && client === c ? await resumeHeld(next) : "ready";
+      const held = grant?.granted && !attempt.cancelled && !exiting() && client === c ? await resumeHeld(next) : "ready";
       if (starting === attempt) starting = undefined;
       if (held !== "ready" && grant) {
         settleGrants([grant.grantId], c);
         grant = held === "retry" ? undefined : { ...grant, granted: false };
       }
-      if (shuttingDown || client !== c) {
+      if (exiting() || client !== c) {
         if (grant?.granted) settleGrants([grant.grantId], c);
         return;
       }
@@ -1180,7 +1191,7 @@ export default function cafe(pi: ExtensionAPI) {
    * whose Orders belongs to a stopped task is only shown to the person, never added to the context.
    */
   async function injectWake(): Promise<void> {
-    const wake = wakes.shift();
+    const wake = wakes[0];
     const c = client;
     if (!wake || !c) return;
     draining = true;
@@ -1188,17 +1199,18 @@ export default function cafe(pi: ExtensionAPI) {
     try {
       const answers = await Promise.all(wake.pairs.map((p) => askGrant(p.threadId, p.orderId)));
       const granted = answers.filter((a): a is { grantId: string; granted: true } => !!a?.granted);
-      if (shuttingDown || client !== c) {
+      if (exiting() || client !== c) {
         settleGrants(granted.map((g) => g.grantId), c);
         return;
       }
       if (answers.some((a) => a === undefined) && !granted.length) {
         // The daemon did not answer: keep the wake and try again shortly (never wake unchecked).
-        wakes.unshift(wake);
         setTimeout(() => void drain(), 2_000);
         return;
       }
       if (!granted.length) {
+        wakes.shift();
+        work.changed();
         if (ctxRef?.hasUI && wake.notice) ctxRef.ui.notify(wake.notice, "info");
         again = true;
         return;
@@ -1206,13 +1218,20 @@ export default function cafe(pi: ExtensionAPI) {
       await readonly?.hide();
       if (current || !isIdle()) {
         settleGrants(granted.map((g) => g.grantId));
-        wakes.unshift(wake);
         return;
       }
       // A wake about several Orders carries only those still allowed to start work.
       const allowed = wake.pairs.filter((_, i) => answers[i]?.granted);
       wokenBy = allowed[0];
-      const message = typeof wake.message === "function" ? wake.message(allowed) : wake.message;
+      let message = typeof wake.message === "function" ? wake.message(allowed) : wake.message;
+      const cutOff = untold.filter((o) => o.interrupted);
+      if (cutOff.length && typeof message.content === "string") {
+        message = { ...message, content: `${cancelledNote(cutOff)}\n\n${message.content}` };
+        untold = untold.filter((o) => !o.interrupted);
+      }
+      wakes.shift();
+      waking = { ...wake, message };
+      work.changed();
       // #552: a model that remembers what it put off would start it here, and then once more when its turn comes.
       const later = queue.some((q) => q.held) ? "\n\nThe requests you put in your queue are not part of this: Cafe gives them to you again after this turn. Do not start them now." : "";
       pi.sendMessage(later && typeof message.content === "string" ? { ...message, content: message.content + later } : message, { triggerTurn: true, deliverAs: "followUp" });
@@ -1228,6 +1247,7 @@ export default function cafe(pi: ExtensionAPI) {
   /** v4-29: Orders cancelled after pi started them (by orderId), and those the model was not told of yet. */
   const cancelledSeen = new Map<string, CancelledOrder>();
   let untold: CancelledOrder[] = [];
+  const cutOffOrder = ({ orderId, threadId, from }: Order): CancelledOrder => ({ orderId, threadId, from: from.address, by: "cafe", frozen: false, interrupted: true });
   const cancelledFor = (orderId?: string, threadId?: string): CancelledOrder | undefined => {
     if (orderId) return cancelledSeen.get(orderId);
     if (!threadId) return undefined;
@@ -1242,6 +1262,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (w.grantId) settleGrants([w.grantId]);
     withdrawn.set(w.handle.order.orderId, reason);
     while (withdrawn.size > 256) withdrawn.delete(withdrawn.keys().next().value!);
+    work.changed();
   }
 
   /** Drop `w` as the current Order without replying (timeout, cancel, shutdown). */
@@ -1360,6 +1381,7 @@ export default function cafe(pi: ExtensionAPI) {
     cancelledSeen.set(c.orderId, c);
     while (cancelledSeen.size > 256) cancelledSeen.delete(cancelledSeen.keys().next().value!);
     if (tell) untold = [...untold, c].slice(-8);
+    work.changed();
   }
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
@@ -1423,8 +1445,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (!canWrite() || await explicit) return;
     if (!canWrite()) return;
     if (w.putOff) {
-      // #552: not an answer; the Order goes on waiting. A session that is closing hands it back instead.
-      if (shuttingDown) await w.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {});
+      // #552: not an answer; the Order goes on waiting. A closing session hands it back if nobody can come back for it.
+      if (exiting()) { if (!w.handle.markDispatched) await w.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {}); }
       else queue.push({ handle: w.handle, stopHeartbeat: keepAlive(w.handle, heartbeatMs()), arrivedAt: Date.now(), held: true });
       return;
     }
@@ -1440,7 +1462,7 @@ export default function cafe(pi: ExtensionAPI) {
           // not_registered is the daemon's pre-write check. A lost or unknown receipt is not retryable.
           if ((error as { code?: string } | undefined)?.code === "not_registered") throw error;
         }
-      }, shuttingDown ? 1 : final ? 30 : 3).catch(() => {});
+      }, exiting() ? 1 : final ? 30 : 3).catch(() => {});
       return stored;
     };
 
@@ -1476,17 +1498,17 @@ export default function cafe(pi: ExtensionAPI) {
       reason = progress || ending?.text ? "the run ended without a verified final answer" : "no answer produced";
     }
     if (progress && !failure) reason += interimStored ? " (partial answer posted as interim progress)" : " (interim progress could not be confirmed)";
-    const started = !w.seen ? notStarted(w).started : w.sawToolWork || w.interims.length || progress ? true : undefined;
+    const started = !w.seen ? notStarted(w).started : end.host === "shutdown" || w.sawToolWork || w.interims.length || progress ? true : undefined;
     await persist(async () => {
       if (canWrite()) await w.handle.decline(reason, { unavailable: true, started });
-    }, shuttingDown ? 1 : 30).catch(() => {});
+    }, exiting() ? 1 : 30).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  /** Go on where the code before a self-reload stopped: the reconnect re-subscribes to what is still awaited. */
+  /** Go on where the code before a self-reload, or the process before this one, stopped: the reconnect re-subscribes to what is still awaited. */
   function takeOver(h: Handover): void {
     for (const e of h.asked) asked.set(e.threadId, { orderId: e.orderId, handedBack: e.handedBack, concluded: e.concluded, seenIds: new Set(e.seenIds), ...(e.collected ? { collected: new Map(e.collected) } : {}) });
     for (const e of h.reports) awaitingReports.set(e.orderId, { threadId: e.threadId, closedAt: e.closedAt, woke: e.woke, seen: new Set(e.seen) });
@@ -1498,18 +1520,28 @@ export default function cafe(pi: ExtensionAPI) {
     for (const [key, w, channel] of h.observed.waiting) { waitingMembers.set(key, w); waitingChannel.set(key, channel); }
     for (const id of h.observed.seenOrders) observedOrders.add(id);
     for (const key of h.observed.seenWaits) observedWaits.add(key);
-    wakes.push(...h.wakes);
+    for (const { message, pairs, notice, run } of h.wakes) {
+      wakes.push(run === "begun" ? { message: { ...message, content: CUT_OFF_WAKE + message.content }, pairs, notice, again: true } : { message, pairs, notice, ...(run ? { again: true as const } : {}) });
+    }
+    for (const [orderId, why] of h.over?.withdrawn ?? []) withdrawn.set(orderId, why);
+    for (const c of h.over?.cancelled ?? []) cancelledSeen.set(c.orderId, c);
+    const before = h.over?.untold ?? [];
+    untold = [...before, ...untold.filter((c) => !before.some((b) => b.orderId === c.orderId))].slice(-8);
   }
 
-  const reload = selfReload(pi, {
-    // The daemon starts a supervised worker again itself.
-    supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
-    ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef) && ![...asked.values()].some((e) => e.timer),
-    notice: () => setUiStatus("☕ cafe: a newer version is on this machine; loading it when this session is idle"),
-    handover: () => ({
+  /** The session's place in its conversations, for a reload or (Round 192) for the next process. */
+  function handover(): Handover {
+    const plain = ({ message, pairs, notice }: Wake) => ({ message: (typeof message === "function" ? message(pairs) : message) as Handover["wakes"][number]["message"], pairs, notice });
+    return {
       v: 1,
       resume: client?.resumeAs(),
-      asked: [...asked].map(([threadId, e]) => ({ threadId, orderId: e.orderId, handedBack: e.handedBack, concluded: e.concluded, seenIds: [...(e.seenIds ?? [])], collected: e.collected && [...e.collected] })),
+      asked: [...asked].map(([threadId, e]) => {
+        // Not shown to the model yet: an answer in its coalescing window, or anything a blocked call collected.
+        const unseen = new Set(e.pending?.map((p) => p.eventId));
+        const waits = !!e.onEvent;
+        return { threadId, orderId: e.orderId, handedBack: waits || e.handedBack, concluded: unseen.size ? undefined : e.concluded,
+          seenIds: waits ? [] : [...(e.seenIds ?? [])].filter((id) => !unseen.has(id)), collected: e.collected && [...e.collected] };
+      }),
       reports: [...awaitingReports].map(([orderId, e]) => ({ orderId, threadId: e.threadId, closedAt: e.closedAt, woke: e.woke, seen: [...e.seen] })),
       delegations: [...delegations.values()],
       lastAsked: [...lastAskedOrder],
@@ -1522,8 +1554,32 @@ export default function cafe(pi: ExtensionAPI) {
         seenOrders: [...observedOrders],
         seenWaits: [...observedWaits],
       },
-      wakes: wakes.map(({ message, pairs, notice }) => ({ message: (typeof message === "function" ? message(pairs) : message) as Handover["wakes"][number]["message"], pairs, notice })),
-    }),
+      // Once: a wake that ends the process each time must not go on for ever. At a terminal a person decides.
+      wakes: [...(waking && !waking.again && isBackground() ? [{ ...plain(waking), run: "begun" as const }] : []), ...wakes.map((w) => ({ ...plain(w), ...(w.again ? { run: "again" as const } : {}) }))],
+      over: {
+        withdrawn: [...withdrawn],
+        cancelled: [...cancelledSeen.values()],
+        // The Order being worked on now ends with this process.
+        untold: [...untold, ...(isBackground() && current?.seen && !current.putOff ? [cutOffOrder(current.handle.order)] : [])],
+      },
+    };
+  }
+
+  const work = workFile(() => client?.record ? handover() : undefined, (m) => { if (ctxRef?.hasUI) ctxRef.ui.notify(`cafe: could not save what this session is waiting for; a restart would lose it: ${m}`, "warning"); });
+  /** Before anything is given up for the exit: what this process knows now is what the next one goes on with. */
+  function close(): void {
+    if (closing) return;
+    closing = true;
+    work.close();
+  }
+  let unlisten: (() => void) | undefined;
+
+  const reload = selfReload(pi, {
+    // The daemon starts a supervised worker again itself.
+    supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
+    ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef) && ![...asked.values()].some((e) => e.timer),
+    notice: () => setUiStatus("☕ cafe: a newer version is on this machine; loading it when this session is idle"),
+    handover,
   });
 
   pi.on("session_start", async (event, ctx) => {
@@ -1532,6 +1588,7 @@ export default function cafe(pi: ExtensionAPI) {
     startupNext = undefined;
     if (client || startup) return;
     shuttingDown = false;
+    closing = false;
     const attempt: Startup = { controller: new AbortController() };
     startup = attempt;
     let reloaded = false;
@@ -1554,8 +1611,14 @@ export default function cafe(pi: ExtensionAPI) {
       const addr = daemonAddr();
       // After a self-reload the update can still be restarting the daemon: the client redials.
       reloaded = reloads.count() > 0;
+      const store = managedAgentResumeStore() ?? teamResumeStore(identity, ctx.cwd);
       const left = event.reason === "reload" ? takeHandover() : undefined;
+      const resumed = left?.resume;
       if (left) takeOver(left);
+      if (isBackground()) {
+        unlisten ??= onTerminate(close);
+        await useDefaultModel(pi, ctx);
+      }
       const ready = reloaded || await ensureDaemon(addr, undefined, attempt.controller.signal);
       if (startup !== attempt) return;
       if (!ready) {
@@ -1564,18 +1627,20 @@ export default function cafe(pi: ExtensionAPI) {
         return;
       }
       // A reconnect that keeps failing must be visible: the status line used to keep the old address.
-      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity) ?? (left?.resume && { load: () => left.resume, save: () => {} }), log: (m) => { if (!reload.pending) setUiStatus(`☕ cafe: ${m}`); }, outdated: reload.outdated });
+      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: store ?? (resumed && { load: () => resumed, save: () => {} }), log: (m) => { if (!reload.pending) setUiStatus(`☕ cafe: ${m}`); }, outdated: reload.outdated });
       reload.watch(c);
       attempt.client = c;
       const adopted = new Set<OrderHandle>();
+      let registered = false;
       for (const { order, attachments, arrivedAt, held } of left?.queue ?? []) {
         const handle = c.adoptOrder(order, attachments);
         known.add(order.orderId);
         adopted.add(handle);
         queue.push({ handle, stopHeartbeat: keepAlive(handle, heartbeatMs()), arrivedAt, held });
       }
+      c.onInterrupted((order) => { if (!untold.some((o) => o.orderId === order.orderId)) untold = [...untold, cutOffOrder(order)].slice(-8); });
       c.onOrder((h) => {
-        if (shuttingDown) return;
+        if (exiting()) return;
         if (pendingDialogDeclines.has(h.order.orderId)) {
           void sendDialogDecline(h);
           return;
@@ -1609,8 +1674,10 @@ export default function cafe(pi: ExtensionAPI) {
         }
       });
       c.onThreadEvent((env) => {
+        if (closing) return; // the next process hears it again
         if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
         onThreadEvent(env);
+        work.changed();
         if (env.event.type !== "order.closed") return;
         // #552: an Order that was put off can fail while it waits (a lost connection); a cancel says so itself.
         const i = env.event.status === "cancelled" ? -1 : queue.findIndex((q) => q.held && q.handle.order.orderId === env.orderId);
@@ -1657,6 +1724,7 @@ export default function cafe(pi: ExtensionAPI) {
           if (!observedWaits.has(key)) { waitingMembers.set(key, w); waitingChannel.set(key, d.channel); }
         }
         while (waitingMembers.size > 64) waitingMembers.delete(waitingMembers.keys().next().value!);
+        work.changed();
         observeFailures();
       });
       c.onTeamContext((tc) => {
@@ -1677,8 +1745,19 @@ export default function cafe(pi: ExtensionAPI) {
         else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
         // Another Agent ID (the daemon lost the old one): those Orders are not this Agent's to answer.
-        if (left?.resume && rec && rec.agentId !== left.resume.agentId) for (const q of queue.filter((q) => adopted.has(q.handle))) { q.stopHeartbeat(); queue.splice(queue.indexOf(q), 1); }
+        if (resumed && rec && rec.agentId !== resumed.agentId) for (const q of queue.filter((q) => adopted.has(q.handle))) { q.stopHeartbeat(); queue.splice(queue.indexOf(q), 1); }
         adopted.clear();
+        if (rec && !registered) {
+          registered = true;
+          // Only now is this session the member: until its registration another terminal may still be, and write the file.
+          try {
+            const saved = left ? undefined : savedWork(store);
+            if (saved && saved.resume?.agentId === rec.agentId) takeOver(saved);
+          } catch (error) {
+            ctx.ui.notify(`cafe: could not read what this session was waiting for before: ${(error as Error).message}`, "warning");
+          }
+          work.open(store?.work);
+        }
         if (wakes.length || queue.length) void drain();
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {
@@ -1707,6 +1786,7 @@ export default function cafe(pi: ExtensionAPI) {
         });
         if (startup !== attempt) return;
         client = c;
+        work.changed();
         if (wakes.length || queue.length || failedOrders.size || waitingMembers.size) void drain();
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.
         for (const w of c.drainWarnings()) {
@@ -1751,6 +1831,9 @@ export default function cafe(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     if (shuttingDown) return;
+    close();
+    unlisten?.();
+    unlisten = undefined;
     shuttingDown = true;
     reload.stop();
     const c = client;
@@ -1785,13 +1868,17 @@ export default function cafe(pi: ExtensionAPI) {
       else starting.order.stopHeartbeat();
     }
     wakes.length = 0;
+    waking = undefined;
+    known.clear();
+    // Round 192: an Order in the member's queue file waits there for the next process. The daemon ends it
+    // when the member was stopped, or when nobody comes back in time.
     const settlements = pending.map((q) => {
       q.stopHeartbeat();
-      return q.handle.decline("agent session shutting down", { unavailable: true, ...notStarted(q) }).catch(() => {});
+      return q.handle.markDispatched ? undefined : q.handle.decline("agent session shutting down", { unavailable: true, ...notStarted(q) }).catch(() => {});
     });
     if (w) {
       clearTimeout(w.watchdog);
-      settlements.push(finish(w, { host: "shutdown" }));
+      if (w.seen || w.settlement || !w.handle.markDispatched) settlements.push(finish(w, { host: "shutdown" }));
     }
     // The RPC timeout can outlive the worker's shutdown grace. Stop waiting while still allowing
     // healthy connections to record the interruption and previously started explicit results.
@@ -1851,6 +1938,7 @@ export default function cafe(pi: ExtensionAPI) {
       lastFinished = undefined;
       // v4-29: the notes on this prompt reached the model; a withdrawn Order would have kept them.
       if (w.told) { const told = new Set(w.told); untold = untold.filter((c) => !told.has(c)); delete w.told; }
+      work.changed();
       // #257: the runtime proves the injection landed. Until now the queue row was acked-only and
       // could be redelivered after a restart; mark it dispatched exactly once.
       if (!w.dispatched) { w.dispatched = true; w.handle.markDispatched?.(); }
@@ -1894,6 +1982,8 @@ export default function cafe(pi: ExtensionAPI) {
     const run = activeRun;
     activeRun = undefined;
     wokenBy = undefined;
+    if (closing) end = { host: "shutdown" };
+    else waking = undefined;
     // #425: report grant settlement once the stopped run's commands have ended.
     const reap = reapAfterRun ? reapRunGroups(runStartedAt).catch(() => []) : undefined;
     reapAfterRun = false;
@@ -1904,7 +1994,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (!runCleanup) settleRunGrants();
     // A shutdown settlement may already own w; even then this host boundary waits for #425.
     await Promise.all([w && finish(w, end, ctx, runCleanup), runCleanup]);
-    if (shuttingDown || c !== client) return;
+    if (exiting() || c !== client) return;
+    work.changed();
     if (queue.length || wakes.length) await drain();
     else if (client && !current && !dialog) {
       void client.setStatus("idle").catch(() => {});
@@ -2309,6 +2400,8 @@ export default function cafe(pi: ExtensionAPI) {
         const onAbort = () => {
           settled = true;
           clearTimeout(limit);
+          // Cafe is restarting this member, not giving the question up: its answer wakes the next process.
+          if (closing) return reject(new Error("the session is closing; the answer arrives as a cafe-reply message"));
           // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
           // someone else, not this question; its close still wakes this session once.
           if (delegated) {
