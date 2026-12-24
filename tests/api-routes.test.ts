@@ -78,6 +78,7 @@ const BEFORE: string[] = [
   "POST /api/team-paths",
   "POST /api/team-sync",
   "POST /api/team-start",
+  "POST /api/team-stop",
   "GET /api/teams",
   "GET /api/team-rosters",
   "DELETE /api/teams",

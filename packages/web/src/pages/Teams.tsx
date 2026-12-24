@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
 import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
+import { backgroundControls } from "../teams.ts";
 import { openComposer, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
 
@@ -37,6 +38,7 @@ export function TeamsPage() {
   }, [registryVersion, connected]);
 
   const team = selected && teams?.find((x) => x.host === selected.host && x.team === selected.team && x.channel === selected.channel);
+  const controls = team && backgroundControls(team.roster);
   const terminalOnline = team && team.roster.some((member) => (member.mode === "tui" || member.run === "terminal") && member.status && member.status !== "offline");
 
   useEffect(() => {
@@ -57,21 +59,31 @@ export function TeamsPage() {
     openComposer(orch?.address ?? `${x.team}@${x.host}`);
   };
   // #252: a stale roster (old team, nobody online) had no way out of the Web UI.
-  const [removing, setRemoving] = useState(false);
-  const [removeError, setRemoveError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<{ key: string; text: string }>();
+  const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
+  const act = async (x: TeamView, run: () => Promise<unknown>) => {
+    setBusy(true);
+    setFailure(undefined);
+    try {
+      await run();
+    } catch (err) {
+      setFailure({ key: keyOf(x), text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const reload = async () => setTeams(await api.teams());
+  // #551: no confirmation. The roster stays, and the other button undoes it.
+  const stopTeam = (x: TeamView) => act(x, async () => { await api.stopTeam(x.team, x.channel); await reload(); });
+  const startTeam = (x: TeamView) => act(x, async () => { await api.startTeam(x.team, x.channel); await reload(); });
   const removeTeam = async (x: TeamView) => {
     if (!window.confirm(t.teamRemoveConfirm.replace("{team}", x.team))) return;
-    setRemoving(true);
-    setRemoveError(undefined);
-    try {
+    await act(x, async () => {
       await api.removeTeam(x.team, x.host, x.channel);
-      setTeams((prev) => prev?.filter((entry) => !(entry.team === x.team && entry.host === x.host && entry.channel === x.channel)));
+      setTeams((prev) => prev?.filter((entry) => keyOf(entry) !== keyOf(x)));
       setSelected(undefined);
-    } catch (err) {
-      setRemoveError((err as Error).message);
-    } finally {
-      setRemoving(false);
-    }
+    });
   };
 
   return (
@@ -81,7 +93,7 @@ export function TeamsPage() {
       {!teams && <div className="hint">{t.loading}</div>}
       <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(270px,1fr))]">
         {teams?.map((x) => {
-          const key = `${x.host}/${x.team}/${x.channel}`;
+          const key = keyOf(x);
           return (
             <button
               key={key}
@@ -153,16 +165,27 @@ export function TeamsPage() {
               <button type="button" className="btn" onClick={() => askOrchestrator(team)}>
                 {t.askOrchestrator}
               </button>
+              {team.host === host && controls?.stop && (
+                <button type="button" className="btn" disabled={busy} onClick={() => void stopTeam(team)}>
+                  {t.teamStop}
+                </button>
+              )}
+              {team.host === host && controls?.start && (
+                <button type="button" className="btn" disabled={busy} onClick={() => void startTeam(team)}>
+                  {t.teamStart}
+                </button>
+              )}
               {!terminalOnline && team.host === host && (
-                <button type="button" className="btn-danger" disabled={removing} onClick={() => void removeTeam(team)}>
+                <button type="button" className="btn-danger" disabled={busy} onClick={() => void removeTeam(team)}>
                   {t.teamRemove}
                 </button>
               )}
             </div>
+            {team.host === host && (controls?.stop || controls?.start) && <p className="m-0 text-xs text-muted">{t.teamStopDesc}</p>}
             {team.host !== host && <p className="m-0 text-xs text-muted">{t.teamRemoveRemote}</p>}
             {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
-            {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
+            {failure?.key === keyOf(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
             {team.rosterFile && team.rosterFile.state !== "matches" && <RosterFileNotice file={team.rosterFile} />}
             <div className="well overflow-x-auto">
               <table className="w-full text-left text-sm">

@@ -2415,6 +2415,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.rosterOwners()[key];
   }
 
+  /** The directory of a roster this Host publishes, for a client that knows only its name. */
+  localRosterDir(team: string, channel: string): string {
+    const dir = this.rosterOwnerOf(rosterKey({ host: this.host, team, channel }));
+    if (!dir) throw new RpcError("not_found", `no team '${team}' in #${channel} on ${this.host}`);
+    return dir;
+  }
+
   /**
    * Round 98 (#319 v14 A): a child's roster is published when the Root answered its `team/upsert`
    * for the current revision (the answer leaves the Root after its group committed). One writer per

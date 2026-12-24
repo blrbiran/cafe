@@ -1447,21 +1447,21 @@ export class Supervisor {
 
   /**
    * v4-32: a person stopped these members — the intent survives a restart and a temporary absence from
-   * the file. `member` undefined stops every headless member of the synced spec.
+   * the file. Without names it stops every headless member of the synced spec.
    */
-  personStop(rosterDir: string, member?: string): number {
+  personStop(rosterDir: string, ...members: string[]): number {
     const dir = canonicalPathOrMissing(rosterDir);
     const states = this.syncStates();
     const state = states[dir];
     if (state) {
       const stopped = new Set(state.stopped ?? []);
-      const names = member ? [member] : state.spec.members.filter((m) => m.mode !== "tui").map((m) => m.name);
+      const names = members.length ? members : state.spec.members.filter((m) => m.mode !== "tui").map((m) => m.name);
       for (const name of names) stopped.add(name);
       state.stopped = [...stopped];
       states[dir] = state;
       this.writeSyncStates(states);
     }
-    return this.killTeamWorkers(dir, member);
+    return this.killTeamWorkers(dir, members);
   }
 
   holdAfterSafetyStop(rosterDir: string, member: string): void {
@@ -1483,12 +1483,12 @@ export class Supervisor {
    * stop). `personStop` is the person's command; it writes `stopped` and then calls this.
    */
   killTeam(rosterDir: string, member?: string, exactPath?: string): number {
-    return this.killTeamWorkers(rosterDir, member, exactPath);
+    return this.killTeamWorkers(rosterDir, member ? [member] : [], exactPath);
   }
 
-  private killTeamWorkers(rosterDir: string, member?: string, exactPath?: string): number {
+  private killTeamWorkers(rosterDir: string, members: readonly string[], exactPath?: string): number {
     const target = resolve(rosterDir);
-    const matching = (dir: string) => this.workers.filter((w) => w.rosterDir === dir && (!member || w.member === member) && (!exactPath || w.cwd === exactPath));
+    const matching = (dir: string) => this.workers.filter((w) => w.rosterDir === dir && (!members.length || members.includes(w.member!)) && (!exactPath || w.cwd === exactPath));
     let ws = matching(target);
     // A recorded path still identifies the team if the directory is no longer accessible.
     if (ws.length === 0) {

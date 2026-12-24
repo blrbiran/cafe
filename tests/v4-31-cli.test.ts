@@ -291,3 +291,43 @@ describe("v4-31 helpers", () => {
     expect(checks[2]!.detail).toContain("the .cafe file is missing");
   });
 });
+
+it("start, stop and sync take a team's name from any directory; a member's name wins (#551)", async () => {
+  const d = await startDaemon("v431-byname", { mode: "root", noSupervisor: false });
+  cleanup.push(d.stop);
+  const dir = realpathSync(d.home);
+  const make = (path: string, name: string, member: string) => {
+    for (const sub of ["front", "work"]) mkdirSync(join(dir, path, sub), { recursive: true });
+    writeFileSync(join(dir, path, ".cafe"), roster([orch.replace("dir: .", "dir: front, mode: tui"), `{ name: ${member}, duty: developer, mode: tui, dir: work }`]).replaceAll("lab", name));
+    return join(dir, path);
+  };
+  const lab = make("lab", "lab", "ops");
+  const ops = make("ops", "ops", "dev");
+  const elsewhere = tempDir(cleanup, "cafe-elsewhere-");
+  for (const team of [lab, ops]) {
+    const synced = await run(team, d.home, d.addr, "team", "sync");
+    expect(synced.status, synced.stderr).toBe(0);
+  }
+  const stop = async (cwd: string, ...args: string[]) => {
+    const r = await run(cwd, d.home, d.addr, "--json", "team", "stop", ...args);
+    return { status: r.status, body: JSON.parse(r.stdout) };
+  };
+  expect(await stop(elsewhere, "lab")).toEqual({ status: 0, body: { team: "lab", rosterDir: lab, stopped: 0, members: [], stillOnline: [] } });
+  expect((await stop(elsewhere, "lab", "nobody")).body.message).toContain("unknown member(s): nobody; roster: orch, ops");
+  expect((await stop(elsewhere, "nothing")).body.error).toBe("no_roster");
+  // In lab's directory `ops` is lab's member; in any other it is the team.
+  expect((await stop(lab, "ops")).body.team).toBe("lab");
+  expect((await stop(lab, "lab")).body.team).toBe("lab");
+  expect((await stop(elsewhere, "ops")).body.team).toBe("ops");
+  const plan = await run(elsewhere, d.home, d.addr, "--json", "team", "start", "ops", "dev", "--dry-run");
+  expect(JSON.parse(plan.stdout)).toMatchObject({ rosterDir: ops, team: "ops", tui: ["dev"] });
+  expect((await run(elsewhere, d.home, d.addr, "team", "sync", "ops")).status).toBe(0);
+  expect((await run(lab, d.home, d.addr, "team", "sync", "nothing")).stderr).toContain("no team nothing was synced on this machine");
+
+  const second = make("second", "ops", "dev");
+  writeFileSync(join(second, ".cafe"), roster([orch.replace("dir: .", "dir: front, mode: tui")]).replace("name: lab", "name: ops").replace("channel: lab", "channel: ops2"));
+  expect((await run(second, d.home, d.addr, "team", "sync")).status).toBe(0);
+  const ambiguous = await stop(elsewhere, "ops");
+  expect(ambiguous.body.error).toBe("ambiguous_team");
+  for (const path of [ops, second]) expect(ambiguous.body.next).toContain(path);
+}, 60_000);

@@ -1049,8 +1049,8 @@ Commands:
   paths [options] [rosterDir]                       list this Host's external team directory grants
   start [options] [members...]
   status [options] [team]                           show team status by published name or local roster
-  stop [options] [members...]
-  sync [options]                                    apply the .cafe roster and start, restart or stop its headless members
+  stop [options] [members...]                       stop a team's background members until you start them again; the roster and terminal sessions stay
+  sync [options] [team]                             apply the .cafe roster and start, restart or stop its headless members
   relocate [options] <oldRosterDir> <newRosterDir>  move this Host's saved roster owner to another local roster directory
   context [options] [member]                        print the playbook a team member receives at registration
   remove [options] <team>                           remove a roster from the network (stop its workers first)
@@ -1095,7 +1095,8 @@ Options:
 Usage: cafe team start [options] [members...]
 
 Arguments:
-  members           only these roster members
+  members           only these roster members; the first may be a team's name,
+                    to use that team from any directory
 
 Options:
   --dir <dir>       directory holding the roster .cafe
@@ -1121,6 +1122,13 @@ Options:
 === cafe team stop
 Usage: cafe team stop [options] [members...]
 
+stop a team's background members until you start them again; the roster and
+terminal sessions stay
+
+Arguments:
+  members           only these roster members; the first may be a team's name,
+                    to use that team from any directory
+
 Options:
   --dir <dir>       directory holding the roster .cafe (default: found from the
                     current directory)
@@ -1128,7 +1136,7 @@ Options:
   -h, --help        display help for command
 
 === cafe team sync
-Usage: cafe team sync [options]
+Usage: cafe team sync [options] [team]
 
 apply the .cafe roster and start, restart or stop its headless members
 

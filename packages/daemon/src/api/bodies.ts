@@ -12,6 +12,9 @@ const daemonInstance = z.strictObject({ homeId: z.string(), pid: z.number(), sta
 const hostNames = { displayName: z.string().optional(), aliases: z.array(z.string()).optional(), removeAliases: z.array(z.string()).optional() };
 const invitee = z.strictObject({ name: z.string().optional(), replaceHost: z.string().optional() });
 
+/** One roster of this Host: by `rosterDir`, or by `team` and `channel` (the handler requires exactly one). No `members`: all. */
+const rosterTarget = { rosterDir: filled.optional(), team: filled.optional(), channel: filled.optional(), members: z.array(filled).nonempty().optional() };
+
 /**
  * Every JSON body the API accepts, in one place. A field that is not listed is refused, so a misspelt
  * or outdated option is never silently ignored. Rules that need the daemon stay in the handlers.
@@ -51,7 +54,8 @@ export const Body = {
   teamRelocate: z.strictObject({ oldRosterDir: filled, newRosterDir: filled }),
   teamPath: z.strictObject({ rosterDir: filled, member: filled, path: filled }),
   teamSync: z.strictObject({ rosterDir: filled, dryRun: z.boolean().default(false) }),
-  teamStart: z.strictObject({ rosterDir: filled, members: z.array(filled).nonempty() }),
+  teamStart: z.strictObject(rosterTarget),
+  teamStop: z.strictObject(rosterTarget),
   teamsPrune: z.strictObject({ dryRun: z.boolean().default(false) }),
   // Only cafe's own agents (#65): a free-form `bin`/`args` would let any page that reached this API
   // start any local executable.

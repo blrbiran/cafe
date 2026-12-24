@@ -54,6 +54,7 @@ const WITH_BODY: Array<[path: string, schema: keyof typeof Body, wrong: Record<s
   ["/api/team-paths", "teamPath", { path: "" }],
   ["/api/team-sync", "teamSync", { dryRun: "yes" }],
   ["/api/team-start", "teamStart", { members: [] }],
+  ["/api/team-stop", "teamStop", { members: [] }],
   ["/api/teams/prune", "teamsPrune", { dryRun: "yes" }],
   ["/api/baristas", "barista", { agent: "sh" }],
   ["/api/codex-session", "codexSession", { dir: "relative" }],

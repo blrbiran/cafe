@@ -14,7 +14,8 @@ cafe team sync --dry-run                                 # preview starts, resta
 cafe team sync                                           # apply .cafe; keep members stopped by a person stopped
 cafe team status                                         # roster, online, current Thread, revision, warnings
 cafe team context <member>                               # the playbook that member receives
-cafe team stop [member…]                                 # only supervised members; TUI sessions stay
+cafe team stop [team | member…]                          # only supervised members; TUI sessions stay; they stay stopped until `team start`
+                                                         # start, stop and sync take a synced team's name from any directory
 cafe team remove <team>                                  # stop managed workers and remove the roster; close open TUIs first
 cafe ask --channel <name> "..."                          # post to a channel instead of your home channel
 cafe ask --collect all "..."                             # multicast: wait for every target or the deadline

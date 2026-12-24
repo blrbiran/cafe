@@ -285,6 +285,37 @@ describe("v4-31 daemon API and team start", () => {
     await waitFor(() => running(sup).includes("dev2"));
   });
 
+  it("stops and starts a team by its published name, checking every member first (#551)", async () => {
+    const { d, roster, sup } = await daemonWithTeam();
+    const post = async (path: string, body: unknown) => {
+      const res = await fetch(`http://${d.addr}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() as any };
+    };
+    const lab = { team: "lab", channel: "lab" };
+    await waitFor(() => running(sup).includes("dev2") && running(sup).includes("mon"));
+
+    expect((await post("/api/team-stop", { ...lab, members: ["dev2", "nobody"] })).status).toBe(400);
+    expect(running(sup)).toContain("dev2");
+    for (const target of [{}, { team: "lab" }, { ...lab, rosterDir: roster }]) expect((await post("/api/team-stop", target)).status).toBe(400);
+    expect((await post("/api/team-stop", { team: "other", channel: "lab" })).status).toBe(404);
+
+    // A stop needs the last sync, not the file.
+    const file = readFileSync(join(roster, ".cafe"), "utf8");
+    writeFileSync(join(roster, ".cafe"), "team: [broken");
+    const stopped = await post("/api/team-stop", lab);
+    expect(stopped).toMatchObject({ status: 200, body: { team: "lab", channel: "lab", stopped: 2, stillOnline: [] } });
+    expect(stopped.body.members.sort()).toEqual(["dev2", "mon"]);
+    expect(JSON.stringify(stopped.body)).not.toContain(roster);
+    expect(running(sup)).toEqual([]);
+    expect(sup.syncedRosters()[0]!.stopped.sort()).toEqual(["dev2", "mon"]);
+    expect(await post("/api/team-stop", lab)).toMatchObject({ status: 200, body: { stopped: 0 } });
+
+    writeFileSync(join(roster, ".cafe"), file);
+    await expect.poll(async () => (await post("/api/team-start", lab)).status, { timeout: 5_000 }).toBe(200);
+    await waitFor(() => running(sup).includes("dev2") && running(sup).includes("mon"));
+    expect(sup.syncedRosters()[0]!.stopped).toEqual([]);
+  });
+
   it("a refused write directory keeps its code through a team start (#506)", async () => {
     const { d, roster } = await daemonWithTeam();
     const team = TeamLaunchSpec.parse({ name: "lab", channel: "lab", members: five.concat([{ name: "dev3", dir: "dev2/inner", access: "write" }]) });

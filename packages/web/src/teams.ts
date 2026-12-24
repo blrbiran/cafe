@@ -1,4 +1,5 @@
 import type { AgentRecord } from "@cafe/protocol";
+import type { TeamView } from "./api.ts";
 
 /**
  * Distinct team names (#126): the Teams nav badge was hard-coded to 0. r48: a fully offline team has
@@ -7,4 +8,13 @@ import type { AgentRecord } from "@cafe/protocol";
 export function teamsIn(agents: AgentRecord[], rosters: { team: string }[] = []): string[] {
   const names = [...agents.map((a) => a.team), ...rosters.map((r) => r.team)];
   return [...new Set(names.filter((t): t is string => typeof t === "string" && t.length > 0))].sort();
+}
+
+/** Which of stop and start would change something for a team's background members. */
+export function backgroundControls(roster: TeamView["roster"]): { stop: boolean; start: boolean } {
+  const background = roster.filter((m) => m.mode !== "tui");
+  return {
+    stop: background.some((m) => m.run !== "stopped"),
+    start: background.some((m) => m.run === undefined || m.run === "stopped" || m.run === "failed"),
+  };
 }

@@ -23,11 +23,12 @@ afterEach(() => {
 });
 
 /** Every optional section has something to show unless `sparse`: then join, health and pending have nothing. */
-async function renderDrawer({ sparse = false, plaintextRoot = false, baristas = [], daemons = [], agents = [], initiallyVisible = true }: {
+async function renderDrawer({ sparse = false, plaintextRoot = false, baristas = [], teamStop = {}, daemons = [], agents = [], initiallyVisible = true }: {
   sparse?: boolean;
   plaintextRoot?: boolean;
   initiallyVisible?: boolean;
   baristas?: Parameters<typeof stubApi>[0][string];
+  teamStop?: Parameters<typeof stubApi>[0][string];
   daemons?: Snapshot["daemons"];
   agents?: Snapshot["agents"];
 } = {}) {
@@ -48,6 +49,7 @@ async function renderDrawer({ sparse = false, plaintextRoot = false, baristas = 
     "/api/health": { ok: true, host: "solo", isRoot: true, router: "rules" },
     "/api/router/models": { models: [] },
     "/api/baristas": baristas,
+    "/api/team-stop": teamStop,
     "/api/settings": sparse ? { tokenSet: true, tokenHint: "ab…cd" }
       : plaintextRoot ? { tokenSet: true, token: "secret-token", joinUnavailable: "tls_required" }
       : { tokenSet: true, token: "secret-token", join: { address: "10.0.0.1:4777" } },
@@ -138,9 +140,8 @@ describe("Settings Baristas (#486)", () => {
 
   it("stops the selected roster member and refreshes the remaining list", async () => {
     let listed = workers;
-    const { api, drawer } = await renderDrawer({ baristas: (url: URL, init?: RequestInit) => {
-      if (init?.method !== "DELETE") return listed;
-      if (url.searchParams.get("dir") !== rosterDir || url.searchParams.get("team") !== "1" || url.searchParams.get("member") !== "dev") return { stopped: 0 };
+    const { api, drawer } = await renderDrawer({ baristas: () => listed, teamStop: (_url: URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toEqual({ rosterDir, members: ["dev"] });
       listed = [mon, otherMon, plain];
       return { stopped: 1 };
     } });
@@ -154,10 +155,8 @@ describe("Settings Baristas (#486)", () => {
     expect(stopButtons().map((button) => button.getAttribute("aria-busy"))).toEqual(["false", "true", "false", "false"]);
     await waitFor(() => expect(stopButtons()).toHaveLength(3));
     await waitFor(() => expect(startButton).toHaveProperty("disabled", false));
-    await waitFor(() => expect(api.count("/api/baristas")).toBe(3));
-    const calls = api.calls.filter((call) => call.url.pathname === "/api/baristas");
-    expect(calls.map((call) => call.method)).toEqual(["GET", "DELETE", "GET"]);
-    expect(Object.fromEntries(calls[1]!.url.searchParams)).toEqual({ dir: rosterDir, team: "1", member: "dev" });
+    await waitFor(() => expect(api.count("/api/baristas")).toBe(2));
+    expect(api.count("/api/team-stop")).toBe(1);
     expect(within(drawer).getByRole("status")).toHaveProperty("textContent", t.settingsBaristaStopRequested);
   });
 
@@ -178,10 +177,7 @@ describe("Settings Baristas (#486)", () => {
   it("can stop an automatically retrying worker without calling it offline", async () => {
     let requested = false;
     const retrying = { ...dev, instanceId: "worker-1", running: false, state: "failed", startup: { phase: "retrying", retryAt: Date.now() + 300_000 } };
-    const { drawer } = await renderDrawer({ baristas: (_url: URL, init?: RequestInit) => {
-      if (init?.method === "DELETE") { requested = true; return { stopped: 1 }; }
-      return requested ? [] : [retrying];
-    } });
+    const { drawer } = await renderDrawer({ baristas: () => requested ? [] : [retrying], teamStop: () => { requested = true; return { stopped: 1 }; } });
     const selected = await within(drawer).findByRole("button", { name: "Stop red & blue/dev" });
     expect(within(drawer).getByText(/will retry automatically/i)).toBeTruthy();
     expect(selected).toHaveProperty("disabled", false);

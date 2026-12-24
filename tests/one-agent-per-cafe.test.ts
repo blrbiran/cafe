@@ -152,13 +152,14 @@ describe("resume includes the directory (§2.2)", () => {
 
     const list = await run("barista", "list");
     const refused = await run("barista", "stop", "--dir", red);
-    const stop = await call("DELETE", `/api/baristas?${new URLSearchParams({ dir: red, team: "1", member: "mon" })}`);
+    expect((await call("DELETE", `/api/baristas?${new URLSearchParams({ dir: red, team: "1" })}`)).status).toBe(400);
+    const stop = await call("POST", "/api/team-stop", { rosterDir: red, members: ["mon"] });
     const remaining = await call("GET", "/api/baristas");
     expect(list.status, list.stderr).toBe(0);
     for (const label of ["red team/mon", "red team/dev", "green/mon", `green/.. (roster: ${green}; cwd: ${join(green, "work")})`, `${plain}#1`]) expect.soft(list.stdout).toContain(label);
     expect.soft(refused.status, refused.stdout).toBe(1);
     expect(refused.stderr).toMatch(/team roster[\s\S]*cafe team stop/);
-    expect(stop.body).toEqual({ stopped: 1 });
+    expect(stop.body).toEqual({ team: "red", channel: "red", stopped: 1, members: ["mon"], stillOnline: [] });
     expect(remaining.body).toEqual(expect.arrayContaining([
       expect.objectContaining({ rosterDir: red, member: "dev", running: true }),
       expect.objectContaining({ rosterDir: green, member: "mon", running: true }),

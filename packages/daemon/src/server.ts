@@ -1299,19 +1299,18 @@ const ROUTES: Route[] = [
       return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ...result });
     });
   } },
-  // Starts members of the applied roster by NAME. The roster is read from disk, so a network caller
-  // cannot choose which executable this Host runs (#65, #189).
+  // Starts members of the applied roster by NAME (all when none is named). The roster is read from disk,
+  // so a network caller cannot choose which executable this Host runs (#65, #189).
   { method: "POST", path: "/api/team-start", handler: async ({ daemon, req, res }) => {
     const input = await readBody(req, Body.teamStart);
-    const names = input.members;
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
-    const rosterDir = resolve(input.rosterDir);
+    const rosterDir = rosterDirOf(daemon, input);
     return sup.withRosterOperation(rosterDir, () => {
       const { team } = readTeamRoster(rosterDir);
+      const names = input.members ?? team.members.map((member) => member.name);
+      assertMembers(names, team.members.map((member) => member.name));
       const selected = team.members.filter((member) => names.includes(member.name));
-      const unknown = names.filter((name) => !selected.some((member) => member.name === name));
-      if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${team.members.map((member) => member.name).join(", ")}`);
       // v4-31: only sync applies a changed file; a start also respects safety holds.
       const synced = sup.syncedSpec?.(rosterDir);
       const drift = synced && rosterDrift(canonicalPathOrMissing(rosterDir), synced);
@@ -1322,6 +1321,35 @@ const ROUTES: Route[] = [
       // v4-24: defaults are judged against the whole roster, not the selected names.
       const workers = sup.startTeam(rosterDir, { ...team, members: selected }, true, team.members);
       return send(res, 200, workers.filter((worker) => worker.member && names.includes(worker.member)));
+    });
+  } },
+  // A person's stop: the roster stays, and the members stay stopped until a person starts them. It works
+  // from the last sync, so a missing or broken .cafe never keeps a team running.
+  { method: "POST", path: "/api/team-stop", handler: async ({ daemon, req, res }) => {
+    const input = await readBody(req, Body.teamStop);
+    const sup = daemon.supervisor;
+    if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+    const rosterDir = rosterDirOf(daemon, input);
+    return sup.withRosterOperation(rosterDir, () => {
+      const spec = sup.syncedSpec(rosterDir);
+      const dir = canonicalPathOrMissing(rosterDir);
+      const background = new Set([
+        ...(spec?.members ?? []).filter((member) => member.mode !== "tui").map((member) => member.name),
+        ...sup.list().flatMap((worker) => worker.rosterDir === dir && worker.member ? [worker.member] : []),
+      ]);
+      const names = input.members;
+      if (names) assertMembers(names, [...new Set([...(spec?.members ?? []).map((member) => member.name), ...background])]);
+      // Read before the stop: a member whose terminal took over reads as stopped afterwards.
+      const run = sup.syncedRosters().find((r) => r.rosterDir === dir)?.run ?? {};
+      const roster = spec ? daemon.teams().find((t) => t.host === daemon.host && t.team === spec.name && t.channel === spec.channel)?.roster ?? [] : [];
+      const stillOnline = roster.filter((member) => (!names || names.includes(member.name)) &&
+        (member.mode === "tui" || run[member.name] === "terminal") && member.status && member.status !== "offline").map((member) => member.name);
+      return send(res, 200, {
+        ...(spec ? { team: spec.name, channel: spec.channel } : {}),
+        stopped: sup.personStop(rosterDir, ...(names ?? [])),
+        members: [...background].filter((name) => !names || names.includes(name)),
+        stillOnline,
+      });
     });
   } },
   { method: "GET", path: "/api/teams", handler: async ({ daemon, res }) => {
@@ -1419,14 +1447,7 @@ const ROUTES: Route[] = [
     }
     if (m === "DELETE") {
       const dir = url.searchParams.get("dir") ?? "";
-      if (url.searchParams.get("team") === "1") return sup!.withRosterOperation(dir, () => {
-        const member = url.searchParams.get("member") || undefined;
-        if (member && !(sup!.syncedSpec(dir)?.members.some((entry) => entry.name === member) ||
-          sup!.list().some((worker) => worker.rosterDir === canonicalPathOrMissing(dir) && worker.member === member))) {
-          throw new RpcError("not_found", `${member} is not a member of this team`);
-        }
-        return send(res, 200, { stopped: sup!.personStop(dir, member) });
-      });
+      if (url.searchParams.has("team")) throw new RpcError("bad_request", "stop a team with POST /api/team-stop\nnext: reload this page, or run cafe team stop");
       const stopped = sup!.stop(dir);
       if (stopped === 0 && dir) {
         const rosterDir = canonicalPathOrMissing(dir);
@@ -1550,13 +1571,26 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
 }
 
 /** Mutating calls that need a ready Barista supervisor, whatever route answers them. */
-const SUPERVISED_WRITES = new Set(["/api/baristas", "/api/codex-session", "/api/teams", "/api/teams/prune", "/api/team-start", "/api/team-sync", "/api/team-relocate"]);
+const SUPERVISED_WRITES = new Set(["/api/baristas", "/api/codex-session", "/api/teams", "/api/teams/prune", "/api/team-start", "/api/team-stop", "/api/team-sync", "/api/team-relocate"]);
 
 const EXACT_ROUTES = new Map<string, Route>();
 const PATTERN_ROUTES: Route[] = [];
 for (const route of ROUTES) {
   if (typeof route.path !== "string") PATTERN_ROUTES.push(route);
   else if (!EXACT_ROUTES.has(`${route.method} ${route.path}`)) EXACT_ROUTES.set(`${route.method} ${route.path}`, route);
+}
+
+/** The roster a team-start or team-stop names: its directory, or its published name (the Web knows no directory). */
+function rosterDirOf(daemon: Daemon, target: { rosterDir?: string; team?: string; channel?: string }): string {
+  const { rosterDir, team, channel } = target;
+  if (rosterDir !== undefined && team === undefined && channel === undefined) return resolve(rosterDir);
+  if (rosterDir === undefined && team !== undefined && channel !== undefined) return daemon.localRosterDir(team, channel);
+  throw new RpcError("bad_request", "name the roster by rosterDir, or by team and channel");
+}
+
+function assertMembers(names: readonly string[], known: readonly string[]): void {
+  const unknown = names.filter((name) => !known.includes(name));
+  if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);
 }
 
 const updateHost = (daemon: Daemon) => ({ home: daemon.store.home, handover: daemon.handover, follow: daemon.follow });

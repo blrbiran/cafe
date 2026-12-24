@@ -41,38 +41,63 @@ const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((
  * nearest .cafe upward, unless it is a copy of a running team's roster (a git worktree inside it): then
  * `read` uses the running roster with a note; `change` and `stop` refuse with both --dir choices. The
  * synced (running) team is returned too; only `change` needs a file it can read.
+ *
+ * #551: the first of `args` may name a team this Host synced, from any directory; `names` is the rest.
  */
-async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop") {
+async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop", args: readonly string[] = []): Promise<LocatedRoster & { names: string[] }> {
   const synced = await fetchSyncedRosters();
-  const explicit = o.teamDir ?? o.dir;
-  const fromFile = (dir: string) => {
-    const running = syncedRosterAt(dir, synced);
-    try {
-      return { ...rosterAt(dir), running };
-    } catch (error) {
-      if (!running) throw error;
-      if (purpose === "change") throw teamKeepsRunning(error as Error, running.rosterDir);
-      return { rosterDir: resolve(dir), team: { name: running.team, channel: running.channel, agent: running.agent, members: running.members } as LocalTeamRoster, ignored: [] as string[], running };
+  const current = (() => { try { return rosterHere(o, purpose, synced); } catch (error) { return error as Error; } })();
+  const [first, ...rest] = args;
+  // A member's name wins over a team's: `cafe team stop dev1` means this roster's dev1.
+  const isMember = !(current instanceof Error) && [...(current.running?.members ?? []), ...current.team.members].some((member) => member.name === first);
+  if (first !== undefined && !isMember) {
+    if (!(current instanceof Error) && current.team.name === first) return { ...current, names: rest };
+    const named = o.teamDir ?? o.dir ? [] : synced.filter((roster) => roster.team === first);
+    if (named.length > 1) throw new PlainCliError("ambiguous_team", `team ${first} matches several rosters\nnext: name one with ${named.map((roster) => `--dir ${quoteShellArg(roster.rosterDir)}`).join(" or ")}`);
+    if (named[0]) {
+      console.error(`note: using team ${first} (roster ${named[0].rosterDir})`);
+      return { ...rosterIn(named[0].rosterDir, purpose, synced), names: rest };
     }
-  };
-  if (explicit) return fromFile(explicit);
+  }
+  if (current instanceof Error) throw current;
+  return { ...current, names: [...args] };
+}
+type LocatedRoster = { rosterDir: string; team: LocalTeamRoster; ignored: string[]; running?: SyncedRoster };
+/** The roster of a given directory. A stop needs only the running team, so it never reads the file. */
+function rosterIn(dir: string, purpose: "read" | "change" | "stop", synced: readonly SyncedRoster[]): LocatedRoster {
+  const running = syncedRosterAt(dir, synced);
+  const fromRunning = () => ({ rosterDir: resolve(dir), team: { name: running?.team, channel: running?.channel, agent: running?.agent, members: running?.members ?? [] } as LocalTeamRoster, ignored: [], ...(running ? { running } : {}) });
+  if (purpose === "stop") return fromRunning();
+  try {
+    return { ...rosterAt(dir), running };
+  } catch (error) {
+    if (!running) throw error;
+    if (purpose === "change") throw teamKeepsRunning(error as Error, running.rosterDir);
+    return fromRunning();
+  }
+}
+/** The roster of `--dir`, or of the current directory. */
+function rosterHere(o: { dir?: string; teamDir?: string }, purpose: "read" | "change" | "stop", synced: readonly SyncedRoster[]): LocatedRoster {
+  const explicit = o.teamDir ?? o.dir;
+  if (explicit) return rosterIn(explicit, purpose, synced);
+  const real = (dir: string) => { try { return realpathSync(dir); } catch { return resolve(dir); } };
   const found = discoverTeamRoster(process.cwd());
   // v4-31 (review): a running team's root at or above here wins over a file further up, even when
   // its own .cafe is missing or unreadable (that is exactly when the person needs to see it).
-  const here = (() => { try { return realpathSync(process.cwd()); } catch { return resolve(process.cwd()); } })();
+  const here = real(process.cwd());
   const nearestRunning = synced
-    .map((r) => ({ r, root: (() => { try { return realpathSync(r.rosterDir); } catch { return resolve(r.rosterDir); } })() }))
+    .map((r) => ({ r, root: real(r.rosterDir) }))
     .filter(({ root }) => here === root || here.startsWith(`${root}${sep}`))
     .sort((a, b) => b.root.length - a.root.length)[0];
-  if (nearestRunning && (!found.rosterDir || nearestRunning.root.length > (() => { try { return realpathSync(found.rosterDir!); } catch { return resolve(found.rosterDir!); } })().length)) {
-    if (nearestRunning.r.file.state === "missing" || nearestRunning.r.file.state === "unreadable") return fromFile(nearestRunning.r.rosterDir);
+  if (nearestRunning && (!found.rosterDir || nearestRunning.root.length > real(found.rosterDir).length)) {
+    if (nearestRunning.r.file.state === "missing" || nearestRunning.r.file.state === "unreadable") return rosterIn(nearestRunning.r.rosterDir, purpose, synced);
   }
   const root = found.rosterDir ? copyOfSyncedRoot({ rosterDir: found.rosterDir, team: found.team }, synced) : undefined;
   if (root) {
     const copy = join(found.rosterDir!, ".cafe");
     if (purpose !== "read") throw new PlainCliError("roster_copy", `${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
     console.error(`note: ${copy} is a copy (for example a git worktree); using the team roster at ${root.rosterDir}`);
-    return fromFile(root.rosterDir);
+    return rosterIn(root.rosterDir, purpose, synced);
   }
   const located = rosterAtFromCwd(process.cwd());
   return { ...located, running: syncedRosterAt(located.rosterDir, synced) };
@@ -143,15 +168,15 @@ team
   });
 team
   .command("start")
-  .argument("[members...]", "only these roster members")
+  .argument("[members...]", "only these roster members; the first may be a team's name, to use that team from any directory")
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .option("--dry-run", "print the plan")
   .option("--force", "start a headless member even if an unowned same-name agent is online")
-  .action(async (names: string[], o) => {
+  .action(async (args: string[], o) => {
     await ensureDaemon();
     await requireProtocol();
-    const { rosterDir, team: spec, ignored } = await locateRoster(o, "change");
+    const { rosterDir, team: spec, ignored, names } = await locateRoster(o, "change", args);
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
@@ -391,72 +416,33 @@ team
   });
 team
   .command("stop")
-  .argument("[members...]")
+  .description("stop a team's background members until you start them again; the roster and terminal sessions stay")
+  .argument("[members...]", "only these roster members; the first may be a team's name, to use that team from any directory")
   .option("--dir <dir>", "directory holding the roster .cafe (default: found from the current directory)")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
-  .action(async (names: string[], o) => {
+  .action(async (args: string[], o) => {
     await ensureDaemon();
     await requireProtocol();
-    const explicit = o.teamDir ?? o.dir;
-    const synced = await fetchSyncedRosters();
-    let rosterDir: string;
-    let known: string[];
-    if (explicit) {
-      const local = syncedRosterAt(explicit, synced);
-      rosterDir = resolve(explicit);
-      const members = local?.members ?? (names.length && existsSync(join(rosterDir, ".cafe")) ? rosterAt(rosterDir).team.members : undefined);
-      // Explicit single-member stops also work after the roster file is gone.
-      if (!members && names.length > 1) throw new PlainCliError("no_roster", "cannot validate member names without a saved roster\nnext: stop one member at a time, or stop the whole team");
-      known = members?.map((member) => member.name) ?? names;
-    } else {
-      const found = await locateRoster(o, "stop").catch((error: Error) => {
-        if (error instanceof PlainCliError && error.code === "roster_copy") throw error;
-        if (discoverTeamRoster(process.cwd()).rosterDir) throw error;
-        return undefined;
-      });
-      if (found) {
-        rosterDir = found.rosterDir;
-        known = (found.running?.members ?? found.team.members).map((member) => member.name);
-      } else {
-        const matches = names.length === 1 ? synced.filter((roster) => roster.team === names[0]) : [];
-        if (matches.length !== 1) {
-          const choices = matches.map((roster) => `--dir ${quoteShellArg(roster.rosterDir)}`).join(", ");
-          throw choices ? new PlainCliError("ambiguous_team", `team ${names[0]} matches several rosters\nnext: name one with ${choices}`)
-            : new PlainCliError("no_roster", "no team roster found here\nnext: pass --dir, or give a local team name");
-        }
-        rosterDir = matches[0]!.rosterDir;
-        known = [];
-        names = [];
-        console.error(`stopping team ${matches[0]!.team} (roster ${rosterDir})`);
-      }
-    }
-    const unknown = names.filter((name) => !known.includes(name));
-    if (unknown.length) {
-      const hints = synced.filter((roster) => roster.team && unknown.includes(roster.team))
-        .map((roster) => `cafe team stop --dir ${quoteShellArg(roster.rosterDir)}`);
-      throw new PlainCliError("not_found", `unknown team member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}${hints.length ? `\nnext: to stop the whole team: ${hints.join(" or ")}` : ""}`);
-    }
-    let stopped = 0;
-    if (names.length) {
-      for (const m of names) {
-        const r = (await api(`/api/baristas?dir=${encodeURIComponent(rosterDir)}&team=1&member=${encodeURIComponent(m)}`, { method: "DELETE" })) as { stopped: number };
-        stopped += r.stopped;
-      }
-    } else {
-      stopped = ((await api(`/api/baristas?dir=${encodeURIComponent(rosterDir)}&team=1`, { method: "DELETE" })) as { stopped: number }).stopped;
-    }
-    out(`stopped ${stopped} supervised member worker(s); TUI sessions are untouched`, { stopped });
+    const { rosterDir, names } = await locateRoster(o, "stop", args);
+    const r = await api<{ team?: string; stopped: number; members: string[]; stillOnline: string[] }>("/api/team-stop", {
+      method: "POST", body: JSON.stringify({ rosterDir, ...(names.length ? { members: names } : {}) }),
+    });
+    out([
+      `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "it has no background members"}`,
+      ...(r.stillOnline.length ? [`still open in a terminal: ${r.stillOnline.join(", ")} (close it there)`] : []),
+    ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline });
   });
 team
-  .command("sync")
+  .command("sync [team]")
   .description("apply the .cafe roster and start, restart or stop its headless members")
   .option("--dry-run", "show which members would start, restart or stop without applying the roster")
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
-  .action(async (o) => {
+  .action(async (name: string | undefined, o) => {
     if (!o.dryRun) await ensureDaemon();
     await requireProtocol();
-    const { rosterDir, team: spec, ignored, running } = await locateRoster(o, "change");
+    const { rosterDir, team: spec, ignored, running, names } = await locateRoster(o, "change", name === undefined ? [] : [name]);
+    if (names.length) throw new PlainCliError("not_found", `no team ${names[0]} was synced on this machine\nnext: run cafe team sync --dir <the directory with its .cafe>`);
     if (o.dryRun) {
       const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/team-sync", {
         method: "POST", body: JSON.stringify({ rosterDir, dryRun: true }),

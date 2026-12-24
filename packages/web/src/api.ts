@@ -243,14 +243,12 @@ export const api = {
   /** Start a supervised Barista. `bin` picks pi (default) or omp; `agent` picks codex or claude. */
   startBarista: (p: { dir: string; agent: "pi" | "omp" | "codex" | "claude"; access?: "read-only" | "workspace-write" }) =>
     call<BaristaInfo[]>("POST", "/api/baristas", p),
-  stopBarista: (dir: string, member?: string) => {
-    const query = new URLSearchParams({ dir });
-    if (member) {
-      query.set("team", "1");
-      query.set("member", member);
-    }
-    return call<{ stopped: number }>("DELETE", `/api/baristas?${query}`);
-  },
+  stopBarista: (dir: string, member?: string) => member
+    ? call<{ stopped: number }>("POST", "/api/team-stop", { rosterDir: dir, members: [member] })
+    : call<{ stopped: number }>("DELETE", `/api/baristas?${new URLSearchParams({ dir })}`),
+  /** Stop or start every background member of a team this machine publishes; its roster stays. */
+  stopTeam: (team: string, channel: string) => call<{ members: string[]; stillOnline: string[] }>("POST", "/api/team-stop", { team, channel }),
+  startTeam: (team: string, channel: string) => call<BaristaInfo[]>("POST", "/api/team-start", { team, channel }),
   /** Root and a masked token for the Settings panel; never the full secret. */
   // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
   settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; joinUnavailable?: "tls_required" | "join_address_unavailable"; joinAddressProblem?: { detail: string; next: string }; web?: { https: string[] } }>("GET", "/api/settings"),

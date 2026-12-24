@@ -1316,13 +1316,18 @@ describe("protocol preflight (#319 v10 B1)", () => {
   it("can stop a team by its recorded directory after its roster disappears", async () => {
     const http = await import("node:http");
     const rosterDir = join(home(), "removed-roster");
-    const requests: string[] = [];
+    const requests: unknown[] = [];
     const server = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", isRoot: true, protocolVersion: PROTOCOL_VERSION }));
-      if (req.method === "DELETE" && req.url?.startsWith("/api/baristas?")) {
-        requests.push(req.url);
-        return res.end(JSON.stringify({ stopped: 1 }));
+      if (req.method === "POST" && req.url === "/api/team-stop") {
+        let body = "";
+        req.on("data", (chunk) => (body += chunk));
+        req.on("end", () => {
+          requests.push(JSON.parse(body));
+          res.end(JSON.stringify({ stopped: 1, members: ["dev1"], stillOnline: [] }));
+        });
+        return;
       }
       res.writeHead(404).end("{}");
     });
@@ -1332,7 +1337,7 @@ describe("protocol preflight (#319 v10 B1)", () => {
 
     const result = await cafeAsync(home(), addr, "team", "stop", "dev1", "--dir", rosterDir);
     expect(result.status, result.stderr).toBe(0);
-    expect(requests).toEqual([`/api/baristas?dir=${encodeURIComponent(rosterDir)}&team=1&member=dev1`]);
+    expect(requests).toEqual([{ rosterDir, members: ["dev1"] }]);
     expect(result.stdout).toContain("stopped 1");
   });
 
@@ -1360,7 +1365,7 @@ describe("protocol preflight (#319 v10 B1)", () => {
     const r = await cafeAsync(home(), addr, "team", "stop");
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("protocol_mismatch");
-    expect(calls.some((c) => c.startsWith("DELETE /api/baristas"))).toBe(false);
+    expect(calls.filter((c) => !c.startsWith("GET /api/health"))).toEqual([]);
   });
 });
 
