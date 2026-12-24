@@ -28,6 +28,16 @@ For a material contract change, work across modules, a change to an acceptance a
 
 Explain each material test change by the behavior it protects. An authorized behavior change, mistaken test, mechanical update or flake repair can justify an edit. For example, if a flaky check assumes a fixed wait, wait for observable completion and still verify the exact last record. Keep meaningful negative cases and precise conclusions. The observer can flag drift with a revision or exact Order reference and leaves approval and ledger writes to their owners.
 
+## When a new request arrives mid-goal
+
+One team works on one goal at a time. The front door queues an unrelated request that is not urgent: it answers that the request waits and behind which goal, and returns to it when the current goal ends. A Pi/OMP front door marks the result as pending and reports it on the original Order; a Codex or Claude Code one asks you to follow up in the same conversation.
+
+Keep the queue in your project, where people already plan: a backlog file or your issue tracker, with three groups. **Now** is the goal in progress, **next** is what follows it, **backlog** is everything else. Name that file in the front door's `description` in `.cafe`, and give a member write access to it. Cafe keeps no backlog of its own.
+
+The front door handles one Order at a time and cannot see a new message while it is working. To interrupt the current goal, a person runs `cafe stop <thread>` with the goal's Thread and then sends the new request.
+
+For something short-lived, such as a preview server for a review, add a member with its own directory and a duty such as `preview`, and say in its `description` what it runs and when to shut it down. Stop it with `cafe team stop <team> <member>`. Cafe starts and stops the agent, not the servers the agent starts.
+
 ## Settle a genuine disagreement
 
 Decide authority once in a project policy, not in each review. A useful rule is: “The tester records what passed and failed. An independent, named reviewer may accept an equivalent implementation within unchanged scope. Only the project owner or an explicitly authorized delegate may narrow or retire a commitment. Only the named ledger maintainer may apply the written decision.” Neither a member’s role label nor write-enabled tools grant those permissions.

@@ -367,6 +367,10 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Text you write after a delegated task finishes reaches nobody unless you send it with cafe_reply (finalResult: true, or reportThreadId and reportOrderId).",
       // r48: told by the monitor that a person's request had failed, the front door resent it on its
       // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
+      // #552: a front door sent the same idle members a second goal, and both slowed down or conflicted.
+      `- A new, unrelated request while work you delegated for an earlier goal is unfinished waits its turn, unless the asker says it is urgent: assign nobody to do it yet. ${readOnly ? "Have a member that can write add it" : "Add it"} to the project's own backlog file if there is one, with its Thread and Order IDs. ${hasTool("report")
+        ? "Answer with cafe_reply({ finalResult: true, resultPending: true }) that it is queued and behind what. When the current goal is finished, do the oldest queued request and send its result with reportThreadId and reportOrderId."
+        : "Answer that it is queued, behind what, and that the asker can follow up in this conversation once the current goal is finished."}`,
       "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
       // #350: routine observer work must not keep the requester's result behind a busy session.
       ...(observers.length
