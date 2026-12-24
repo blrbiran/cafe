@@ -81,60 +81,62 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 192 — 重启等于继续，停止等于结束
+### Round 193 — 修改排队中的需求，跨机器自动检查
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
-1. 测试者按下面的台账建议复验；有新问题先修。
+1. 没有遗留的开发项。测试者按下面的台账建议复验；有新问题先修。
 2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
 
 npm 上是 0.3.0，Round 187 到本轮的改动都不在其中。协议 12、schema 15，本轮未变。未修改外部台账。
 
-**本轮改了什么（[设计](../superpowers/specs/2026-12-25-cafe-restart-continues-stop-ends-design.md)）。**
+**本轮改了什么（[设计](../superpowers/specs/2026-12-25-cafe-edit-queued-request-design.md)）。**
 
-- Cafe 自己重启后台成员时（更新、改设置、崩溃），没开始的 Order、pi/omp 的对话、Agent ID、已经派出去的工作都继续。正在做的 Order 立即失败并标明“可能已经改了东西”，从不自动重跑；前台被唤醒后核对并补派。
-- 人停止、移除成员，或终端接管成员时，daemon 立即退回它排队的 Order，并按队列文件如实说明每一单是否开始过。停止后再启动是新对话；终端接管保留对话。
-- 小修：等待排队中的 Order 时按 Ctrl-C 只停止等待；失败的 Order 不再显示 “finished it alone”；CI 安装 pi/omp 遇到网络错误会重试。
+- 修改排队中的需求：Web 会话页有“修改排队中的需求”，CLI 仍是 `cafe ask --thread <id> --replace`。附件、截止时间沿用，标题跟着变，pi/omp 只看到新文字。以前会悄悄丢附件，并把旧文字当作“之前的对话”交给 agent。
+- 等待回答时可以在 Web 上先写下一个问题，回答后再发送。
+- 取消后没有答复的提问，在之后的追问里标明已取消。
+- `cafe wait` 等的是旧问题时，会指出取代它的新问题。
+- `scripts/check-machines.ts` 取代 `sim-hosts.sh`：两台机器、TLS、发布版，每一步自动判定（§6）。
 
-规则在 [`rules/orders.md`](rules/orders.md) 和 [`rules/teams.md`](rules/teams.md)。
+规则在 [`rules/orders.md`](rules/orders.md)。
 
-**自行决定、待维护者审核（Q151–Q157）。**
+**自行决定、待维护者审核（Q158–Q163）。**
 
-- Q151：取代 Round 190 的“关闭会话就退回排队的单”（方向已与维护者商定）。
-- Q152：关闭团队成员的**终端**不立即退回，90 秒内没有重新打开才失败。评审建议立即退回，没有采纳。
-- Q153：退回由 daemon 按队列文件做，不靠成员退出时自己做。实测忙碌的 pi 会跳过清理，omp 没有清理。
-- Q154：成员的运行时、目录或 `access` 变了就换一段对话；只读时读到的内容不会带进写权限。
-- Q155：续接的对话改用当前的默认模型，否则改默认模型对已有成员不起作用。
-- Q156：做到一半被重启打断的唤醒会再来一次，最多一次。
-- Q157：升级后每个后台成员换一次 Agent ID，不做迁移，旧文件不清理。
-- Round 189–191 的自行决定仍待审核，见 [`history.md`](history.md)。
+- Q158：改过的需求重新交给前台判断，不自动留在原来的排队位置，因为修改可能把它变成紧急的。代价是一个模型回合。设计评审建议留在原位，没有采纳。
+- Q159：只有提问者能修改。Home 的主人能取消 agent 提的需求，但不能改写它。
+- Q160：不做“追问随时可发、由 daemon 排队”。本机 61 个完成的 Order 有 48 个不到 30 秒，不值得为此新增持久队列。
+- Q161：有人已经给过最终答复的提问被取代后，问和答都留在历史里。
+- Q162：Web 不能单独增删附件；要换附件用 CLI。
+- Q163：会话列表里改过的需求仍按多轮计数（会话页按一轮显示），没有改。
+
+此前的 Q145–Q157 和 Round 189 的四项自行决定，维护者已在 2026-12-25 批准。
 
 **验证。**
 
-- 设计评审 11 条，采纳 10 条；代码评审 7 条全部修正，其中 4 条由评审复现。
-- 真实 pi 1.7.0 和 omp 19.4.1，脚本模型：目标进行中 `cafe daemon restart`，2–4 秒后目标补做完并汇报，排队的 Order 全部完成；`team stop` 后排队的退回并说明没有开始，再启动是新对话。
-- 真实付费模型（维护者的默认模型），pi 和 omp 各测“目标做到一半重启”：omp 44 秒内自己补做并汇报。pi 第一次只汇报了失败；改了失败时的唤醒文本后重跑，43 秒内完成。
-- 全量 3352 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟都通过。
-- 没有实测：两台真实机器上的重启、真实的自动更新过程、付费模型下的排队（两次真跑里前台都直接回答了那个小问题）。
+- 设计评审 8 条，采纳 7 条。代码评审 6 组发现全部修正（其中一项是 Web 会藏起已经开始过、后来被取代的提问的报告和子任务），两条抓不到错误的测试改好一条，另一条保留（它验证的行为是对的）。
+- 真实 pi 1.7.0 和 omp 19.4.1 加付费模型，各一轮：目标进行中排队，把 RED 改成 BLUE，前台 3–4 秒内重新排队，目标结束后自动只做了 BLUE，没有人介入。没有取得花费金额。
+- 真浏览器走了一遍：预填、草稿还原、附件保留、实时更新、编辑时它已开始。
+- `check-machines.ts` 在本机和 Mac ↔ Linux 虚拟机之间各七项全部通过。虚拟机设了网络隔离，要用 `--member-address`。
+- 全量 3368 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟都通过；付费模型两轮在代码评审修正之前跑的。
+- 没有实测：两台实体机、睡眠唤醒、换网络、重启后自启动。
 
 **需要人处理。**
 
-- 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要手动重启一次。oh-my-pi 不能自己重新加载扩展，协议升级后都要重启。
-- 外部台账缺 `expunged-closed-20261221-r198.md` 和 `issue-20261119.archive.md`，只能由测试者提供。
+- 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要手动重启一次。
+- `~/.cafe/runtime-probe-home/` 是旧文件，已批准删除，但权限规则不允许 agent 执行，要维护者自己删。
 - 真实 Discord 测试需要维护者的 bot token。
-- 两台真实机器上的排队和重启测试（§6）。
-- `~/.cafe` 里的旧文件（`runtime-probe-87583-*.json`、`runtime-probe-home`、`mcp-owner.key`、旧的 `agent-identities/*`）没有清理，是否删除由维护者决定。
+- 实体机上的三项检查（§6）。
 
 **给台账维护者（只读，以下是建议）。**
 
 ```text
 #482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后在测试机上看一次 cafe stats，旧的 tester@host 行消失即可关闭。
-#552｜建议改判据后复验。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消后不再执行；用 cafe ask --thread <会话> --replace "<新需求>" 可以修改，只执行新的；目标进行中执行 cafe daemon restart，排队的需求仍会完成，被打断的一步由前台补派，目标自己做完；等待排队中的需求时按 Ctrl-C，需求仍在；cafe team stop 后，排队的需求立即失败并写明没有开始。原生需求条目、优先级和自动抢占不采纳。
-#553｜建议重新打开并收窄范围，复验后关闭。新判据：后台成员用 node 等启动一个服务后停止该成员，cafe team stop 的输出列出该服务的进程号、程序名、成员和启动时间，之后 cafe doctor 和团队页仍能看到；cafe barista stop 对单独的 agent 同样如此；Cafe 不结束它，也不给结束命令；oh-my-pi 的共用后台服务不出现在列表里。临时角色和预览实例的管理不采纳。
-归档文件｜请把 expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 放回台账所在目录；台账里有指向它们的记录，目前打不开。
+#552｜建议改判据后复验，通过即关闭。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消后不再执行；在网页会话里点“修改排队中的需求”，或用 cafe ask --thread <会话> --replace "<新需求>"，只执行新的内容，附件保留，会话标题变成新的；修改时它已经开始，网页会说明没有修改并保留你写的文字；目标进行中执行 cafe daemon restart，排队的需求仍会完成；cafe team stop 后，排队的需求立即失败并写明没有开始。原生需求条目、优先级和自动抢占不采纳。追问不排队，等上一问回答后再发，网页上可以先写好。
+#553｜台账里已按“决定不改”关闭。建议重新打开并收窄范围，复验后关闭。新判据：后台成员用 node 等启动一个服务后停止该成员，cafe team stop 的输出列出该服务的进程号、程序名、成员和启动时间，之后 cafe doctor 和团队页仍能看到；cafe barista stop 对单独的 agent 同样如此；Cafe 不结束它，也不给结束命令；oh-my-pi 的共用后台服务不出现在列表里。临时角色和预览实例的管理不采纳。
+归档文件｜expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 不会找回来了。issuemd check 的 W278 警告由此而来，可以用 issuemd sync FILE --archive-lost --dry-run 预览后处理，不影响未关闭的条目。
 ```
 
-Earlier rounds (Round 191 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 192 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test
 
@@ -171,7 +173,7 @@ They are in the subject files listed in §4. Shell, test and tooling traps are i
 
 ## 9. Working with this user
 
-- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q150**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
+- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q163**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
 - New feature areas: go through the decisions first; small fixes go straight ahead. When they are away, follow the recommendations, keep going on what does not need them, and list the review items at the end.
 - Commit when asked (or at the end of an away batch they asked to hand off), with a stat or diff shown first; messages end with the Co-Authored-By line.
 - Restart their daemon yourself after daemon / web changes (section 8). Publishing to npm and changing their Claude / Codex config stay with them.

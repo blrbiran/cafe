@@ -4,6 +4,60 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 192 — 重启等于继续，停止等于结束
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 测试者按下面的台账建议复验；有新问题先修。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+
+npm 上是 0.3.0，Round 187 到本轮的改动都不在其中。协议 12、schema 15，本轮未变。未修改外部台账。
+
+**本轮改了什么（[设计](../superpowers/specs/2026-12-25-cafe-restart-continues-stop-ends-design.md)）。**
+
+- Cafe 自己重启后台成员时（更新、改设置、崩溃），没开始的 Order、pi/omp 的对话、Agent ID、已经派出去的工作都继续。正在做的 Order 立即失败并标明“可能已经改了东西”，从不自动重跑；前台被唤醒后核对并补派。
+- 人停止、移除成员，或终端接管成员时，daemon 立即退回它排队的 Order，并按队列文件如实说明每一单是否开始过。停止后再启动是新对话；终端接管保留对话。
+- 小修：等待排队中的 Order 时按 Ctrl-C 只停止等待；失败的 Order 不再显示 “finished it alone”；CI 安装 pi/omp 遇到网络错误会重试。
+
+规则在 [`rules/orders.md`](rules/orders.md) 和 [`rules/teams.md`](rules/teams.md)。
+
+**自行决定、待维护者审核（Q151–Q157）。**
+
+- Q151：取代 Round 190 的“关闭会话就退回排队的单”（方向已与维护者商定）。
+- Q152：关闭团队成员的**终端**不立即退回，90 秒内没有重新打开才失败。评审建议立即退回，没有采纳。
+- Q153：退回由 daemon 按队列文件做，不靠成员退出时自己做。实测忙碌的 pi 会跳过清理，omp 没有清理。
+- Q154：成员的运行时、目录或 `access` 变了就换一段对话；只读时读到的内容不会带进写权限。
+- Q155：续接的对话改用当前的默认模型，否则改默认模型对已有成员不起作用。
+- Q156：做到一半被重启打断的唤醒会再来一次，最多一次。
+- Q157：升级后每个后台成员换一次 Agent ID，不做迁移，旧文件不清理。
+- Round 189–191 的自行决定见下文各轮。
+- 2026-12-25 维护者批准了 Q145–Q157 和 Round 189 的四项自行决定。
+
+**验证。**
+
+- 设计评审 11 条，采纳 10 条；代码评审 7 条全部修正，其中 4 条由评审复现。
+- 真实 pi 1.7.0 和 omp 19.4.1，脚本模型：目标进行中 `cafe daemon restart`，2–4 秒后目标补做完并汇报，排队的 Order 全部完成；`team stop` 后排队的退回并说明没有开始，再启动是新对话。
+- 真实付费模型（维护者的默认模型），pi 和 omp 各测“目标做到一半重启”：omp 44 秒内自己补做并汇报。pi 第一次只汇报了失败；改了失败时的唤醒文本后重跑，43 秒内完成。
+- 全量 3352 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟都通过。
+- 没有实测：两台真实机器上的重启、真实的自动更新过程、付费模型下的排队（两次真跑里前台都直接回答了那个小问题）。
+
+**需要人处理。**
+
+- 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要手动重启一次。oh-my-pi 不能自己重新加载扩展，协议升级后都要重启。
+- 外部台账缺 `expunged-closed-20261221-r198.md` 和 `issue-20261119.archive.md`，只能由测试者提供。
+- 真实 Discord 测试需要维护者的 bot token。
+- 两台真实机器上的排队和重启测试（§6）。
+- `~/.cafe` 里的旧文件（`runtime-probe-87583-*.json`、`runtime-probe-home`、`mcp-owner.key`、旧的 `agent-identities/*`）没有清理，是否删除由维护者决定。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后在测试机上看一次 cafe stats，旧的 tester@host 行消失即可关闭。
+#552｜建议改判据后复验。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消后不再执行；用 cafe ask --thread <会话> --replace "<新需求>" 可以修改，只执行新的；目标进行中执行 cafe daemon restart，排队的需求仍会完成，被打断的一步由前台补派，目标自己做完；等待排队中的需求时按 Ctrl-C，需求仍在；cafe team stop 后，排队的需求立即失败并写明没有开始。原生需求条目、优先级和自动抢占不采纳。
+#553｜建议重新打开并收窄范围，复验后关闭。新判据：后台成员用 node 等启动一个服务后停止该成员，cafe team stop 的输出列出该服务的进程号、程序名、成员和启动时间，之后 cafe doctor 和团队页仍能看到；cafe barista stop 对单独的 agent 同样如此；Cafe 不结束它，也不给结束命令；oh-my-pi 的共用后台服务不出现在列表里。临时角色和预览实例的管理不采纳。
+归档文件｜请把 expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 放回台账所在目录；台账里有指向它们的记录，目前打不开。
+```
+
 ### Round 191 — 遗留程序变成随时可查的状态，停止误列运行时的共用服务
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
