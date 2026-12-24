@@ -24,19 +24,21 @@ describe("what a stopped member left running (#553)", () => {
     const root = realpathSync(tempDir(cleanup, "cafe left over-"));
     const script = join(tempDir(cleanup), "preview.js");
     writeFileSync(script, "console.log('up'); setInterval(() => {}, 1000)");
-    const member = (name: string, dir = root) => ({ CAFE_HEADLESS: "1", CAFE_TEAM_DIR: dir, CAFE_TEAM_MEMBER: name, SECRET_FOR_TEST: "hunter2" });
+    const member = (name: string, dir = root) => ({ CAFE_HEADLESS: "1", CAFE_DAEMON: "127.0.0.1:1", CAFE_TEAM_DIR: dir, CAFE_TEAM_MEMBER: name, SECRET_FOR_TEST: "hunter2" });
     const mine = await leave(script, member("dev"), "--token", "hunter2");
     await leave(script, member("rev"));
     await leave(script, member("dev", `${root}-other`));
+    // Another daemon that runs the same roster still has its member at work.
+    await leave(script, { ...member("dev"), CAFE_DAEMON: "127.0.0.1:2" });
     // A terminal opened for the same member has the same team variables, but is not a background worker.
     const { CAFE_HEADLESS: _, ...terminal } = member("dev");
     await leave(script, { ...terminal, CAFE_HEADLESS: "" });
 
-    const found = await leftoverProcesses(root, ["dev"]);
+    const found = await leftoverProcesses(root, ["dev"], "127.0.0.1:1");
     expect(found).toEqual([{ member: "dev", pid: mine, command: "node preview.js" }]);
     expect(JSON.stringify(found)).not.toContain("hunter2");
-    expect((await leftoverProcesses(root, ["dev", "rev"]))?.map((p) => p.member).sort()).toEqual(["dev", "rev"]);
-    expect(await leftoverProcesses(root, ["orch"])).toEqual([]);
+    expect((await leftoverProcesses(root, ["dev", "rev"], "127.0.0.1:1"))?.map((p) => p.member).sort()).toEqual(["dev", "rev"]);
+    expect(await leftoverProcesses(root, ["orch"], "127.0.0.1:1")).toEqual([]);
   });
 
   it("reports a server a stopped member's shell left behind, not the member itself", async () => {
@@ -65,6 +67,6 @@ setInterval(() => {}, 1000);
   });
 
   it("says it does not know when the process table cannot be read", async () => {
-    expect(await leftoverProcesses("/nowhere", ["dev"], "/nonexistent/ps")).toBeUndefined();
+    expect(await leftoverProcesses("/nowhere", ["dev"], "127.0.0.1:1", "/nonexistent/ps")).toBeUndefined();
   });
 });

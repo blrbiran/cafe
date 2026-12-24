@@ -409,6 +409,10 @@ interface Working {
   grantId?: string;
   stopHeartbeat: () => void;
   declined: boolean;
+  /** #552: this Order was put off before; now it is its turn. */
+  held?: true;
+  /** #552: the model put it back in the queue in this run. */
+  putOff?: true;
   /** pi has processed the injected cafe-order message (seen in message_end). */
   seen: boolean;
   /** #257: the queue row was marked dispatched (the runtime accepted the injection). */
@@ -550,7 +554,7 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
  * daemon's playbook only names capabilities this process really has. Update this list whenever a new
  * cafe_ask option is added (a stale list is detected by the playbook-consistency test).
  */
-export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result", "order-start"];
+export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result", "order-start", "queue"];
 
 /**
  * cafe pi extension: registers this session with the local Daemon as a Barista
@@ -578,7 +582,8 @@ export default function cafe(pi: ExtensionAPI) {
   };
   const toolProblem = () => strictToolProblem(cafeTools);
   /** Received Orders waiting their turn; acked and heartbeating from arrival. */
-  type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number };
+  /** `held` (#552): the model put it off; it waits until nothing this session handed out is unfinished. */
+  type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number; held?: true; resumed?: true };
   const queue: QueuedOrder[] = [];
   let current: Working | undefined;
   let shuttingDown = false;
@@ -664,6 +669,26 @@ export default function cafe(pi: ExtensionAPI) {
   };
   /** The child Thread whose close most recently woke this session, for the report-staleness guard. */
   let lastDelegationWake: string | undefined;
+  /** #552: work this session handed out and still waits for, or a wake about it that has not run yet. */
+  const underWay = () => asked.size > 0 || [...delegations.values()].some((d) => !d.closed);
+  /** The next Order to start: new ones first, one that was put off only when nothing is under way. */
+  function takeNext(): QueuedOrder | undefined {
+    const i = queue.findIndex((q) => !q.held);
+    if (i >= 0) return queue.splice(i, 1)[0];
+    if (wakes.length || underWay() || [...grants.values()].some((g) => g.run === undefined)) return undefined;
+    return queue.shift();
+  }
+  /** #552: tell the asker its turn came. The daemon's refusal is how a member learns the Order ended meanwhile. */
+  async function resumeHeld(q: QueuedOrder): Promise<"ready" | "ended" | "retry"> {
+    if (!q.held || q.resumed) return "ready";
+    try {
+      await q.handle.resume("Starting on this now.");
+      q.resumed = true;
+      return "ready";
+    } catch (error) {
+      return finalReplyWasRejected(error) && (error as { code?: string }).code !== "not_registered" || (error as { code?: string }).code === "order_inactive" ? "ended" : "retry";
+    }
+  }
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
   const delegationFor = (child: string) => delegations.get(child);
   /** v4-22: once a parent has been reported, its children's wakes no longer make finalResult ambiguous. */
@@ -756,7 +781,7 @@ export default function cafe(pi: ExtensionAPI) {
   let observationTimer: ReturnType<typeof setTimeout> | undefined;
 
   function observeFailures(): void {
-    if (!client?.record?.observer || (!failedOrders.size && !waitingMembers.size) || current || queue.length || !isIdle()) return;
+    if (!client?.record?.observer || (!failedOrders.size && !waitingMembers.size) || current || queue.some((q) => !q.held) || !isIdle()) return;
     clearTimeout(observationTimer);
     observationTimer = undefined;
     const wait = lastObservation + observationInterval - Date.now();
@@ -1058,14 +1083,15 @@ export default function cafe(pi: ExtensionAPI) {
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
-      if (queue.length) {
-        setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+      const waiting = queue.filter((q) => !q.held).length;
+      if (waiting) {
+        setUiStatus(`☕ cafe: ${waiting} Order(s) waiting (agent busy)`);
         // #293 (r76): an Order is held but the session cannot take it; never look idle meanwhile.
         void c.setStatus("busy").catch(() => {});
       }
       return;
     }
-    const next = queue.shift();
+    const next = takeNext();
     if (!next) {
       if (wakes.length) return injectWake();
       setUiStatus(undefined);
@@ -1079,8 +1105,13 @@ export default function cafe(pi: ExtensionAPI) {
       // #410: ask before injecting; hold `draining` across the request and look again after it.
       const attempt = { order: next, cancelled: false };
       starting = attempt;
-      const grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
+      let grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
+      const held = grant?.granted && !attempt.cancelled && !shuttingDown && client === c ? await resumeHeld(next) : "ready";
       if (starting === attempt) starting = undefined;
+      if (held !== "ready" && grant) {
+        settleGrants([grant.grantId], c);
+        grant = held === "retry" ? undefined : { ...grant, granted: false };
+      }
       if (shuttingDown || client !== c) {
         if (grant?.granted) settleGrants([grant.grantId], c);
         return;
@@ -1094,7 +1125,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       if (cancelled || !grant?.granted) {
         if (grant?.granted) settleGrants([grant.grantId]);
-        // A refusal means the task was stopped (the daemon already cancelled the Order).
+        // A refusal means the task was stopped (the daemon already cancelled the Order), or the Order ended.
         next.stopHeartbeat();
         again = true;
         return;
@@ -1106,11 +1137,11 @@ export default function cafe(pi: ExtensionAPI) {
         return;
       }
       const grantId = grant.grantId;
-      current = { grantId, handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
+      current = { grantId, handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(next.held ? { held: true as const } : {}), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
       void c.setStatus("busy").catch(() => {});
       // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
-      const prompt = orderPrompt(next.handle.order, c.record, next.handle.attachments);
+      const prompt = `${next.held ? "You put this Order off until your other work was finished. It is its turn: do it now, and answer it as usual.\n\n" : ""}${orderPrompt(next.handle.order, c.record, next.handle.attachments)}`;
       pi.sendMessage(
         { customType: "cafe-order", content: untold.length ? `${cancelledNote(untold)}\n\n${prompt}` : prompt, display: true, details: { order: next.handle.order, ...(grantId ? { grantId } : {}) } },
         { triggerTurn: true, deliverAs: "followUp" },
@@ -1277,7 +1308,8 @@ export default function cafe(pi: ExtensionAPI) {
     const now = Date.now();
     const declineNow = cancelledManualDialog(open);
     let next = Infinity;
-    for (const q of [...queue]) {
+    // An Order that was put off does not wait for this dialog.
+    for (const q of queue.filter((q) => !q.held)) {
       const due = Math.max(q.arrivedAt, open.since) + ms;
       if (!declineNow && due > now) { next = Math.min(next, due); continue; }
       queue.splice(queue.indexOf(q), 1);
@@ -1296,13 +1328,26 @@ export default function cafe(pi: ExtensionAPI) {
     if (next < Infinity) dialogTimer = setTimeout(checkDialog, Math.max(50, next - now));
   }
 
+  /** v4-29: an Order the model started (or promised to do later, #552) and then lost; `tell` it on its next prompt. */
+  function rememberCancelled(handle: OrderHandle, by: string, frozen: boolean, tell: boolean): void {
+    const c: CancelledOrder = { orderId: handle.order.orderId, threadId: handle.order.threadId, from: handle.order.from.address, by, frozen };
+    cancelledSeen.set(c.orderId, c);
+    while (cancelledSeen.size > 256) cancelledSeen.delete(cancelledSeen.keys().next().value!);
+    if (tell) untold = [...untold, c].slice(-8);
+  }
+
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
     pendingDialogDeclines.delete(x.orderId);
-    if (starting?.order.handle.order.orderId === x.orderId) starting.cancelled = true;
+    if (starting?.order.handle.order.orderId === x.orderId) {
+      starting.cancelled = true;
+      if (starting.order.held) rememberCancelled(starting.order.handle, x.by, false, true);
+    }
     const i = queue.findIndex((q) => q.handle.order.orderId === x.orderId);
     if (i >= 0) {
       // Still queued: the daemon already closed it; drop silently.
-      queue.splice(i, 1)[0]!.stopHeartbeat();
+      const [q] = queue.splice(i, 1);
+      q!.stopHeartbeat();
+      if (q!.held) rememberCancelled(q!.handle, x.by, false, true);
       return;
     }
     const w = current;
@@ -1313,12 +1358,7 @@ export default function cafe(pi: ExtensionAPI) {
     // v4-29: pi already started it; the model must learn it owes nothing (unless its final is in flight).
     // Review r55: always remember it (a final racing the cancel can be rejected, and the model must not
     // then re-post it as a report); tell the model only when no final was in flight.
-    if (w.seen) {
-      const c: CancelledOrder = { orderId: x.orderId, threadId: x.threadId, from: w.handle.order.from.address, by: x.by, frozen: w.frozen };
-      cancelledSeen.set(c.orderId, c);
-      while (cancelledSeen.size > 256) cancelledSeen.delete(cancelledSeen.keys().next().value!);
-      if (!w.finalSubmission) untold = [...untold, c].slice(-8);
-    }
+    if (w.seen) rememberCancelled(w.handle, x.by, w.frozen, !w.finalSubmission);
     // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
     // terminal that the task behind it is gone and that this session takes nothing new until then.
     const open = dialog && cancelledManualDialog(dialog) ? dialog : undefined;
@@ -1356,6 +1396,12 @@ export default function cafe(pi: ExtensionAPI) {
     const explicit = w.finalSubmission ?? w.declineSubmission?.then(() => true, (error) => !finalReplyWasRejected(error));
     if (!canWrite() || await explicit) return;
     if (!canWrite()) return;
+    if (w.putOff) {
+      // #552: not an answer; the Order goes on waiting. A session that is closing hands it back instead.
+      if (shuttingDown) await w.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
+      else queue.push({ handle: w.handle, stopHeartbeat: keepAlive(w.handle, heartbeatMs()), arrivedAt: Date.now(), held: true });
+      return;
+    }
     const writeReply = async (text: string, final: boolean): Promise<boolean> => {
       let stored = false;
       await persist(async () => {
@@ -1443,7 +1489,7 @@ export default function cafe(pi: ExtensionAPI) {
       lastAsked: [...lastAskedOrder],
       lastFinished,
       lastDelegationWake,
-      queue: queue.flatMap(({ handle, arrivedAt }) => handle.markDispatched ? [] : [{ order: handle.order, attachments: handle.attachments, arrivedAt }]),
+      queue: queue.flatMap(({ handle, arrivedAt, held }) => handle.markDispatched ? [] : [{ order: handle.order, attachments: handle.attachments, arrivedAt, held }]),
       observed: {
         failed: [...failedOrders].map(([orderId, { threadId, summary }]) => [orderId, { threadId, summary }]),
         waiting: [...waitingMembers].map(([key, w]) => [key, w, waitingChannel.get(key) ?? ""]),
@@ -1496,11 +1542,11 @@ export default function cafe(pi: ExtensionAPI) {
       reload.watch(c);
       attempt.client = c;
       const adopted = new Set<OrderHandle>();
-      for (const { order, attachments, arrivedAt } of left?.queue ?? []) {
+      for (const { order, attachments, arrivedAt, held } of left?.queue ?? []) {
         const handle = c.adoptOrder(order, attachments);
         known.add(order.orderId);
         adopted.add(handle);
-        queue.push({ handle, stopHeartbeat: keepAlive(handle, heartbeatMs()), arrivedAt });
+        queue.push({ handle, stopHeartbeat: keepAlive(handle, heartbeatMs()), arrivedAt, held });
       }
       c.onOrder((h) => {
         if (shuttingDown) return;
@@ -1517,7 +1563,7 @@ export default function cafe(pi: ExtensionAPI) {
         // Ack on receipt (delivery confirmation) and heartbeat while queued, so an Order
         // waiting behind long work is not failed by the daemon's ack/heartbeat timers.
         void persist(() => h.ack(), 3).catch(() => {});
-        queue.push({ handle: h, stopHeartbeat: keepAlive(h, heartbeatMs()), arrivedAt: Date.now() });
+        queue.push({ handle: h, stopHeartbeat: keepAlive(h, heartbeatMs()), arrivedAt: Date.now(), held: h.held });
         if (dialog) checkDialog();
         void drain();
       });
@@ -1539,6 +1585,11 @@ export default function cafe(pi: ExtensionAPI) {
       c.onThreadEvent((env) => {
         if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
         onThreadEvent(env);
+        if (env.event.type !== "order.closed") return;
+        // #552: an Order that was put off can fail while it waits (a lost connection); a cancel says so itself.
+        const i = env.event.status === "cancelled" ? -1 : queue.findIndex((q) => q.held && q.handle.order.orderId === env.orderId);
+        if (i >= 0) queue.splice(i, 1)[0]!.stopHeartbeat();
+        void drain(); // the last work under way may just have ended
       });
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
@@ -1614,6 +1665,7 @@ export default function cafe(pi: ExtensionAPI) {
         for (const [threadId, entry] of asked) {
           void c.resumeOrderResults(threadId, entry.orderId).then((events) => {
             for (const event of events) onThreadEvent(event);
+            void drain();
           }).catch(() => {
             ctxRef?.ui.notify(`cafe: could not resume results for ${threadId}; use /cafe thread ${threadId} to check`, "warning");
           });
@@ -2165,6 +2217,7 @@ export default function cafe(pi: ExtensionAPI) {
       const parent = params.escalate || params.delegate ? current?.handle.order : undefined;
       const parentOrderId = params.parentOrderId?.trim() || parent?.orderId;
       const parentThreadId = params.parentThreadId?.trim() || parent?.threadId;
+      if (current?.putOff && parentOrderId === current.handle.order.orderId) throw new Error("You put this Order back in the queue. Cafe gives it to you again when its turn comes; start it then.");
       if (params.delegate && (!parentOrderId || !parentThreadId)) {
         throw new Error("Delegation requires the parent Thread and Order: pass parentThreadId and parentOrderId from the wake, or delegate from inside an active Order.");
       }
@@ -2239,7 +2292,8 @@ export default function cafe(pi: ExtensionAPI) {
           // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
           // someone else, not this question; its close still wakes this session once.
           if (delegated) {
-            asked.delete(threadId);
+            // Awaited like a delegation without `wait`: a reconnect re-subscribes to it, so its close still arrives.
+            if (threadId) track(threadId, { orderId, seenIds: asked.get(threadId)?.seenIds });
             reject(new Error(`Stopped waiting; the delegated work continues. Its result will arrive as a cafe-reply message when it finishes (cafe thread ${threadId}).`));
             return;
           }
@@ -2373,14 +2427,32 @@ export default function cafe(pi: ExtensionAPI) {
       : "Report added to the original conversation.");
   }
 
+  /** #552: the active Order waits in this session's own queue, still open, until the work under way is finished. */
+  async function putOff({ text: note, queue: _, ...others }: { text: string; queue?: boolean } & Record<string, unknown>): Promise<ReturnType<typeof text>> {
+    if (Object.values(others).some((value) => value !== undefined && value !== false)) throw new Error("queue goes with text only: it puts the active Order off, it does not answer or report anything.");
+    if (!note.trim() || note.length > 12_000) throw new Error("Say in text what the request waits behind, up to 12000 characters.");
+    const w = current;
+    if (!w?.seen || w.frozen || w.declined) throw new Error("No active Cafe Order to put off.");
+    if (w.putOff) return text("This Order is already in your queue. End your turn.");
+    if (w.settlement || w.finalSubmission || w.declineSubmission) throw new Error("The active Cafe Order is already settling.");
+    if (w.held) throw new Error("This Order already waited and it is its turn: do it now.");
+    if (w.ownThreads.size) throw new Error("You already asked others for this Order, so it has started: finish it.");
+    if (!underWay()) throw new Error("Nothing you delegated or asked for is unfinished, so there is nothing to wait for: do it now.");
+    await w.handle.hold(note);
+    w.putOff = true;
+    const { deadlineMs, createdAt } = w.handle.order;
+    return text(`Queued. Cafe gives you this Order again when the work you handed out is finished; do nothing for it before that. End your turn.${deadlineMs === undefined ? "" : ` Its asker set a deadline (${new Date(createdAt + deadlineMs).toISOString()}); it fails if its turn has not come by then.`}`);
+  }
+
   pi.registerTool(strictCafeTool({
     name: "cafe_reply",
     label: "cafe reply",
-    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed. Set resultPending when this run has no result yet and you will send one with a report.",
+    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed. Set resultPending when this run has no result yet and you will send one with a report. Use queue to put the active Order off until the work you already have under way is finished.",
     parameters: objectParams({
       text: Type.String(),
       finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling now (always that Order; or, after a delegated task finished, report it to whoever asked)." })),
       resultPending: Type.Optional(Type.Boolean({ description: "With finalResult: mark this Order's result pending. Only when you can send a later report with both original identifiers." })),
+      queue: Type.Optional(Type.Boolean({ description: "Put the active Order back in your queue instead of answering it: it is a new, unrelated request and work you delegated or asked for is unfinished. text tells the asker what it waits behind. Cafe gives you the Order again when that work is finished." })),
       reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
       reportOrderId: Type.Optional(Type.String({ description: "Original Order for a result report." })),
       // #209: interim progress on another Order this agent holds, not only the active one.
@@ -2389,6 +2461,7 @@ export default function cafe(pi: ExtensionAPI) {
       attachments: Type.Optional(Type.Array(Type.String(), { description: "Local file paths to upload and attach to this interim reply." })),
     }),
     async execute(_id, params) {
+      if (params.queue) return putOff(params);
       if (params.resultPending && (!params.finalResult || params.reportThreadId !== undefined || params.reportOrderId !== undefined)) {
         throw new Error("Marking a result pending requires finalResult for the active Order.");
       }

@@ -62,7 +62,7 @@ export function TeamsPage() {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ key: string; text: string }>();
   /** #553: what the members stopped here left running. */
-  const [leftover, setLeftover] = useState<{ key: string; processes: LeftoverProcess[] }>();
+  const [leftover, setLeftover] = useState<{ key: string; processes?: LeftoverProcess[] }>();
   const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
   const act = async (x: TeamView, run: () => Promise<unknown>) => {
     setBusy(true);
@@ -79,7 +79,7 @@ export function TeamsPage() {
   const reload = async () => setTeams(await api.teams());
   // #551: no confirmation. The roster stays, and the other button undoes it.
   const stopTeam = (x: TeamView) => act(x, async () => {
-    const { leftover = [] } = await api.stopTeam(x.team, x.channel);
+    const { leftover } = await api.stopTeam(x.team, x.channel);
     setLeftover({ key: keyOf(x), processes: leftover });
     await reload();
   });
@@ -193,7 +193,8 @@ export function TeamsPage() {
             {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {failure?.key === keyOf(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
-            {leftover?.key === keyOf(team) && leftover.processes.length > 0 && (
+            {leftover?.key === keyOf(team) && !leftover.processes && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
+            {leftover?.key === keyOf(team) && !!leftover.processes?.length && (
               <div role="status" className="text-xs">
                 <p className="m-0">{t.teamLeftover}</p>
                 <ul className="mono m-0 pl-4">

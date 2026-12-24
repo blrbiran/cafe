@@ -13,7 +13,7 @@ const execFileAsync = promisify(execFile);
  * server, an editor or a preview a person is looking at. `ps` output with environments stays in this
  * function. `undefined`: the process table could not be read, so nothing is known.
  */
-export async function leftoverProcesses(teamDir: string, members: readonly string[], ps = "/bin/ps"): Promise<LeftoverProcess[] | undefined> {
+export async function leftoverProcesses(teamDir: string, members: readonly string[], daemonAddr: string, ps = "/bin/ps"): Promise<LeftoverProcess[] | undefined> {
   const run = async (args: string[]) =>
     (await execFileAsync(ps, args, { encoding: "utf8", timeout: 5_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\n");
   const row = /^\s*(\d+)\s+(.*)$/;
@@ -22,9 +22,9 @@ export async function leftoverProcesses(teamDir: string, members: readonly strin
     // `e` prints the environment after the command, on macOS and on Linux.
     for (const line of await run(["axeww", "-o", "pid=,command="])) {
       const [, pid, text] = row.exec(line) ?? [];
-      if (!pid || !text) continue;
+      if (!pid || !text || Number(pid) === process.pid) continue;
       const has = (name: string, value: string) => `${text} `.includes(` ${name}=${value} `);
-      if (!has("CAFE_HEADLESS", "1") || !has("CAFE_TEAM_DIR", teamDir)) continue;
+      if (!has("CAFE_HEADLESS", "1") || !has("CAFE_DAEMON", daemonAddr) || !has("CAFE_TEAM_DIR", teamDir)) continue;
       const member = members.find((name) => has("CAFE_TEAM_MEMBER", name));
       if (member) owner.set(Number(pid), member);
     }

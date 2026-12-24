@@ -342,7 +342,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         : meta.taskStatus === "unknown"
           ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
           : bucket === "active"
-            ? { tone: "info" as Tone, text: t.statusWorking }
+            ? { tone: "info" as Tone, text: meta.queued ? t.statusQueued : t.statusWorking }
             : bucket === "answered" && historical
               ? { tone: "warn" as Tone, text: t.followupNotDelivered }
               : bucket === "answered" && meta.replies.some((reply) => reply.source === "operator")

@@ -56,6 +56,34 @@ describe("OrderCore live transitions (§5.3)", () => {
     expect(again.state.targets.get("a")).toBe("acked");
   });
 
+  it("does not count time in the member's queue against the hard cap (#552)", () => {
+    const hour = 60 * 60_000;
+    const cap = timing.deadlineHardMs!;
+    const reply = (state: OrderState, when: number, queued?: boolean) =>
+      apply(state, { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "note", final: false, ...(queued !== undefined ? { queued } : {}) }, { at: when }) }).state;
+    const beat = (state: OrderState, when: number) => apply(state, { kind: "event", env: env({ type: "order.heartbeat", agentId: "a" }, { at: when }) }).state;
+
+    let state = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    // Ordinary progress never moves the cap.
+    state = beat(reply(state, at + hour), at + 5.9 * hour);
+    expect(state.deadlineAt).toBe(at + cap);
+    // Queued: the idle window, and one day for the wait. A progress note is not the start of the work.
+    state = beat(reply(reply(state, at + 5.9 * hour, true), at + 7 * hour), at + 20 * hour);
+    expect(state.deadlineAt).toBe(at + 20 * hour + timing.unicastDeadlineMs);
+    expect(beat(state, at + 29.5 * hour).deadlineAt).toBe(at + 5.9 * hour + 24 * hour);
+    // Its turn: the cap runs from the start of the work, once.
+    const waiting = state;
+    state = beat(reply(reply(state, at + 21 * hour, false), at + 22 * hour, false), at + 26.5 * hour);
+    expect(state.deadlineAt).toBe(at + 21 * hour + cap);
+    // The next candidate did not put it off: it gets the ordinary cap.
+    const moved = apply({ ...waiting, candidates: ["b"] }, { kind: "event", env: env({ type: "order.declined", agentId: "a", reason: "shutting down" }, { at: at + 21 * hour }) });
+    expect(moved.effects).toContainEqual({ kind: "dispatch", agentId: "b" });
+    expect(beat(moved.state, at + 26.5 * hour).deadlineAt).toBe(at + 21 * hour + cap);
+    // The caller's own deadline is absolute, queued or not.
+    const bounded = apply(open({ deadlineMs: hour }), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    expect(reply(bounded, at + 1, true).deadlineAt).toBe(at + hour);
+  });
+
   it("treats a heartbeat as progress only from acked and re-arms the lease", () => {
     const pending = apply(open(), { kind: "event", env: env({ type: "order.heartbeat", agentId: "a" }) });
     expect(pending.effects).toEqual([]);

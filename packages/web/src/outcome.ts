@@ -172,6 +172,7 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
         return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
       });
       if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
+      if (meta.queued) return { tone: "info", text: t.queuedAt(names(targets)) };
       return { tone: "info", text: t.working(names(targets), startedAt ? t.dur(now - startedAt) : "…") };
     }
     case "answered": {

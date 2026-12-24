@@ -1064,6 +1064,10 @@ export class Store {
     });
   }
 
+  keepRecipientAssignment(assignmentId: string, expiresAt: number): void {
+    this.transaction(() => this.inbox.keepUntil(assignmentId, expiresAt));
+  }
+
   getRecipientAssignment(assignmentId: string): RecipientAssignmentRecord | undefined {
     return this.inbox.get(assignmentId);
   }

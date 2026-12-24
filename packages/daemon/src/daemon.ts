@@ -19,6 +19,7 @@ import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } fr
 import {
   finalizeReplay,
   initialOrderState,
+  QUEUED_MAX_MS,
   routeDeadlines,
   reduceOrder,
   type OrderContext,
@@ -2049,9 +2050,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderHeartbeat, (p: { orderId: string; threadId: string; note?: string }) =>
       this.agentEvent(peer, p, { type: "order.heartbeat", agentId: peer.meta.agentId, note: p.note }),
     );
-    peer.on(Methods.orderReply, (p: { orderId: string; threadId: string; text: string; final?: boolean; attachments?: Attachment[] }) =>
-      this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(p.attachments?.length ? { attachments: p.attachments } : {}) }),
-    );
+    peer.on(Methods.orderReply, (p: { orderId: string; threadId: string; assignmentId?: string; text: string; final?: boolean; queued?: boolean; attachments?: Attachment[] }) => {
+      const queued = typeof p.queued === "boolean" ? p.queued : undefined;
+      if (queued !== undefined && p.final !== false) throw new RpcError("bad_request", "only an interim reply can say whether the Order is queued");
+      // Another recipient's answer or the short broadcast window would end it while it still waits.
+      if (queued && this.metaOf(p.threadId)?.mode !== "unicast") throw new RpcError("queue_unsupported", "only an Order sent to one member can wait in its queue");
+      const result = this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(queued !== undefined ? { queued } : {}), ...(p.attachments?.length ? { attachments: p.attachments } : {}) });
+      if (queued && p.assignmentId) this.store.keepRecipientAssignment(p.assignmentId, Date.now() + QUEUED_MAX_MS);
+      return result;
+    });
     peer.on(Methods.orderDefer, (p: { orderId: string; threadId: string; text: string }) => this.deferAgentResult(peer, p));
     peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
       this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),

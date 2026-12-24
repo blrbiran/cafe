@@ -24,7 +24,7 @@ export interface Handover {
   lastAsked: Array<[string, string]>;
   lastFinished?: Pair & { from: string; at: number };
   /** Orders received and not started. Members with a queue file get theirs from the daemon again. */
-  queue: Array<{ order: Order; attachments?: OrderHandle["attachments"]; arrivedAt: number }>;
+  queue: Array<{ order: Order; attachments?: OrderHandle["attachments"]; arrivedAt: number; held?: true }>;
   /** An observer's failures and waiting members it has not reviewed, and those it has. */
   observed: {
     failed: Array<[string, Pick<ChannelDigest["threads"][number], "threadId" | "summary">]>;

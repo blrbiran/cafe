@@ -432,7 +432,7 @@ team
     out([
       `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "no background member to stop"}`,
       ...(r.stillOnline.length ? [`still open in a terminal: ${r.stillOnline.join(", ")} (close it there)`] : []),
-      ...(r.leftover?.length ? [
+      ...(!r.leftover ? ["could not check whether they left anything running"] : r.leftover.length ? [
         "still running, started by a stopped member (Cafe stops agents, not what they started):",
         ...r.leftover.map((p) => `  ${p.pid}  ${p.command}  (${p.member})`),
         `next: if you do not need them, kill ${r.leftover.map((p) => p.pid).join(" ")}`,

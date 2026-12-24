@@ -95,6 +95,11 @@ export class RecipientInbox {
     `).run(record.assignmentId, record.orderId, record.threadId, record.targetAgentId, record.targetHostId, JSON.stringify(record), record.receivedAt, record.deadlineAt ?? null);
   }
 
+  /** #552: keep a row whose Order waits longer than the deadline it was routed with. */
+  keepUntil(assignmentId: string, expiresAt: number): void {
+    this.db.prepare("UPDATE recipient_assignments SET expires_at = ? WHERE assignment_id = ? AND expires_at < ?").run(expiresAt, assignmentId, expiresAt);
+  }
+
   getReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
     const row = this.db.prepare("SELECT record_json FROM recipient_assignment_receipts WHERE assignment_id = ?")
       .get(assignmentId) as { record_json: string } | undefined;

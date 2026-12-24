@@ -29,13 +29,12 @@ describe("playbook renders only declared tool capabilities (#200)", () => {
     }
   });
 
-  // #552: resultPending is named only to a front door that can report later.
+  // #552: only Pi/OMP takes a second Order while its delegated work runs; the others get one at a time.
   it("tells the front door to queue an unrelated request, with the tool only when it has it", () => {
-    const text = (runtime: string, access?: "read-only" | "write") => renderTeamPlaybook({ ...base, runtime, self: { name: "orch", duty: "orchestrator", online: true, ...(access ? { access } : {}) } });
-    expect(text("pi")).toContain("cafe_reply({ finalResult: true, resultPending: true })");
-    expect(text("codex")).toContain("the asker can follow up in this conversation");
-    expect(text("codex")).not.toContain("resultPending");
-    expect(text("pi", "read-only")).toContain("Have a member that can write add it");
+    const text = (runtime: string) => renderTeamPlaybook({ ...base, runtime, self: { name: "orch", duty: "orchestrator", online: true } });
+    expect(text("pi")).toContain("cafe_reply({ queue: true, text })");
+    expect(text("codex")).toContain("waits in line by itself");
+    expect(text("codex")).not.toContain("queue: true");
     expect(renderTeamPlaybook({ ...base, self: { name: "dev", duty: "developer", online: true } })).not.toContain("waits its turn");
   });
 
