@@ -14,6 +14,10 @@ describe("cafe thread delegation line (#176)", () => {
   it("does not say finished while the Order is still open", () => {
     expect(delegationLine({ delegationTarget: "self", delegatedChildren: 0, status: "working" })).toBe("front door: no sub-tasks so far");
   });
+  // Round 192: a failed or cancelled Order was not finished by anyone.
+  it("does not say finished for an Order that failed or was cancelled", () => {
+    for (const status of ["failed", "cancelled"] as const) expect(delegationLine({ delegationTarget: "self", delegatedChildren: 0, status })).toBeUndefined();
+  });
   it("counts sub-tasks on any other Thread and stays quiet when there are none", () => {
     expect(delegationLine({ delegatedChildren: 3 })).toBe("sub-tasks: 3 (cafe thread <id> --children)");
     expect(delegationLine({ delegatedChildren: 0 })).toBeUndefined();

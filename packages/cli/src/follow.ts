@@ -262,6 +262,15 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
       const open = await openQuestions(threadId, selected, deps);
       if (open?.length) return stoppedWithQuestion(threadId, selected, deps, reason!, open, state);
     }
+    // Round 192: a request waiting behind a member's goal starts by itself later; Ctrl-C only ends this wait.
+    if (reason === "intr" && selected.orderId) {
+      const meta = (await deps.api<{ meta?: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined))?.meta;
+      if (meta?.queued && meta.orderId === selected.orderId && isOpenStatus(meta.status)) {
+        if (deps.jsonOut) writeResult(deps, opts, { threadId, orderId: selected.orderId, status: "working", orderStatus: "open", ...consumedEvidence(state) });
+        else deps.logError(`\nstopped waiting; thread ${threadId} is still queued and starts by itself, nothing was cancelled. Follow it again with \`${waitCommand(threadId, selected)}\`, or cancel it with \`cafe cancel ${threadId} --order ${selected.orderId}\`.`);
+        return "working";
+      }
+    }
     return await reportStopped(threadId, selected, deps, reason!, state);
   } finally {
     if (timer) clearTimeout(timer);

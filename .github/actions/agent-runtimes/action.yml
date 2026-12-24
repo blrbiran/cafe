@@ -7,8 +7,15 @@ runs:
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version: 1.4.4
+    # The registry resets a connection now and then; npm gives up on ECONNRESET partway through.
     - shell: bash
-      run: npm install -g @earendil-works/pi-coding-agent@1.11.0 @oh-my-pi/pi-coding-agent@19.8.11 && pi --version && omp --version
+      run: |
+        for try in 1 2 3; do
+          npm install -g @earendil-works/pi-coding-agent@1.11.0 @oh-my-pi/pi-coding-agent@19.8.11 && break
+          [ "$try" = 3 ] && exit 1
+          sleep $((try * 10))
+        done
+        pi --version && omp --version
     # A person's own OMP profile knows a model (OMP does not start without one). Nothing calls it.
     - shell: bash
       run: |
