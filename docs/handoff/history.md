@@ -4,6 +4,58 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 190 — 新需求放回队列、自动开始，停止团队时列出遗留程序
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 测试者按下面的台账建议复验；有新问题先修。Round 189 对 #546–#551 的建议仍有效，见 [`history.md`](history.md)。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+
+npm 上是 0.3.0，Round 187 到本轮的改动都不在其中。协议 **12**（本轮从 11 升），schema 15 未变。未修改外部台账。
+
+**本轮改了什么（[设计](../superpowers/specs/2026-12-24-cafe-queued-order-and-leftover-processes-design.md)）。**
+
+- 目标进行中来了不紧急的新需求，pi/omp 前台用 `cafe_reply({ queue: true, text })` 把它放回自己的队列。Order 一直开着，显示“排队中”；手头的工作结束后自动开始，按普通回复作答（#552）。
+- 排队有单独的 24 小时上限；开始后重新计 6 小时。
+- 停止团队时列出成员留下的仍在运行的程序，不替人结束（#553）。
+
+规则在 [`rules/orders.md`](rules/orders.md) 和 [`rules/teams.md`](rules/teams.md)。
+
+**自行决定、待维护者审核（Q145–Q147）。**
+
+- Q145：用成员自己的队列，不做 daemon 重新派发，也不给 Codex/Claude 加标记。它们一次只接一单，后来的本来就在排队。
+- 排队上限 24 小时；每个 Order 只能排一次；排队期间同一会话不能追问，要改就取消重发。
+- Q146：只列出遗留程序，不自动结束。同样的环境标记会被 tmux、编辑器和正在看的预览继承。
+- Q147：Round 189 的分支和 worktree 已删除。
+- Round 189 的四条自行决定仍待审核，见 [`history.md`](history.md)。
+
+**验证。**
+
+- 设计评审 14 条，采纳 13 条，1 条作为代价写明；代码评审 7 条，全部修复并补了测试。
+- 全量 3319 通过、4 跳过、1 失败；失败的是注释规范检查，修好后该文件单独通过，没有再跑一次全量。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟都通过。
+- 真实 pi 1.7.0 和 omp 19.4.1 加付费模型，隔离环境：排队、期间问进度立即有答案、目标结束后自动开始并完成，没有人介入；停止团队列出了成员留下的服务。第一次真跑发现模型会在目标结束的唤醒里抢先做排队的需求，已修。没有取得花费金额。
+- 真浏览器：列表和团队页正确；会话页原来写“正在处理”，已改，由组件测试覆盖。
+- 没有实测：两台机器之间的排队、真实等待 24 小时、Linux 上的遗留程序列表（只确认过 `ps` 会显示环境）。
+
+**已知不覆盖。** 没有队列文件的单独会话（不是后台成员）断线时，排队中的 Order 会失败，提问者能看到。环境被清除的程序不会出现在遗留列表里。
+
+**本轮事故。** worktree 的 `node_modules` 是指向主检出的软链接时，`npm ci` 会清空主检出的依赖。本轮发生过一次，已在主检出重装恢复，daemon 没有中断。这条在 [`rules/testing.md`](rules/testing.md) 早有记录：worktree 要自己 `npm ci`，不要建软链接。
+
+**需要人处理。**
+
+- 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要手动重启一次。oh-my-pi 不能自己重新加载扩展，协议升级后都要重启。
+- 外部台账缺 `expunged-closed-20261221-r198.md` 和 `issue-20261119.archive.md`，只能由测试者提供。
+- 真实 Discord 测试需要维护者的 bot token。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后看一次 cafe stats，旧的 tester@host 行消失即可关闭。
+#552｜建议改判据后复验。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消排队中的需求后它不再执行。原生需求条目、优先级和自动抢占不采纳。
+#553｜建议重新打开并收窄范围，复验后关闭。新判据：成员在后台启动一个服务后，执行 cafe team stop，输出列出该服务的进程号和命令，团队页显示同样内容；Cafe 不自动结束它。临时角色和预览实例的管理不采纳。
+归档文件｜请把 expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 放回台账所在目录；台账里有指向它们的记录，目前打不开。
+```
+
 ### Round 189 — 知道是哪个 agent 在问，团队按名字启停，新需求排队
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
