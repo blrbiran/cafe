@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PRESETS, presetCommand, serve } from "@cafe/cli/serve";
+import { preset, serve } from "@cafe/cli/serve";
 import { customer, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -94,14 +94,56 @@ describe("cafe serve --exec", () => {
   });
 
   it("pins read-only preset defaults and widens them only with --write (#40)", () => {
-    expect(presetCommand("codex")).toContain("-s read-only");
-    expect(presetCommand("codex", true)).toContain("-s workspace-write");
-    expect(presetCommand("claude")).toContain("--permission-mode dontAsk");
-    expect(presetCommand("claude")).not.toContain("Edit");
-    expect(presetCommand("claude", true)).toContain("Edit");
-    expect(presetCommand("nope")).toBeUndefined();
-    // The exported table is the read-only default.
-    expect(PRESETS.codex).toContain("read-only");
+    expect(preset("claude", "/w")).toMatch(/--permission-mode dontAsk --strict-mcp-config --tools Read,Grep,Glob /);
+    expect(preset("claude", "/w", true)).toContain("Edit,Write");
+    expect(preset("nope", "/w")).toBeUndefined();
+  });
+
+  // Round 188: `codex exec` could not leave out the person's MCP servers, so the preset uses the engine.
+  it("--preset codex: one read-only session per question without MCP servers, side by side, and cancel or timeout interrupts it", async () => {
+    const work = barDir("name: cx\ndescription: codex\nconcurrency: 2\n");
+    const logFile = join(work, "codex.log");
+    process.env.FAKE_CODEX_STATE = work;
+    process.env.FAKE_CODEX_LOG = logFile;
+    process.env.CAFE_CODEX_BIN = join(import.meta.dirname, "fixtures/fake-codex.mjs");
+    cleanup.push(() => { for (const k of ["FAKE_CODEX_STATE", "FAKE_CODEX_LOG", "CAFE_CODEX_BIN", "FAKE_CODEX_AUTH"]) delete process.env[k]; });
+    const logged = () => readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    const s = await serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, log: () => {} });
+    cleanup.push(s.stop);
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+    const answer = async (body: string, threadId?: string) => {
+      const o = await c.ask({ body, ...(threadId ? { threadId } : { to: "cx" }) });
+      return { ...o, events: (await untilClosed(c, o.threadId, o.orderId)).filter((e) => e.orderId === o.orderId).map((e) => e.event as any) };
+    };
+    // One question waits; the second slot answers meanwhile, and a follow-up gets a session of its own.
+    const slow = await c.ask({ body: "SLOW", to: "cx" });
+    await waitFor(() => root.daemon.thread(slow.threadId)?.meta.status === "working");
+    const first = await answer("one");
+    expect(first.events.find((e) => e.type === "order.replied").text).toBe("turn=1 kind=fresh q=one");
+    const second = await answer("two", first.threadId);
+    expect(second.events.find((e) => e.type === "order.replied").text).toBe("turn=1 kind=fresh q=two");
+    await c.cancel(slow.threadId);
+    await waitFor(() => logged().some((m) => m.method === "turn/interrupt"));
+    const bad = await answer("BADMODEL");
+    expect(bad.events.find((e) => e.type === "order.declined")).toMatchObject({ reason: expect.stringContaining("modelNotFound"), started: false });
+
+    const starts = logged().filter((m) => m.method === "thread/start");
+    expect(starts).toHaveLength(4);
+    for (const m of starts) expect(m.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "never", config: { mcp_servers: { "can.ary": { enabled: false } } } });
+    s.stop();
+
+    const t = await serve({ exec: preset("codex", work, true)!, dir: work, daemon: root.addr, timeoutMs: 300, log: () => {} });
+    cleanup.push(t.stop);
+    const late = await answer("SLOW");
+    expect(late.events.find((e) => e.type === "order.declined").reason).toBe("codex timed out");
+    expect(logged().findLast((m) => m.method === "thread/start").params).toMatchObject({ sandbox: "workspace-write" });
+    t.stop();
+
+    process.env.FAKE_CODEX_AUTH = "none";
+    await expect(serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, log: () => {} })).rejects.toThrow("codex login");
   });
 });
 

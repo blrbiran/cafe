@@ -345,8 +345,8 @@ export class CafeClient {
 
   async connect(identity?: AgentIdentity): Promise<AgentRecord | undefined> {
     this.identity = identity;
+    if (identity) this.resumeScope = JSON.stringify([this.opts.resumeStore?.daemonScope ?? this.opts.daemon, identity.name, identity.team, identity.teamChannel, identity.member, identity.mode, identity.cwd]);
     if (identity && this.opts.resumeStore) {
-      this.resumeScope = JSON.stringify([this.opts.resumeStore.daemonScope ?? this.opts.daemon, identity.name, identity.team, identity.teamChannel, identity.member, identity.mode, identity.cwd]);
       const saved = this.opts.resumeStore.load();
       if (saved) {
         // A stale proof (different daemon/dir/mode) must not brick startup: drop it and register as a
@@ -384,6 +384,12 @@ export class CafeClient {
     const url = daemonWsUrl(this.opts.daemon, { tls: !!this.opts.tls });
     if (this.opts.tls?.ca) applyCa(this.opts.tls.ca);
     return new WebSocket(url);
+  }
+
+  /** What another client needs to be this same Agent (a `resumeStore` loads it): for code that replaces this one. */
+  resumeAs(): AgentResumeState | undefined {
+    const agentId = this.record?.agentId ?? this.resumeState?.agentId;
+    return agentId && this.resumeScope ? { agentId, proof: this.resumeProof, scope: this.resumeScope } : undefined;
   }
 
   /** Dial again with the identity of the last `connect`: for a holder whose `outdated.replace` did not work out. */

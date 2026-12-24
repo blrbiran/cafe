@@ -1,8 +1,41 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { CafeClient } from "@cafe/protocol/client";
+import type { AgentResumeState, CafeClient } from "@cafe/protocol/client";
 import { reloads } from "@cafe/protocol/self-reload";
 
 export const RELOAD_COMMAND = "cafe-reload";
+
+/** What the old code leaves for the new one. The slot is on `globalThis`: a reload keeps the process. */
+const SLOT = Symbol.for("cafe.pi-reload");
+
+export type Pair = { threadId: string; orderId: string };
+/**
+ * Round 188: an open session's place in its conversations, as plain data. It always goes from older to
+ * newer code: a later format gets a new `v` and still reads this one.
+ */
+export interface Handover {
+  v: 1;
+  /** The Agent this session is; only the asker may read an Order's results. */
+  resume?: AgentResumeState;
+  asked: Array<Pair & { handedBack?: boolean; concluded?: boolean; seenIds: string[]; collected?: Array<[string, string]> }>;
+  reports: Array<Pair & { closedAt: number; woke: boolean; seen: string[] }>;
+  delegations: Array<{ parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean }>;
+  lastAsked: Array<[string, string]>;
+  lastFinished?: Pair & { from: string; at: number };
+  /** Results that arrived but have not woken the model yet. */
+  wakes: Array<{ message: { customType: string; content: string; display: boolean; details?: unknown }; pairs: Pair[]; notice: string }>;
+}
+
+export function leaveHandover(h: Handover): void {
+  (globalThis as Record<symbol, unknown>)[SLOT] = structuredClone(h);
+}
+
+/** Taken once, and only by reloaded code: a new session in the same process has its own identity. */
+export function takeHandover(): Handover | undefined {
+  const slots = globalThis as Record<symbol, unknown>;
+  const left = slots[SLOT] as Handover | undefined;
+  delete slots[SLOT];
+  return reloads.count() > 0 && left?.v === 1 ? left : undefined;
+}
 
 /**
  * Round 187: this machine's daemon moved to a newer protocol, so this extension's code is out of date
@@ -13,7 +46,6 @@ export const RELOAD_COMMAND = "cafe-reload";
  */
 export function selfReload(pi: ExtensionAPI, opts: { supported: boolean; ready(): boolean; before(): void; notice(): void }) {
   let pending = false;
-  let told = false;
   let client: CafeClient | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (opts.supported) {
@@ -21,8 +53,7 @@ export function selfReload(pi: ExtensionAPI, opts: { supported: boolean; ready()
       description: "internal: cafe loads its new version",
       handler: async (_args, ctx) => {
         if (!pending) return;
-        if (!told) opts.before();
-        told = true;
+        opts.before();
         await ctx.reload();
       },
     });

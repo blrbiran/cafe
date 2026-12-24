@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { loadBaristaIdentity, managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
-import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
+import { buildFollowup, buildPrompt, DECLINE_MARKER, REPLY_NOTE } from "../serve.ts";
 import { extractAttachments } from "../artifacts.ts";
 import { OrderQueue } from "../queue.ts";
 import { SelfReplacement } from "../self-replace.ts";
@@ -9,7 +9,7 @@ import { ClaudeEngine } from "./claude.ts";
 import { CodexEngine } from "./codex.ts";
 import { CodexTuiEngine } from "./codex-tui.ts";
 import type { Access, AgentKind, Engine, TurnResult } from "./engine.ts";
-import { stoppedReason, transientError } from "./failure.ts";
+import { turnFailure } from "./failure.ts";
 
 /** v4-30: an operational decline carries whether the turn began, only when the engine knows. */
 const startedOf = (r: TurnResult): { started?: boolean } => (typeof r.started === "boolean" ? { started: r.started } : {});
@@ -35,9 +35,6 @@ export interface BridgeOptions {
   tuiTiming?: { injectTimeoutMs?: number; pollMs?: number };
   log?: (msg: string) => void;
 }
-
-const REPLY_NOTE =
-  "Answer directly and concisely; your final message is sent back as the reply. To send a file, add a line `CAFE_ATTACH: /absolute/path` — it is uploaded and removed from the text.";
 
 /**
  * A native Codex / Claude Code Barista (v3-1). Registers the `.cafe` identity of `dir`, then runs each Order as
@@ -94,11 +91,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
         return;
       }
       if (r.status === "failed") {
-        // Round 162: a failure the runtime classified is said the same way for every runtime.
-        const why = r.errorKind
-          ? stoppedReason({ kind: r.errorKind, transient: transientError(opts.agent, r.errorKind), shown: r.error, terminal: !!opts.tui })
-          : `${opts.agent} failed: ${r.error ?? "unknown error"}`;
-        await h.decline(why, { unavailable: true, ...startedOf(r) });
+        await h.decline(turnFailure(opts.agent, r, !!opts.tui), { unavailable: true, ...startedOf(r) });
       } else if (r.text.startsWith(DECLINE_MARKER)) {
         await h.decline(r.text.slice(DECLINE_MARKER.length).trim() || "not mine");
       } else if (!r.text) {

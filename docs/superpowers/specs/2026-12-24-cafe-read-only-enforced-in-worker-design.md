@@ -39,7 +39,7 @@ The version table goes away. It bounded the risk of a *denylist* missing a new w
 
 - `claudeArgs` and the `claude` preset add `--strict-mcp-config` for read-only. Today `dontAsk` denies MCP tools unless the person's own settings pre-allow one; then a read-only member could call it.
 - Codex runs MCP tools outside its sandbox and `approvalPolicy: never` does not ask. For read-only, the bridge reads `config/read` for the project and starts the thread with every configured server disabled, and `apps` and `plugins` off.
-- `cafe serve --preset codex` is a fixed `codex exec` line and cannot name the person's servers. The guide says so.
+- `cafe serve --preset codex` runs on the same `CodexEngine` with a new thread per question (Round 188). A `codex exec` line could not leave the servers out. `serve` keeps its concurrency, `--timeout` and one-shot sessions.
 
 ## Tests
 

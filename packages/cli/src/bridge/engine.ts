@@ -29,7 +29,7 @@ export interface TurnResult {
   started?: boolean;
 }
 
-/** One coding agent driven by a bridge: runs one turn at a time. */
+/** One coding agent. A bridge runs one turn at a time; `serve` runs several, each in a session of its own (Codex). */
 export interface Engine {
   readonly kind: AgentKind;
   run(req: TurnRequest): Promise<TurnResult>;

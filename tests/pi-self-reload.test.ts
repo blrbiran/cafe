@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import cafe from "@cafe/pi-extension";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
+import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { fakePi } from "./harness/pi-extension.ts";
 import { freePort } from "./harness/ports.ts";
 import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
@@ -21,8 +22,9 @@ async function newerDaemon(port = 0, protocolVersion = PROTOCOL_VERSION + 1) {
     hellos.push(JSON.parse(String(data)).params);
     ws.send(JSON.stringify({ id: JSON.parse(String(data)).id, error: { code: "protocol_mismatch", message: "restart this session to load it", issues: { protocolVersion } } }));
   }));
-  cleanup.push(() => { for (const ws of server.clients) ws.terminate(); http.closeAllConnections(); http.close(); });
-  return { addr: `127.0.0.1:${(http.address() as { port: number }).port}`, hellos };
+  const stop = () => new Promise<void>((r) => { for (const ws of server.clients) ws.terminate(); http.closeAllConnections(); http.close(() => r()); });
+  cleanup.push(stop);
+  return { stop, addr: `127.0.0.1:${(http.address() as { port: number }).port}`, hellos };
 }
 
 /** A pi session whose daemon speaks a newer protocol (or `addr`'s, for now). */
@@ -41,6 +43,26 @@ async function refused(agent: "pi" | "omp", idle: boolean, addr?: string) {
   return { pi, dir, dispatched };
 }
 
+it("a daemon restart does not deliver an answer the session already has again", async () => {
+  const port = await freePort();
+  const home = tempDir(cleanup);
+  const daemon = async () => { const d = await startDaemon("root", { home, mode: "root", config: { port } }); cleanup.push(d.stop); return d; };
+  const root = await daemon();
+  const quick = await barista(root.addr, identity("quick"), async (h) => { await h.ack(); await h.reply("quick answer", true); });
+  cleanup.push(() => quick.client.close());
+  vi.stubEnv("CAFE_TOKEN", "t0k");
+  const { pi } = await refused("pi", true, root.addr);
+  await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
+  await pi.tools.get("cafe_ask").execute("t1", { body: "now?", to: "quick" });
+  const replies = () => pi.sent.filter((m) => m.message.customType === "cafe-reply");
+  await waitFor(() => replies().length === 1);
+  await root.stop();
+  const back = await daemon();
+  await waitFor(() => back.daemon.registry.all().some((r) => r.name === "widgets" && r.status !== "offline"), 20_000);
+  await new Promise((r) => setTimeout(r, 1_000));
+  expect(replies()).toHaveLength(1);
+}, 40_000);
+
 describe("a pi session whose machine runs a newer cafe", () => {
   it("dispatches its reload once it is idle, and never as text for the model", async () => {
     const { pi, dir, dispatched } = await refused("pi", false);
@@ -57,26 +79,60 @@ describe("a pi session whose machine runs a newer cafe", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves a note about the answers it still waits for", async () => {
+  it("is the same Agent afterwards: what it still waits for arrives, once", async () => {
     const port = await freePort();
-    const root = await startDaemon("root", { mode: "root", config: { port } });
-    cleanup.push(root.stop);
-    const other = await barista(root.addr, identity("slow"), async (h) => { await h.ack(); });
-    cleanup.push(() => other.client.close());
+    const home = tempDir(cleanup);
+    const daemon = async () => { const d = await startDaemon("root", { home, mode: "root", config: { port } }); cleanup.push(d.stop); return d; };
+    const root = await daemon();
+    let answer!: () => void;
+    const go = new Promise<void>((r) => { answer = r; });
+    const slow = new CafeClient({ daemon: root.addr, token: "t0k", reconnect: true });
+    cleanup.push(() => slow.close());
+    slow.onOrder((h) => { void h.ack(); const beat = keepAlive(h, 100); void go.then(() => h.reply(`answer to ${h.order.body}`, true)).finally(beat); });
+    await slow.connect(identity("slow"));
+    const quick = await barista(root.addr, identity("quick"), async (h) => { await h.ack(); await h.reply("quick answer", true); });
+    cleanup.push(() => quick.client.close());
     vi.stubEnv("CAFE_TOKEN", "t0k");
-    const { pi, dispatched } = await refused("pi", true, root.addr);
-    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
-    const asked = await pi.tools.get("cafe_ask").execute("t1", { body: "how long?", to: "slow" });
-    const threadId = JSON.stringify(asked).match(/threadId (\w+)/)?.[1];
-    expect(threadId, JSON.stringify(asked)).toBeTruthy();
+    const { pi, dir, dispatched } = await refused("pi", true, root.addr);
+    const me = () => root.daemon.registry.all().filter((r) => r.name === "widgets");
+    await waitFor(() => me().length === 1);
+    const { agentId } = me()[0]!;
+    const threadOf = (asked: unknown) => JSON.stringify(asked).match(/threadId (\w+)/)![1]!;
+    const one = threadOf(await pi.tools.get("cafe_ask").execute("t1", { body: "how long?", to: "slow" }));
+    // This answer arrives while the model works: its wake is still waiting when the daemon goes.
+    pi.setIdle(false);
+    const two = threadOf(await pi.tools.get("cafe_ask").execute("t2", { body: "now?", to: "quick" }));
+    await waitFor(() => root.daemon.thread(two)?.meta.status === "done");
+    await new Promise((r) => setTimeout(r, 400));
     await root.stop();
-    await newerDaemon(port);
-    await waitFor(() => dispatched.length === 1, 20_000);
-    await pi.commands.get("cafe-reload").handler("", { reload: async () => {} });
-    const note = pi.sent.find((m) => m.message.customType === "cafe-note");
-    expect(note?.message.content).toContain(threadId);
-    expect(note?.options).toEqual({ triggerTurn: false });
-  }, 40_000);
+    const newer = await newerDaemon(port);
+    await waitFor(() => !!pi.statuses.at(-1)?.includes("newer version"), 20_000);
+    pi.setIdle(true);
+    await waitFor(() => dispatched.length === 1, 5_000);
+
+    // What pi's reload does: the old extension shuts down, the new one starts in the same process.
+    const next = fakePi();
+    await pi.commands.get("cafe-reload").handler("", { reload: async () => {
+      await pi.fire("session_shutdown", { type: "session_shutdown", reason: "reload" }, dir);
+      await newer.stop();
+      cafe(next.api as any);
+      await next.fire("session_start", { type: "session_start", reason: "reload" }, dir);
+    } });
+    cleanup.push(() => next.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir));
+    const back = await daemon();
+    await waitFor(() => back.daemon.registry.all().some((r) => r.name === "widgets" && r.agentId === agentId && r.status !== "offline"), 20_000);
+    const replies = (threadId: string) => next.sent.filter((m) => m.message.customType === "cafe-reply" && m.message.details.threadId === threadId);
+    await waitFor(() => replies(two).length === 1, 10_000);
+    expect(replies(two)[0]).toMatchObject({ message: { content: expect.stringContaining("quick answer") }, options: { triggerTurn: true } });
+    await waitFor(() => back.daemon.registry.all().some((r) => r.name === "slow" && r.status !== "offline"), 10_000);
+    answer();
+    await waitFor(() => replies(one).length > 0, 15_000);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(replies(one).filter((m) => m.options.triggerTurn)).toHaveLength(1);
+    expect(replies(one)[0]!.message.content).toContain("answer to how long?");
+    expect(replies(two)).toHaveLength(1);
+    expect(process.env.CAFE_RELOADS).toBeUndefined();
+  }, 60_000);
 
   it.each([
     ["the old daemon is back after a reload", "1", PROTOCOL_VERSION - 1],

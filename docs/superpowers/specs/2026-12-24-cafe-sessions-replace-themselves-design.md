@@ -35,7 +35,7 @@ The plugin takes a second `ready` as unpaused, and a `none` (the new release ref
 
 pi can reload its extensions in place and keeps the conversation. When the session is idle, has no Order, no dialog and no text in the editor, the extension dispatches its own internal command with `sendUserMessage("/cafe-reload", { expandPromptTemplates: true })`; the handler calls `ctx.reload()`. An `input` handler swallows that text, so a pi that does not know the option never sends it to the model.
 
-Answers this session still waits for do not arrive by themselves after a reload, because a reload is a new registration. Before it reloads it leaves a note in the conversation with those Thread IDs and how to read them.
+A reload is a new registration, and only the asker may read an Order's results. So the old code leaves a handover on `globalThis` (Round 188): its Agent ID and proof, the Orders it still waits for, its delegations, and results that have not woken the model yet. The new code registers as the same Agent and the ordinary catch-up after a reconnect brings the rest. The handover is plain data with a version; it always goes from older to newer code, so a later format must still read this one. If the daemon no longer knows the Agent, the session registers as a new one and says which Threads it cannot follow.
 
 ## omp
 
@@ -58,5 +58,5 @@ omp has no reload that loads extension code, and it would send the command to th
 - Daemon: refusal data; a self-replacing hello is not a stale session.
 - `SelfReplacement`: idle, delays, launcher fallback, never under a supervisor.
 - End to end: a `session-host` speaking an older protocol is refused, keeps its PID and pipe, and answers an Order as the new code.
-- Extension: dispatches only when idle; the text never reaches the model; the note about awaited answers; omp asks the person.
+- Extension: dispatches only when idle; the text never reaches the model; after a reload the same Agent gets a held wake and a later answer, each once; omp asks the person.
 - Real pi in RPC mode (no model call): an extension with an older protocol reloads the current one through a link and registers.
