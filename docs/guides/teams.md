@@ -39,6 +39,9 @@ cafe team remove <team>    # stop managed workers and remove the roster; close o
 starts eligible new or reintroduced headless members and preserves a person's
 `team stop`. Use `--dry-run` before applying a change; it does not change the
 running roster or its workers. A daemon restart restores the last applied roster.
+Background members then go on: requests they had not started, their Pi or oh-my-pi
+conversation, and work they handed out. A request they were on fails, because it may
+have changed something already. Stopping a member ends all of this instead.
 If the file has a mistake, `sync` and `start` refuse and say what to fix, and the
 running team keeps the last applied roster; `cafe team stop` still works.
 In a Git repository, add `.cafe` to
