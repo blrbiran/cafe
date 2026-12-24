@@ -6,7 +6,7 @@ import { Argument, Command, Option } from "commander";
 import { MAX_TIMER_MS, type AgentRecord } from "@cafe/protocol";
 import { cafeHome } from "../../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
-import { findExecutable } from "../../../daemon/src/proc/runtime-probe.ts";
+import { findExecutable } from "../../../daemon/src/proc/executable.ts";
 import { homeLinkPaths, refreshHomeLinks } from "../home-links.ts";
 import { hostPaths } from "./maintenance.ts";
 import { PRESETS, presetCommand, serve } from "../serve.ts";

@@ -167,8 +167,22 @@ export class CodexEngine implements Engine {
     }
   }
 
-  private threadParams(): Json {
+  /**
+   * Codex runs MCP tools outside its sandbox, and `approvalPolicy: never` lets them run unasked: a
+   * read-only thread starts none of the person's servers. An empty `mcp_servers` does not remove the
+   * configured ones, so each is disabled by name.
+   */
+  private async threadParams(server: AppServer): Promise<Json> {
+    let config: Json | undefined;
+    if (this.opts.access === "read-only") {
+      const read = await server.request<{ config?: { mcp_servers?: Json } }>("config/read", { cwd: this.opts.dir, includeLayers: false });
+      config = {
+        features: { apps: false, plugins: false },
+        mcp_servers: Object.fromEntries(Object.keys(read.config?.mcp_servers ?? {}).map((name) => [name, { enabled: false }])),
+      };
+    }
     return {
+      ...(config ? { config } : {}),
       cwd: this.opts.dir,
       approvalPolicy: "never",
       sandbox: this.opts.access,
@@ -205,7 +219,7 @@ export class CodexEngine implements Engine {
       resumed = true;
     } else if (resume) {
       try {
-        const r = await server.request<{ thread: { id: string } }>("thread/resume", { threadId: resume, excludeTurns: true, ...this.threadParams() });
+        const r = await server.request<{ thread: { id: string } }>("thread/resume", { threadId: resume, excludeTurns: true, ...(await this.threadParams(server)) });
         threadId = r.thread.id;
         resumed = true;
       } catch (err) {
@@ -213,7 +227,7 @@ export class CodexEngine implements Engine {
       }
     }
     try {
-      if (!threadId) threadId = (await server.request<{ thread: { id: string } }>("thread/start", this.threadParams())).thread.id;
+      if (!threadId) threadId = (await server.request<{ thread: { id: string } }>("thread/start", await this.threadParams(server))).thread.id;
     } catch (err) {
       return { status: "failed", text: "", error: `thread/start failed: ${(err as Error).message}`, started: false };
     }

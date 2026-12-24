@@ -333,18 +333,19 @@ describe("headless runtime freshness (#347)", () => {
     return { checks, worker, sup };
   }
 
-  it("does not assume which launcher ran when two PATH candidates appear runnable", async () => {
+  it("watches the launcher it started, not another one on PATH", async () => {
     const cwd = tempDir(cleanup, "cafe-doc-runtime-");
-    const first = join(cwd, "first", "pi");
-    mkdirSync(join(cwd, "first"));
-    mkdirSync(join(cwd, "second"));
-    // On Linux the guard's PATH lookup can skip this executable when its interpreter is missing.
-    writeFileSync(first, process.platform === "linux" ? `#!${join(cwd, "missing-interpreter")}\n` : script, { mode: 0o755 });
-    writeFileSync(join(cwd, "second", "pi"), script, { mode: 0o755 });
-    const { checks } = await runningRuntime(cwd, "pi", "first", "second");
-    writeFileSync(`${first}.new`, script, { mode: 0o755 });
-    renameSync(`${first}.new`, first);
+    const [first, second] = ["first", "second"].map((dir) => {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, "pi"), script, { mode: 0o755 });
+      return join(cwd, dir, "pi");
+    }) as [string, string];
+    const { checks } = await runningRuntime(cwd, "pi", join(cwd, "first"), join(cwd, "second"));
+    const replace = (file: string) => { writeFileSync(`${file}.new`, script, { mode: 0o755 }); renameSync(`${file}.new`, file); };
+    replace(second);
     expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
+    replace(first);
+    expect((await checks()).find((c) => c.name === "runtime freshness")).toMatchObject({ level: "warn" });
   });
 
   it.each([
@@ -367,8 +368,8 @@ describe("headless runtime freshness (#347)", () => {
       mkdirSync(join(pkgDir, chunks));
       writeFileSync(join(pkgDir, chunks, "chunk-old.js"), "old\n");
     }
-    // The daemon uses a relative PATH entry, resolved in the worker's cwd, not the CLI's PATH.
-    const { checks, worker, sup } = await runningRuntime(cwd, agent, "runtime-bin");
+    // The daemon's PATH decides, not the CLI's.
+    const { checks, worker, sup } = await runningRuntime(cwd, agent, runtimeBin);
     expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
 
     // A new non-runtime file can change the package root's timestamps without changing its code.

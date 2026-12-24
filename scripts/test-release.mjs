@@ -101,7 +101,7 @@ try {
   const pkg = JSON.parse(execFileSync("tar", ["xOzf", tgz, "package/package.json"], { encoding: "utf8" }));
   const files = execFileSync("tar", ["tzf", tgz], { encoding: "utf8" }).split("\n").filter(Boolean);
   check("tarball contents", () => {
-    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/launch.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/readonly-runtime-probe.mjs", "dist/pi-models-worker.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
+    for (const f of ["bin/cafe.js", "bin/codex-hook.mjs", "dist/cli.js", "dist/launch.js", "dist/pi-extension.js", "dist/proc/guard.mjs", "dist/pi-models-worker.mjs", "connector/package.json", "connector/index.js", "connector/mock.js", "web/index.html", "skills/cafe/SKILL.md", "skills/cafe/references/teams.md", "skills/cafe/references/operate.md", "claude-plugin/.claude-plugin/plugin.json", "claude-plugin/hooks/hooks.json", "claude-plugin/hooks/register.ts", "README.md", "LICENSE"])
       assert(files.includes(`package/${f}`), `missing ${f}`);
     // The Claude Code mod is TypeScript that Claude Code loads itself; nothing else ships as .ts or node_modules.
     const stray = files.filter((f) => /\.ts$|node_modules|\.map$/.test(f) && f !== "package/claude-plugin/hooks/register.ts");
@@ -365,7 +365,7 @@ try {
       else check(`packaged read-only ${runtime}`, () => { throw new Error(`${runtime} --version did not run`); });
       continue;
     }
-    await checkAsync(`packaged read-only ${runtime} passes the probe and registers`, async () => {
+    await checkAsync(`packaged read-only ${runtime} registers`, async () => {
       const name = `${runtime}-smoke`;
       const dir = join(work, name);
       mkdirSync(dir);
@@ -404,22 +404,22 @@ try {
       assert(h.error === "unknown model none/none", `the router reports: ${h.error ?? (h.routerLoading ? "still loading" : h.router)}`);
     });
   }
-  // #232: the read-only probe against the person's installed pi/omp is host-dependent, so the
-  // default `npm test` skips it and the release gate runs it (the bundled extension exists now).
-  // #273: a skipped real-runtime case is not a pass. Each must actually run (or the person opts
-  // out explicitly with CAFE_RELEASE_SKIP_RUNTIMES=1, which is printed).
+  // The installed pi/omp depend on the host, so the default `npm test` skips these cases and the
+  // release gate runs them with the bundled extension: a model that calls write and MCP tools has no
+  // effect in a read-only member. #273: a skipped case is not a pass; a person can opt out with
+  // CAFE_RELEASE_SKIP_RUNTIMES=1, which is printed.
   // It tests this checkout's code, so a package from elsewhere (--from) says nothing about it.
-  if (!from) check("read-only probe against the installed pi/omp", () => {
-    const report = join(home, "runtime-probe.json");
+  if (!from) check("read-only members on the installed pi/omp", () => {
+    const report = join(home, "readonly-runtime.json");
     try {
-      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts"], {
+      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/readonly-runtime.test.ts"], {
         cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1", CAFE_TEST_REPORT_FILE: report }, stdio: "pipe",
       });
     } catch (err) {
-      throw new Error(`runtime probe tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);
+      throw new Error(`read-only runtime tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);
     }
     const cases = JSON.parse(readFileSync(report, "utf8")).testResults.flatMap((f) => f.assertionResults);
-    const real = cases.filter((c) => /real (Pi|OMP)/.test(c.title));
+    const real = cases.filter((c) => /^real (Pi|OMP)/.test(c.title));
     assert(real.length === 2, `expected the 2 real-runtime cases, found ${real.length}`);
     const notRun = real.filter((c) => c.status !== "passed");
     if (notRun.length && process.env.CAFE_RELEASE_SKIP_RUNTIMES === "1") {

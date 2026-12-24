@@ -73,9 +73,9 @@ barista
     if (observation === "failed") {
       const lastError = worker.lastError ?? "it exited at once";
       const next = o.member ? `cafe team status` : resumeCommand({ dir: ranIn, cafe: cafeOf(ranIn) ?? "" }, cafeOf());
-      const step = startFailureStep(runtime, { reason: lastError, ...(worker.probeCode ? { code: worker.probeCode } : {}) }, next);
+      const step = startFailureStep(runtime, { reason: lastError, ...(worker.failureCode ? { code: worker.failureCode } : {}) }, next);
       const said = lastError.split("\n").filter((line) => !line.startsWith("next: ")).join("\n");
-      throw new PlainCliError(worker.probeCode ?? "start_failed", `the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${worker.log}\nnext: ${step.next}`);
+      throw new PlainCliError(worker.failureCode ?? "start_failed", `the ${runtime} Barista in ${ranIn} could not start:\n${said}${said.includes(step.why) ? "" : `\n${step.why}`}\nlog: ${worker.log}\nnext: ${step.next}`);
     }
     const status = observation === "online" ? `registered as ${address}`
       : observation === "retrying" ? "Cafe will try again automatically"

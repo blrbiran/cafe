@@ -1,5 +1,7 @@
 # Read-only runtime probe
 
+> Replaced in Round 187 by `2026-12-24-cafe-read-only-enforced-in-worker-design.md`.
+
 ## Problem
 
 Every production read-only Pi/OMP managed worker is refused. `Supervisor` is built

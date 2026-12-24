@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { CafeFileError, findCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
-import { findExecutable } from "../../daemon/src/proc/runtime-probe.ts";
+import { findExecutable } from "../../daemon/src/proc/executable.ts";
 import type { StartFailure, StoppedAgent } from "../../daemon/src/supervisor.ts";
 import type { AgentRecord } from "@cafe/protocol";
 import { isAddressLabel } from "@cafe/protocol/names";

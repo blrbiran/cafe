@@ -48,12 +48,12 @@ TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 
 扩展加载时会自检 cafe 工具能否在当前运行时（pi/omp）接收自己的参数；不能时
 `cafe team status` 会在该成员后标出 "cafe tools unusable on this runtime"，`cafe doctor`
 给出 `tools` 警告和下一步，不会把它显示成正常空闲的成员。
-托管的 headless 成员仍按配置限制权限。Pi/OMP 的只读启动须先通过隔离验证。
+托管的 headless 成员仍按配置限制权限。只读的 Pi/OMP 成员只能调用只读工具，其他调用由 Cafe 在成员进程内拒绝。
 
 **headless 成员能做什么。** 没写 `access:` 时，目录独占的干活成员
 （上例的 dev1、t1）**可以运行命令、修改文件**：pi/omp 以你的身份带内置工具启动
 （不限于 `dir`），但只加载 Cafe 扩展，不加载本机安装的其他扩展（pi 也不连接 MCP
-服务器；omp 没有对应开关，已配置的 MCP 服务器仍会连接）。由扩展提供的模型
+服务器；omp 没有对应开关，已配置的 MCP 服务器仍会连接，但只读成员用不了它们的工具）。由扩展提供的模型
 provider（包括 pi 内置的 llama.cpp）对 headless 成员不可用，请把默认模型设为
 `models.json` 里的 provider。Cafe 按文件名或可执行文件所属的安装包识别 pi/omp；
 识别不了的包装脚本不做隔离。Codex 使用 `workspace-write` 沙箱，Claude Code 启用 `Edit` 和 `Write`。前台和

@@ -69,6 +69,8 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
       const starts = logged().filter((m) => m.method === "thread/start");
       expect(starts).toHaveLength(1);
       expect(starts[0].params).toMatchObject({ sandbox: "read-only", approvalPolicy: "never" });
+      // Codex runs MCP tools outside its sandbox, so a read-only thread has none.
+      expect(starts[0].params.config).toEqual({ features: { apps: false, plugins: false }, mcp_servers: { "can.ary": { enabled: false } } });
       // The fake asks to run a command each turn; the bridge refuses.
       const answers = logged().filter((m) => typeof m.id === "string" && m.id.startsWith("srv-"));
       expect(answers.length).toBeGreaterThan(0);
@@ -157,6 +159,7 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
     await ask("edit something");
     if (agent === "codex") {
       expect(logged().find((m) => m.method === "thread/start").params).toMatchObject({ sandbox: "workspace-write", approvalPolicy: "never" });
+      expect(logged().find((m) => m.method === "thread/start").params.config).toBeUndefined();
     } else {
       const a = (logged() as string[][])[0]!;
       expect(a[a.indexOf("--tools") + 1]).toBe("Read,Grep,Glob,Edit,Write");

@@ -106,10 +106,9 @@ resolves to `write`; the front door, observers and members sharing a directory r
 `access` (#127, round 47 clarification) is enforced only for **headless** members:
 
 - codex / claude: the Bridge's sandbox (`read-only` by default, `workspace-write` with `access: write`).
-- pi / omp: `access: read-only` (explicit, or the default for the roles above) starts the member only after a real preflight proves the
-  runtime's tool set is the read-only allowlist (`scripts/readonly-runtime-probe.mjs`); a runtime that
-  fails it is not started (`tool_leak` / `unsupported_runtime` in `cafe team status`), never started
-  writable. `access: write` starts it with its normal tools.
+- pi / omp: `access: read-only` (explicit, or the default for the roles above) lets the member call only the tools
+  of the read-only allowlist (`proc/readonly-tools.ts`); the cafe extension in the member blocks every
+  other call (Round 187). A binary that is neither pi nor omp is refused (`unsupported_runtime`). `access: write` starts it with its normal tools.
 - **TUI members ignore `access`**: the person's own terminal session and its approvals govern them,
   and `cafe team start` prints `Ignored TUI access settings for …`.
 
@@ -119,8 +118,8 @@ TeamSpec = { name?, channel?, agent?, members: TeamMember[] }
 CafeFile.team?: TeamSpec
 ```
 
-`access` (#127): for a **headless** pi/omp member it is enforced by the read-only isolation
-probe (the worker is refused unless its runtime passes, #221/#230). For a **TUI** member it is
+`access` (#127): for a **headless** pi/omp member it is enforced by the cafe extension
+in the worker, which blocks every tool that is not on the read-only list (Round 187). For a **TUI** member it is
 **ignored**: the terminal works under the person's own permissions, and `cafeFile` prints
 "Ignored TUI access settings for …". It never applies to codex/claude Bridges that are launched
 outside the roster.

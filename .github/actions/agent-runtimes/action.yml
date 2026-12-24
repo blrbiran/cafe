@@ -1,5 +1,5 @@
 name: agent runtimes
-description: The Pi and OMP versions Cafe's read-only table is tested with (READONLY_RUNTIMES); no model, no login.
+description: The Pi and OMP versions Cafe's read-only members are tested with; no model, no login.
 runs:
   using: composite
   steps:

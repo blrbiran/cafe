@@ -5,7 +5,7 @@ import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, realpathSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -14,7 +14,8 @@ import { Type } from "typebox";
 import { compactHistoryText, declineStartedNote, DIALOG_LIMIT_COMMAND, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderDeliveryFailure, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { CafeFileError, loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
-import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
+import { objectParams, strictTool, strictToolProblem } from "./params.ts";
+import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
 import { ownGroups, reapRunGroups } from "./reap.ts";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
@@ -554,6 +555,7 @@ export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "co
  * (or Customer), serves incoming Orders when idle, and exposes cafe_* tools.
  */
 export default function cafe(pi: ExtensionAPI) {
+  const readonly = enforceReadonly(pi);
   let client: CafeClient | undefined;
   type Startup = { controller: AbortController; client?: CafeClient };
   let startup: Startup | undefined;
@@ -1091,6 +1093,7 @@ export default function cafe(pi: ExtensionAPI) {
         again = true;
         return;
       }
+      await readonly?.hide(); // omp can start this run without `before_agent_start`
       if (current || !isIdle()) {
         settleGrants([grant.grantId]);
         queue.unshift(next);
@@ -1140,6 +1143,7 @@ export default function cafe(pi: ExtensionAPI) {
         again = true;
         return;
       }
+      await readonly?.hide();
       if (current || !isIdle()) {
         settleGrants(granted.map((g) => g.grantId));
         wakes.unshift(wake);
@@ -1405,31 +1409,6 @@ export default function cafe(pi: ExtensionAPI) {
   // ---------------------------------------------------------------------------
 
   pi.on("session_start", async (_event, ctx) => {
-    // The isolated no-model preflight: report the model-facing and registered tool sets, then stop.
-    // This runs before identity loading so a scratch cwd without `.cafe` still produces a result.
-    if (process.env.CAFE_PROBE === "1" && process.env.CAFE_PROBE_OUT) {
-      const out = process.env.CAFE_PROBE_OUT;
-      try {
-        const tools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
-        const all = typeof pi.getAllTools === "function" ? pi.getAllTools().map((tool) => tool.name) : undefined;
-        if (!tools || !all) throw new Error("the runtime does not expose tool introspection");
-        mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
-        const tmp = `${out}.${process.pid}.tmp`;
-        writeFileSync(tmp, JSON.stringify({
-          protocol: 1,
-          agent: isOmp() ? "omp" : "pi",
-          tools: [...tools].sort(),
-          all: [...new Set(all)].sort(),
-          // #284: what the cafe tools know about their own parameters on this runtime.
-          ...((p) => (p ? { toolProblem: p } : {}))(toolProblem()),
-          cafeToolParams: Object.fromEntries(cafeTools.map((t) => [t.name, paramKeys(t.parameters) ?? null])),
-        }), { mode: 0o600 });
-        renameSync(tmp, out);
-      } catch (err) {
-        try { writeFileSync(`${out}.error`, (err as Error).message, { mode: 0o600 }); } catch { /* reported as a missing probe */ }
-      }
-      return;
-    }
     ctxRef = ctx;
     startupError = undefined;
     startupNext = undefined;

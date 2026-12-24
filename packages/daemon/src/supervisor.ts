@@ -4,7 +4,7 @@ import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findCafeFile, loadAgentIdentity, loadIdentity, readCafeFile } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type AgentRecord, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec, type TeamSyncRecovery, type TeamSyncRecoveryState } from "@cafe/protocol";
@@ -19,7 +19,8 @@ import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./p
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
-import { type ProbeCode, isolationArgs, readonlyToolArgs, type ProbeResult, type ProbedLaunch, probeReadonlyRuntime, retryableProbe } from "./proc/runtime-probe.ts";
+import { findExecutable } from "./proc/executable.ts";
+import { isolationArgs, READONLY_TOOLS, readonlyToolArgs } from "./proc/readonly-tools.ts";
 import { observeRuntimeLaunch, runtimeChange, runtimeOf, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
 // #506: a start refused because of another worker has a code a script can branch on, and the way out.
@@ -57,6 +58,8 @@ export interface BaristaSpec {
   team?: { rosterDir: string; spec: TeamSpec; roster?: TeamSpec["members"] };
 }
 
+export type WorkerFailureCode = "not_found" | "unsupported_runtime";
+
 export interface Worker {
   spec: BaristaSpec;
   instanceId: string;
@@ -80,8 +83,6 @@ export interface Worker {
   launchedAt?: number;
   runtimeLaunch?: RuntimeLaunch;
   retry?: { timer: ReturnType<typeof setTimeout>; at: number };
-  pendingProbe?: Promise<void>;
-  probeController?: AbortController;
   stopping: boolean;
   /** Consecutive exits soon after launch; resets after a healthy run. */
   quickFailures: number;
@@ -91,10 +92,8 @@ export interface Worker {
   warning?: string;
   /** The worker's own explanation of its last failure (its last stderr lines). */
   lastError?: string;
-  /** Stable read-only preflight failure class, for the CLI and the API. */
-  probeCode?: ProbeCode;
-  /** Probe attempts already spent on transient failures (#242). */
-  probeAttempts?: number;
+  /** Why it gave up, when the exit says so; for the CLI and the API. */
+  failureCode?: WorkerFailureCode;
   /** Recent output lines, to explain a failure. */
   tail: string[];
   logPath: string;
@@ -136,7 +135,7 @@ export interface RememberedAgent {
   failure?: StartFailure;
 }
 
-/** A start that gave up: its own words (`lastError`, at most 800 chars) and the probe's code if any. */
+/** A start that gave up: its own words (`lastError`, at most 800 chars) and the failure code if any. */
 export interface StartFailure {
   reason: string;
   code?: string;
@@ -226,19 +225,9 @@ export interface SupervisorOptions {
   log?: (msg: string) => void;
   /** Remove a member from routing after its revocation intent is durable and before signaling its group. */
   onTeamMemberStopping?: (rosterDir: string, member: string) => void;
-  /** Override the isolated Pi/OMP no-model isolation probe (tests only). */
-  probeScript?: string;
-  /** First read-only probe deadline; each retry doubles it, up to 30 s (default 4 s). */
-  probeDeadlineMs?: number;
   /**
-   * Round 172: after the quick retries of a check that only timed out, how long until the worker tries
-   * again by itself (default 5 min). A freshly updated runtime can be slow for a while; a person should
-   * not have to notice and restart the member.
-   */
-  probeSlowRetryMs?: number;
-  /**
-   * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime without
-   * the isolation probe. Production never sets this; an unknown read-only binary stays refused.
+   * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime.
+   * Production never sets this; an unknown read-only binary stays refused.
    */
   trustUnverifiedRuntime?: boolean;
   /** Give up after this many consecutive failed starts (default 3). */
@@ -254,6 +243,7 @@ const EXIT_DRAIN_MS = 1000;
 /** Round 162: how often a joined Codex session's parent process is checked. */
 const SESSION_CHECK_MS = 30_000;
 const EXIT_NOT_FOUND = 127;
+
 type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
 
 /** An observed change permits explicit release. It never moves or drops the reservation by itself. */
@@ -367,19 +357,15 @@ export class Supervisor {
   private readonly quickExitMs: number;
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   private readonly home: string;
-  private readonly probeScript?: string;
-  private readonly probeDeadlineMs: number;
-  private readonly probeSlowRetryMs: number;
   private readonly trustUnverifiedRuntime: boolean;
   private shuttingDown = false;
-  private readonly probeAbort = new AbortController();
 
   constructor(opts: SupervisorOptions) {
     this.ownsStore = !opts.store;
     this.store = opts.store ?? new Store(opts.home, { migrate: false });
     this.logDir = join(opts.home, "logs");
     this.piBin = opts.piBin ?? process.env.CAFE_PI_BIN ?? "pi";
-    this.extension = opts.extension ?? defaultExtensionPath();
+    this.extension = resolve(opts.extension ?? defaultExtensionPath());
     this.graceMs = opts.graceMs ?? 5000;
     this.backoffBaseMs = opts.backoffBaseMs ?? 1000;
     this.cliBin = opts.cliBin ?? defaultCliBin();
@@ -388,9 +374,6 @@ export class Supervisor {
     this.quickExitMs = opts.quickExitMs ?? 30_000;
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
     this.home = opts.home;
-    this.probeScript = opts.probeScript;
-    this.probeDeadlineMs = opts.probeDeadlineMs ?? 4000;
-    this.probeSlowRetryMs = opts.probeSlowRetryMs ?? 5 * 60_000;
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = workerBaseEnv({ addr: opts.daemonAddr, graceMs: this.graceMs });
   }
@@ -1542,7 +1525,7 @@ export class Supervisor {
     // #461: a stop pauses the agent; how it ran is kept for the next `cafe barista start` (one writer).
     const remembered = ws.flatMap((w) => (w.cafe && !w.spec.session ? [[w.cafe, {
       ...rememberOf(w.spec),
-      ...(w.failed && w.lastError ? { failure: { reason: w.lastError.slice(0, 800), ...(w.probeCode ? { code: w.probeCode } : {}) } } : {}),
+      ...(w.failed && w.lastError ? { failure: { reason: w.lastError.slice(0, 800), ...(w.failureCode ? { code: w.failureCode } : {}) } } : {}),
     }] as const] : []));
     if (remembered.length) this.persistQuietly("agent memory", () => { for (const [key, value] of remembered) this.store.state.put("barista_last", key, value); });
     for (const w of ws) this.kill(w);
@@ -1729,7 +1712,6 @@ export class Supervisor {
   private startup(w: Worker): WorkerStartup {
     if (w.retry) return { phase: "retrying", retryAt: w.retry.at };
     if (w.failed) return { phase: "needs_attention" };
-    if (w.probeController) return { phase: "checking" };
     if (this.live(w) && w.registration?.online()) return { phase: "online", address: w.registration.address };
     return { phase: "starting" };
   }
@@ -1753,8 +1735,7 @@ export class Supervisor {
       state: w.failed ? ("failed" as const) : w.child && w.child.exitCode === null && w.child.signalCode === null ? ("running" as const) : ("waiting" as const),
       ...(w.warning ? { warning: w.warning } : {}),
       ...(w.lastError ? { lastError: w.lastError } : {}),
-      ...(w.probeCode ? { probeCode: w.probeCode } : {}),
-      ...(w.probeAttempts && !w.failed ? { probeRetries: w.probeAttempts, probeRetryLimit: this.failAfter - 1 } : {}),
+      ...(w.failureCode ? { failureCode: w.failureCode } : {}),
       log: w.logPath,
       ...(w.logRotated ? { logRotated: true as const } : {}),
       ...(w.dialogCancellations ? { dialogCancellations: { at: w.dialogCancellations.at, count: w.dialogCancellations.count } } : {}),
@@ -1781,12 +1762,9 @@ export class Supervisor {
   /** Signal every worker group (SIGTERM, SIGKILL after the grace) and resolve once they are gone or the grace passed. */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    this.probeAbort.abort();
     this.unwatchSessions();
-    const pending = this.workers.map((w) => w.pendingProbe).filter((p): p is Promise<void> => !!p);
     const groups = this.workers.map((w) => w.child?.pid).filter((p): p is number => !!p);
     for (const w of this.workers) this.kill(w);
-    await Promise.allSettled(pending);
     const deadline = Date.now() + this.graceMs + 500;
     while (groups.some((g) => probeGroup(g) === "present") && Date.now() < deadline) await sleep(50);
     // A Store this Supervisor opened for itself (no daemon) closes with it; later process callbacks
@@ -1806,6 +1784,21 @@ export class Supervisor {
     }, delay);
     timer.unref?.();
     w.retry = { timer, at: Date.now() + delay };
+  }
+
+  /** Start it again after a delay, or give up after `failAfter` failed starts in a row. */
+  private relaunch(w: Worker, failedStart: boolean, note?: (msg: string) => void, code?: WorkerFailureCode): void {
+    const said = w.lastError?.split("\n")[0] ?? "no output";
+    if (failedStart && ++w.quickFailures >= this.failAfter) {
+      // Same failure every time: retrying forever only hides it (#82).
+      w.failed = true;
+      w.failureCode = code;
+      note?.(`gave up after ${w.quickFailures} failed starts`);
+      this.log(`barista ${w.spec.dir}#${w.slot} gave up after ${w.quickFailures} failed starts: ${said} (log: ${w.logPath})`);
+      return;
+    }
+    if (failedStart && w.quickFailures === 1) this.log(`barista ${w.spec.dir}#${w.slot} failed to start: ${said}; retrying (log: ${w.logPath})`);
+    this.scheduleLaunch(w, Math.min(60_000, this.backoffBaseMs * 2 ** w.restarts++));
   }
 
   private launch(w: Worker): void {
@@ -1829,80 +1822,29 @@ export class Supervisor {
         return;
       }
     }
-    const bin = this.workerBin(w);
-    const agent = this.runtimeKind(w);
-    if (!w.spec.agent && w.spec.access !== "workspace-write") {
-      // A test-only fixture binary is trusted as-is; production still refuses an unverified runtime.
-      if (!agent && this.trustUnverifiedRuntime) {
-        this.spawn(w);
-        return;
-      }
-      if (!agent) {
-        w.failed = true;
-        w.probeCode = "unsupported_runtime";
-        w.lastError = `read-only worker binary '${bin}' is not a supported Pi/OMP runtime. Use pi, omp, or a native Codex/Claude worker; a custom read-only binary is never launched with the default tool set.`;
-        this.log(`worker ${bin}: unsupported read-only runtime`);
-        this.save();
-        return;
-      }
-      const extension = isAbsolute(this.extension) ? this.extension : resolve(this.extension);
-      const controller = w.probeController = new AbortController();
-      w.pendingProbe = probeReadonlyRuntime(bin, agent, extension, {
-        home: this.home, probeScript: this.probeScript, path: this.env.PATH ?? "", signal: AbortSignal.any([controller.signal, this.probeAbort.signal]), args: this.runtimeArgs(w, agent, extension),
-        // r48: a retry after a timeout gets twice the time; the first attempt keeps the default.
-        deadlineMs: Math.min(30_000, this.probeDeadlineMs * 2 ** (w.probeAttempts ?? 0)),
-      }).catch((error: unknown): ProbeResult => ({
-        supported: false, code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
-      })).then((probe) => {
-        if (w.probeController !== controller) return;
-        delete w.probeController;
-        if (this.shuttingDown || w.stopping || w.child || w.failed) return;
-        const launch = probe.launch;
-        if (probe.supported && launch) {
-          const changed = launch.changedInput();
-          if (!changed) {
-            if (w.probeAttempts) w.lastError = undefined;
-            w.probeAttempts = undefined;
-            this.spawn(w, launch);
-            return;
-          }
-          probe = { ...probe, supported: false, code: "probe_unavailable", reason: changed };
-        }
-        // #242: transient startup failures retry. A confirmed leak or incompatible runtime is final.
-        const transient = retryableProbe(probe.code);
-        const reason = probe.reason?.replace(/[\r\n\t]+/g, " ").slice(0, 360) ?? "isolation probe failed";
-        const detail = `${probe.code ?? "probe_protocol_error"}: ${reason}`;
-        w.probeAttempts = (w.probeAttempts ?? 0) + 1;
-        if (transient && w.probeAttempts < this.failAfter) {
-          w.lastError = `read-only ${agent} isolation probe failed (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
-          this.log(`worker ${bin}: transient probe failure (${detail}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
-          const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
-          this.scheduleLaunch(w, delay);
-          this.save();
-          return;
-        }
-        w.failed = true;
-        w.probeCode = probe.code;
-        const minutes = Math.round(this.probeSlowRetryMs / 60_000);
-        if (transient) {
-          const failure = probe.code === "probe_timeout" ? "did not finish in time" : "could not run";
-          w.lastError = `read-only ${agent} check ${failure} after ${w.probeAttempts} tries (${detail}). cafe tries again by itself every ${minutes || 1} min; \`cafe team start\` (team member) or \`cafe barista start\` tries now.`;
-          // A replaced or explicitly stopped worker must not return on the slow retry.
-          this.scheduleLaunch(w, this.probeSlowRetryMs, () => {
-            w.failed = false;
-            w.probeAttempts = 0;
-            w.probeCode = undefined;
-            this.log(`worker ${bin}: trying the read-only ${agent} check again`);
-          });
-        } else {
-          w.lastError = probe.code === "not_found" ? `${agent} was not found: ${reason}` : `read-only ${agent} runtime is unsupported (${detail})`;
-        }
-        this.log(`worker ${bin}: ${w.lastError}`);
-        this.save();
-      }).finally(() => { if (w.pendingProbe) delete w.pendingProbe; });
+    let bin = this.workerBin(w);
+    const runtime = this.runtimeKind(w);
+    // Only the cafe extension in Pi/OMP holds a read-only worker to its tools; any other binary would
+    // run with its default ones. A test-only fixture binary is trusted as it is.
+    if (!runtime && !w.spec.agent && w.spec.access !== "workspace-write" && !this.trustUnverifiedRuntime) {
+      w.failed = true;
+      w.failureCode = "unsupported_runtime";
+      w.lastError = `read-only worker binary '${bin}' is not a supported Pi/OMP runtime. Use pi, omp, or a native Codex/Claude worker; a custom read-only binary is never launched with the default tool set.`;
+      this.log(`worker ${bin}: unsupported read-only runtime`);
+      this.save();
       return;
     }
-    this.spawn(w);
+    if (runtime) {
+      const found = findExecutable(bin, this.env.PATH ?? "");
+      if (!found) {
+        // It may be in the middle of an update, so this gets the same few tries as any failed start.
+        w.lastError = `${runtime} was not found: no '${bin}' executable on the daemon's PATH`;
+        this.relaunch(w, true, undefined, "not_found");
+        return;
+      }
+      bin = found;
+    }
+    this.spawn(w, bin, runtime);
   }
 
   /** #344: Pi or OMP by executable name, else by the installed package that owns the executable. */
@@ -1916,7 +1858,7 @@ export class Supervisor {
     return w.spec.agent ? process.execPath : (w.spec.bin ?? this.piBin);
   }
 
-  /** The runtime argv after the binary and GUARD; the probe receives exactly this list. */
+  /** The runtime argv after the binary and GUARD. */
   private runtimeArgs(w: Worker, kind = this.runtimeKind(w), extension = this.extension): string[] {
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
     if (w.spec.agent) {
@@ -1940,7 +1882,7 @@ export class Supervisor {
     return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
   }
 
-  private spawn(w: Worker, launch?: ProbedLaunch): void {
+  private spawn(w: Worker, bin: string, runtime: "pi" | "omp" | undefined): void {
     mkdirSync(this.logDir, { recursive: true });
     let log: RotatingLog | undefined;
     w.tail = [];
@@ -1957,16 +1899,15 @@ export class Supervisor {
       }
     };
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
-    const bin = launch?.command ?? this.workerBin(w);
-    const args = [GUARD, bin, ...(launch?.args ?? this.runtimeArgs(w))];
+    const args = [GUARD, bin, ...this.runtimeArgs(w, runtime)];
     const scope = createHash("sha256").update(JSON.stringify([w.rosterDir ?? null, w.member ?? null, workDir, w.slot, w.spec.agent ?? w.spec.bin ?? this.piBin, w.spec.access ?? "read-only", Boolean(w.spec.tui)])).digest("hex");
     const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
       } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
+      ...(runtime && w.spec.access !== "workspace-write" ? { CAFE_READONLY_TOOLS: READONLY_TOOLS[runtime] } : {}),
     });
-    const runtime = launch?.agent ?? this.runtimeKind(w);
     w.runtimeLaunch = runtime ? observeRuntimeLaunch(runtime, bin, workDir, env.PATH) : undefined;
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
@@ -2071,19 +2012,10 @@ export class Supervisor {
       else if (code !== 0 || signal) {
         w.lastError = explain(w.tail, code === EXIT_NOT_FOUND ? `agent executable not found: ${bin}` : `exited code=${code} signal=${signal}`);
       }
-      w.quickFailures = failedStart ? w.quickFailures + 1 : 0;
-      if (w.quickFailures >= this.failAfter) {
-        // Same failure every time: retrying forever only hides it (#82).
-        w.failed = true;
-        note(`gave up after ${w.quickFailures} failed starts`);
-        this.log(`barista ${w.spec.dir}#${w.slot} gave up after ${w.quickFailures} failed starts: ${w.lastError?.split("\n")[0] ?? "no output"} (log: ${w.logPath})`);
-        return;
-      }
-      if (failedStart && w.quickFailures === 1) this.log(`barista ${w.spec.dir}#${w.slot} failed to start: ${w.lastError?.split("\n")[0] ?? "no output"}; retrying (log: ${w.logPath})`);
+      if (!failedStart) w.quickFailures = 0;
       // Reset backoff after a healthy minute; never hot-loop (a missing binary backs off like any crash).
       if (w.launchedAt && Date.now() - w.launchedAt > 60_000) w.restarts = 0;
-      const delay = Math.min(60_000, this.backoffBaseMs * 2 ** w.restarts++);
-      this.scheduleLaunch(w, delay);
+      this.relaunch(w, failedStart, note);
     };
     // A spawn error (missing binary, bad cwd) has no `exit`; without this path the record stayed
     // "waiting" forever and later `team start` calls considered the member present (v4-11 review).
@@ -2095,8 +2027,6 @@ export class Supervisor {
     w.stopping = true;
     clearTimeout(w.retry?.timer);
     delete w.retry;
-    w.probeController?.abort();
-    delete w.probeController;
     delete w.registration;
     const child = w.child;
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;

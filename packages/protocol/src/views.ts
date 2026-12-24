@@ -75,7 +75,7 @@ export interface ViewerFacts {
 
 /** Lifecycle of a requested background member. `online` means registered, not necessarily idle. */
 export type WorkerStartup =
-  | { phase: "checking" | "starting" | "needs_attention" }
+  | { phase: "starting" | "needs_attention" }
   | { phase: "retrying"; retryAt: number }
   | { phase: "online"; address: string };
 
@@ -98,9 +98,8 @@ export interface SupervisedWorker {
   startup?: WorkerStartup;
   warning?: string;
   lastError?: string;
-  probeCode?: string;
-  probeRetries?: number;
-  probeRetryLimit?: number;
+  /** Why it gave up, when known: `not_found` or `unsupported_runtime`. */
+  failureCode?: string;
   log: string;
   logRotated?: boolean;
   dialogCancellations?: { at: number; count: number };

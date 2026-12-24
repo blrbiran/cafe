@@ -10,7 +10,6 @@
 //   dist/cli.js            cli + daemon + protocol (npm deps inlined)
 //   dist/pi-extension.js   pi / oh-my-pi extension (host packages stay external)
 //   dist/proc/guard.mjs    worker guard, copied as is
-//   dist/readonly-runtime-probe.mjs  isolated read-only preflight
 //   dist/pi-models-worker.mjs        the thread that loads pi's SDK for model routing
 //   web/                   built web UI
 //   skills/cafe/           the cafe skill
@@ -85,7 +84,6 @@ await build({
 });
 
 cpSync(join(root, "packages/daemon/src/proc/guard.mjs"), join(out, "dist/proc/guard.mjs"));
-cpSync(join(root, "scripts/readonly-runtime-probe.mjs"), join(out, "dist/readonly-runtime-probe.mjs"));
 cpSync(join(root, "packages/daemon/src/pi-models-worker.mjs"), join(out, "dist/pi-models-worker.mjs"));
 // The connector SDK ships with the CLI so `cafe connector install` can resolve `@cafe/connector`
 // for a connector installed from a published cafe (#28). It lives at connector/ (npm refuses to pack

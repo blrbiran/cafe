@@ -12,7 +12,6 @@ export { DaemonStartStopped } from "./daemon-stop.ts";
 import { publishDaemonEndpoint } from "./daemon-endpoint.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { Supervisor } from "./supervisor.ts";
-import { defaultProbeScript } from "./paths.ts";
 import { canonicalPathOrMissing, rosterFileMatches } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { rosterDriftSummary } from "@cafe/protocol";
@@ -42,7 +41,7 @@ export { SCHEMA_VERSION, Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";
-export { defaultCliBin, defaultExtensionPath, defaultProbeScript } from "./paths.ts";
+export { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 export { Supervisor, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
 
 const alive = processAlive;
@@ -608,7 +607,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
         daemonAddr: `127.0.0.1:${server.port}`,
         log: (m) => daemon.log(m),
         onTeamMemberStopping: (rosterDir, member) => daemon.quarantineTeamMember(rosterDir, member),
-        probeScript: defaultProbeScript(),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
       daemon.prepareSupervisorRestore(supervisor);

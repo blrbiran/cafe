@@ -106,15 +106,13 @@ it("keeps serving after update apply reports a bad archive through the CLI", asy
   expect(await health.json()).toMatchObject({ version: "0.2.0", draining: false });
 });
 
-it.each([false, true])("does not remove a Barista after a retryable read-only probe (slow retry=%s)", async (slow) => {
+it("does not remove a Barista whose start is being retried", async () => {
   const { createServer } = await import("node:http");
   const dir = home();
   let polls = 0;
   let removed = 0;
   const starting = { dir, agent: "pi", running: false, state: "waiting", slot: 1 };
-  const retrying = slow
-    ? { ...starting, state: "failed", probeCode: "probe_timeout", lastError: "the check was slow; Cafe will try again" }
-    : { ...starting, probeRetries: 1, lastError: "the isolation check timed out; retrying" };
+  const retrying = { ...starting, startup: { phase: "retrying", retryAt: Date.now() }, lastError: "pi was not found" };
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ protocolVersion: PROTOCOL_VERSION }));
@@ -133,13 +131,13 @@ it.each([false, true])("does not remove a Barista after a retryable read-only pr
   const result = await cafeAsync(dir, `127.0.0.1:${port}`, "barista", "start", "--dir", dir, "--agent", "pi");
   expect(result.status, result.stderr).toBe(0);
   expect(removed).toBe(0);
-  expect(result.stdout).toContain(slow ? "will try again" : "registered as tester#1@local");
+  expect(result.stdout).toContain("registered as tester#1@local");
 });
 
 it.each(["online", "replaced", "unavailable"])("observes only the requested member instance (%s)", async (expected) => {
   const { createServer } = await import("node:http");
   const dir = home();
-  const worker = { dir, rosterDir: dir, agent: "pi", slot: 1, running: false, member: "worker", instanceId: "request-1", startup: { phase: "checking" } };
+  const worker = { dir, rosterDir: dir, agent: "pi", slot: 1, running: false, member: "worker", instanceId: "request-1", startup: { phase: "starting" } };
   const ready = { ...worker, running: true, startup: { phase: "online", address: "worker#1@local" } };
   const other = { ...ready, member: "first", instanceId: "some-other-worker", startup: { phase: "online", address: "first#1@local" } };
   const paths: string[] = [];
@@ -168,7 +166,7 @@ it.each(["online", "replaced", "unavailable"])("observes only the requested memb
 it("bounds health reads after a Barista start was already accepted", async () => {
   const { createServer } = await import("node:http");
   const dir = home();
-  const pending = { dir, slot: 1, agent: "pi", instanceId: "pending", running: false, startup: { phase: "checking" } };
+  const pending = { dir, slot: 1, agent: "pi", instanceId: "pending", running: false, startup: { phase: "starting" } };
   let posted = false;
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
@@ -193,7 +191,7 @@ it("team start describes the receipt, not a subsequent same-member launch", asyn
   const dir = home();
   writeFileSync(join(dir, ".cafe"), "name: receipt-team\nteam:\n  members:\n    - { name: dev, duty: orchestrator }\n");
   let reads = 0;
-  const worker = { dir: realpathSync(dir), rosterDir: realpathSync(dir), member: "dev", running: false, state: "waiting", instanceId: "original", startup: { phase: "checking" } };
+  const worker = { dir: realpathSync(dir), rosterDir: realpathSync(dir), member: "dev", running: false, state: "waiting", instanceId: "original", startup: { phase: "starting" } };
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ host: "local", protocolVersion: PROTOCOL_VERSION }));
@@ -206,7 +204,7 @@ it("team start describes the receipt, not a subsequent same-member launch", asyn
   const { port } = server.address() as { port: number };
   const result = await cafeAsync(dir, `127.0.0.1:${port}`, "team", "start", "--dir", dir, "dev");
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout).toContain("dev: checking");
+  expect(result.stdout).toContain("dev: waiting to register");
   expect(reads).toBe(1);
 });
 

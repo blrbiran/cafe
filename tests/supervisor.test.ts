@@ -185,17 +185,15 @@ describe("supervisor", () => {
     expect(readState(home, "baristas.runtime.json")).toEqual([expect.objectContaining({ pid: other.pid })]);
   });
 
-  it("a missing pi binary is refused by the read-only probe instead of hot-looping", async () => {
+  it("a missing pi binary is tried a few times with backoff, then given up", async () => {
     const { home, dir } = setup();
     const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: "/nonexistent/pi", graceMs: 200, backoffBaseMs: 300 });
     cleanup.push(() => sup.shutdown());
     sup.start({ dir });
-    // The isolation probe fails closed before process creation: the worker never spawns, so it cannot
-    // restart forever; it reports the same "not found" reason the old spawn path did.
     await waitFor(() => sup.list()[0]?.state === "failed", 5000);
     await new Promise((r) => setTimeout(r, 700));
     expect(sup.list()[0]!.lastError).toMatch(/not found/i);
-    expect(sup.list()[0]!.restarts).toBe(0);
+    expect(sup.list()[0]).toMatchObject({ restarts: 2, failureCode: "not_found" });
   });
 });
 

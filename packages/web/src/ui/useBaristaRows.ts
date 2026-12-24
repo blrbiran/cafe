@@ -35,7 +35,7 @@ export function useBaristaRows(closing: boolean) {
         if (request !== current || current.signal.aborted) return;
         setRows(next);
         setReadFailed(false);
-        if (next.some((row) => row.startup?.phase === "checking" || row.startup?.phase === "starting" || row.startup?.phase === "retrying")) delay = 2500;
+        if (next.some((row) => row.startup?.phase === "starting" || row.startup?.phase === "retrying")) delay = 2500;
       } catch {
         if (request === current) setReadFailed(true);
       } finally {

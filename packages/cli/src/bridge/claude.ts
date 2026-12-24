@@ -28,6 +28,8 @@ export function claudeArgs(o: { access: Access; model?: string; resume?: string;
     tools,
     "--allowedTools",
     tools,
+    // A tool the person pre-allowed in their own settings would pass `dontAsk`: read-only loads no MCP server.
+    ...(o.access === "read-only" ? ["--strict-mcp-config"] : []),
     ...(o.model ? ["--model", o.model] : []),
     ...(o.resume ? ["--resume", o.resume] : ["--session-id", o.sessionId ?? randomUUID()]),
   ];

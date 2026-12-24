@@ -62,14 +62,15 @@ directory and the member identity. If you reopen a Pi or oh-my-pi session and Ca
 Your terminal controls TUI member permissions. Cafe ignores legacy TUI `access`
 settings and identifies them in `cafe doctor` and `cafe team sync`. You can remove
 those settings from `.cafe`. Managed headless members still use their configured
-access. Cafe blocks read-only Pi/OMP launches until it can verify isolation.
+access. A read-only Pi/OMP member can call only the read-only tools: Cafe refuses every other call
+inside the member itself.
 
 **What a headless member may do.** Without `access:`, a working member
 whose directory is its own (dev1 and t1 above) **can run commands and change
 files**: pi/omp start with their normal built-in tools as you — not confined to `dir` —
 but load only the Cafe extension, never the extensions installed on this machine
 (pi also connects no MCP server; omp has no switch for that, so its configured MCP
-servers still connect). A model from a provider that an extension adds (including
+servers still connect; a read-only member cannot use their tools). A model from a provider that an extension adds (including
 pi's built-in llama.cpp) is not available to headless members: give them a default
 model from a provider in `models.json`. Cafe recognises pi/omp by name or by the
 installed package that owns the executable; a wrapper script it cannot identify

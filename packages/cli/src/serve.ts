@@ -13,7 +13,7 @@ import { OrderQueue } from "./queue.ts";
  * They pin the same read-only defaults as `cafe barista start --agent …`; `--write` widens them explicitly.
  */
 export const PRESETS: Record<string, string> = {
-  claude: "claude -p --permission-mode dontAsk --tools Read,Grep,Glob --allowedTools Read,Grep,Glob",
+  claude: "claude -p --permission-mode dontAsk --strict-mcp-config --tools Read,Grep,Glob --allowedTools Read,Grep,Glob",
   codex: "codex exec -s read-only --skip-git-repo-check -",
 };
 

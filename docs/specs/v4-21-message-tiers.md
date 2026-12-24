@@ -91,8 +91,8 @@ for a shell). The `cafe-order` task body is never clipped.
 **`cafe_result` tool (new).** `cafe_result({ threadId, orderId? })` returns that Order's whole final
 replies and result reports (the daemon's existing `/api/threads/:id/result` data, read over the
 agent's own connection). It is added to the read-only tool allowlist for pi and omp
-(`READONLY_RUNTIMES` in `packages/daemon/src/supervisor.ts`) and to `toolFeatures` as `result`;
-the extension and the allowlist ship together, so the probe stays exact.
+(`READONLY_TOOLS` in `packages/daemon/src/proc/readonly-tools.ts`) and to `toolFeatures` as `result`;
+the extension and the allowlist ship together.
 
 **Other paths.**
 - `cafe_ask({ wait: true })` tool result: each reply clipped at 4 000, the whole result at 12 000,
@@ -108,7 +108,7 @@ plan changes or something blocks." Member line in `orderPrompt`
 (`packages/pi-extension/src/index.ts`, "For long work, you may send interim progress") gets the same
 rule.
 
-**Tests (`tests/pi-extension.test.ts`, `tests/runtime-probe.test.ts`).**
+**Tests (`tests/pi-extension.test.ts`, `tests/readonly-runtime.test.ts`).**
 1. #152/#261 tests unchanged: interim messages are still sent, without a wake; digests never wake.
 2. A `note` message's `content` is one line ≤ 200 chars of reply text; `details.fullText` is whole.
 3. A 5 000-char final reply to the session's own question: `content` is clipped at 4 000 with the

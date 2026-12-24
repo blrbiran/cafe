@@ -1,6 +1,5 @@
 import type { StoppedAgent } from "../../daemon/src/supervisor.ts";
 import type { SupervisedWorker } from "@cafe/protocol/views";
-import { retryableProbe } from "../../daemon/src/proc/runtime-probe.ts";
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
@@ -472,11 +471,12 @@ export function localDaemon(): boolean {
 export function workerStartupText(worker: SupervisedWorker): string {
   switch (worker.startup?.phase) {
     case "online": return "online";
-    case "checking": return "checking";
     case "retrying": return "retrying automatically";
-    case "starting": return "waiting to register";
+    // A runtime can run on without the cafe extension (omp only shows a notice when one fails to load).
+    case "starting": return worker.running && worker.startedAt && Date.now() - worker.startedAt > 60_000
+      ? `running, but it has not registered after ${Math.round((Date.now() - worker.startedAt) / 60_000)} min; see its log: ${worker.log}` : "waiting to register";
     case "needs_attention": return "needs attention";
-    default: return `${worker.state ?? (worker.running ? "running" : "waiting")}${worker.probeRetries ? ` (probe retry ${worker.probeRetries}/${worker.probeRetryLimit ?? "?"})` : ""}`;
+    default: return `${worker.state ?? (worker.running ? "running" : "waiting")}`;
   }
 }
 
@@ -515,10 +515,7 @@ export async function awaitBarista(initial: SupervisedWorker, timeoutMs = Number
       delay = 250;
       if (worker.startup) continue;
       // Pre-upgrade daemons have no ready proof. Preserve the legacy single-worker observation.
-      if (!worker.running && (worker.probeRetries || retryableProbe(worker.probeCode))) {
-        observation = "retrying";
-        if (worker.state === "failed") break;
-      } else if (worker.state === "failed") return { worker, observation: "failed" };
+      if (worker.state === "failed") return { worker, observation: "failed" };
       if (initial.member) break;
       const agents = await api<any[]>("/api/agents", { signal }, { readOnly: true });
       const mine = agents.find((a) => !a.team && a.cwd === (worker.cwd ?? initial.dir) && a.status !== "offline");
