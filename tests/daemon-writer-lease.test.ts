@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { runDaemon } from "../packages/daemon/src/index.ts";
 import { waitFor, writeState } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 const bin = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const timeScale = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
@@ -125,15 +126,11 @@ it("restarts the same Home from its bound endpoint onto a newly saved port", asy
   configure(dir);
   const first = cli(dir, "daemon", "run", "--port", "0");
   const base = await listening(dir, first);
-  const other = createServer();
-  await new Promise<void>((done) => other.listen(0, "127.0.0.1", done));
-  const address = other.address();
-  if (!address || typeof address === "string") throw new Error("expected a temporary TCP port");
-  await new Promise<void>((done, fail) => other.close((error) => error ? fail(error) : done()));
-  const changed = cli(dir, "config", "set", "port", String(address.port));
+  const port = await freePort();
+  const changed = cli(dir, "config", "set", "port", String(port));
   expect((await changed.exit).code, changed.output()).toBe(0);
   expect(changed.output()).toContain("restart required");
-  const next = `http://127.0.0.1:${address.port}`;
+  const next = `http://127.0.0.1:${port}`;
   const status = cli(dir, "status", "--json");
   expect((await status.exit).code, status.output()).toBe(0);
   expect(JSON.parse(status.output())).toMatchObject({ running: true, base, pending: [expect.objectContaining({ key: "port" })] });
@@ -194,10 +191,7 @@ it("releases ownership when config parsing fails", async () => {
 it("leaves a stopped Home offline when an already queued service runner starts", async () => {
   const dir = home();
   configure(dir);
-  const socket = createServer();
-  await new Promise<void>((done) => socket.listen(0, "127.0.0.1", done));
-  const port = (socket.address() as { port: number }).port;
-  await new Promise<void>((done) => socket.close(() => done()));
+  const port = await freePort();
   expect((await cli(dir, "config", "set", "port", String(port)).exit).code).toBe(0);
   const stop = cli(dir, "daemon", "stop");
   expect((await stop.exit).code, stop.output()).toBe(0);

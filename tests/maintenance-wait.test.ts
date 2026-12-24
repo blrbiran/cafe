@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { acquireMaintenanceLock, maintenanceHeld } from "../packages/daemon/src/release/maintenance-lock.ts";
+import { freePort } from "./harness/ports.ts";
 
 // Round 171 (#27 review C4/N1): while an update holds this Home's maintenance lock, a daemon starter
 // (an implicit start, a TUI session's `daemon start --auto`) waits instead of bringing the old daemon
@@ -21,14 +21,6 @@ function home(): string {
   const h = mkdtempSync(join(tmpdir(), "cafe-maint-"));
   homes.push(h);
   return h;
-}
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-  const port = (s.address() as { port: number }).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
 }
 
 /** Another process that holds the maintenance lock until killed; resolves once it holds it. */

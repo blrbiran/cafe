@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 /**
  * v4-6 §10.3 (dogfooding #79 #80): `root:` is the Root's main address — the one people type. A child
@@ -20,14 +20,6 @@ const FAST_ENROL = { enrolRetryBaseMs: 100, enrolRetryMaxMs: 400 };
 function home(tag: string): string {
   const d = tempDir(cleanup, `cafe-join-${tag}-`);
   return d;
-}
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-  const port = (s.address() as { port: number }).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
 }
 
 describe("joining a TLS network by the Root's main address (#79)", () => {

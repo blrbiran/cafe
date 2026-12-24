@@ -11,6 +11,7 @@ import { formatApiError } from "../packages/cli/src/errors.ts";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { homeId } from "../packages/daemon/src/config.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const homes: string[] = [];
@@ -1878,10 +1879,7 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     cleanup.push(() => new Promise<void>((r) => blocker.close(() => r())));
     const port = (blocker.address() as { port: number }).port;
     // A free main port (bind, read, release) and the TLS port taken: the second-daemon-on-one-machine case.
-    const free = createServer();
-    await new Promise<void>((r) => free.listen(0, "127.0.0.1", r));
-    const main = (free.address() as { port: number }).port;
-    await new Promise<void>((r) => free.close(() => r()));
+    const main = await freePort();
     const h = home();
     writeFileSync(join(h, "config.yml"), stringify({ host: "busy", token: "t0k", port: main, mode: "root", security: { mode: "tls", tls: { port } } }));
     const r = await new Promise<{ code: number | null; stderr: string }>((resolveP) => {
@@ -1903,11 +1901,7 @@ describe("cafe daemon start reports why the daemon did not start", () => {
 // another daemon that died with "already running". Wait for the one that is starting, and say so.
 describe("cafe daemon start with a daemon still starting", () => {
   it("waits for the lock holder instead of spawning a second daemon, then names it", async () => {
-    const { createServer } = await import("node:net");
-    const free = createServer();
-    await new Promise<void>((r) => free.listen(0, "127.0.0.1", r));
-    const port = (free.address() as { port: number }).port;
-    await new Promise<void>((r) => free.close(() => r()));
+    const port = await freePort();
     const h = home();
     writeFileSync(join(h, "config.yml"), stringify({ host: "slow", token: "t0k", port, mode: "root", security: { mode: "plaintext" } }));
     // Stand-in for a daemon that is still loading: alive, holds the lock, not listening.
@@ -1930,11 +1924,7 @@ describe("cafe daemon start with a daemon still starting", () => {
 
 describe("cafe daemon start right after a stop", () => {
   it("starts a new daemon once the old lock holder exits", async () => {
-    const { createServer } = await import("node:net");
-    const free = createServer();
-    await new Promise<void>((r) => free.listen(0, "127.0.0.1", r));
-    const port = (free.address() as { port: number }).port;
-    await new Promise<void>((r) => free.close(() => r()));
+    const port = await freePort();
     const h = home();
     writeFileSync(join(h, "config.yml"), stringify({ host: "restart", token: "t0k", port, mode: "root", security: { mode: "plaintext" } }));
     // Stand-in for a daemon that is shutting down: holds the lock for 3 s (longer than the CLI takes to boot), then exits.

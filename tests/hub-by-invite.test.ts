@@ -3,22 +3,14 @@
 // daemons in scratch Homes on free ports; discovery off.
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { tempDir, useCleanup } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup = useCleanup();
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-  const port = (s.address() as { port: number }).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
-}
 
 async function scratch(extra: Record<string, unknown> = {}): Promise<string> {
   const home = tempDir(cleanup, "cafe-hub-invite-");

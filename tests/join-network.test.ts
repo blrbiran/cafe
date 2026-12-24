@@ -2,24 +2,16 @@
 // one command and keeps its identity and history. Real CLI processes and daemons in scratch Homes.
 import { execFile } from "node:child_process";
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { barista, FAST, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup = useCleanup();
 type Hub = Awaited<ReturnType<typeof startDaemon>>;
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-  const port = (s.address() as { port: number }).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
-}
 
 function cafe(home: string, ...args: string[]): Promise<any> {
   return new Promise((done) => execFile(process.execPath, [BIN, ...args, "--json"], {

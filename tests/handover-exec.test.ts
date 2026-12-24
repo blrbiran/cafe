@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { freePort } from "./harness/ports.ts";
 
 // Round 172 (#27 A2, spec §2/§3.6): what an in-place update relies on from `process.execve`, on a real
 // process: the PID stays, the new image takes the writer lease and the PID marker the old one kept,
@@ -11,14 +11,6 @@ import { afterEach, describe, expect, it } from "vitest";
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 const repo = resolve(import.meta.dirname, "..");
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-  const port = (s.address() as { port: number }).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
-}
 
 describe("process.execve for an in-place update", () => {
   it("keeps the PID; the new image takes the lease, the kept PID marker and the port", async () => {

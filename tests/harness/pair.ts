@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunOptions } from "@cafe/daemon";
 import { startDaemon } from "../helpers.ts";
+import { freePort } from "./ports.ts";
 
 /**
  * Round 91 (#319 v8 F1): the recurring test setups, in one place, added alongside `helpers.ts`
@@ -132,15 +132,3 @@ function dropPooledConnections(): void {
   void old.close().catch(() => {});
 }
 
-/** A port the OS says is free right now, for a daemon that must come back on the same address. */
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => (port ? resolve(port) : reject(new Error("could not reserve a port"))));
-    });
-  });
-}

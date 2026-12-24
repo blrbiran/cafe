@@ -46,7 +46,7 @@ npm run test:release       # only when packaging/paths changed; ~1 min, no model
 
 The same gate runs in CI (`.github/workflows/ci.yml`) on every push/PR: typecheck, the full test
 suite, `routing:eval` (rules only), web check + build, and `test:release`. The Claude plugin test is a
-separate job that is skipped when `claude` is not on the runner. The `native-service` job (Round 164)
+separate job with a pinned Claude Code; it needs no login. The `native-service` job (Round 164)
 runs `node scripts/check-native-service.ts --real-service` on `macos-15-intel` and `ubuntu-latest`: the real
 `cafe daemon install/stop/start/restart/uninstall` against launchd and systemd --user, judged by
 launchctl/systemctl. It uses the production job name, so it refuses to run where a cafe service exists;

@@ -4,13 +4,13 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { createServer as createNetServer } from "node:net";
 import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createMockConnector } from "../packages/connector/src/mock.ts";
 import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { CAFE_BIN, runCafe } from "./cli-runner.ts";
+import { freePort } from "./harness/ports.ts";
 
 const cleanups = useCleanup();
 
@@ -63,17 +63,6 @@ async function runMock(env: Record<string, string>, events: Event[], heartbeatMs
   const main = createMockConnector({ env, input: input(), output: (m) => output.push(m as Line), heartbeatMs });
   await main.run();
   return output;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolveP, reject) => {
-    const s = createNetServer();
-    s.once("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const port = (s.address() as { port: number }).port;
-      s.close(() => resolveP(port));
-    });
-  });
 }
 
 describe("mock connector SDK", () => {

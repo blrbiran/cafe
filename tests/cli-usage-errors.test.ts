@@ -1,19 +1,11 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { runCafe } from "./cli-runner.ts";
 import { tempDir, useCleanup } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 const cleanup = useCleanup();
-async function closedPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address() as { port: number };
-  await new Promise((r) => server.close(r));
-  return port;
-}
-
 /** Nothing listens on its port: a command that got past its own arguments would say so instead. */
 function runner(port = 1) {
   const home = tempDir(cleanup, "cafe-usage-");
@@ -56,7 +48,7 @@ it.each([
 });
 
 it("commands that need the running daemon say it is stopped and how to start it", async () => {
-  const cafe = runner(await closedPort());
+  const cafe = runner(await freePort());
   for (const args of [["host", "identity"], ["host", "forget", "x"], ["host", "removed"], ["host", "address", "x", "--clear"], ["config", "apply"]]) {
     expect(await cafe(...args)).toMatchObject({ status: 1, error: "daemon_stopped", next: "cafe daemon start" });
   }

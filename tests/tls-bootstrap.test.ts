@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { eventAssignments } from "@cafe/protocol";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 /**
  * CA bootstrap in `runDaemon` (v4-6 §3.3):
@@ -246,11 +247,7 @@ describe("CA bootstrap", () => {
     const childHome = mkdtempSync(join(tmpdir(), "cafe-ca-late-child-"));
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
 
-    const { createServer } = await import("node:net");
-    const probe = createServer();
-    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
-    const tlsPort = (probe.address() as { port: number }).port;
-    await new Promise<void>((r) => probe.close(() => r()));
+    const tlsPort = await freePort();
 
     const child = await startDaemon("latechild", {
       home: childHome,

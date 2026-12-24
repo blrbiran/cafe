@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { joinAddressProblem } from "../packages/daemon/src/net/addresses.ts";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 /**
  * #92: on a TLS network the Root showed a connected child as `online` with a plaintext, stale address
@@ -71,11 +72,7 @@ describe("Daemon addresses on a TLS network (#92)", () => {
   // form is the only one a person can type, so this was the main path.
   it("keeps the failure code for a bare host:port that cannot be resolved (#103)", async () => {
     const { root } = await network();
-    const { createServer } = await import("node:net");
-    const s = createServer();
-    await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-    const closed = `127.0.0.1:${(s.address() as any).port}`;
-    await new Promise((r) => s.close(r));
+    const closed = `127.0.0.1:${await freePort()}`;
 
     const r = await root.daemon.setHostAddress("c1", closed);
     expect(r.verified).toBe(false);
@@ -162,11 +159,7 @@ describe("TLS port discovery (#98)", () => {
   it("finds a Host that only publishes its TLS port", async () => {
     const d = await startDaemon("tls-only", { config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
-    const { createServer } = await import("node:net");
-    const s = createServer();
-    await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-    const closed = (s.address() as any).port as number;
-    await new Promise((r) => s.close(r));
+    const closed = await freePort();
 
     const { discoverTls } = await import("../packages/daemon/src/tls/bootstrap.ts");
     const found = await discoverTls(`127.0.0.1:${closed}`, { fallbackPorts: [d.server.tlsPort!] });
@@ -174,15 +167,8 @@ describe("TLS port discovery (#98)", () => {
   }, 30_000);
 
   it("names both ports when neither answers", async () => {
-    const { createServer } = await import("node:net");
-    const s = createServer();
-    await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-    const closed = (s.address() as any).port as number;
-    await new Promise((r) => s.close(r));
-    const other = createServer();
-    await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
-    const fallback = (other.address() as any).port as number;
-    await new Promise((r) => other.close(r));
+    const closed = await freePort();
+    const fallback = await freePort();
 
     const { discoverTls } = await import("../packages/daemon/src/tls/bootstrap.ts");
     const err = await discoverTls(`127.0.0.1:${closed}`, { fallbackPorts: [fallback] }).then(

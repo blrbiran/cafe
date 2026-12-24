@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
+import { freePort } from "./harness/ports.ts";
 
 // #75: the Root took a child's self-reported address as the only truth, so a Docker/container address
 // could never be corrected from the Root side and was broadcast to every child as the direct-link target.
@@ -105,11 +106,7 @@ describe("host address overrides (#75)", () => {
 // #103: and it persisted over the address of a Host that was online at the time.
 describe("host address diagnostics (#83, #103)", () => {
   it("reports a pin that the Root cannot reach, with the reason, and does not save it", async () => {
-    const { createServer } = await import("node:net");
-    const s = createServer();
-    await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-    const dead = `127.0.0.1:${(s.address() as any).port}`;
-    await new Promise((r) => s.close(r));
+    const dead = `127.0.0.1:${await freePort()}`;
 
     const { root, child, close } = await rootChild({ childHost: "pc1" });
     cleanup.push(close);

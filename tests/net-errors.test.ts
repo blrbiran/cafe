@@ -1,17 +1,9 @@
-import { createServer } from "node:net";
 import { describe, expect, it } from "vitest";
 import { describeFetchError } from "../packages/daemon/src/net-errors.ts";
+import { freePort } from "./harness/ports.ts";
 
 // #83: Node's fetch puts the real reason in err.cause; reading only err.message turned
 // "connection refused", "no such host" and "timed out" into the same "fetch failed".
-async function closedPort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-  const port = (s.address() as any).port as number;
-  await new Promise((r) => s.close(r));
-  return port;
-}
-
 async function failure(url: string, timeoutMs = 2500): Promise<unknown> {
   try {
     await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
@@ -23,7 +15,7 @@ async function failure(url: string, timeoutMs = 2500): Promise<unknown> {
 
 describe("describeFetchError (#83)", () => {
   it("names a refused connection and hints at an unpublished port", async () => {
-    const port = await closedPort();
+    const port = await freePort();
     const d = describeFetchError(await failure(`http://127.0.0.1:${port}/api/health`), `127.0.0.1:${port}`);
     expect(d.code).toBe("ECONNREFUSED");
     expect(d.error).toContain("ECONNREFUSED");

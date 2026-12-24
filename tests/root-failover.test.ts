@@ -1,9 +1,9 @@
-import { createServer } from "node:net";
 import { WebSocket } from "ws";
 import { describe, expect, it } from "vitest";
 import { Peer } from "../packages/protocol/src/peer.ts";
 import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
 import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { freePort } from "./harness/ports.ts";
 
 /**
  * #104: `config.root` was the only address a child ever redialled, discovery ran only when it was
@@ -16,19 +16,11 @@ import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
-async function closedPort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
-  const port = (s.address() as { port: number }).port;
-  await new Promise((r) => s.close(r));
-  return port;
-}
-
 describe("Root address failover (#104)", () => {
   it("reconnects through a learned address and persists it as the new root", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const dead = `127.0.0.1:${await closedPort()}`;
+    const dead = `127.0.0.1:${await freePort()}`;
     const child = await startDaemon("pc1", { config: { root: dead }, timing: FAST });
     cleanup.push(child.stop);
     expect(child.daemon.rootOnline).toBe(false);
