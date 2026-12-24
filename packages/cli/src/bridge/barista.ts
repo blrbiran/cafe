@@ -4,6 +4,7 @@ import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { extractAttachments } from "../artifacts.ts";
 import { OrderQueue } from "../queue.ts";
+import { SelfReplacement } from "../self-replace.ts";
 import { ClaudeEngine } from "./claude.ts";
 import { CodexEngine } from "./codex.ts";
 import { CodexTuiEngine } from "./codex-tui.ts";
@@ -57,7 +58,9 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       ? new CodexEngine(engineOpts)
       : new ClaudeEngine(engineOpts);
 
-  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, resumeStore: managedAgentResumeStore() });
+  const replacement = new SelfReplacement({ idle: () => !current, stop: () => stop(), log });
+  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, resumeStore: managedAgentResumeStore(), outdated: replacement });
+  replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits behind a long turn.
   const queue = new OrderQueue();
   let current: { orderId: string; abort: AbortController } | undefined;
@@ -118,7 +121,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
     if (running) return;
     running = true;
     try {
-      while (queue.length && !stopped) {
+      while (queue.length && !stopped && !replacement.pending) {
         const next = queue.take()!; // stops the wait heartbeat; `handle` takes over with its own
         await handle(next.h);
       }
@@ -159,7 +162,21 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       throw err;
     }
   }
-  const rec = await client.connect(
+  const stop = async () => {
+    stopped = true;
+    // Drain the waiters and await each decline: this stop then waits for the interrupted turn to
+    // report back, so the queued declines must be in flight too before the connection closes.
+    for (let next = queue.take(); next; next = queue.take()) {
+      await next.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
+    }
+    current?.abort.abort();
+    // Let the interrupted turn report back before the connection goes.
+    for (let i = 0; i < 50 && current; i++) await new Promise((r) => setTimeout(r, 100));
+    await engine.close();
+    client.close();
+  };
+
+  const rec = await replacement.connect(client,
     opts.tui
       ? { ...identity, concurrency: 1, mode: "tui", agent: opts.agent, cwd: dir, pid: process.pid }
       : { ...identity, concurrency: 1, mode: "headless", agent: opts.agent, access: access === "read-only" ? "read-only" : "write", cwd: dir, pid: process.pid },
@@ -167,21 +184,9 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
   // Name the session, not only "the running Codex session": with several open, the person must be
   // able to check which one was attached (#100).
   const where = opts.tui ? `answers in Codex session ${tuiThread} (${dir}; pass --thread <id> to use another)` : access;
-  log(`${opts.agent} barista ${rec?.address} ready (${where})`);
+  if (!replacement.pending) log(`${opts.agent} barista ${rec?.address} ready (${where})`);
   return {
     client,
-    stop: async () => {
-      stopped = true;
-      // Drain the waiters and await each decline: this stop then waits for the interrupted turn to
-      // report back, so the queued declines must be in flight too before the connection closes.
-      for (let next = queue.take(); next; next = queue.take()) {
-        await next.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
-      }
-      current?.abort.abort();
-      // Let the interrupted turn report back before the connection goes.
-      for (let i = 0; i < 50 && current; i++) await new Promise((r) => setTimeout(r, 100));
-      await engine.close();
-      client.close();
-    },
+    stop,
   };
 }

@@ -406,21 +406,21 @@ try {
   }
   // The installed pi/omp depend on the host, so the default `npm test` skips these cases and the
   // release gate runs them with the bundled extension: a model that calls write and MCP tools has no
-  // effect in a read-only member. #273: a skipped case is not a pass; a person can opt out with
+  // effect in a read-only member, and an open pi loads a new extension by itself. #273: a skipped case is not a pass; a person can opt out with
   // CAFE_RELEASE_SKIP_RUNTIMES=1, which is printed.
   // It tests this checkout's code, so a package from elsewhere (--from) says nothing about it.
-  if (!from) check("read-only members on the installed pi/omp", () => {
+  if (!from) check("read-only members and an update on the installed pi/omp", () => {
     const report = join(home, "readonly-runtime.json");
     try {
-      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/readonly-runtime.test.ts"], {
+      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/readonly-runtime.test.ts", "tests/self-reload-runtime.test.ts"], {
         cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1", CAFE_TEST_REPORT_FILE: report }, stdio: "pipe",
       });
     } catch (err) {
-      throw new Error(`read-only runtime tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);
+      throw new Error(`real-runtime tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);
     }
     const cases = JSON.parse(readFileSync(report, "utf8")).testResults.flatMap((f) => f.assertionResults);
     const real = cases.filter((c) => /^real (Pi|OMP)/.test(c.title));
-    assert(real.length === 2, `expected the 2 real-runtime cases, found ${real.length}`);
+    assert(real.length === 3, `expected the 3 real-runtime cases, found ${real.length}`);
     const notRun = real.filter((c) => c.status !== "passed");
     if (notRun.length && process.env.CAFE_RELEASE_SKIP_RUNTIMES === "1") {
       console.log(`  warning: CAFE_RELEASE_SKIP_RUNTIMES=1 — not run: ${notRun.map((c) => `${c.title} (${c.status})`).join("; ")}`);

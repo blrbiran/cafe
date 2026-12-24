@@ -1793,6 +1793,8 @@ export const InitializeParams = z.object({
   protocolVersion: z.number().int(),
   kind: ClientKind,
   token: z.string().optional(),
+  /** For kind=agent: when refused for its protocol, this client loads the new code by itself. */
+  replacesItself: z.boolean().optional(),
   /** For kind=daemon: the connecting Daemon's host and reachable URL. */
   host: z.string().optional(),
   /** The machine's permanent ID, authenticated by the TLS peer certificate. */

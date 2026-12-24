@@ -69,6 +69,24 @@ describe("cafe versions across Daemons", () => {
     expect(res.error.code).toBe("protocol_mismatch");
   });
 
+  // Round 187 (cross-version contract, item 9): a session on this machine learns that newer code is here.
+  it("names its protocol to a refused local agent, and counts only one that a person must restart", async () => {
+    const root = await startDaemon("vl", { config: { mode: "root" }, version: "0.9.0" });
+    running.push(root);
+    const hello = { protocolVersion: PROTOCOL_VERSION - 1, kind: "agent", token: "t0k", cafeVersion: "0.8.0" };
+    const stale = async () => ((await (await fetch(`http://${root.addr}/api/health`)).json()) as any).update?.staleSession;
+    const self = await rawInitialize(root.addr, { ...hello, replacesItself: true });
+    expect(self.error).toMatchObject({ code: "protocol_mismatch", issues: { protocolVersion: PROTOCOL_VERSION } });
+    expect(self.error.message).toContain("by itself");
+    expect(await stale()).toBeUndefined();
+    const newer = await rawInitialize(root.addr, { ...hello, protocolVersion: PROTOCOL_VERSION + 1 });
+    expect(newer.error.message).toContain("cafe daemon restart");
+    expect(await stale()).toBeUndefined();
+    const old = await rawInitialize(root.addr, hello);
+    expect(old.error.message).toContain("restart this session");
+    expect(await stale()).toMatchObject({ version: "0.8.0" });
+  });
+
   // #319 v10 B1 / Round 97: each protocol is a flag day; an older Host is refused, not served.
   it("refuses a protocol-1 peer", async () => {
     expect(PROTOCOL_VERSION).toBe(11);

@@ -42,7 +42,7 @@ export function updateLines(u: UpdateHealth | undefined): string[] {
   if (u.hold) lines.push(holdLine(u.hold));
   if (u.lastError && !u.hold) lines.push(`${hubCheckFailure(u.lastError)}; retrying by itself`);
   if (u.blocked) lines.push(`follows its hub by hand only: ${u.blocked.replace(/\n/g, "; ")}`);
-  if (u.staleSession) lines.push(`a terminal session here runs an older cafe${u.staleSession.version ? ` (${u.staleSession.version})` : ""}; restart pi, oh-my-pi and Claude Code sessions to load this one`);
+  if (u.staleSession) lines.push(`a terminal session here runs an older cafe${u.staleSession.version ? ` (${u.staleSession.version})` : ""}; restart that session to load this one (cafe cannot do it there: oh-my-pi, or a session opened with cafe 0.3.0 or older)`);
   return lines;
 }
 
@@ -55,7 +55,7 @@ export function updateCheck(u: UpdateHealth | undefined): DoctorCheck | undefine
     return { name: "update", level: "warn", detail: `the update to cafe ${u.hold.version} failed: ${u.hold.error ?? "see the daemon log"}`, next: "cafe update follow (retries it), or cafe update status" };
   }
   if (u?.staleSession) {
-    return { name: "update", level: "warn", detail: `a terminal session here runs an older cafe${u.staleSession.version ? ` (${u.staleSession.version})` : ""} and is refused`, next: "restart the pi, oh-my-pi and Claude Code sessions on this machine" };
+    return { name: "update", level: "warn", detail: `a terminal session here runs an older cafe${u.staleSession.version ? ` (${u.staleSession.version})` : ""} and is refused`, next: "restart oh-my-pi sessions, and pi or Claude Code sessions opened with cafe 0.3.0 or older; newer ones load it by themselves" };
   }
   return undefined;
 }

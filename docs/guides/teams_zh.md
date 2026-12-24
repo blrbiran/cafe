@@ -92,4 +92,4 @@ targets）；若上一轮有多个收件人可接续，请明确指定收件人�
   只有前门现在必须采取行动时才单独发通知。要写台账，需给 observer 独立
   目录和 `access: write`；Pi/OMP 写权限不受 `dir` 限制。
 
-线协议不同的 daemon 和客户端会拒绝连接。升级后，重启 daemon 和已经加载 Cafe 集成的会话。参见[跨协议升级](operations_zh.md#跨协议升级)。
+线协议不同的 daemon 和客户端会拒绝连接。升级后，已打开的 Pi 和 Claude Code 会话会自己加载新版本；oh-my-pi 会话需要重启。参见[跨协议升级](operations_zh.md#跨协议升级)。

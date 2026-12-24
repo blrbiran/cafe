@@ -2,6 +2,7 @@ import { basename, resolve } from "node:path";
 import { Command, Option } from "commander";
 import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { SupervisedWorker } from "@cafe/protocol/views";
+import { replacedItself } from "../self-replace.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
 import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, stoppedAgents, time, workerStartupText } from "../context.ts";
@@ -143,7 +144,7 @@ barista
   .action(async (o, command: Command) => {
     if (!BRIDGED_AGENTS.includes(o.agent)) throw usageError(command, `--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
     assertTuiAgent(command, o);
-    if (!process.env.CAFE_DAEMON) await ensureDaemon();
+    if (!process.env.CAFE_DAEMON && !replacedItself()) await ensureDaemon(); // see session-host
     if (o.member) process.env.CAFE_TEAM_MEMBER = o.member;
     if (o.teamDir) process.env.CAFE_TEAM_DIR = resolve(o.teamDir);
     const { stop } = await runBridge({

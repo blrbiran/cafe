@@ -31,6 +31,8 @@ export const PROTOCOL_VERSION = 11;
  *   8. A release declaring `cafe.handover: 1` has a launcher that runs `trial.to` in that PID, and a
  *      `daemon run` that takes over a `daemon.lock` holding its own PID, settles or promotes the trial,
  *      and on failure `execve`s `trial.fromBin daemon run <options>`.
+ *   9. Round 187: an agent hello may say `replacesItself: true` (read from the raw hello); a daemon's
+ *      refusal of an agent on its own machine carries `issues.protocolVersion`, its protocol number.
  */
 export const DEFAULT_PORT = 4777;
 

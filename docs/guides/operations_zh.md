@@ -93,7 +93,7 @@ open http://127.0.0.1:4777/
 1. **按需备份中心节点的 Home**：`cafe daemon backup`（写到 `<CAFE_HOME>/backups/<版本>-<时间>.db`，不会覆盖已有文件；`--to <文件>` 可换位置）。其余机器在更新自己之前会先复制自己的数据库。
 2. **升级中心节点**：安装新版本（`npm install -g @blrbiran/cafe`，或在检出里 `git pull && npm ci`），然后在它的终端里运行任意 `cafe` 命令。CLI 运行已安装的文件，所以它遇到的第一个旧 daemon 会被重启到新版本（stderr 会说明），然后继续执行。脚本、`--json` 或 agent 的 shell 会得到 `protocol_mismatch`，`next` 为 `… cafe daemon restart`。如果重启后的 daemon 仍是旧协议，说明这个 Home 的自启动任务运行的是另一份安装：从你想让它运行的 cafe 执行 `cafe daemon install`。
 3. **其余每台机器自己跟上**（通过加密网络加入）。它的 daemon 重新连上中心节点时，会通过已认证的连接（网络的 CA、固定的中心节点身份，加上本机自己的证书）取得中心节点正在运行的版本，并原地更新自己（见「升级与回退」）：中心节点协议变了就立即更新，否则等到本机没有 agent 在工作时再更新。在那台机器上 `cafe daemon status` 会说明它在做什么；`cafe update follow` 立即执行，也会重试在那里失败过的版本。之后这台机器上的每个 `cafe`、它的自启动任务和终端里的 pi/omp 会话都运行中心节点的版本。明文网络里则需要在每台机器上手动安装同一版本。
-4. **重启**每台机器上使用 Cafe 的 Pi、oh-my-pi 和 Claude Code 会话（它们加载的是旧扩展；被拒的会话会说明这一点，`cafe daemon status` 也会列出），重启 Connector，刷新 Web 页面。
+4. **已打开的会话**：Pi 和 Claude Code 会话、`cafe serve`、`cafe barista run` 会在空闲时自己加载新版本，对话保留。oh-my-pi 不能重新加载扩展，需要**重启**；用 cafe 0.3.0 或更早版本打开的会话也要重启一次（被拒的会话会说明这一点，`cafe daemon status` 也会列出）。重启 Connector，刷新 Web 页面。
 
 还停在协议 9 或更早版本的机器还不会自己跟上：在它上面手动安装一次新版本即可。不支持 Windows。
 

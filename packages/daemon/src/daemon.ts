@@ -395,11 +395,11 @@ function unknownChildCursor(threadId: string, beforeId: string): RpcError {
 }
 
 /** The fields of an `initialize` hello every protocol carries, read without its schema (Round 171). */
-type LooseHello = { token?: string; protocolVersion?: number; kind?: string; host?: string; cafeVersion?: string };
+type LooseHello = { token?: string; protocolVersion?: number; kind?: string; host?: string; cafeVersion?: string; replacesItself?: boolean };
 function looseHello(raw: unknown): LooseHello {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-  return { token: str(o.token), protocolVersion: typeof o.protocolVersion === "number" ? o.protocolVersion : undefined, kind: str(o.kind), host: str(o.host), cafeVersion: str(o.cafeVersion) };
+  return { token: str(o.token), protocolVersion: typeof o.protocolVersion === "number" ? o.protocolVersion : undefined, kind: str(o.kind), host: str(o.host), cafeVersion: str(o.cafeVersion), replacesItself: o.replacesItself === true };
 }
 
 /** #428: what a person does about a Root's refusal of this Host, by its code. */
@@ -1741,10 +1741,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (hello.protocolVersion !== PROTOCOL_VERSION) {
         this.noteProtocolRefusal(hello, certificate);
         // Round 172 (#27 A2, review I9): after an unattended update, a terminal session on this machine
-        // still runs the old extension. It hears what to do, and status counts it.
+        // still runs the old extension. Round 187: it loads the new one by itself when it can; one that
+        // cannot hears what to do, and status counts it.
         if (local && hello.kind === "agent") {
-          this.refusedSession = { at: Date.now(), ...(hello.cafeVersion ? { version: hello.cafeVersion } : {}) };
-          throw new RpcError("protocol_mismatch", `this session runs cafe ${hello.cafeVersion ?? "(older)"}, but this machine now runs cafe ${this.version}; restart this session to load it`);
+          const older = (hello.protocolVersion ?? 0) < PROTOCOL_VERSION;
+          if (older && !hello.replacesItself) this.refusedSession = { at: Date.now(), ...(hello.cafeVersion ? { version: hello.cafeVersion } : {}) };
+          throw new RpcError("protocol_mismatch", older
+            ? `this session runs cafe ${hello.cafeVersion ?? "(older)"}, but this machine now runs cafe ${this.version}; ${hello.replacesItself ? "it loads the new one by itself" : "restart this session to load it"}`
+            : `this session runs a newer cafe${hello.cafeVersion ? ` (${hello.cafeVersion})` : ""} than this machine's daemon (${this.version})\nnext: cafe daemon restart`, { protocolVersion: PROTOCOL_VERSION });
         }
         throw new RpcError("protocol_mismatch", this.mismatchMessage(hello));
       }

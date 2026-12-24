@@ -64,12 +64,25 @@ export interface AgentResumeStore {
   };
 }
 
+/** The refusal of a local daemon names its protocol (cross-version contract, item 9). */
+const newerProtocol = (err: unknown): boolean => {
+  const theirs = ((err as RpcError).issues as { protocolVersion?: unknown } | undefined)?.protocolVersion;
+  return typeof theirs === "number" && theirs > PROTOCOL_VERSION;
+};
+
 export interface ClientOptions {
   /** `host:port` of the Daemon; defaults to the local one. */
   daemon?: string;
   token?: string;
   /** Local storage for an explicitly managed Agent identity. */
   resumeStore?: AgentResumeStore;
+  /**
+   * For a holder that can load new code (a process that re-executes itself, an extension that reloads).
+   * When the daemon on this machine refuses this client because it speaks a newer protocol, the newer
+   * code is on this machine: redialling with the old code cannot work, so `replace` is called instead
+   * and this client stops. While `canReplace` is false it redials as for any other refusal.
+   */
+  outdated?: { canReplace(): boolean; replace(): void };
   /** Reconnect automatically and re-register (long-lived agents). */
   reconnect?: boolean;
   /** cafe release of this client, for the daemon's mismatch message. */
@@ -393,6 +406,7 @@ export class CafeClient {
       const generation = this.connectGeneration;
       const current = () => !gone && generation === this.connectGeneration && this.ws === ws;
       let retryOnConnect = false;
+      let replaced = false;
       peer.on(Methods.orderCancelled, (x: { orderId: string; threadId: string; by: string }) => {
         this.forgetQueuedOrder(x.orderId, x.threadId);
         for (const fn of this.cancelListeners) fn(x);
@@ -488,6 +502,7 @@ export class CafeClient {
             kind: "agent",
             token: this.opts.token,
             cafeVersion: this.opts.cafeVersion,
+            ...(this.opts.outdated?.canReplace() ? { replacesItself: true } : {}),
           });
           if (!current()) throw new Error("cafe connection closed");
           this.peer = peer;
@@ -576,6 +591,9 @@ export class CafeClient {
             this.resumeProof = newProof();
             this.identity = { ...this.identity, resumeAgentId: undefined };
             this.opts.resumeStore?.save({ agentId: "", proof: "", scope: "" });
+          } else if (code === "protocol_mismatch" && newerProtocol(err) && this.opts.outdated?.canReplace()) {
+            replaced = true;
+            this.opts.outdated.replace();
           } else if (code === "team_handover") {
             this.opts.log?.((err as Error).message);
           } else if (code === "member_already_online" || code === "agent_online") {
@@ -600,7 +618,7 @@ export class CafeClient {
           settled = true;
           reject(new Error(`cannot connect to cafe daemon at ${this.opts.daemon}`));
         }
-        if (this.opts.reconnect && !this.closedByUser && !retryOnConnect) {
+        if (this.opts.reconnect && !this.closedByUser && !retryOnConnect && !replaced) {
           const delay = Math.min(this.opts.reconnectMaxMs ?? defaultReconnectMaxMs(this.opts.daemon), 500 * 2 ** this.retry++);
           this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;

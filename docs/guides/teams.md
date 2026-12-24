@@ -137,4 +137,4 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
   own (for example `dir: ../<team>-notes` plus `cafe team trust-path`). A
   pi/omp observer with write access has the same tools as a developer and can access other directories under the same OS account. The [native Barista restrictions](agents.md#codex--claude-code-supervised-by-cafe) apply to Codex and Claude Code.
 
-Hosts and clients with different wire protocols refuse to connect. When upgrading, restart the daemon and any sessions that have the Cafe integration loaded. See [Upgrading across protocol versions](operations.md#upgrading-across-protocol-versions).
+Hosts and clients with different wire protocols refuse to connect. After an upgrade, open Pi and Claude Code sessions load the new version by themselves; restart open oh-my-pi sessions. See [Upgrading across protocol versions](operations.md#upgrading-across-protocol-versions).

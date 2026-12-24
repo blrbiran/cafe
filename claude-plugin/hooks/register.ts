@@ -57,13 +57,19 @@ async function handle($: EngineInterface, msg: HostMessage) {
   if (msg.type === 'none') {
     // Why this session does not answer; a .cafe the person has to repair is also shown in the status line.
     none = msg.reason
+    // The host can say this after it was connected: it loaded a new cafe, which cannot use the file.
+    socket = undefined
+    address = undefined
     if (msg.problem) $.ui.status(`☕ not registered: .cafe cannot be used (/${commandName ?? 'cafe-barista'})`)
+    else status($)
     return
   }
   if (msg.type === 'ready') {
     none = undefined
+    // Also a second time, from a host that loaded a new cafe: that one starts unpaused.
     socket = msg.socket
     address = msg.address
+    paused = false
   } else if (msg.type === 'status') {
     if (msg.address) address = msg.address
     paused = msg.paused

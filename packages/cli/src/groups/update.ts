@@ -140,5 +140,5 @@ async function sessionsLine(home: string): Promise<string> {
   if (current && piExtensionState(homedir(), current).otherEntry) {
     return "terminal pi sessions here still load the old release's extension: run cafe extension install (and cafe skill install) once, then restart them";
   }
-  return "restart the pi, oh-my-pi and Claude Code sessions on this machine to load it; new ones load it by themselves";
+  return "open pi and Claude Code sessions load it by themselves when they need it; restart open oh-my-pi sessions";
 }

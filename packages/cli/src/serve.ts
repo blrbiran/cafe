@@ -7,6 +7,7 @@ import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
 import { extractAttachments } from "./artifacts.ts";
 import { OrderQueue } from "./queue.ts";
+import { SelfReplacement } from "./self-replace.ts";
 
 /**
  * Ready-made commands for common agent CLIs. Each reads the prompt from stdin and prints the answer on stdout.
@@ -111,7 +112,9 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   const loaded = loadBaristaIdentity(dir);
   const { identity } = loaded;
 
-  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });
+  const replacement = new SelfReplacement({ idle: () => active === 0, stop: () => stop(), log });
+  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, outdated: replacement });
+  replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for a free slot.
   const queue = new OrderQueue();
   const running = new Map<string, () => void>(); // orderId → kill
@@ -175,7 +178,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   };
 
   const pump = () => {
-    while (active < (identity.concurrency ?? 1) && queue.length) {
+    while (!replacement.pending && active < (identity.concurrency ?? 1) && queue.length) {
       const next = queue.take()!; // stops the wait heartbeat; `run` takes over with its own
       void run(next.h);
     }
@@ -191,16 +194,15 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     log(`cancelled by ${by}: ${orderId}`);
   });
 
-  const rec = await client.connect({ ...identity, mode: "cli", agent: "command", command: commandLabel(opts.exec), cwd: dir, pid: process.pid });
-  log(`serving as ${rec?.address} with: ${opts.exec}`);
-  return {
-    client,
-    stop: () => {
-      queue.drain("barista is shutting down");
-      for (const kill of running.values()) kill();
-      client.close();
-    },
+  const stop = () => {
+    queue.drain("barista is shutting down");
+    for (const kill of running.values()) kill();
+    client.close();
   };
+
+  const rec = await replacement.connect(client, { ...identity, mode: "cli", agent: "command", command: commandLabel(opts.exec), cwd: dir, pid: process.pid });
+  if (!replacement.pending) log(`serving as ${rec?.address} with: ${opts.exec}`);
+  return { client, stop };
 }
 
 interface ExecResult {

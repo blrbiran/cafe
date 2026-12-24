@@ -7,6 +7,7 @@ import { CafeFileError, loadBaristaIdentity } from "@cafe/protocol/cafe-file";
 import { describeRosterChange, digestThreadLine, headlessDialogCancellationText } from "@cafe/protocol";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { OrderQueue } from "../queue.ts";
+import { SelfReplacement } from "../self-replace.ts";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { quoteShellArg } from "@cafe/protocol/shell";
 import { stoppedReason, transientError } from "./failure.ts";
@@ -124,7 +125,10 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   const { identity: baseIdentity } = loaded;
   const injectTimeoutMs = opts.injectTimeoutMs ?? (Number(process.env.CAFE_INJECT_TIMEOUT_MS) || 120_000);
 
-  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });
+  // A paused session is off the network; it is replaced once it is resumed, so it stays paused until then.
+  const replacement = new SelfReplacement({ idle: () => !current && !paused, stop: () => stop(), log });
+  const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, outdated: replacement });
+  replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for the session's current turn.
   const queue = new OrderQueue();
   /** Threads this session has answered in: their follow-ups need no repeated history. */
@@ -158,7 +162,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   };
 
   const pump = () => {
-    if (current || paused || stopped) return;
+    if (current || paused || stopped || replacement.pending) return;
     const next = queue.take(); // stops the wait heartbeat; `current` takes over with its own
     if (!next) return;
     const h = next.h;
@@ -220,7 +224,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       }
       if (!current) client.close();
     } else {
-      await client.connect(identity());
+      await replacement.connect(client, identity());
     }
     opts.send({ type: "status", address: client.record?.address, paused });
   };
@@ -287,27 +291,26 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   await new Promise<void>((ok, fail) => server.once("error", fail).listen(socket, () => ok()));
   chmodSync(socket, 0o600);
 
-  const rec = await client.connect(identity());
-  log(`${opts.agent} session ${rec?.address} ready in ${dir}`);
-  opts.send({ type: "ready", address: rec?.address ?? baseIdentity.name, socket });
-  ready = true;
-
-  return {
-    client,
-    socket,
-    stop: async () => {
-      if (stopped) return;
-      stopped = true;
-      for (let next = queue.take(); next; next = queue.take()) {
-        await next.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
-      }
-      if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
-      if (current) finish();
-      server.close();
-      if (existsSync(socket)) rmSync(socket, { force: true });
-      client.close();
-    },
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    for (let next = queue.take(); next; next = queue.take()) {
+      await next.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
+    }
+    if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
+    if (current) finish();
+    server.close();
+    if (existsSync(socket)) rmSync(socket, { force: true });
+    client.close();
   };
+
+  const rec = await replacement.connect(client, identity());
+  if (!replacement.pending) {
+    log(`${opts.agent} session ${rec?.address} ready in ${dir}`);
+    opts.send({ type: "ready", address: rec?.address ?? baseIdentity.name, socket });
+    ready = true;
+  }
+  return { client, socket, stop };
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {

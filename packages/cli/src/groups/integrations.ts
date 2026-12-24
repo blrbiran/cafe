@@ -10,6 +10,7 @@ import { findExecutable } from "../../../daemon/src/proc/executable.ts";
 import { homeLinkPaths, refreshHomeLinks } from "../home-links.ts";
 import { hostPaths } from "./maintenance.ts";
 import { PRESETS, presetCommand, serve } from "../serve.ts";
+import { replacedItself } from "../self-replace.ts";
 import {
   type ExtensionAction, type ExtensionOutcome, describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
   installPiExtension, ompExtensionState, piExtensionState, piSettingsPath, removePiExtension, summarizeProcessError, updateOmpExtension,
@@ -235,7 +236,7 @@ program
   .action(async (o, command: Command) => {
     const cmd = o.exec ?? (o.preset ? presetCommand(o.preset, !!o.write) : undefined);
     if (!cmd) throw usageError(command, `give --exec "<cmd>" or --preset ${Object.keys(PRESETS).join("|")}`);
-    await ensureDaemon();
+    if (!replacedItself()) await ensureDaemon(); // see session-host
     const { stop } = await serve({ exec: cmd, dir: o.dir, daemon: base().replace(/^https?:\/\//, ""), token: process.env.CAFE_TOKEN, timeoutMs: o.timeout });
     const quit = () => {
       stop();

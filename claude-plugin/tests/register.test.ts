@@ -252,3 +252,17 @@ test('a session that cannot answer says why, and a broken .cafe reaches the stat
   expect(JSON.stringify(again)).not.toContain('agentt')
   host.close()
 })
+
+test('a host that loaded a new cafe reports again: the session is unpaused, or no longer connected', async ($, on) => {
+  const host = fakeHost(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true } as any)
+  await settle()
+  await host.feed({ type: 'ready', address: 'w#1@mac', socket: '/tmp/s.sock' })
+  await $.command.run({ command: 'cafe-barista', args: 'off' } as any)
+  await host.feed({ type: 'ready', address: 'w#2@mac', socket: '/tmp/t.sock' })
+  expect(host.statuses.at(-1)).toContain('w#2@mac')
+  await host.feed({ type: 'none', reason: 'the new cafe refuses this file' })
+  const out = await $.command.run({ command: 'cafe-barista', args: '' } as any)
+  expect(JSON.stringify(out)).toContain('refuses this file')
+  host.close()
+})

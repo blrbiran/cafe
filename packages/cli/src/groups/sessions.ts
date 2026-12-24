@@ -2,6 +2,7 @@ import { Command } from "commander";
 import type { HostMessage } from "../bridge/session-host.ts";
 
 import { base, ensureDaemon } from "../context.ts";
+import { replacedItself } from "../self-replace.ts";
 
 /** Round 92 (#319 v9 E2): the `sessions` commands, registered by main.ts in their original order. */
 export function registerSessions(program: Command): void {
@@ -35,7 +36,8 @@ program
     setInterval(() => {
       if (process.ppid !== parent) void quit();
     }, 2000).unref();
-    if (!process.env.CAFE_DAEMON) await ensureDaemon();
+    // A session that replaced itself redials: an update can still be in progress.
+    if (!process.env.CAFE_DAEMON && !replacedItself()) await ensureDaemon();
     ({ stop } = await (await import("../bridge/session-host.ts")).runSessionHost({
       agent: o.agent,
       dir: o.dir,

@@ -17,6 +17,7 @@ import { discoverRoster } from "./roster.ts";
 import { objectParams, strictTool, strictToolProblem } from "./params.ts";
 import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
+import { selfReload, typing } from "./self-reload.ts";
 import { ownGroups, reapRunGroups } from "./reap.ts";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
@@ -1048,7 +1049,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   async function drain(): Promise<void> {
     const c = client;
-    if (shuttingDown || draining || current || !c) return;
+    if (shuttingDown || draining || current || !c || reload.pending) return;
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
@@ -1408,6 +1409,22 @@ export default function cafe(pi: ExtensionAPI) {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
+  const reload = selfReload(pi, {
+    // The daemon starts a supervised worker again itself.
+    supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
+    ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef),
+    status: (text) => setUiStatus(`☕ cafe: ${text}`),
+    before: () => {
+      // A reload registers anew, so answers this session still waits for do not come by themselves.
+      const waiting = [...asked].map(([threadId, entry]) => `cafe_result({ threadId: "${threadId}", orderId: "${entry.orderId}" })`);
+      if (waiting.length) pi.sendMessage({
+        customType: "cafe-note",
+        content: `☕ Cafe loaded its new version in this session. Answers to questions asked before that do not arrive by themselves. Read them with ${waiting.slice(0, 10).join(", ")}.`,
+        display: true,
+      }, { triggerTurn: false });
+    },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     ctxRef = ctx;
     startupError = undefined;
@@ -1433,7 +1450,8 @@ export default function cafe(pi: ExtensionAPI) {
       role = identity.role;
       anonymousCustomer = file === undefined;
       const addr = daemonAddr();
-      const ready = await ensureDaemon(addr, undefined, attempt.controller.signal);
+      // After a self-reload the update can still be restarting the daemon: the client redials.
+      const ready = reload.reloaded() || await ensureDaemon(addr, undefined, attempt.controller.signal);
       if (startup !== attempt) return;
       if (!ready) {
         startupError = "daemon unreachable";
@@ -1441,7 +1459,7 @@ export default function cafe(pi: ExtensionAPI) {
         return;
       }
       // A reconnect that keeps failing must be visible: the status line used to keep the old address.
-      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => setUiStatus(`☕ cafe: ${m}`) });
+      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => { if (!reload.pending) setUiStatus(`☕ cafe: ${m}`); }, outdated: reload.outdated });
       attempt.client = c;
       c.onOrder((h) => {
         if (shuttingDown) return;
@@ -1537,6 +1555,7 @@ export default function cafe(pi: ExtensionAPI) {
       });
       c.onCancel(onCancelled);
       c.onConnect((rec) => {
+        reload.connected();
         if (anonymousCustomer) setUiStatus("☕ cafe: customer (no .cafe)");
         else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
@@ -1592,7 +1611,7 @@ export default function cafe(pi: ExtensionAPI) {
           setUiStatus(`☕ cafe: ${(err as Error).message} — retrying`);
         } else {
           startupError = `cannot connect to the cafe daemon at ${addr}: ${(err as Error).message}`;
-          setUiStatus(`☕ cafe: ${(err as Error).message}`);
+          if (!reload.pending) setUiStatus(`☕ cafe: ${(err as Error).message}`);
           c.close();
         }
       }
@@ -1617,6 +1636,7 @@ export default function cafe(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    reload.stop();
     const c = client;
     const startupAttempt = startup;
     startup = undefined;
