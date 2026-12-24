@@ -78,7 +78,7 @@ targets）；若上一轮有多个收件人可接续，请明确指定收件人�
 
 成员注册时会在返回值里收到一份 **team playbook**（自己的职责、名册、怎么派单/
 汇报/追问）。`.cafe` 名册变化时，在线成员会收到一条简短的 `team/roster` 注记
-——不是 Order，也不会触发一个 turn。`cafe team stop` 只停 worker，名册保留。它会列出这些成员留下的仍在运行的程序（例如预览服务），但不会替你结束。
+——不是 Order，也不会触发一个 turn。`cafe team stop` 只停 worker，名册保留。它会列出已停止的后台成员留下的、还能找到的程序（例如预览服务），但不会结束它们，因为可能有人正在用。`cafe team sync`、`cafe team remove` 和 `cafe barista stop` 也会列出；之后在 `cafe doctor` 和团队页还能看到。有些程序 Cafe 看不到，例如 macOS 上的系统自带程序（如 shell 循环）。
 
 - `escalate`：Barista 可以就“正在处理的那张单”向当前 Order 的发单方追问。这会创建同一
   channel 下、带 `parentThreadId` 的子 Thread，绝不退回路由或隐式广播。

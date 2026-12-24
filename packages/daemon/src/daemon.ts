@@ -3170,13 +3170,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return true;
   }
 
-  async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number }> {
+  async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number; rosterDirs: string[] }> {
     const key = rosterKey({ host: this.host, team: teamName, channel });
     const sup = this.supervisor;
     const owner = this.rosterOwnerOf(key);
     const dirs = new Set(sup?.syncedRosters().filter(({ spec }) => spec.name === teamName && spec.channel === channel).map(({ rosterDir }) => rosterDir));
     if (owner) dirs.add(owner);
-    const remove = async (): Promise<{ removed: number; stopped: number }> => {
+    const remove = async (): Promise<{ removed: number; stopped: number; rosterDirs: string[] }> => {
       const live = [...this.local.values()].filter((record) => record.team === teamName && record.teamChannel === channel);
       const terminals = live.filter((record) => record.mode === "tui").map((record) => record.member ?? record.name);
       if (terminals.length) throw new RpcError("conflict", `team ${teamName} has terminal members open: ${terminals.join(", ")}; close those terminals first`);
@@ -3195,7 +3195,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const record of live) this.dropAgent(record.agentId);
       sup?.dropTeamRecords(teamName, channel);
       this.removingTeams.delete(key);
-      return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0) };
+      return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0), rosterDirs: [...dirs] };
     };
     let operation = remove;
     if (sup) for (const dir of [...dirs].sort().reverse()) {
@@ -3960,7 +3960,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; ${next}`);
       }
       if (open && !p.replaceOrderId) {
-        throw new RpcError("thread_busy", `the previous question in this thread is still open; wait or run \`cafe cancel ${prior.threadId}\``);
+        throw new RpcError("thread_busy", `the previous question in this thread is still open; wait, run \`cafe cancel ${prior.threadId}\`, or put a new question in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
       }
       if (open) {
         const ownsOpen = peer

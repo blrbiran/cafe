@@ -1,11 +1,14 @@
 import { isOrchestratorDuty } from "@cafe/protocol";
 import { useEffect, useState } from "react";
 import { api, type LeftoverProcess, type TeamView } from "../api.ts";
+import { stamp } from "../format.ts";
 import { useT } from "../i18n.ts";
 import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
 import { backgroundControls } from "../teams.ts";
 import { openComposer, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
+
+const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
 export function TeamsPage() {
@@ -48,6 +51,21 @@ export function TeamsPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [team]);
 
+  /** #553: what this machine's stopped members left running; without `processes`, not known. */
+  const [leftover, setLeftover] = useState<{ key: string; processes?: LeftoverProcess[] }>();
+  // Read again when the drawer opens and when a member starts or stops, not with every status change.
+  const runs = team && team.host === host ? `${keyOf(team)} ${team.roster.map((m) => m.run ?? "").join()}` : undefined;
+  useEffect(() => {
+    setLeftover(undefined);
+    if (!runs || !team) return;
+    let alive = true;
+    const key = keyOf(team);
+    api.leftovers(team.team, team.channel).then((processes) => alive && setLeftover({ key, processes }), () => alive && setLeftover({ key }));
+    return () => {
+      alive = false;
+    };
+  }, [runs]);
+
   const openChannel = (x: TeamView) => {
     setChannel(x.channel);
     navigate({ page: "feed", filter: "all", channel: x.channel });
@@ -61,13 +79,9 @@ export function TeamsPage() {
   // #252: a stale roster (old team, nobody online) had no way out of the Web UI.
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ key: string; text: string }>();
-  /** #553: what the members stopped here left running. */
-  const [leftover, setLeftover] = useState<{ key: string; processes?: LeftoverProcess[] }>();
-  const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
   const act = async (x: TeamView, run: () => Promise<unknown>) => {
     setBusy(true);
     setFailure(undefined);
-    setLeftover(undefined);
     try {
       await run();
     } catch (err) {
@@ -79,8 +93,7 @@ export function TeamsPage() {
   const reload = async () => setTeams(await api.teams());
   // #551: no confirmation. The roster stays, and the other button undoes it.
   const stopTeam = (x: TeamView) => act(x, async () => {
-    const { leftover } = await api.stopTeam(x.team, x.channel);
-    setLeftover({ key: keyOf(x), processes: leftover });
+    await api.stopTeam(x.team, x.channel);
     await reload();
   });
   const startTeam = (x: TeamView) => act(x, async () => { await api.startTeam(x.team, x.channel); await reload(); });
@@ -193,12 +206,12 @@ export function TeamsPage() {
             {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {failure?.key === keyOf(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
-            {leftover?.key === keyOf(team) && !leftover.processes && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
+            {leftover?.key === keyOf(team) && !leftover.processes && controls?.start && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
             {leftover?.key === keyOf(team) && !!leftover.processes?.length && (
               <div role="status" className="text-xs">
                 <p className="m-0">{t.teamLeftover}</p>
                 <ul className="mono m-0 pl-4">
-                  {leftover.processes.map((p) => <li key={p.pid}>{p.pid} · {p.command} · {p.member}</li>)}
+                  {leftover.processes.map((p) => <li key={p.pid}>{p.pid} · {p.command} · {p.member} · {t.teamLeftoverSince(stamp(p.startedAt))}</li>)}
                 </ul>
               </div>
             )}

@@ -113,7 +113,11 @@ A registering member receives a **team playbook** (its duty, the roster, how
 to assign/report/escalate) in the registration result. When `.cafe` membership
 changes, online members get one short `team/roster` note — not an Order and
 not a turn. `cafe team stop` only stops workers; the roster stays.
-It lists programs the stopped members left running, such as a preview server, and does not end them.
+It lists the programs it finds that stopped background members left running, such as a
+preview server, and does not end them: someone may still be using one. `cafe team sync`,
+`cafe team remove` and `cafe barista stop` do the same, and `cafe doctor` and the Teams
+page show them later. Cafe cannot see every program; on macOS it misses system programs
+such as a shell loop.
 
 - `escalate`: a Barista can ask the sender of the Order it is handling a
   clarifying question. It creates a linked sub-Thread in the same channel and

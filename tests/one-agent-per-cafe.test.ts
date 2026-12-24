@@ -160,7 +160,7 @@ describe("resume includes the directory (§2.2)", () => {
     for (const label of ["red team/mon", "red team/dev", "green/mon", `green/.. (roster: ${green}; cwd: ${join(green, "work")})`, `${plain}#1`]) expect.soft(list.stdout).toContain(label);
     expect.soft(refused.status, refused.stdout).toBe(1);
     expect(refused.stderr).toMatch(/team roster[\s\S]*cafe team stop/);
-    expect(stop.body).toEqual({ team: "red", channel: "red", stopped: 1, members: ["mon"], stillOnline: [], leftover: [] });
+    expect(stop.body).toEqual({ team: "red", channel: "red", stopped: 1, members: ["mon"], stillOnline: [] });
     expect(remaining.body).toEqual(expect.arrayContaining([
       expect.objectContaining({ rosterDir: red, member: "dev", running: true }),
       expect.objectContaining({ rosterDir: green, member: "mon", running: true }),
@@ -179,7 +179,7 @@ describe("resume includes the directory (§2.2)", () => {
     const team = readCafeFile(join(root, ".cafe")).team!;
     const orch = await barista(d.addr, identity("orch", { mode: "tui", member: "orch", team: "shop", teamChannel: "shop", channels: ["shop"], cwd: join(root, "a"), memberLaunchHash: memberLaunchHash(root, team, team.members[0]!) }));
     cleanup.push(() => orch.client.close());
-    expect((await call("POST", "/api/team-stop", { team: "shop", channel: "shop", members: ["orch"] })).body).toEqual({ team: "shop", channel: "shop", stopped: 0, members: [], stillOnline: ["orch"], leftover: [] });
+    expect((await call("POST", "/api/team-stop", { team: "shop", channel: "shop", members: ["orch"] })).body).toEqual({ team: "shop", channel: "shop", stopped: 0, members: [], stillOnline: ["orch"] });
     expect(sup.syncedRosters()[0]!.run?.orch).not.toBe("stopped");
     expect((await call("POST", "/api/team-stop", { rosterDir: root })).body).toMatchObject({ members: ["dev"], stillOnline: ["orch"] });
     expect((await call("POST", "/api/team-stop", { rosterDir: join(root, "a") })).body.error).toBe("not_found");

@@ -13,8 +13,9 @@ import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionS
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 import { CliError, PlainCliError, splitNext } from "../errors.ts";
 import { usageError } from "../usage.ts";
+import { leftoverLines, readLeftover } from "../leftover.ts";
 
-import type { LeftoverProcess, SupervisedWorker } from "@cafe/protocol/views";
+import type { SupervisedWorker } from "@cafe/protocol/views";
 import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time, workerStartupText } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
@@ -426,18 +427,15 @@ team
     await ensureDaemon();
     await requireProtocol();
     const { rosterDir, names } = await locateRoster(o, "stop", args);
-    const r = await api<{ team?: string; stopped: number; members: string[]; stillOnline: string[]; leftover?: LeftoverProcess[] }>("/api/team-stop", {
+    const r = await api<{ team?: string; stopped: number; members: string[]; stillOnline: string[] }>("/api/team-stop", {
       method: "POST", body: JSON.stringify({ rosterDir, ...(names.length ? { members: names } : {}) }),
     });
+    const leftover = await readLeftover({ rosterDirs: [rosterDir] });
     out([
       `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "no background member to stop"}`,
       ...(r.stillOnline.length ? [`still open in a terminal: ${r.stillOnline.join(", ")} (close it there)`] : []),
-      ...(!r.leftover ? ["could not check whether they left anything running"] : r.leftover.length ? [
-        "still running, started by a stopped member (Cafe stops agents, not what they started):",
-        ...r.leftover.map((p) => `  ${p.pid}  ${p.command}  (${p.member})`),
-        `next: if you do not need them, kill ${r.leftover.map((p) => p.pid).join(" ")}`,
-      ] : []),
-    ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline, ...(r.leftover ? { leftover: r.leftover } : {}) });
+      ...leftoverLines(leftover),
+    ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline, ...(leftover ? { leftover } : {}) });
   });
 team
   .command("sync [team]")
@@ -480,7 +478,9 @@ team
       ...(result.started?.length ? [`started: ${result.started.join(", ")}`] : []),
       ...(result.notStarted ?? []).map((n) => `could not start ${n.member}: ${n.reason}`),
     ];
-    out(lines.join("\n"), result);
+    // Only a sync that stopped someone can leave something new behind.
+    const leftover = result.stopped?.length || result.restarted?.length ? await readLeftover({ rosterDirs: [rosterDir] }) : [];
+    out([...lines, ...leftoverLines(leftover)].join("\n"), { ...result, ...(leftover ? { leftover } : {}) });
   });
 team
   .command("relocate <oldRosterDir> <newRosterDir>")
@@ -502,7 +502,8 @@ team
     const lines = [`relocated ${oldSpec.name} (#${oldSpec.channel}) from ${source} to ${destination}`,
       ...(result.staleTuiReservations.length ? [`old terminal scopes remain reserved: ${result.staleTuiReservations.map((entry) => `${entry.member} ${entry.path} (${entry.reservationId})`).join(", ")}`] : []),
       ...(result.publishPending ? ["local relocation is complete; roster publication is pending"] : [])];
-    out(lines.join("\n"), result);
+    const leftover = await readLeftover({ rosterDirs: [source] });
+    out([...lines, ...leftoverLines(leftover)].join("\n"), { ...result, ...(leftover ? { leftover } : {}) });
   });
 team
   .command("context")
@@ -566,11 +567,12 @@ team
     await ensureDaemon();
     await requireProtocol();
     const host = o.host ?? (await api<{ host: string }>("/api/health")).host;
-    const r = await api<{ removed?: number; stopped?: number; alreadyRemoved?: boolean; releasedPins?: number }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
+    const r = await api<{ removed?: number; stopped?: number; alreadyRemoved?: boolean; releasedPins?: number; rosterDirs?: string[] }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
     // #264: deleting an already deleted team is a success, not an error.
-    out(r.alreadyRemoved
+    const leftover = r.stopped && r.rosterDirs?.length ? await readLeftover({ rosterDirs: r.rosterDirs }) : [];
+    out([r.alreadyRemoved
       ? `team ${name} on ${host} was already removed${r.releasedPins ? `; released ${r.releasedPins} directory pin(s), so \`cafe team prune\` can clear it` : " (nothing to do)"}`
-      : `removed team ${name} on ${host}${r.stopped ? `; stopped ${r.stopped} supervised member worker(s)` : ""}`, r);
+      : `removed team ${name} on ${host}${r.stopped ? `; stopped ${r.stopped} supervised member worker(s)` : ""}`, ...leftoverLines(leftover)].join("\n"), { ...r, ...(leftover ? { leftover } : {}) });
   });
 team
   .command("prune")

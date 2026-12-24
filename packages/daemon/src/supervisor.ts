@@ -366,6 +366,7 @@ export class Supervisor {
   private readonly quickExitMs: number;
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   private readonly onMemberLeft?: (file: string, reason: string) => boolean;
+  private readonly home: string;
   private readonly files: MemberFiles;
   private readonly trustUnverifiedRuntime: boolean;
   private shuttingDown = false;
@@ -384,6 +385,7 @@ export class Supervisor {
     this.quickExitMs = opts.quickExitMs ?? 30_000;
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
     this.onMemberLeft = opts.onMemberLeft;
+    this.home = opts.home;
     this.files = new MemberFiles(opts.home);
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = workerBaseEnv({ addr: opts.daemonAddr, graceMs: this.graceMs });
@@ -654,7 +656,8 @@ export class Supervisor {
     const members = member === undefined ? this.backgroundMembers(dir) : [member];
     this.markTeamLeft(dir, members, why);
     const stopped = this.killTeam(dir, member);
-    await this.teamGroupsGone(dir, member === undefined ? undefined : [member]);
+    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!member || group.member === member));
+    await Promise.all(groups.map(([pid]) => waitGone(pid, this.graceMs + 500)));
     const pending = this.hasRetiringTeamGroup(dir, member);
     if (!pending) await Promise.all(members.map((name) => this.leaving.get(teamIdentity(dir, name))));
     return { stopped, pending };
@@ -718,12 +721,6 @@ export class Supervisor {
   /** After Order recovery: members stopped by a daemon that ended before it could finish. */
   finishLeaving(): void {
     for (const identity of this.files.allLeft()) this.finishLeave(identity);
-  }
-
-  /** Wait until the stopped workers of a roster (or of these members) have exited, at most the grace. */
-  private async teamGroupsGone(dir: string, members?: readonly string[]): Promise<void> {
-    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!members || members.includes(group.member)));
-    await Promise.all(groups.map(([pid]) => waitGone(pid, this.graceMs + 500)));
   }
 
   restoreTeamMember(rosterDir: string, name: string): void {
@@ -1553,16 +1550,12 @@ export class Supervisor {
   }
 
   /**
-   * What these just stopped members left running (#553); `undefined` when that is not known. Their
-   * own process groups end first, so a command the runtime is about to end is not listed.
+   * The programs that outlived the background agents that started them (#553); `undefined` when that is
+   * not known. Agents told to stop end first, so a command their runtime is about to end is not listed.
    */
-  async leftover(rosterDir: string, members: readonly string[]): Promise<LeftoverProcess[] | undefined> {
-    if (!members.length) return [];
-    const dir = canonicalPathOrMissing(rosterDir);
-    await this.teamGroupsGone(dir, members);
-    const found = await leftoverProcesses(dir, members, this.env.CAFE_DAEMON!);
-    // Started again meanwhile: its processes are at work.
-    return found?.filter(({ member }) => !this.workers.some((w) => w.rosterDir === dir && w.member === member));
+  async leftovers(): Promise<LeftoverProcess[] | undefined> {
+    await Promise.all([...this.stoppingIdentities.keys()].map((pid) => waitGone(pid, this.graceMs + 500)));
+    return leftoverProcesses(this.home, new Map(this.workers.flatMap((w) => (this.live(w) ? [[identityOf(w), w.child!.pid!] as const] : []))));
   }
 
   holdAfterSafetyStop(rosterDir: string, member: string): void {
@@ -2020,6 +2013,8 @@ export class Supervisor {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
       } : {}),
+      // Where the agent belongs, for `leftoverProcesses`: encoded, as a path may hold a space.
+      CAFE_AGENT_DIR: encodeURIComponent(w.rosterDir ?? w.spec.dir),
       CAFE_AGENT_RESUME_FILE: this.files.state(identityOf(w)),
       ...(runtime && w.spec.access !== "workspace-write" ? { CAFE_READONLY_TOOLS: READONLY_TOOLS[runtime] } : {}),
     });
