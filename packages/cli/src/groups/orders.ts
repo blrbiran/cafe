@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Command, Option } from "commander";
 import { checkAskJsonSize, readAskBodyFile } from "../ask-body.ts";
-import { DEFAULT_CHANNEL, MAX_TIMER_MS, orderDeliveryFailure, type ReportReceipt, type RoutingDecision, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, MAX_TIMER_MS, orderDeliveryFailure, type ReportReceipt, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { channelWithoutHash } from "@cafe/protocol/names";
 import { integerOption, secondsOption } from "../numeric-options.ts";
 import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
@@ -30,7 +30,7 @@ program
   .addOption(new DependentOption("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)").conflicts(["thread", "broadcast"]).needs("to", "parentThread"))
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
-  .addOption(new DependentOption("--replace", "with --thread: cancel the thread's still-open question and ask this one instead").needs("thread"))
+  .addOption(new DependentOption("--replace", "with --thread: put this question in the place of the thread's still-open one, which is cancelled even if it has started; its files stay unless you attach others").needs("thread"))
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")
   .option("--deadline <ms>", "broadcast collection deadline", integerOption(1, MAX_TIMER_MS))
@@ -80,6 +80,7 @@ program
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
     const health = await requireProtocol();
     let replaceOrderId: string | undefined;
+    const warnings: string[] = [];
     if (o.replace) {
       // Replacing needs exact Order authorization, which only the daemon holding the Thread has.
       if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "replacing an Order works only on the machine that holds its Thread\nnext: run cafe ask --replace there");
@@ -90,7 +91,6 @@ program
     // same Thread, not a new sub-Thread.
     let parentOrderId = o.parent as string | undefined;
     let parentThreadId = o.parentThread as string | undefined;
-    const warnings: string[] = [];
     // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a
     // junk channel behind. Say plainly that this creates it unless it already exists.
     const channel = o.channel ? channelWithoutHash(o.channel) : undefined;
@@ -137,6 +137,12 @@ program
     const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision }>("/api/orders", {
       method: "POST", headers, redirect: "error", body: payload,
     });
+    if (replaceOrderId && !attachments.length) {
+      // The new Order's creation is the newest turn, so the ordinary page holds it.
+      const events = await api<{ events: ThreadEnvelope[] }>(`/api/threads/${encodeURIComponent(o.thread)}`).then((t) => t.events, () => []);
+      const files = events.flatMap(({ event: e }) => (e.type === "order.replaced" && e.order.orderId === res.orderId ? e.order.attachments ?? [] : []));
+      if (files.length) warnings.push(`the files of the replaced question stay with the new one: ${files.map((a) => a.name).join(", ")}`);
+    }
     const receipt: AskReceipt | undefined = jsonOut() && res.threadId && res.orderId ? {
       threadId: res.threadId, orderId: res.orderId,
       bodyBytes: Buffer.byteLength(body), bodySha256: createHash("sha256").update(body).digest("hex"),

@@ -10,6 +10,20 @@ const ORIGIN = "COALESCE(origin_host, event_host_id, host)";
 export const THREAD_HISTORY_PREDICATE = `type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
   OR (type = 'order.overridden' AND final = 1)`;
 
+/**
+ * The newest rows of a Thread's prompt history. Round 193: a replaced Order is left out here and not by
+ * the caller, so edits do not use up the limit. The second parameter is an Order whose replacement is
+ * being made and is not recorded yet.
+ */
+export const HISTORY_ROWS_SQL = `SELECT seq, json FROM events WHERE thread_id = ?
+  AND (${THREAD_HISTORY_PREDICATE})
+  AND NOT (type IN ('order.created', 'order.replaced')
+    AND (order_id IS ? OR EXISTS (SELECT 1 FROM events AS later WHERE later.previous_order_id = events.order_id AND later.thread_id = events.thread_id))
+    AND NOT EXISTS (SELECT 1 FROM events AS said WHERE said.thread_id = events.thread_id AND said.order_id = events.order_id AND said.final_answer = 1)
+    AND NOT EXISTS (SELECT 1 FROM events AS said WHERE said.order_id = events.order_id AND said.type IN ('order.final-accepted', 'order.overridden')
+      AND (said.type = 'order.final-accepted' OR said.final = 1)))
+  ORDER BY seq DESC LIMIT ?`;
+
 export interface HistoryKey { threadId: string; seq: number }
 export interface HistoryCandidate extends HistoryKey { orderId: string; legacyCreation: boolean }
 

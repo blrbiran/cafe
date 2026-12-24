@@ -323,8 +323,10 @@ Options:
                               else default)
   --collect <mode>            any (first answer wins) or all (wait for every
                               target) (default: "any")
-  --replace                   with --thread: cancel the thread's still-open
-                              question and ask this one instead
+  --replace                   with --thread: put this question in the place of
+                              the thread's still-open one, which is cancelled
+                              even if it has started; its files stay unless you
+                              attach others
   --async                     return the thread id immediately
   --notice                    send a Notice (no reply expected)
   --deadline <ms>             broadcast collection deadline

@@ -14,7 +14,7 @@ import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation }
 import { StorageConflict } from "./store/errors.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
-import type { InboxView, SnapshotView } from "@cafe/protocol/views";
+import type { InboxView, SnapshotView, ViewerFacts } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -3944,6 +3944,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError(principal?.kind === "agent" || peer ? "not_a_target" : "not_owner", "linked work requires the parent recipient or its human owner");
     }
     let replacing: Tracking | undefined;
+    if (p.replaceQueuedOnly && !p.replaceOrderId) throw new RpcError("bad_request", "replaceQueuedOnly needs replaceOrderId");
+    const assertNotStarted = () => {
+      if (!p.replaceQueuedOnly || !prior || this.metaOf(prior.threadId)?.queued) return;
+      throw new RpcError("order_started", `the request is not waiting in a queue (any more), so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
+    };
     if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", "the Order selected for replacement is no longer current");
     if (prior) {
       const tracked = this.tracking.get(prior.orderId);
@@ -3969,6 +3974,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             ? this.store.getKv<string>(`connector-owner:${open.order.orderId}`) === principal.principalId
             : this.ownsCancellation(open.order, ownerKey);
         if (!ownsOpen || open.order.from.host !== this.host) throw new RpcError("not_order_owner", "only the requester can replace this Order");
+        assertNotStarted();
         replacing = open;
       } else if (openElsewhere) {
         throw new RpcError("thread_busy", `the previous Order may still be open on its originating Host; verify or cancel it there before following up`);
@@ -4034,7 +4040,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       preRouted = this.explicitDecision(probe);
       if (!preRouted.targets.length) refuse(preRouted);
     }
-    const requested = p.attachments?.length ? p.attachments : undefined;
+    // A replacement changes the words; the files (and the deadline) stay unless it names its own.
+    const named = p.attachments ?? replacing?.order.attachments;
+    const requested = named?.length ? named : undefined;
     // #397: a new linked Thread names its parent's Home, so a Root that cannot derive the parent still
     // routes it there. Follow-ups and ordinary Orders carry nothing.
     const linkParentThreadId = p.escalate ? effectiveParentThreadId ?? parent?.threadId : effectiveParentThreadId;
@@ -4075,10 +4083,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(task ? { task } : {}),
       chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],
       depth,
-      deadlineMs: p.deadlineMs,
+      deadlineMs: p.deadlineMs ?? replacing?.order.deadlineMs,
       createdAt: Date.now(),
       turn: prior ? prior.turns + 1 : 1,
-      history: prior ? this.history(prior) : [],
+      history: prior ? this.history(prior, replacing?.order.orderId) : [],
     };
     // Check an explicit destination before consuming uploads or staging this Order. A refusal on
     // a new Thread leaves nothing the caller would need to clean up.
@@ -4142,6 +4150,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           !this.store.threads.isCurrentOrder(threadId, replacing.order.orderId)) {
         throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
       }
+      assertNotStarted();
       if (Date.now() >= replacementDeadlineAt!) throw new RpcError("replacement_unroutable", "the replacement expired during preflight");
       for (const { assignment } of prepared) {
         const { targetAgentId, targetHostId, bodyHash } = assignment;
@@ -4668,23 +4677,33 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Earlier turns of a Thread, oldest first, bounded for prompt size. */
-  private history(meta: ThreadMeta): Order["history"] {
+  private history(meta: ThreadMeta, replacing?: string): Order["history"] {
     const out: Order["history"] = [];
     // #319 v18 §3.B.2: the rows history can return come from three partial indexes (schema v10).
     // Paging the Thread and decoding every reply cost 30.9 ms on a 5,000-reply Thread, on every
     // follow-up; this is a seek plus a short scan.
-    const events = this.store.readHistoryEvents(meta.file, 12);
+    const events = this.store.readHistoryEvents(meta.file, 12, replacing);
+    const asked: { entry: Order["history"][number]; orderId: string }[] = [];
+    const answered = new Set<string>();
     for (const env of events) {
       const ev = env.event;
       if (ev.type === "order.created" || ev.type === "order.replaced") {
         out.push({ from: ev.order.from.address, role: "customer", text: compactHistoryText(ev.order.body) });
+        asked.push({ entry: out.at(-1)!, orderId: env.orderId });
       } else {
         const reply = orderReplyView(ev);
         if (!reply?.final) continue;
+        answered.add(env.orderId);
         const speaker = this.registry.get(reply.agentId)?.address ?? reply.agentId;
         const text = reply.source === "operator" ? `[operator override for ${speaker} — not the Barista's own words] ${reply.text}` : reply.text;
         out.push({ agentId: reply.agentId, from: speaker, role: "barista", text: compactHistoryText(text) });
       }
+    }
+    // Without this a cancelled request reads like one that still waits for its answer.
+    for (const { entry, orderId } of asked) {
+      if (answered.has(orderId)) continue;
+      const close = this.closingEvent(meta.threadId, orderId)?.event;
+      if (close?.type === "order.closed" && close.status === "cancelled") entry.text = `[Cancelled before it was answered. Do not do it unless the new message asks for it.]\n${entry.text}`;
     }
     return out;
   }
@@ -6341,13 +6360,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Spec 2026-12-19 one person §4.3: what this owner credential may do on a conversation, by the
    * predicates `cancel` and `stopTask` authorize with, so the Web never offers a refused action.
    */
-  viewerOf(meta: ThreadMeta, ownerKey: string): { cancel: boolean; stop: boolean; stopHost?: string } {
+  viewerOf(meta: ThreadMeta, ownerKey: string): ViewerFacts {
     const current = meta.orderId ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
     const cancel = !!current && current.from.host === this.host && this.controls(current, ownerKey);
+    const replace = !!current && current.from.host === this.host && this.ownsCancellation(current, ownerKey);
     const resolved = meta.orderId ? this.stopRoot(meta.threadId, meta.orderId) : undefined;
     // The task began on another Host: say where it can be stopped.
-    if (resolved && !resolved.root) return { cancel, stop: false, stopHost: resolved.rootRef.host };
-    return { cancel, stop: !!resolved?.root && this.controls(resolved.root, ownerKey) };
+    if (resolved && !resolved.root) return { cancel, replace, stop: false, stopHost: resolved.rootRef.host };
+    return { cancel, replace, stop: !!resolved?.root && this.controls(resolved.root, ownerKey) };
   }
 
   /** Spec 2026-12-19 one person §4.2: live pair codes, by digest; in memory (a restart means `cafe web` again). */

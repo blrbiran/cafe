@@ -1,5 +1,5 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
@@ -17,7 +17,7 @@ interface Turn {
   order?: Order;
   startedAt: number;
   decision?: RoutingDecision;
-  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean }[];
+  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; /** Only says that the request waits (#552). */ queued?: true }[];
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
@@ -25,6 +25,8 @@ interface Turn {
   linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string; truncated?: true; length?: number }; at: number }[];
   failures: { agentId?: string; reason: string; at: number }[];
   acked: Set<string>;
+  /** Round 193: the turn whose request took the place of this one. */
+  replacedBy?: Turn;
   closed?: { status: ThreadStatus; at: number };
 }
 
@@ -53,7 +55,10 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         break;
       case "order.replaced": {
         const previous = byId.get(ev.previousOrderId);
-        if (previous) previous.closed = { status: "cancelled", at: env.at };
+        if (previous) {
+          previous.closed = { status: "cancelled", at: env.at };
+          previous.replacedBy = turn;
+        }
         turn.order = ev.order;
         turn.startedAt = ev.order.createdAt;
         turn.decision = ev.decision;
@@ -77,7 +82,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (ev.type === "order.replied" && ev.awaitingOwner && !ev.auditOnly) break;
         const reply = ev.type === "order.replied" ? ev : orderReplyView(ev);
         const late = Boolean(turn.closed || (ev.type === "order.replied" && ev.auditOnly));
-        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) });
+        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), ...(ev.type === "order.replied" && ev.queued ? { queued: true } : {}) });
         break;
       }
       case "order.declined":
@@ -280,7 +285,14 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     : taskStatus === "unknown" ? t.taskStatusUnknown
     : undefined;
   const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;
-  const first = turns[0];
+  // Round 193: a request that was edited before it started is shown under the one that took its place.
+  // One that had started stays a card of its own: its notes, reports and linked tasks are real.
+  const hiddenTurns = turns.filter((turn) => turn.replacedBy && turn.replies.every((r) => r.queued) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
+  const shownTurns = turns.filter((turn) => !hiddenTurns.includes(turn));
+  const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
+  // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
+  const chosenBy = (turn: Turn | undefined) => (turn?.decision?.router === "followup" ? hiddenTurns.find((old) => standsFor(old) === turn)?.decision : undefined) ?? turn?.decision;
+  const first = shownTurns[0];
   const last = turns.at(-1);
   // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
   const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now, mineThread).tone : undefined;
@@ -305,7 +317,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           ? [{ agent, waiting }] : [];
       })
     : [];
-  const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
+  const router = chosenBy(last)?.router;
+  const routerText = router ? (t.router[router] ?? router) : "—";
 
   const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
   const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
@@ -358,7 +371,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           </div>
           <div>
             <div className="cap">{t.ctxTurns}</div>
-            <div className="text-fg-strong">{t.turns(turns.length || 1)}</div>
+            <div className="text-fg-strong">{t.turns(shownTurns.length || 1)}</div>
           </div>
           <div>
             <div className="cap">{t.ctxRouter}</div>
@@ -425,18 +438,18 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
       {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
       {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
-      {turns.map((turn, i) => {
+      {shownTurns.map((turn, i) => {
         const active = threadActive && turn === last;
         const o = turnOutcome(t, turn, active, agents, meta, now, mineThread);
         const isFirst = i === 0;
         const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
-        const why = whyText(t, turn.decision, agents, meta);
+        const why = whyText(t, chosenBy(turn), agents, meta);
         const targets = turn.decision?.targets ?? [];
         return (
           <div key={turn.orderId} className="flex flex-col gap-3.5">
             <div className="card flex flex-col gap-3 px-5.5 py-5">
               <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
-                {turns.length > 1 && (
+                {shownTurns.length > 1 && (
                   <Pill tone={undefined} dot={false}>
                     {t.turnLabel(turn.order?.turn ?? i + 1)}
                   </Pill>
@@ -455,6 +468,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                 </div>
               )}
               <AttachmentList items={turn.order?.attachments} />
+              <EarlierWording turns={hiddenTurns.filter((old) => standsFor(old) === turn)} />
               <div className="flex flex-wrap items-center gap-2.5">
                 <Pill tone={o.tone}>
                   <OutcomeText turn={turn} active={active} agents={agents} meta={meta} />
@@ -539,7 +553,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           {t.ctxRouter}: {routerText}
         </div>
         <div className="text-muted">
-          {t.ctxTurns}: {t.turns(turns.length || 1)}
+          {t.ctxTurns}: {t.turns(shownTurns.length || 1)}
         </div>
       </div>
       <div className="card flex flex-col gap-1 p-3 text-xs">
@@ -552,6 +566,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       </div>
     </aside>
   );
+
+  const queuedOrder = threadActive && meta.queued && !meta.mirror && viewer?.replace && last?.orderId === meta.orderId ? last.order : undefined;
+  const composer = !meta.clarification && <FollowUp key={meta.threadId} meta={meta} busy={threadActive} queued={queuedOrder} drawer={drawer} />;
 
   if (drawer) {
     return (
@@ -581,7 +598,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           {rail}
         </div>
         <div className="border-t border-line bg-card px-5 py-3 max-md:px-4">
-          {!meta.clarification && <FollowUp meta={meta} busy={threadActive} drawer />}
+          {composer}
           {meta.clarification && back}
         </div>
       </div>
@@ -592,7 +609,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     <>
       {back}
       {main}
-      {!meta.clarification && <FollowUp meta={meta} busy={threadActive} />}
+      {composer}
     </>
   );
 }
@@ -740,22 +757,59 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   );
 }
 
-function FollowUp({ meta, busy, drawer = false }: { meta: ThreadMeta; busy: boolean; drawer?: boolean }) {
+function EarlierWording({ turns }: { turns: Turn[] }) {
   const t = useT();
+  const [open, setOpen] = useState(false);
+  if (!turns.length) return null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <button type="button" className="linkbtn self-start text-sm text-muted" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {open ? t.earlierWordingHide : t.earlierWordingShow}
+      </button>
+      {open && turns.map((turn) => <div key={turn.orderId} className="well prose-text px-3.5 py-2.5 text-sm text-muted">{turn.order?.body}</div>)}
+    </div>
+  );
+}
+
+/** `queued`: the current Order, while it waits in its member's queue and this viewer may edit it. */
+function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; busy: boolean; queued?: Order; drawer?: boolean }) {
+  const t = useT();
+  const input = useRef<HTMLTextAreaElement>(null);
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string>();
-  const disabled = busy || sending;
+  /** The Order being edited, and the follow-up that was being typed before. */
+  const [editing, setEditing] = useState<{ orderId: string; draft: string }>();
+  const [refused, setRefused] = useState(false);
+  // It started, ended or was edited elsewhere: what was typed stays, as a follow-up.
+  const missed = !!editing && !sending && (refused || queued?.orderId !== editing.orderId);
+  useEffect(() => {
+    if (!missed) return;
+    // Both texts are the person's: neither is dropped.
+    const { draft } = editing!;
+    if (draft.trim()) setBody((edited) => `${edited}\n\n${draft}`);
+    setEditing(undefined);
+    setRefused(false);
+    setErr(t.editQueuedStarted);
+  }, [missed, editing, t]);
+  const disabled = sending || (busy && !editing);
 
+  const stopEditing = () => {
+    setBody(editing?.draft ?? "");
+    setEditing(undefined);
+  };
   const send = async () => {
     if (!body.trim() || disabled) return;
     setSending(true);
     setErr(undefined);
     try {
-      await api.createOrder({ body, threadId: meta.threadId });
-      setBody("");
+      await api.createOrder({ body, threadId: meta.threadId, ...(editing ? { replaceOrderId: editing.orderId, replaceQueuedOnly: true } : {}) });
+      if (editing) stopEditing();
+      else setBody("");
     } catch (e) {
-      setErr(e instanceof ApiError && e.code === "thread_busy" ? t.threadBusy : (e as Error).message);
+      const code = e instanceof ApiError ? e.code : undefined;
+      if (editing && (code === "order_started" || code === "stale_order")) setRefused(true);
+      else setErr(code === "thread_busy" ? t.threadBusy : (e as Error).message);
     } finally {
       setSending(false);
     }
@@ -769,27 +823,38 @@ function FollowUp({ meta, busy, drawer = false }: { meta: ThreadMeta; busy: bool
         void send();
       }}
     >
-      <label className="cap" htmlFor="cafe-fu">
-        {t.followUpTitle}
-      </label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="cap" htmlFor="cafe-fu">
+          {editing ? t.editQueued : t.followUpTitle}
+        </label>
+        {queued && !editing && (
+          <button type="button" className="btn-sm" onClick={() => { setErr(undefined); setEditing({ orderId: queued.orderId, draft: body }); setBody(queued.body); input.current?.focus(); }}>
+            {t.editQueued}
+          </button>
+        )}
+      </div>
       <div className="flex flex-wrap gap-2">
         <textarea
           id="cafe-fu"
+          ref={input}
           className="field flex-[1_1_280px]"
-          rows={2}
+          rows={editing ? 4 : 2}
           placeholder={t.followUpPh}
           value={body}
-          disabled={busy}
+          disabled={sending}
           onChange={(e) => setBody(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send();
           }}
         />
         <button type="submit" className="btn-primary self-end" disabled={disabled || !body.trim()} aria-busy={sending}>
-          {sending ? t.sending : t.send}
+          {sending ? t.sending : editing ? t.editQueuedSave : t.send}
         </button>
+        {editing && <button type="button" className="btn-sm self-end" disabled={sending} onClick={stopEditing}>{t.editQueuedDiscard}</button>}
       </div>
-      <div className="hint">{busy ? t.followUpBusy : t.followUpHint}</div>
+      <div className="hint">
+        {editing ? t.editQueuedHint(queued?.attachments?.map((a) => a.name) ?? []) : queued ? t.followUpQueued : busy ? t.followUpBusy : t.followUpHint}
+      </div>
       {err && (
         <div role="alert" className="well text-sm" data-tone="danger">
           {err}

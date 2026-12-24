@@ -138,7 +138,8 @@ export class Artifacts {
       const stored = this.deps.store.artifacts.get(req.id);
       if (!stored || stored.host !== this.deps.host) throw new RpcError("bad_request", `unknown attachment ${req.id}`);
       if (stored.threadId && stored.threadId !== threadId) throw new RpcError("bad_request", `attachment ${req.id} belongs to another thread`);
-      total += stored.size;
+      // `total` already has the files of this Thread; an edited request brings its own back.
+      if (!stored.threadId) total += stored.size;
       this.checkThreadBytes(total);
       if (!stored.threadId && !existsSync(this.path(stored))) throw new RpcError("attachment_unavailable", `attachment ${req.id} is missing on this host`);
       return stored;

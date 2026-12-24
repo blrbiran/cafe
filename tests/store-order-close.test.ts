@@ -50,7 +50,7 @@ it.each([false, true])("picks the last appended exact close (genuine close last:
       expect(read && withoutPosition(read)).toEqual(withoutPosition(genuineLast ? old : {
         eventId: "replacement:previous", threadId: "thread", orderId: "old", host: "owner", eventHostId: "owner-id", at: 10,
         actor: { kind: "human", principalId: "caller" },
-        event: { type: "order.closed", status: "cancelled" },
+        event: { type: "order.closed", status: "cancelled", replacedBy: replacement.orderId },
       }));
       const nextClose = store.readOrderClose(file, "next");
       expect(nextClose && withoutPosition(nextClose)).toEqual(withoutPosition(next));

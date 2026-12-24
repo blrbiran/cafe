@@ -310,22 +310,26 @@ export interface CancelledOrder { orderId: string; threadId: string; from: strin
 
 /** v4-29: the note put at the top of the next Order's prompt, so the model stops owing the old one. */
 export function cancelledNote(cancelled: readonly CancelledOrder[]): string {
-  return cancelled.map((c) => c.interrupted
-    ? `Note: Cafe restarted while you were on the Order from ${c.from} (thread ${c.threadId}), so that Order has ended and its asker knows. Do not go on with it or report on it unless you are asked again.`
-    : c.frozen
-    ? `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no cafe reply; continue its work only if the person at this terminal asks.`
-    : `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no answer, report or decline from you. Answer only the Order below.`).join("\n");
+  return cancelled.map((c) => {
+    if (c.interrupted) return `Note: Cafe restarted while you were on the Order from ${c.from} (thread ${c.threadId}), so that Order has ended and its asker knows. Do not go on with it or report on it unless you are asked again.`;
+    const lost = `Before this Order: the Order from ${c.from} (thread ${c.threadId}) ${endedBy(c)}.`;
+    if (c.frozen) return `${lost} It needs no cafe reply; continue its work only if the person at this terminal asks.`;
+    return `${lost}${c.by === "replaced" ? " Do not do the earlier one." : ""} It needs no answer, report or decline from you. Answer only the Order below.`;
+  }).join("\n");
 }
+
+/** Round 193: `replaced` is not a person's name. */
+const endedBy = (c: { by: string }) => (c.by === "replaced" ? "was replaced by a newer one from its asker" : `was cancelled by ${c.by}`);
 
 /** v4-29: the cafe_reply error for a cancelled Order. */
 function cancelledError(c: CancelledOrder): Error {
-  return new Error(`The Order from ${c.from} in thread ${c.threadId} was cancelled by ${c.by}; it needs no answer, report or decline. Answer only the Order you are handling now: cafe_reply({ finalResult: true, text }) without threadId, or end your turn with the answer.`);
+  return new Error(`The Order from ${c.from} in thread ${c.threadId} ${endedBy(c)}; it needs no answer, report or decline. Answer only the Order you are handling now: cafe_reply({ finalResult: true, text }) without threadId, or end your turn with the answer.`);
 }
 
 export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Array<{ name: string; mime: string; size: number; path?: string }>): string {
   const to = self ? ` to you (${self.address})` : "";
   const head =
-    order.turn > 1
+    order.turn > 1 && order.history.length
       ? [
           `☕ cafe follow-up (turn ${order.turn}) from ${order.from.address}${to}`,
           `orderId: ${order.orderId} · threadId: ${order.threadId}`,
@@ -1413,8 +1417,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (open) checkDialog();
     if (ctxRef?.hasUI) ctxRef.ui.notify(
       open
-        ? `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
-        : `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}`,
+        ? `☕ cafe Order from ${w.handle.order.from.address} ${endedBy(x)}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
+        : `☕ cafe Order from ${w.handle.order.from.address} ${endedBy(x)}`,
       "warning",
     );
     // Abort only the run that is working on this Order; a not-yet-processed message

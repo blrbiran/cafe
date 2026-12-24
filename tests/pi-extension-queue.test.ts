@@ -228,6 +228,10 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await putOff(pi);
     await c.ask({ body: "add a blue theme", threadId: later.threadId, replaceOrderId: later.orderId });
     await injected(pi, 3);
+    // The model put the old one off, so it is told to drop it; nothing repeats its text.
+    const prompt = String(orders(pi)[2]!.message.content);
+    expect(prompt).toMatch(/^Before this Order: the Order from .* was replaced by a newer one/);
+    expect(prompt).not.toMatch(/dark theme|follow-up|earlier conversation/);
     expect(root.daemon.thread(later.threadId)!.meta.queued).toBeUndefined();
     await putOff(pi); // the new one has a wait of its own
     await finish();

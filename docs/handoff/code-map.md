@@ -50,7 +50,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `scripts/perf-tls.ts` | `npm run perf:tls`: TLS vs plaintext round trip / new connection on one scratch Root (report, not a gate; #61) |
 | `scripts/build-release.mjs` | esbuild → `release/` (publishable package `@blrbiran/cafe`), see `docs/specs/v2-7-publishing.md` |
 | `scripts/test-release.mjs` | `npm run test:release`: pack, install into a temp prefix, smoke-test the installed `cafe` (no model; includes a supervised Codex Barista on the fake app-server). Run before every publish |
-| `scripts/sim-hosts.sh` | Three local Daemons (Root + 2 children) running the section 6 failure cases without a model; run before a real multi-machine test |
+| `scripts/check-machines.ts`, `scripts/scripted-member.ts` | Release build on two machines over TLS (`--remote orb:<vm>` or `ssh:<host>`), with a scripted member and no model: join, ask, queue and edit, restarts, hub down, member gone. Judges every step; not in CI. Run it after changing links, restarts or queueing |
 | `packages/cli/src/serve.ts` | `cafe serve --exec` (your own command per question); `buildPrompt` / `buildFollowup` / `DECLINE_MARKER` are shared with the Bridges |
 | `packages/cli/src/connector.ts` | `cafe connector install|list|status|start|stop|restart|logs|config|remove`: manifest check, copy + SDK symlinks, detached process with `CAFE_CONNECTOR_*` env, log tail, pid/restart state, foreign-dir removal guard |
 | `packages/connector/` | `@cafe/connector` SDK (`defineConnector`, HTTP/SSE client, atomic `threads.json` / `seen-events.json` / `outbox.json`, stdout heartbeat protocol) + `mock/` connector (stdin JSON lines or local HTTP `ingestPort`) |

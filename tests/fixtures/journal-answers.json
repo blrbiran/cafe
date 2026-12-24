@@ -954,7 +954,8 @@
       "at": 1735689600013,
       "event": {
         "type": "order.closed",
-        "status": "cancelled"
+        "status": "cancelled",
+        "replacedBy": "o2"
       }
     },
     "readOrderResultMarkersO1": {
@@ -1390,7 +1391,8 @@
       "at": 1735689600013,
       "event": {
         "type": "order.closed",
-        "status": "cancelled"
+        "status": "cancelled",
+        "replacedBy": "o2"
       }
     },
     "factsDelivery": {

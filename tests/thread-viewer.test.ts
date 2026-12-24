@@ -21,10 +21,10 @@ it("reports cancel/stop on the detail and answerable questions on the children l
   };
   const detail = (key?: string) => get(`/api/threads/${parent.threadId}`, key);
 
-  expect((await detail(mine)).viewer).toEqual({ cancel: true, stop: true });
-  expect((await detail(theirs)).viewer).toEqual({ cancel: false, stop: false });
+  expect((await detail(mine)).viewer).toEqual({ cancel: true, replace: true, stop: true });
+  expect((await detail(theirs)).viewer).toEqual({ cancel: false, replace: false, stop: false });
   expect((await detail()).viewer).toBeUndefined();
-  expect((await detail("not-a-key")).viewer).toEqual({ cancel: false, stop: false });
+  expect((await detail("not-a-key")).viewer).toEqual({ cancel: false, replace: false, stop: false });
 
   await waitFor(() => d.daemon.closingEvent(parent.threadId, parent.orderId)?.event.type === "order.closed");
   const question = await dev.client.ask({ body: "Friday or Monday?", escalate: true, parentThreadId: parent.threadId, parentOrderId: parent.orderId });

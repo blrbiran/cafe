@@ -1078,6 +1078,8 @@ export const ThreadEvent = z.discriminatedUnion("type", [
      * seen. Lets the asker hear "the work goes on; the report will come" instead of "follow up".
      */
     linkedOpen: z.number().int().positive().optional(),
+    /** Round 193: the Order that took this one's place. Only in the close a replacement stands for, never in the journal. */
+    replacedBy: z.string().optional(),
   }),
   /**
    * #194: a linked child Thread finished. Written to the PARENT Thread by the Host that holds it, as a
@@ -1873,6 +1875,8 @@ export const CreateOrderParams = z.strictObject({
   broadcast: z.boolean().optional(),
   /** Follow-up only: replace this exact still-open Order after owner authorization. */
   replaceOrderId: z.string().min(1).optional(),
+  /** Round 193, with `replaceOrderId`: only while its member has not started it (`order_started` otherwise). */
+  replaceQueuedOnly: z.boolean().optional(),
   /**
    * Customer-side dedupe key (a platform event id for connectors). A repeated
    * request inside the Daemon's short window returns the first Order/Thread

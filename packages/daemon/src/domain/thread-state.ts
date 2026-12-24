@@ -102,11 +102,13 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     if (ev.order.turn < meta.turns) return;
     if (ev.order.orderId !== meta.orderId || meta.turns === 0) {
       const firstTurn = meta.turns === 0;
+      // Round 193: an edit of the question the title shows moves the title with it.
+      const editsTitle = ev.type === "order.replaced" && ev.previousOrderId === meta.orderId && meta.summaryTurn === meta.turns;
       meta.orderId = ev.order.orderId;
       // v4-20: the owner of this turn's Order, persisted (knownOrders is in memory and trimmed).
       meta.orderHost = ev.order.from.host;
       meta.turns = Math.max(meta.turns + 1, ev.order.turn);
-      if (firstTurn) {
+      if (firstTurn || editsTitle) {
         meta.summary = summarize(ev.order.body);
         meta.summaryTurn = ev.order.turn;
       }
