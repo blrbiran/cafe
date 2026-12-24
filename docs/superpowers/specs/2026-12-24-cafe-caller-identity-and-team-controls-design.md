@@ -24,7 +24,7 @@ CLI 只看 `CODEX_THREAD_ID` 和 `CLAUDECODE`。omp 给子进程也写 `CLAUDECO
 - CLI 只在来源是 agent、没有显式 `--via`，并且对方就是本 Home 在本机运行的 daemon 时发送：地址是 loopback、`homeId` 相同、`/api/health` 的 pid 等于本机锁文件的持有者。只看 `homeId` 不够：它是路径的哈希，两台同用户名的 Mac 相同，`ssh -L` 会错配。
 - daemon 只接受 loopback 的该请求头，且值为正整数；只匹配经 loopback 注册的 agent（容器里的 agent 另有 PID 空间）；走到 PID 1 为止。找不到时照旧没有 `via`，绝不因此拒绝提问。
 - 进程表用 `/bin/ps -A -o pid=,ppid=` 异步读取，本机约 35 ms，1 秒超时，只在带该请求头时执行。
-- 自动路由、广播和团队入口把 `via.id` 对应的已注册 agent 当作提问者，不把问题派回给正在等答案的自己；显式写自己的地址不受影响。这只影响派给谁，不涉及权限，所以客户端自报的 id 也无害。
+- 自动路由、广播、团队入口和按职责寻址（代码评审后补上）把 `via.id` 对应的已注册 agent 当作提问者，不把问题派回给正在等答案的自己；显式写自己的地址不受影响。这只影响派给谁，不涉及权限，所以客户端自报的 id 也无害。
 - pi/omp 收件人看到的“未经验证”改用统一判断 `relayUnverified`。
 - 改写规则“来源只记录、不推断”：`origin` 仍由调用方给出，`via` 可由 daemon 从进程关系得出，仍不从文字猜。
 
@@ -65,7 +65,7 @@ Codex TUI 的命令由共享 app-server 运行，不在 Bridge 之下；tmux 等
 - 启动整个团队会清除成员的“已手动停止”；有成员被安全检查扣住时整个请求被拒，原因照实显示。
 
 ### CLI
-- `cafe team start|stop [team | members...]`、`cafe team sync [team]`。定位只在 `locateRoster` 一处：第一个参数若不是当前名册的成员，且是本机同步过的团队名（包括已停止的），就选中该团队，其余参数是成员；当前目录没有名册、名册损坏或是副本时也能按名字选中；同名多个团队时报 `ambiguous_team` 并列出 `--dir`。成员名优先于团队名。
+- `cafe team start|stop [team | members...]`、`cafe team sync [team]`。定位只在 `locateRoster` 一处：第一个参数若不是当前名册的成员，且是本机同步过的团队名（包括已停止的），就选中该团队，其余参数是成员；当前目录没有名册、名册损坏或是副本时也能按名字选中；同名多个团队时报 `ambiguous_team` 并列出 `--dir`。start 和 stop 时成员名优先于团队名；sync 不接受成员，只认团队名。当前目录是未同步的同名克隆时，团队名指正在运行的那个。
 - `team stop --json` 返回 `{ team, rosterDir, stopped, members, stillOnline }`。
 
 ### Web

@@ -37,7 +37,7 @@ cafe is an agent network. A message (an **Order**) is routed to the agent or age
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; about 3,250 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
+npm test                   # vitest; about 3,300 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
 npm run routing:eval       # offline rules eval: 74 cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
@@ -81,48 +81,67 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 188 — 只读 Codex 只剩一套规则，pi 换新版本后照常收到回答
+### Round 189 — 知道是哪个 agent 在问，团队按名字启停，新需求排队
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
-1. 测试者按下面和 Round 187 的台账建议复验；有新问题先修。
+1. 测试者按下面的台账建议复验；有新问题先修。Round 187、188 的建议仍有效，见 [`history.md`](history.md)；其中 `serve --preset codex` 那条作废，入口已删除。
 2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
 
-npm 上是 0.3.0，Round 187 和本轮的改动都不在其中。协议 11、schema 15，未变。未修改外部台账，未调用付费模型。
+npm 上是 0.3.0，Round 187 到本轮的改动都不在其中。协议 11、schema 15，未变。未修改外部台账。
 
-**维护者的决定（2026-12-24）。** Q136 `serve --preset codex` 改用后台成员的引擎；Q137 pi 换新版本后自动接上等待中的回答；Q138 从 0.2.0 自动跟随升级用本机双 Home 验证就够，不再要求真机；Q139 删除 `round-187` 分支和目录（已删）。
+**本轮改了什么（[设计](../superpowers/specs/2026-12-24-cafe-caller-identity-and-team-controls-design.md)）。**
 
-**`cafe serve --preset codex`。** 不再运行 `codex exec`，改用 `CodexEngine`，每个问题一个新会话，保留并发和 `--timeout`。只读时不加载个人配置里的 MCP；Codex 没登录时启动就报错。
+- 成员在自己的 shell 里运行 `cafe ask`，daemon 按进程祖先认出是哪个成员，写入 `via`；自动路由、团队名和职责都不会把问题派回给它自己（#550）。
+- 报告和委派只看 owner key，不再看 `origin`（#547）。
+- 删除 `cafe ask --escalate`、`cafe serve --preset` 和 `--write`（#546）。
+- 团队可以在任何目录按名字启停，团队页有启停按钮（#551）。
+- 等待重启的设置由配置结构推导，不再漏项（#549）。
+- 本机密钥只有一处读取；operator key 丢失时 daemon 仍能启动，可以重置（#548）。
+- 目标进行中来了不紧急的新需求，前台成员记入项目待办，做完当前目标再做（#552 的一部分）。
 
-**pi 换新版本。** 旧扩展把会话身份、等待中的提问、已收到但没开始的问题、委派关系和还没唤醒模型的结果交给新扩展，会话还是同一个 Agent，回答照常送达，不再留言让人去读。规则在 [`rules/clients.md`](rules/clients.md)。
+规则已写进 [`rules/core.md`](rules/core.md)、[`rules/clients.md`](rules/clients.md)、[`rules/teams.md`](rules/teams.md)。
 
-**取消 Codex 的问题会真的停下。** 以前取消或超时只结束这一轮，Codex 已经启动的命令还在跑，`cafe barista start --agent codex` 也一样。现在会清理命令；一次性会话还会释放它的 MCP 进程。Codex 不再响应时，5 秒后重启它，问题不会一直挂着。
+**维护者的决定（2026-12-24）。** Q140–Q144 按建议执行，允许改写旧判据。推翻 Q136（`serve --preset codex` 改用引擎）：整个入口删除。
 
-**顺带修好的老问题。** daemon 重启或断线重连后，pi 和 oh-my-pi 会话会把一天内已收到的最终回答当成“迟到的回答”再收一次，每条都白跑一轮模型。
+**自行决定、待维护者审核。**
+
+- 删除 `serve --preset` 和 `ask --escalate`，没有保留兼容。
+- operator key 丢失或损坏时，daemon 照常启动，operator 操作不可用，直到恢复或重置。以前拒绝启动。
+- owner key 权限过宽时，收紧后继续算本人。以前不认。
+- 停止团队不弹确认框，因为随时可以再启动。
 
 **验证。**
 
-- 独立评审提出 8 个问题，都已修复。其中 6 个有回归测试；观察者未处理的失败记录、委派等待中断后的重复回答这两处只有代码，没有专门的测试。
-- 真实 Codex 0.176.1 加本地假模型：取消后命令为 0；问 3 个问题后，一次性会话剩 0 个 MCP 进程（不清理时剩 3 个），只读会话从未启动 MCP。
-- 真实 Claude Code 2.1.357 界面：daemon 从协议 10 换到 11，会话约 1 秒后重新上线，进程号不变，`/cafe-barista off` 和 `on` 照常。旧版本是把本轮构建的协议号改成 10 得到的，不是已发布的旧版；没有让模型回答问题。
-- npm 真实版本，本机两个隔离 Home（TLS）：主机升到 0.3.0 后，0.2.0 的下级约 2 秒自动跟到 0.3.0，进程号不变，旧对话还在，能继续回答。两台真实机器没有测。
-- pi 的交接用测试里的 pi 替身验证，没有在真实 pi 里带着等待中的回答换一次。
-- 全量 3285 通过、4 跳过、0 失败；发布冒烟（含真实 pi 1.7.0 和 omp 19.4.1）、Claude Code 插件 12/12、路由 74/74、类型检查都通过。
+- 设计和代码各由独立评审看过。代码评审提出 8 条，全部修复；其中 3 条是行为缺陷：同名未同步的克隆挡住正在运行的团队、新频道和职责会把问题派回给提问者。
+- 全量 3300 通过、4 跳过、0 失败；发布冒烟、Claude Code 插件 12/12、路由 74/74、类型检查、Web 检查和构建都通过。前一次全量里 `tls-host-enrollment` 有一条失败，重跑通过，已记入 `tests/.flaky.jsonl`。
+- 真实 pi 1.7.0 加付费模型，隔离环境，共 15 个 Order：不紧急的需求排队并在当前目标后完成，紧急的立即派出，只读前台让能写的成员记录。成员的 shell 里运行 `cafe ask`，Order 记到了该成员。没有取得花费金额。
+- 真浏览器：团队页停止和启动后台成员都生效。
+- 没有实测：真实 omp 成员的 shell 里提问（只验证过它的环境变量和进程关系）；两台真实机器。
+
+**已知不覆盖。** Codex 界面会话的命令由共享的 app-server 运行，tmux 里的命令脱离了父进程，这两种只知道是哪种 agent，不知道是哪个成员。
 
 **需要人处理。**
 
 - 用 0.3.0 或更早版本打开的 pi、oh-my-pi、Claude Code 会话要最后手动重启一次。
-- 外部台账缺两个归档文件，见 Round 187 的说明。
+- 外部台账缺 `expunged-closed-20261221-r198.md` 和 `issue-20261119.archive.md`，只能由测试者提供。
 - 真实 Discord 测试需要维护者的 bot token。
 
-**给台账维护者（只读，以下是建议；Round 187 的建议仍有效，见 [`history.md`](history.md)）。**
+**给台账维护者（只读，以下是建议）。**
 
 ```text
-新增一条｜建议 P2，标题“daemon 重启后，pi 会话重复收到已有的回答并多跑一轮模型”。已修，未发布。复验：在 pi 里提问并收到最终回答，然后 cafe daemon restart，会话里不应再出现“A later answer”，也不应自己开始新一轮。
-新增一条｜建议 P2，标题“cafe serve --preset codex 只读时仍会加载个人配置里的 MCP”。已修，未发布。复验：Codex 个人配置里放一个能写文件的 MCP 服务，用 --preset codex 启动后提问并要求调用它，文件不应出现；加 --write 后可以调用。
+#482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后看一次 cafe stats，旧的 tester@host 行消失即可关闭。
+#546｜建议关闭，判据改为：CLI 不再提供 --escalate。成员要求澄清时把问题写在回复里，或用运行时工具 cafe_ask 的 escalate。复验：cafe ask --help 没有 --escalate，使用时报未知选项。
+#547｜建议复验后关闭。复验：在 Codex 或 Claude 的 shell 里用 cafe ask 提问，再用同一 Home 执行 cafe report，应成功；换别人的 owner key 仍报 not_owner，并带 next。
+#548｜建议复验后关闭。判据补充：权限过宽的密钥自动收紧为 0600 并继续使用；密钥丢失或损坏时 daemon 仍启动。复验：隔离 Home 里移走 operator.key 后启动 daemon，operator 命令报 operator_key_missing 并带 next；执行 cafe operator rotate --reset --yes 后恢复。
+#549｜建议复验后关闭。复验：cafe config set security.tls.sans 后，cafe config diff 和设置页都列出该项，重启后清空；cafe daemon renew-cert --san 不显示为待生效。
+#550｜建议复验后关闭，判据改为：from.address 是 omp@host，via 是具体成员。复验：在真实 omp 成员的 shell 里执行 cafe ask，cafe thread 应显示该成员；向它自己的团队名或职责提问，不应派回给它。
+#551｜建议复验后关闭，判据改为：接口是 POST /api/team-stop，旧的 DELETE /api/baristas?team=1 返回 400。复验：在任意目录执行 cafe team stop <团队名> 和 cafe team start <团队名>；团队页点停止和启动；终端成员不受影响。
+#552｜建议拆开。团队约定部分（判据 3）已做，可复验：目标进行中提一个不紧急的需求，应回复已排队，并在当前目标后完成。原生需求条目、优先级和自动抢占不采纳：项目自己的待办文件已够用，立刻打断用 cafe stop。
+#553｜建议按不采纳关闭，不算完成。临时角色用普通 .cafe 加 cafe barista start 和 stop，预览应用由项目自己的脚本管理，做法已写进团队目标指南。
 ```
 
-Earlier rounds (Round 187 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 188 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test (the user runs this)
 
@@ -159,7 +178,7 @@ They are in the subject files listed in §4. Shell, test and tooling traps are i
 
 ## 9. Working with this user
 
-- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q139**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
+- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q144**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
 - New feature areas: go through the decisions first; small fixes go straight ahead. When they are away, follow the recommendations, keep going on what does not need them, and list the review items at the end.
 - Commit when asked (or at the end of an away batch they asked to hand off), with a stat or diff shown first; messages end with the Co-Authored-By line.
 - Restart their daemon yourself after daemon / web changes (section 8). Publishing to npm and changing their Claude / Codex config stay with them.
