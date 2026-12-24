@@ -2,6 +2,8 @@ import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import cafe from "@cafe/pi-extension";
+import { Methods } from "@cafe/protocol";
+import { Peer, RpcError } from "@cafe/protocol/peer";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { useDefaultModel } from "../packages/pi-extension/src/restart.ts";
@@ -207,6 +209,35 @@ describe("work it handed out", () => {
     await s.c.ask({ body: "still here?", to: "widgets" });
     await waitFor(() => orders(fresh).length === 1);
   });
+});
+
+describe("two terminals of one member", () => {
+  it("the second takes over what the first knew when it closed, not when the second opened", async () => {
+    delete process.env.CAFE_HEADLESS;
+    const s = await delegated();
+    const second = fakePi();
+    cafe(second.api as any);
+    second.setMode("tui");
+    cleanup.push(() => quit(second));
+    // Refused while the first has the identity, as a team's second terminal is; it keeps trying.
+    const request = Peer.prototype.request;
+    const refuse = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method: string, params: any, timeoutMs?: number) {
+      if (method === Methods.agentRegister) throw new RpcError("member_already_online", "close it first");
+      return request.call(this, method, params, timeoutMs);
+    } as any);
+    const opening = second.fire("session_start", { type: "session_start", reason: "startup" }, dir);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(second.statuses).not.toContainEqual(expect.stringContaining("widgets#"));
+    await s.finish();
+    await waitFor(() => wakes(s.pi).length === 1);
+    await run(s.pi, [asCustom(wakes(s.pi)[0]!), assistant("ok")]);
+    await quit(s.pi);
+    refuse.mockRestore();
+    await opening;
+    await waitFor(() => second.statuses.some((t) => t?.includes("widgets#")), 15_000);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(wakes(second)).toHaveLength(0);
+  }, 30_000);
 });
 
 describe("the model of a continued conversation", () => {

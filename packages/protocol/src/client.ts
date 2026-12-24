@@ -161,6 +161,8 @@ export class CafeClient {
   private resumeState?: AgentResumeState;
   private resumeScope?: string;
   private registeredBefore = false;
+  /** Rows the previous process was on, until the daemon has recorded that they ended. */
+  private readonly interrupted = new Set<string>();
   private readonly interruptedListeners = new Set<Listener<Order>>();
   private closedByUser = false;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -569,9 +571,9 @@ export class CafeClient {
               const items = queue?.list() ?? [];
               // Round 192: a row handed to the runtime before this process first registered was the last
               // process's run. A terminal's may still be answered by the person who reopens it.
-              const interrupted = new Set(process.env.CAFE_HEADLESS === "1" && !this.registeredBefore ? items.filter((i) => queue!.isClaimed(i.assignmentId)).map((i) => i.assignmentId) : []);
+              if (process.env.CAFE_HEADLESS === "1" && !this.registeredBefore) for (const i of items) if (queue!.isClaimed(i.assignmentId)) this.interrupted.add(i.assignmentId);
               for (const item of items) {
-                void this.acceptQueuedAssignment(peer, item, interrupted.has(item.assignmentId)).catch((err: unknown) => {
+                void this.acceptQueuedAssignment(peer, item).catch((err: unknown) => {
                   this.warn(`could not restore queued Cafe assignment: ${(err as Error).message}`);
                 });
               }
@@ -681,7 +683,7 @@ export class CafeClient {
     this.opts.resumeStore?.queue?.forgetOrder(orderId, threadId);
   }
 
-  private async acceptQueuedAssignment(peer: Peer, item: AgentAssignment, interrupted = false): Promise<void> {
+  private async acceptQueuedAssignment(peer: Peer, item: AgentAssignment): Promise<void> {
     const queue = this.opts.resumeStore?.queue;
     if (!queue) return;
     const { order, assignmentId, attachmentPaths } = item;
@@ -708,9 +710,10 @@ export class CafeClient {
           queue.forgetOrder(order.orderId, order.threadId);
           return;
         }
-        if (interrupted && !peer.isClosed && this.peer === peer) {
+        if (this.interrupted.has(assignmentId) && !peer.isClosed && this.peer === peer) {
           for (const fn of this.interruptedListeners) fn(order);
           await this.handle(order, undefined, assignmentId).decline("its session ended before it answered; it may already have changed something", { unavailable: true, started: true });
+          this.interrupted.delete(assignmentId);
           queue.forgetOrder(order.orderId, order.threadId);
           return;
         }

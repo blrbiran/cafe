@@ -997,7 +997,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     if (env.orderId !== entry.orderId) return;
     if (entry.seenIds?.has(env.eventId)) return;
-    (entry.seenIds ??= new Set()).add(env.eventId);
+    if (env.event.type !== "order.heartbeat") (entry.seenIds ??= new Set()).add(env.eventId);
     if (entry.onEvent) return entry.onEvent(env);
     const text = describeThreadEvent(env, addrOf);
     const closed = env.event.type === "order.closed";
@@ -1525,7 +1525,8 @@ export default function cafe(pi: ExtensionAPI) {
     }
     for (const [orderId, why] of h.over?.withdrawn ?? []) withdrawn.set(orderId, why);
     for (const c of h.over?.cancelled ?? []) cancelledSeen.set(c.orderId, c);
-    untold = [...h.over?.untold ?? []];
+    const before = h.over?.untold ?? [];
+    untold = [...before, ...untold.filter((c) => !before.some((b) => b.orderId === c.orderId))].slice(-8);
   }
 
   /** The session's place in its conversations, for a reload or (Round 192) for the next process. */
@@ -1611,12 +1612,9 @@ export default function cafe(pi: ExtensionAPI) {
       // After a self-reload the update can still be restarting the daemon: the client redials.
       reloaded = reloads.count() > 0;
       const store = managedAgentResumeStore() ?? teamResumeStore(identity, ctx.cwd);
-      let left = event.reason === "reload" ? takeHandover() : undefined;
-      try { left ??= savedWork(store); }
-      catch (error) { ctx.ui.notify(`cafe: could not read what this session was waiting for before: ${(error as Error).message}`, "warning"); }
+      const left = event.reason === "reload" ? takeHandover() : undefined;
       const resumed = left?.resume;
       if (left) takeOver(left);
-      work.open(store?.work);
       if (isBackground()) {
         unlisten ??= onTerminate(close);
         await useDefaultModel(pi, ctx);
@@ -1633,7 +1631,7 @@ export default function cafe(pi: ExtensionAPI) {
       reload.watch(c);
       attempt.client = c;
       const adopted = new Set<OrderHandle>();
-      let restoredAs = resumed?.agentId;
+      let registered = false;
       for (const { order, attachments, arrivedAt, held } of left?.queue ?? []) {
         const handle = c.adoptOrder(order, attachments);
         known.add(order.orderId);
@@ -1726,6 +1724,7 @@ export default function cafe(pi: ExtensionAPI) {
           if (!observedWaits.has(key)) { waitingMembers.set(key, w); waitingChannel.set(key, d.channel); }
         }
         while (waitingMembers.size > 64) waitingMembers.delete(waitingMembers.keys().next().value!);
+        work.changed();
         observeFailures();
       });
       c.onTeamContext((tc) => {
@@ -1746,13 +1745,19 @@ export default function cafe(pi: ExtensionAPI) {
         else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
         // Another Agent ID (the daemon lost the old one): those Orders are not this Agent's to answer.
-        if (restoredAs && rec && rec.agentId !== restoredAs) {
-          for (const q of queue.filter((q) => adopted.has(q.handle))) { q.stopHeartbeat(); queue.splice(queue.indexOf(q), 1); }
-          for (const waited of [asked, delegations, awaitingReports]) waited.clear();
-          wakes.length = 0;
-        }
-        restoredAs = undefined;
+        if (resumed && rec && rec.agentId !== resumed.agentId) for (const q of queue.filter((q) => adopted.has(q.handle))) { q.stopHeartbeat(); queue.splice(queue.indexOf(q), 1); }
         adopted.clear();
+        if (rec && !registered) {
+          registered = true;
+          // Only now is this session the member: until its registration another terminal may still be, and write the file.
+          try {
+            const saved = left ? undefined : savedWork(store);
+            if (saved && saved.resume?.agentId === rec.agentId) takeOver(saved);
+          } catch (error) {
+            ctx.ui.notify(`cafe: could not read what this session was waiting for before: ${(error as Error).message}`, "warning");
+          }
+          work.open(store?.work);
+        }
         if (wakes.length || queue.length) void drain();
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {

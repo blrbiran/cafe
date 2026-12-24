@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Why a member is not coming back by itself. */
@@ -43,7 +43,9 @@ export class MemberFiles {
   markLeft(id: string, why: Leaving): void {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const earlier = this.left(id);
-    writeFileSync(join(this.dir, id + LEFT), JSON.stringify({ reason: why.reason, forget: why.forget || !!earlier?.forget }), { mode: 0o600 });
+    const file = join(this.dir, id + LEFT);
+    writeFileSync(`${file}.tmp`, JSON.stringify({ reason: why.reason, forget: why.forget || !!earlier?.forget }), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
   }
 
   left(id: string): Leaving | undefined {
@@ -57,7 +59,7 @@ export class MemberFiles {
   }
 
   allLeft(): string[] {
-    try { return readdirSync(this.dir).filter((name) => name.endsWith(LEFT)).map((name) => name.slice(0, -LEFT.length)); }
+    try { return readdirSync(this.dir).flatMap((name) => /^([0-9a-f]{64})\.json\.left$/.exec(name)?.[1] ?? []); }
     catch { return []; }
   }
 

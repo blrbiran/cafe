@@ -3158,6 +3158,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.dropAgent(agentId);
     for (const { order, assignmentId, ...started } of left) {
       try {
+        // The queue keeps a row until its Order closes; others may still be answering this one.
+        const meta = this.metaOf(order.threadId);
+        if (meta && this.store.readOrderEvents(meta.file, order.orderId).some(({ event }) =>
+          (event.type === "order.declined" && event.agentId === agentId) || (orderReplyView(event)?.final && orderReplyView(event)!.agentId === agentId))) continue;
         this.recordAgentEvent(agentId, { orderId: order.orderId, threadId: order.threadId, assignmentId }, { type: "order.declined", agentId, reason, unavailable: true, ...started });
       } catch (error) {
         this.log(`could not end Order ${order.orderId} of a stopped member: ${(error as Error).message}`);
@@ -3187,6 +3191,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.saveTerminalHints();
       const results = sup ? await Promise.all([...dirs].map((dir) => sup.retireTeamWorkers(dir, undefined, { reason: "the team was removed", forget: true }))) : [];
       if (results.some((result) => result.pending)) throw new RpcError("revocation_pending", `waiting for ${teamName}'s workers to stop; retry cafe team remove ${teamName}`);
+      // A member a person connected by hand has no worker to stop.
+      for (const record of live) this.dropAgent(record.agentId);
       sup?.dropTeamRecords(teamName, channel);
       this.removingTeams.delete(key);
       return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0) };

@@ -137,6 +137,44 @@ describe("a person ends a background member", () => {
     expect(n.began()).toEqual(["busy work"]);
   }, 40_000);
 
+  it("leaves alone an answer the member gave to a question others are still on", async () => {
+    const n = await network();
+    const sup = n.d.daemon.supervisor!;
+    const [a, b] = [agentDir(n.root, "alpha"), agentDir(n.root, "bravo")];
+    sup.start({ dir: a });
+    sup.start({ dir: b });
+    await n.online(2);
+    const c = await n.asker();
+    await c.ask({ body: "busy bravo", to: "bravo" });
+    const both = await c.ask({ body: "who owns this?", broadcast: true, collect: "all" });
+    const replied = () => n.d.daemon.thread(both.threadId)!.events.filter(({ event }) => event.type === "order.replied" || event.type === "order.final-accepted").length;
+    await waitFor(() => replied() === 1);
+    sup.stop(a);
+    await waitFor(() => !n.d.daemon.registry.all().some((r) => r.name === "alpha" && r.status !== "offline"));
+    await new Promise((r) => setTimeout(r, 500));
+    expect(readdirSync(join(n.home, "agent-identities")).filter((f) => f.endsWith(".left"))).toEqual([]);
+    expect(n.thread(both.threadId).declines ?? []).toEqual([]);
+  }, 40_000);
+
+  it("finds a member dropped by a sync that failed halfway", async () => {
+    const n = await network();
+    const roster = join(n.root, "repo");
+    for (const d of ["", "front", "b"]) mkdirSync(join(roster, d));
+    const write = (more: string) => writeFileSync(join(roster, ".cafe"), `name: lab\nteam:\n  channel: lab\n  members:\n    - { name: orch, dir: front, duty: orchestrator, mode: tui }\n${more}`);
+    const sync = async () => (await fetch(`http://${n.d.addr}/api/team-sync`, { method: "POST", headers: { authorization: "Bearer t0k", "content-type": "application/json" }, body: JSON.stringify({ rosterDir: roster }) })).status;
+    write("    - { name: b, dir: b, duty: developer, access: read-only }\n");
+    expect(await sync()).toBe(200);
+    await n.online(1);
+    const { queued } = await busyAndQueued(n, "b");
+    write("");
+    const sup = n.d.daemon.supervisor as any;
+    const commit = sup.commitRosterWriteScopes;
+    sup.commitRosterWriteScopes = () => { sup.commitRosterWriteScopes = commit; throw new Error("disk full"); };
+    expect(await sync()).not.toBe(200);
+    await waitFor(() => n.thread(queued.threadId).status === "failed");
+    expect(await sync()).toBe(200);
+  }, 40_000);
+
   it("team: a stop ends a member's queue, a member dropped from the file too, and a terminal takes over the rest", async () => {
     const n = await network();
     const roster = join(n.root, "repo");

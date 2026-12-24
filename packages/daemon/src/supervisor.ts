@@ -499,6 +499,7 @@ export class Supervisor {
           if (spec.session && (!parent || (await readProcessStart(parent.pid)) !== parent.lstart)) {
             result.notes.push(`${spec.dir}: Codex session ${spec.thread} ended while cafe was down; its member is not restored`);
             goneSessions.push(spec);
+            this.leave(MemberFiles.id([this.cafeFileOf(spec.dir) ?? spec.dir]), { reason: "its Codex session ended", forget: true });
             continue;
           }
           try {
@@ -1346,6 +1347,10 @@ export class Supervisor {
       rosterRootId: state.rosterRootId, fromPath: dir, committedHash: currentState?.committedHash ?? "",
       targetHash: committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [],
     }, pendingSpec: team };
+    // Members the file no longer runs in the background; the others are only restarted. Before the new
+    // file is the record of who was a member: a sync that fails after that would never find them again.
+    this.markTeamLeft(dir, [...oldMembers.values()].filter((old) => old.mode !== "tui" && (!desired.has(old.name) || desired.get(old.name)!.mode === "tui")).map((old) => old.name),
+      { reason: "the member was removed from the team", forget: true });
     this.writeSyncStates(commitStates);
     try { this.commitRosterWriteScopes(dir, team); }
     catch (error) {
@@ -1354,9 +1359,6 @@ export class Supervisor {
       throw error;
     }
     this.interruptedTeamRestores.delete(dir);
-    // A member the file no longer runs in the background. The others were only restarted.
-    this.markTeamLeft(dir, [...oldMembers.values()].filter((old) => old.mode !== "tui" && (!desired.has(old.name) || desired.get(old.name)!.mode === "tui")).map((old) => old.name),
-      { reason: "the member was removed from the team", forget: true });
     const desiredNow = new Set(this.desiredMembers(state, dir));
     const restart = team.members.filter((member) => restartNames.has(member.name) && desiredNow.has(member.name));
     // v4-31 (review): never throw past the commit; a member that cannot restart is reported.
