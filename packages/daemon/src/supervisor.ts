@@ -242,7 +242,6 @@ const GUARD = join(here, "proc", "guard.mjs");
 const EXIT_DRAIN_MS = 1000;
 /** Round 162: how often a joined Codex session's parent process is checked. */
 const SESSION_CHECK_MS = 30_000;
-const EXIT_NOT_FOUND = 127;
 
 type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
 
@@ -1774,12 +1773,11 @@ export class Supervisor {
 
   // ---------------------------------------------------------------------------
 
-  private scheduleLaunch(w: Worker, delay: number, prepare?: () => void): void {
+  private scheduleLaunch(w: Worker, delay: number): void {
     clearTimeout(w.retry?.timer);
     const timer = setTimeout(() => {
       delete w.retry;
       if (w.stopping || this.shuttingDown) return;
-      prepare?.();
       this.launch(w);
     }, delay);
     timer.unref?.();
@@ -1984,7 +1982,7 @@ export class Supervisor {
     const retire = (code: number | null, signal: NodeJS.Signals | null, message?: string) => {
       if (settled || w.child !== child) return;
       settled = true;
-      note(message ?? (code === EXIT_NOT_FOUND ? `agent executable not found: ${bin} (set CAFE_PI_BIN or --agent)` : `exited code=${code} signal=${signal}`));
+      note(message ?? `exited code=${code} signal=${signal}`);
       const pgid = child.pid;
       // Grandchildren may still hold the group's pipes: give them a moment, then SIGKILL the group.
       if (pgid) {
@@ -2010,7 +2008,7 @@ export class Supervisor {
       const failedStart = (code ?? 1) !== 0 && !!w.launchedAt && Date.now() - w.launchedAt < this.quickExitMs;
       if (message) w.lastError = message;
       else if (code !== 0 || signal) {
-        w.lastError = explain(w.tail, code === EXIT_NOT_FOUND ? `agent executable not found: ${bin}` : `exited code=${code} signal=${signal}`);
+        w.lastError = explain(w.tail, `exited code=${code} signal=${signal}`);
       }
       if (!failedStart) w.quickFailures = 0;
       // Reset backoff after a healthy minute; never hot-loop (a missing binary backs off like any crash).

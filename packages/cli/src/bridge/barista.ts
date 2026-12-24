@@ -184,7 +184,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
   // Name the session, not only "the running Codex session": with several open, the person must be
   // able to check which one was attached (#100).
   const where = opts.tui ? `answers in Codex session ${tuiThread} (${dir}; pass --thread <id> to use another)` : access;
-  if (!replacement.pending) log(`${opts.agent} barista ${rec?.address} ready (${where})`);
+  if (rec) log(`${opts.agent} barista ${rec.address} ready (${where})`);
   return {
     client,
     stop,

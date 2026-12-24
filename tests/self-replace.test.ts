@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { CafeClient } from "@cafe/protocol/client";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
-import { RELOADS_ENV, SelfReplacement, launcher } from "../packages/cli/src/self-replace.ts";
+import { RELOADS_ENV } from "@cafe/protocol/self-reload";
+import { SelfReplacement, launcher } from "../packages/cli/src/self-replace.ts";
 import { freePort } from "./harness/ports.ts";
 import { customer, identity, replyOf, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
@@ -131,8 +132,8 @@ describe("SelfReplacement", () => {
 
 /** The real processes: refused once by a newer daemon, they come back in the same PID and answer. */
 describe("a session across an update", () => {
-  const start = (args: string[], addr: string, dir: string) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, CAFE_HOME: join(dir, "home"), CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" };
+  const start = (args: string[], addr: string, dir: string, extra: NodeJS.ProcessEnv = {}) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, CAFE_HOME: join(dir, "home"), CAFE_DAEMON: addr, CAFE_TOKEN: "t0k", ...extra };
     delete env.CAFE_HEADLESS;
     const child = spawn(process.execPath, [cafeBin, ...args], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
     cleanup.push(() => { child.kill("SIGKILL"); });
@@ -161,6 +162,23 @@ describe("a session across an update", () => {
     expect(s.child.exitCode).toBeNull();
     expect(root.daemon.registry.all().find((r) => r.name === "falcon")).toMatchObject({ mode: "tui", agent: "claude" });
   }, 60_000);
+
+  // The update restarts or rolls back the daemon while the new code starts; or the attempts are used up.
+  it.each([
+    ["no daemon answers yet", "1", undefined],
+    ["the old daemon is back", "1", PROTOCOL_VERSION - 1],
+    ["no attempt is left", "4", PROTOCOL_VERSION + 1],
+  ] as const)("the new code keeps dialling when %s", async (_title, attempts, protocolVersion) => {
+    const port = await freePort();
+    const other = protocolVersion && await otherDaemon(port, { protocolVersion });
+    const dir = project();
+    const s = start(["session-host", "--agent", "claude", "--dir", dir], `127.0.0.1:${port}`, dir, { [RELOADS_ENV]: attempts });
+    await waitFor(() => s.err().includes("trying again"), 20_000);
+    if (other) await other.stop();
+    const root = await startDaemon("root", { mode: "root", config: { port } });
+    cleanup.push(root.stop);
+    await waitFor(() => s.lines.some((l) => l.includes('"ready"')), 40_000).catch((e) => { throw new Error(`${e.message}\n${s.lines.join("\n")}\n${s.err()}`); });
+  }, 70_000);
 
   it("serve answers an Order after it", async () => {
     const port = await freePort();

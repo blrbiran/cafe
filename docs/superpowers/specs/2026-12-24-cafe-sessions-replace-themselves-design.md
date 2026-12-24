@@ -16,7 +16,7 @@ The daemon runs that code, its start points the Home's links (`extension/cafe.js
 - `CafeClient` takes `outdated?: { canReplace(): boolean; replace(): void }`. On that refusal, first connect or later, it stops redialling and calls `replace()` when `canReplace()` allows; else it behaves as before.
 - The hello says `replacesItself: true` when `canReplace()`. The daemon then does not record a stale session, so `cafe doctor` and `cafe daemon status` name only sessions that need a person.
 
-**Four attempts, then a person.** `CAFE_RELOADS` in the environment counts them and survives both `execve` and an in-process reload; a successful connection removes it. They wait 0 s, 10 s, 1 min and 5 min, because during an update the launcher picks the new release only after its health check. After the fourth the session redials as before and counts as stale.
+**Four attempts, then a person.** `CAFE_RELOADS` in the environment counts them and survives both `execve` and an in-process reload; a successful connection removes it. They wait 0 s, 10 s, 1 min and 5 min, because during an update the launcher picks the new release only after its health check. After the fourth the session redials as before and counts as stale. New code whose first dial fails (no daemon yet, or the old one is back after a rollback) keeps dialling too; it does not exit.
 
 ## Processes: `session-host`, `serve`, foreground `barista run`
 

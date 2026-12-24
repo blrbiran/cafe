@@ -21,6 +21,7 @@
     "./artifacts": "./src/artifacts.ts",
     "./protocol-advice": "./src/protocol-advice.ts",
     "./home": "./src/home.ts",
+    "./self-reload": "./src/self-reload.ts",
     "./shell": "./src/shell.ts",
     "./suggest": "./src/suggest.ts",
     "./validation": "./src/validation-failure.ts"

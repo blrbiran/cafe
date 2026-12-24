@@ -201,7 +201,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   };
 
   const rec = await replacement.connect(client, { ...identity, mode: "cli", agent: "command", command: commandLabel(opts.exec), cwd: dir, pid: process.pid });
-  if (!replacement.pending) log(`serving as ${rec?.address} with: ${opts.exec}`);
+  if (rec) log(`serving as ${rec.address} with: ${opts.exec}`);
   return { client, stop };
 }
 

@@ -35,7 +35,7 @@ npm run gate:release         # Tier 4, before a release: full suite, stress, pag
                              #   authority drill, test:release on a fresh Home and on a Home the newest
                              #   npm release made (--upgrade-from published). Docs-only changes
                              #   need no test run.
-CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/runtime-probe.test.ts   # also probe the installed pi/omp (test:release does)
+CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/readonly-runtime.test.ts tests/self-reload-runtime.test.ts   # also run the installed pi/omp (test:release does)
 npm run build:web            # build the web UI → packages/web/dist
 npm run perf:tls             # TLS cost vs plaintext on one scratch daemon (report, not a gate)
 

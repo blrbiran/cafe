@@ -19,6 +19,7 @@ import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
 import { selfReload, typing } from "./self-reload.ts";
 import { ownGroups, reapRunGroups } from "./reap.ts";
+import { reloads } from "@cafe/protocol/self-reload";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -1413,13 +1414,13 @@ export default function cafe(pi: ExtensionAPI) {
     // The daemon starts a supervised worker again itself.
     supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
     ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef),
-    status: (text) => setUiStatus(`☕ cafe: ${text}`),
+    notice: () => setUiStatus("☕ cafe: a newer version is on this machine; loading it when this session is idle"),
     before: () => {
       // A reload registers anew, so answers this session still waits for do not come by themselves.
       const waiting = [...asked].map(([threadId, entry]) => `cafe_result({ threadId: "${threadId}", orderId: "${entry.orderId}" })`);
       if (waiting.length) pi.sendMessage({
         customType: "cafe-note",
-        content: `☕ Cafe loaded its new version in this session. Answers to questions asked before that do not arrive by themselves. Read them with ${waiting.slice(0, 10).join(", ")}.`,
+        content: `☕ Cafe loads its new version in this session now. Answers to questions asked before that do not arrive by themselves. Read them with ${waiting.slice(0, 10).join(", ")}.`,
         display: true,
       }, { triggerTurn: false });
     },
@@ -1433,6 +1434,7 @@ export default function cafe(pi: ExtensionAPI) {
     shuttingDown = false;
     const attempt: Startup = { controller: new AbortController() };
     startup = attempt;
+    let reloaded = false;
     anonymousCustomer = false;
     try {
       const { file, identity, roster } = loadAgentIdentity(ctx.cwd);
@@ -1451,7 +1453,8 @@ export default function cafe(pi: ExtensionAPI) {
       anonymousCustomer = file === undefined;
       const addr = daemonAddr();
       // After a self-reload the update can still be restarting the daemon: the client redials.
-      const ready = reload.reloaded() || await ensureDaemon(addr, undefined, attempt.controller.signal);
+      reloaded = reloads.count() > 0;
+      const ready = reloaded || await ensureDaemon(addr, undefined, attempt.controller.signal);
       if (startup !== attempt) return;
       if (!ready) {
         startupError = "daemon unreachable";
@@ -1460,6 +1463,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       // A reconnect that keeps failing must be visible: the status line used to keep the old address.
       const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => { if (!reload.pending) setUiStatus(`☕ cafe: ${m}`); }, outdated: reload.outdated });
+      reload.watch(c);
       attempt.client = c;
       c.onOrder((h) => {
         if (shuttingDown) return;
@@ -1555,7 +1559,6 @@ export default function cafe(pi: ExtensionAPI) {
       });
       c.onCancel(onCancelled);
       c.onConnect((rec) => {
-        reload.connected();
         if (anonymousCustomer) setUiStatus("☕ cafe: customer (no .cafe)");
         else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
@@ -1603,15 +1606,15 @@ export default function cafe(pi: ExtensionAPI) {
       } catch (err) {
         if (startup !== attempt) return;
         const code = (err as { code?: string }).code;
-        if (!code || code === "member_already_online" || code === "team_handover" || code === "team_starting" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
+        if (!code || (code === "protocol_mismatch" && (reload.pending || reloaded)) || code === "member_already_online" || code === "team_handover" || code === "team_starting" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
           // A transient refusal: the client keeps retrying and will register (once the old connection
           // is reaped, as a new Agent, or when the daemon answers). Keep it as this session's client;
           // dropping it left a hidden reconnect loop that a later session_start would duplicate.
           client = c;
-          setUiStatus(`☕ cafe: ${(err as Error).message} — retrying`);
+          if (!reload.pending) setUiStatus(`☕ cafe: ${(err as Error).message} — retrying`);
         } else {
           startupError = `cannot connect to the cafe daemon at ${addr}: ${(err as Error).message}`;
-          if (!reload.pending) setUiStatus(`☕ cafe: ${(err as Error).message}`);
+          setUiStatus(`☕ cafe: ${(err as Error).message}`);
           c.close();
         }
       }

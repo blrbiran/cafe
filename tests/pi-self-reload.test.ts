@@ -10,24 +10,26 @@ import { freePort } from "./harness/ports.ts";
 import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
-afterEach(() => { vi.unstubAllEnvs(); delete process.env.CAFE_RELOADS; });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); delete process.env.CAFE_RELOADS; });
 
-async function newerDaemon(port = 0) {
+async function newerDaemon(port = 0, protocolVersion = PROTOCOL_VERSION + 1) {
+  const hellos: any[] = [];
   const http = createServer((_req, res) => res.end("{}"));
   const server = new WebSocketServer({ server: http });
   await new Promise<void>((r) => http.listen(port, "127.0.0.1", r));
   server.on("connection", (ws) => ws.on("message", (data) => {
-    ws.send(JSON.stringify({ id: JSON.parse(String(data)).id, error: { code: "protocol_mismatch", message: "restart this session to load it", issues: { protocolVersion: PROTOCOL_VERSION + 1 } } }));
+    hellos.push(JSON.parse(String(data)).params);
+    ws.send(JSON.stringify({ id: JSON.parse(String(data)).id, error: { code: "protocol_mismatch", message: "restart this session to load it", issues: { protocolVersion } } }));
   }));
   cleanup.push(() => { for (const ws of server.clients) ws.terminate(); http.closeAllConnections(); http.close(); });
-  return `127.0.0.1:${(http.address() as { port: number }).port}`;
+  return { addr: `127.0.0.1:${(http.address() as { port: number }).port}`, hellos };
 }
 
 /** A pi session whose daemon speaks a newer protocol (or `addr`'s, for now). */
 async function refused(agent: "pi" | "omp", idle: boolean, addr?: string) {
   const dir = tempDir(cleanup);
   writeFileSync(join(dir, ".cafe"), "name: widgets\n");
-  vi.stubEnv("CAFE_DAEMON", addr ?? await newerDaemon());
+  vi.stubEnv("CAFE_DAEMON", addr ?? (await newerDaemon()).addr);
   vi.stubEnv("CAFE_HOST_AGENT", agent);
   const pi = fakePi();
   const dispatched: Array<[string, unknown]> = [];
@@ -74,6 +76,27 @@ describe("a pi session whose machine runs a newer cafe", () => {
     const note = pi.sent.find((m) => m.message.customType === "cafe-note");
     expect(note?.message.content).toContain(threadId);
     expect(note?.options).toEqual({ triggerTurn: false });
+  }, 40_000);
+
+  it.each([
+    ["the old daemon is back after a reload", "1", PROTOCOL_VERSION - 1],
+    ["pi never reloads", "3", PROTOCOL_VERSION + 1],
+  ])("keeps dialling when %s", async (_title, attempts, protocolVersion) => {
+    process.env.CAFE_RELOADS = attempts;
+    const d = await newerDaemon(0, protocolVersion);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true, advanceTimeDelta: 20 });
+    const { pi, dispatched } = await refused("pi", true, d.addr);
+    if (attempts === "3") {
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 100);
+      expect(dispatched).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(11_000);
+    }
+    const seen = d.hellos.length;
+    for (let i = 0; i < 100 && d.hellos.length < seen + 2; i++) await vi.advanceTimersByTimeAsync(500);
+    expect(d.hellos.length).toBeGreaterThanOrEqual(seen + 2);
+    // Out of attempts, it is an old session a person must restart: the daemon lists it.
+    if (attempts === "3") expect(d.hellos.at(-1).replacesItself).toBeUndefined();
+    expect(pi.statuses.at(-1)).toContain("restart this session");
   }, 40_000);
 
   it("oh-my-pi cannot reload an extension: it asks the person", async () => {

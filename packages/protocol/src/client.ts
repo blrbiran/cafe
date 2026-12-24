@@ -386,6 +386,11 @@ export class CafeClient {
     return new WebSocket(url);
   }
 
+  /** Dial again with the identity of the last `connect`: for a holder whose `outdated.replace` did not work out. */
+  redial(): void {
+    void this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`));
+  }
+
   private open(): Promise<AgentRecord | undefined> {
     if (this.closedByUser) return Promise.reject(new Error("cafe client closed"));
     return new Promise((resolve, reject) => {
@@ -623,7 +628,7 @@ export class CafeClient {
           this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
             if (generation !== this.connectGeneration || this.ws !== ws) return;
-            void this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`));
+            this.redial();
           }, delay);
         }
       };

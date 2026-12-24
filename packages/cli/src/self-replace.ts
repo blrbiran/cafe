@@ -3,15 +3,10 @@ import { join } from "node:path";
 import type { AgentIdentity, AgentRecord } from "@cafe/protocol";
 import type { CafeClient } from "@cafe/protocol/client";
 import { cafeHomeOf } from "@cafe/protocol/home";
-
-/** Attempts of this session, across `execve`; a successful connection removes it. */
-export const RELOADS_ENV = "CAFE_RELOADS";
-/** During an update the launcher picks the new release only once its health check passed. */
-const DELAYS_MS = [0, 10_000, 60_000, 5 * 60_000];
-const attempts = () => Number(process.env[RELOADS_ENV]) || 0;
+import { mayPass, reloads } from "@cafe/protocol/self-reload";
 
 /** This process is the new code of a session that replaced itself. */
-export const replacedItself = (): boolean => attempts() > 0;
+export const replacedItself = (): boolean => reloads.count() > 0;
 
 /** The launcher to run: the one that started this process, or the Home's current release when that one is gone. */
 export function launcher(own = process.argv[1], home = cafeHomeOf()): string | undefined {
@@ -27,6 +22,9 @@ export function launcher(own = process.argv[1], home = cafeHomeOf()): string | u
 export class SelfReplacement {
   /** The daemon refused this code; it is replaced as soon as the holder is idle. */
   pending = false;
+  /** This is the new code and it has not been connected yet: the update may still be in progress. */
+  private arriving = replacedItself();
+  private client: CafeClient | undefined;
   private readonly holder: { idle(): boolean; stop(): unknown; log(message: string): void };
   private readonly exec: (file: string, args: string[]) => void;
 
@@ -37,30 +35,38 @@ export class SelfReplacement {
 
   canReplace(): boolean {
     // The daemon stops and starts the workers it supervises around an update.
-    return process.env.CAFE_HEADLESS !== "1" && attempts() < DELAYS_MS.length && !!launcher();
+    return process.env.CAFE_HEADLESS !== "1" && reloads.delay() !== undefined && !!launcher();
   }
 
-  /** Connect, or resolve without a record when the refusal means this process is being replaced. */
+  /** Watch this holder's client. */
+  watch(client: CafeClient): void {
+    this.client = client;
+    client.onConnect(() => {
+      this.arriving = false;
+      reloads.reset();
+    });
+  }
+
+  /**
+   * Connect. Without a record the holder is not on the network yet: this process is being replaced, or
+   * it is the new code and the client keeps dialling. `onConnect` says when it is.
+   */
   async connect(client: CafeClient, identity: AgentIdentity): Promise<AgentRecord | undefined> {
     try {
       return await client.connect(identity);
     } catch (error) {
       if (this.pending) return undefined;
-      throw error;
+      if (!this.arriving || !mayPass(error)) throw error;
+      this.holder.log(`${(error as Error).message}; trying again`);
+      return undefined;
     }
-  }
-
-  /** The options a client of this holder needs. */
-  watch(client: CafeClient): void {
-    // A connection worked: the next mismatch starts counting again.
-    client.onConnect(() => { delete process.env[RELOADS_ENV]; });
   }
 
   replace(): void {
     if (this.pending) return;
     this.pending = true;
     this.holder.log("this machine now runs a newer cafe; loading it");
-    setTimeout(() => void this.whenIdle(), DELAYS_MS[attempts()]);
+    setTimeout(() => void this.whenIdle(), reloads.delay());
   }
 
   private async whenIdle(): Promise<void> {
@@ -69,10 +75,12 @@ export class SelfReplacement {
     const bin = launcher();
     if (!bin || !existsSync(process.execPath)) {
       this.holder.log("the new cafe cannot be loaded (its files are gone); restart this session");
+      this.pending = false;
+      this.client?.redial();
       return;
     }
     await this.holder.stop();
-    process.env[RELOADS_ENV] = String(attempts() + 1);
+    reloads.add();
     this.exec(process.execPath, [process.execPath, ...process.execArgv, bin, ...process.argv.slice(2)]);
   }
 }

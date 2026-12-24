@@ -259,7 +259,10 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   });
   let ready = false;
   client.onConnect((rec) => {
-    if (ready) opts.send({ type: "status", address: rec?.address, paused });
+    if (ready) return opts.send({ type: "status", address: rec?.address, paused });
+    ready = true;
+    log(`${opts.agent} session ${rec?.address} ready in ${dir}`);
+    opts.send({ type: "ready", address: rec?.address ?? baseIdentity.name, socket });
   });
 
   const pid = opts.pid ?? process.ppid;
@@ -304,12 +307,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     client.close();
   };
 
-  const rec = await replacement.connect(client, identity());
-  if (!replacement.pending) {
-    log(`${opts.agent} session ${rec?.address} ready in ${dir}`);
-    opts.send({ type: "ready", address: rec?.address ?? baseIdentity.name, socket });
-    ready = true;
-  }
+  await replacement.connect(client, identity());
   return { client, socket, stop };
 }
 
