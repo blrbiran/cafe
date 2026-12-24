@@ -3,7 +3,7 @@ import type { SupervisedWorker } from "@cafe/protocol/views";
 import { spawn } from "node:child_process";
 import { clock } from "./clock.ts";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { hubLink, onlineVersions, SubOrderFailure, type HubLinkInput, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -14,6 +14,9 @@ import { cafeHome, CONFIG_KEYS, ConfigValidationError, configApplyMode, configur
 import { assertRootAddress, ROOT_ADDRESS_NEXT } from "../../daemon/src/net/addresses.ts";
 import { acquireWriterLease } from "../../daemon/src/writer-lease.ts";
 import { readDaemonEndpoint } from "../../daemon/src/daemon-endpoint.ts";
+import { KeyFileError, readKeyFile } from "../../daemon/src/key-file.ts";
+import { OPERATOR_KEY_NEXT } from "../../daemon/src/api/operator-credentials.ts";
+import { ORDER_OWNER_KEY_FILE } from "../../daemon/src/home-person.ts";
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
@@ -171,18 +174,25 @@ async function readApiResponse<T>(res: Response, path: string): Promise<T> {
 }
 
 export function orderOwnerKey(): string {
-  const path = join(cafeHome(), "order-owner.key");
+  const path = join(cafeHome(), ORDER_OWNER_KEY_FILE);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   try {
     writeFileSync(path, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
   }
-  const stat = lstatSync(path);
-  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error(`CLI order owner key must be a mode-0600 file: ${path}`);
-  const key = readFileSync(path, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid Cafe CLI order ownership key");
-  return key;
+  return localKey(path, "owner_key_invalid", `restore it from a backup, or move it away and run the command again to make a new one (this machine then no longer counts as the owner of the questions asked before)`);
+}
+
+/** Read one of this Home's keys, or say what is wrong with the file and what to do. */
+function localKey(path: string, invalid: string, next: string, missing?: { code: string; next: string }): string {
+  try {
+    return readKeyFile(path, (message) => console.error(`note: ${message}`));
+  } catch (error) {
+    if (!(error instanceof KeyFileError)) throw error;
+    const how = error.reason === "missing" && missing ? missing : { code: invalid, next };
+    throw new PlainCliError(how.code, `${error.message}\nnext: ${how.next}`);
+  }
 }
 
 export function isLocalDaemon(): boolean {
@@ -229,16 +239,10 @@ export async function stopTask(threadId: string, orderId: string | undefined, op
 }
 
 export function localOperatorKey(): string {
-  if (!isLoopbackHost(new URL(base()).hostname)) {
-    throw new Error("operator actions must run on the Host that owns the Cafe Daemon; refusing to send the local operator key remotely");
-  }
-  const path = join(cafeHome(), "operator.key");
-  if (!existsSync(path)) throw new Error(`local operator key is missing at ${path}; restart the local Cafe Daemon and retry`);
-  const stat = lstatSync(path);
-  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error(`local operator key must be a mode-0600 file: ${path}`);
-  const key = readFileSync(path, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid local Cafe operator key");
-  return key;
+  if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "operator actions run on the machine that owns the daemon; its operator key is never sent to another one\nnext: run this command there");
+  return localKey(join(cafeHome(), "operator.key"), "operator_key_invalid", OPERATOR_KEY_NEXT, {
+    code: "operator_key_missing", next: `cafe daemon start creates it on a new Home; if it was lost, ${OPERATOR_KEY_NEXT}`,
+  });
 }
 
 /** Why the last `healthy()` check failed, as an error code (ECONNREFUSED = nothing is listening). */

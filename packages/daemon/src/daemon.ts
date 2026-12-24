@@ -38,7 +38,7 @@ export interface DrainResult {
 }
 import type { Handover } from "./release/handover.ts";
 import type { FollowController } from "./release/follow.ts";
-import { OperatorCredentials } from "./api/operator-credentials.ts";
+import { OPERATOR_KEY_NEXT, OperatorCredentials } from "./api/operator-credentials.ts";
 import { HomePerson } from "./home-person.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
@@ -728,7 +728,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
-      this.#homePerson = new HomePerson(opts.home);
+      this.#homePerson = new HomePerson(opts.home, (m) => this.log(m));
       this.#operatorCredentials = new OperatorCredentials(opts.home, {
         read: () => this.store.getKv<string>("operator-key-digest"),
         commit: (digest) => { this.store.durably(() => this.store.setKv("operator-key-digest", digest)); },
@@ -1047,7 +1047,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Spec one person §4.6: this Home's CLI owner key, the person who controls its work. */
   readonly #homePerson: HomePerson;
 
-  private get operatorKeyDigest(): string { return this.#operatorCredentials.digest; }
+  private get operatorKeyDigest(): string {
+    const { digest } = this.#operatorCredentials;
+    if (!digest) throw new RpcError("operator_required", `this Host has no operator key\nnext: ${OPERATOR_KEY_NEXT}`);
+    return digest;
+  }
 
 
   verifyOperatorCredential(candidate: string | undefined): boolean {
@@ -9222,26 +9226,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** What the running process is actually using (for `cafe config diff`); never includes the token. */
   runtimeConfig() {
+    // Report the CA fingerprint actually in force, so a fingerprint enrolled automatically at
+    // startup does not show as a pending change (the file still lags until the next save).
+    const { security } = this.config;
     const running = {
+      ...this.config,
       mode: this.isRoot ? "root" : "daemon",
       host: this.host,
-      displayName: this.config.displayName,
-      port: this.config.port,
-      advertise: this.config.advertise,
-      root: this.config.root,
-      router: this.config.router,
-      retention: this.config.retention,
-      // Round 85: the storage authority is no longer a choice; JSONL is an export.
-
-      attachments: this.config.attachments,
-      discovery: this.config.discovery,
-      // Report the CA fingerprint actually in force, so a fingerprint enrolled automatically at
-      // startup does not show as a pending change (the file still lags until the next save).
-      security: { ...this.config.security, tls: { ...this.config.security.tls, caFingerprint: this.tlsContext?.caFingerprint ?? this.config.security.tls.caFingerprint } },
+      security: { ...security, tls: { ...security.tls, caFingerprint: this.tlsContext?.caFingerprint ?? security.tls.caFingerprint } },
     };
-    // Saved-but-not-applied values, so the CLI and Web can say "restart required"
-    // without reading config.yml themselves.
-    return { ...running, pending: diffConfig(loadConfig(this.store.home), running) };
+    // Listed one by one: the config also holds the network token, which no reader of this gets.
+    const { mode, host, displayName, port, advertise, root, router, retention, attachments, discovery } = running;
+    return {
+      mode, host, displayName, port, advertise, root, router, retention, attachments, discovery, security: running.security,
+      // Saved-but-not-applied values, so the CLI and Web can say "restart required"
+      // without reading config.yml themselves.
+      pending: diffConfig(loadConfig(this.store.home), running),
+    };
   }
 
   /** Machine-level checks for the Web Settings page; the CLI doctor adds extension/skill checks. */

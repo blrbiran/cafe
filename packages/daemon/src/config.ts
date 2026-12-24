@@ -217,29 +217,21 @@ export function configApplyMode(key: string): "hot" | "restart-required" {
   return key === "root" || key.startsWith("router.") ? "hot" : "restart-required";
 }
 
-/** Leaves worth comparing between config.yml and the running daemon. */
-const DIFF_KEYS = [
-  "mode",
-  "host",
-  "displayName",
-  "port",
-  "advertise",
-  "root",
-  "router.model",
-  "router.fallback",
-  "router.learn",
-  "router.timeoutMs",
-  "router.concurrency",
-  "retention.days",
-  "attachments.maxMb",
-  "attachments.threadMaxMb",
-  "attachments.maxCount",
-  "discovery",
-  "security.mode",
-  "security.tls.port",
-  "security.tls.ca",
-  "security.tls.caFingerprint",
-] as const;
+/**
+ * Every setting is compared between config.yml and the running daemon (#549), except what the daemon
+ * writes itself and applies at once: its former names, and the maps of other machines.
+ */
+const DIFF_KEYS = SCHEMA_KEYS.filter((key) => !SCHEMA_KEYS.some((other) => other.startsWith(`${key}.`)) &&
+  !RECORD_KEYS.includes(key) && key !== "aliases" && key !== "legacyAliases");
+
+/** A value as compared: two ways of writing the same one are not a change. */
+function comparable(key: string, value: unknown): unknown {
+  if (key === "root" && typeof value === "string") return parseSavedRootAddress(value) ?? value;
+  if (key === "security.tls.caFingerprint" && typeof value === "string") return parseCaFingerprint(value) ?? value;
+  // No names and no list are the same: the daemon adds none.
+  if (key === "security.tls.sans" && Array.isArray(value)) return value.length ? [...new Set(value)].sort() : undefined;
+  return value;
+}
 
 function leaf(obj: unknown, key: string): unknown {
   return key.split(".").reduce<any>((o, k) => (o == null ? undefined : o[k]), obj);
@@ -281,12 +273,9 @@ export function diffConfig(file: unknown, running: unknown): ConfigDiff[] {
     const b = leaf(running, key);
     // port: 0 means "pick a free port"; the running daemon reports the one it got.
     if (key === "port" && (a === 0 || a == null)) continue;
-    if (JSON.stringify(a) === JSON.stringify(b)) continue;
-    if (key === "root" && typeof a === "string" && typeof b === "string") {
-      const address = parseSavedRootAddress(a);
-      if (address && address === parseSavedRootAddress(b)) continue;
-    }
-    out.push({ key, file: a, running: b, mode: key === "root" && !a ? "restart-required" : configApplyMode(key) });
+    if (isDeepStrictEqual(comparable(key, a), comparable(key, b))) continue;
+    const shown = (value: unknown) => key === "token" && value !== undefined ? "(hidden)" : value;
+    out.push({ key, file: shown(a), running: shown(b), mode: key === "root" && !a ? "restart-required" : configApplyMode(key) });
   }
   return out;
 }

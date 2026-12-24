@@ -1,9 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "@cafe/protocol/peer";
+import { KEY_HEX, KeyFileError, readKeyFile } from "../key-file.ts";
 
-const HEX_256 = /^[0-9a-f]{64}$/;
+/** What a person does about an operator key that is lost or damaged. */
+export const OPERATOR_KEY_NEXT = "restore operator.key from a backup, or run cafe operator rotate --reset --yes to make a new one";
 const newKey = () => randomBytes(32).toString("hex");
 
 type OperatorVerifier = { read: () => string | undefined; commit: (digest: string) => undefined };
@@ -18,52 +20,53 @@ export class OperatorCredentials {
   readonly #file: string;
   readonly #verifier: OperatorVerifier;
   readonly #generateKey: () => string;
-  #digest: string;
+  #digest: string | undefined;
 
   constructor(home: string, verifier: OperatorVerifier, log?: Log, generateKey = newKey) {
     this.#file = join(home, "operator.key");
     this.#verifier = verifier;
     this.#generateKey = generateKey;
-    this.#digest = this.load(log).digest;
+    try {
+      this.#digest = this.load(log);
+    } catch (error) {
+      if (!(error instanceof KeyFileError)) throw error;
+      // A lost key must not keep the daemon down: only a running daemon can reset it. Until the person
+      // restores or resets it, no other key verifies.
+      this.#digest = verifier.read();
+      log?.(`operator actions are unavailable: ${error.message}\nnext: ${OPERATOR_KEY_NEXT}`);
+    }
   }
 
-  get digest(): string { return this.#digest; }
+  get digest(): string | undefined { return this.#digest; }
 
   verify(candidate: string | undefined): boolean {
-    if (!candidate || !HEX_256.test(candidate)) return false;
-    return timingSafeEqual(Buffer.from(operatorDigest(candidate), "hex"), Buffer.from(this.digest, "hex"));
+    if (!candidate || !this.#digest || !KEY_HEX.test(candidate)) return false;
+    return timingSafeEqual(Buffer.from(operatorDigest(candidate), "hex"), Buffer.from(this.#digest, "hex"));
   }
 
-  private load(log?: Log): { key: string; digest: string } {
+  /** The digest of the key on disk; creates the key of a new Home. */
+  private load(log?: Log): string {
     const file = this.#file;
     const priorDigest = this.#verifier.read();
-    if (!existsSync(file)) {
-      if (priorDigest) throw new Error(`operator key is missing from ${file}; restore it from backup before starting Cafe, or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
+    if (!priorDigest) {
       const key = this.#generateKey();
-      if (!HEX_256.test(key)) throw new Error("generated operator key is not 64 hex characters");
+      if (!KEY_HEX.test(key)) throw new Error("generated operator key is not 64 hex characters");
       try {
         writeFileSync(file, key, { flag: "wx", mode: 0o600 });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
     }
-    const key = readFileSync(file, "utf8");
-    if (!HEX_256.test(key)) throw new Error(`invalid Cafe operator key at ${file}; restore it from backup or run \`cafe operator reset --yes\``);
-    // #216: startup repairs loose permissions in place.
-    if ((statSync(file).mode & 0o077) !== 0) {
-      chmodSync(file, 0o600);
-      log?.(`tightened ${file} permissions to 0600`);
-    }
-    const digest = operatorDigest(key);
-    if (priorDigest && priorDigest !== digest) throw new Error(`Cafe operator key does not match its stored digest; restore it from backup or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
+    const digest = operatorDigest(readKeyFile(file, log));
+    if (priorDigest && priorDigest !== digest) throw new KeyFileError("invalid", `${file} does not match this Host's stored digest`);
     if (!priorDigest) this.#verifier.commit(digest);
-    return { key, digest };
+    return digest;
   }
 
   rotate(opts: { currentKey?: string; reset?: boolean }, log?: Log): void {
     let priorDigest: string | undefined;
     try {
-      priorDigest = this.load(log).digest;
+      priorDigest = this.load(log);
     } catch (error) {
       if (!opts.reset) throw error;
       log?.(`resetting the operator key: ${(error as Error).message}`);

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { barista, identity, startDaemon, useCleanup, waitFor } from "./helpers.ts";
@@ -93,8 +93,12 @@ it("lets the Home's person cancel and stop other local clients' work, and nobody
   await d.daemon.answerClarification(asked.threadId, question.threadId, { clarificationOrderId: question.orderId, text: "Friday" }, cli);
   expect(d.daemon.answerableChildren([d.daemon.metaOf(question.threadId)!], mcp)).toEqual([]);
 
-  // The key file decides who the person is: a loose mode or no file means owners only; a new key counts at once.
+  // The key file decides who the person is: a loose mode is repaired (#548), no file or a link means owners only; a new key counts at once.
   chmodSync(keyFile, 0o644);
+  expect(viewer(third.threadId, cli)).toEqual({ cancel: true, stop: true });
+  expect(statSync(keyFile).mode & 0o777).toBe(0o600);
+  renameSync(keyFile, `${keyFile}.real`);
+  symlinkSync(`${keyFile}.real`, keyFile);
   expect(viewer(third.threadId, cli)).toEqual({ cancel: false, stop: false });
   rmSync(keyFile);
   expect(viewer(third.threadId, cli)).toEqual({ cancel: false, stop: false });

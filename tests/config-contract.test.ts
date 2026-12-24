@@ -73,6 +73,16 @@ describe("config diff", () => {
     expect(describeConfigChange({ key: "advertise", file: undefined, running: "a", mode: "restart-required" })).toBe("advertise: a -> (not set) (restart-required)");
   });
 
+  it("compares every setting, hides the token, and reads two spellings of one value as equal (#549)", () => {
+    const running = { token: "secret-one", security: { tls: { sans: ["b", "a"], caFingerprint: "ab".repeat(32), rootHostId: "R1" } }, knownDaemons: { x: "h:1" }, aliases: ["old"] };
+    const file = { token: "secret-two", security: { tls: { sans: ["a", "b"], caFingerprint: `sha256:${"AB:".repeat(31)}AB`, rootHostId: "R1" } } };
+    expect(diffConfig(file, running)).toEqual([{ key: "token", file: "(hidden)", running: "(hidden)", mode: "restart-required" }]);
+    expect(diffConfig({ security: { tls: { sans: ["a", "c"] } } }, { security: { tls: { sans: ["a"] } } })).toEqual([
+      { key: "security.tls.sans", file: ["a", "c"], running: ["a"], mode: "restart-required" },
+    ]);
+    expect(diffConfig({ security: { tls: { sans: [] } } }, {})).toEqual([]);
+  });
+
   it("ignores an ephemeral port (0) that the daemon resolved to a real one", () => {
     expect(diffConfig({ port: 0 }, { port: 57_828 })).toEqual([]);
   });
@@ -245,6 +255,17 @@ describe("effective startup role", () => {
     setConfigValue("router.model", "p/pending", d.home);
     d.daemon.setHostIdentity("new name");
     expect(loadConfig(d.home)).toMatchObject({ port: 48111, displayName: "new name", retention: { days: 17 }, router: { model: "p/pending" }, security: { tls: { port: 48112 } } });
+  });
+
+  it("reports a saved token and certificate name as waiting for a restart, without the token (#549)", async () => {
+    const d = await startDaemon("pending-token", { mode: "root" });
+    cleanup.push(d.stop);
+    expect(d.daemon.runtimeConfig().pending).toEqual([]);
+    setConfigValue("token", "a-new-network-token", d.home);
+    setConfigValue("security.tls.sans", '["vpn.example"]', d.home);
+    const body = await (await fetch(`http://${d.addr}/api/config`)).text();
+    expect(JSON.parse(body).pending.map((p: { key: string }) => p.key).sort()).toEqual(["security.tls.sans", "token"]);
+    for (const secret of ["a-new-network-token", "t0k"]) expect(body).not.toContain(secret);
   });
 
   it("keeps a completed persistent role edit when a running child saves other settings", async () => {

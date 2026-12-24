@@ -73,7 +73,10 @@ it("refuses after a failed verifier commit until explicit operator repair", () =
   expect(readFileSync(file, "utf8")).toBe(nextKey);
   expect(identity.digest).toBe(hash(oldKey));
   expect(() => identity.rotate({ currentKey: oldKey })).toThrow(/does not match/);
-  expect(() => load()).toThrow(/does not match/);
+  // The daemon still starts, and neither key counts more than before.
+  const reloaded = load();
+  expect(reloaded.verify(nextKey)).toBe(false);
+  expect(reloaded.verify(oldKey)).toBe(true);
   beforeCommit(() => {});
   identity.rotate({ reset: true });
   expect(readFileSync(file, "utf8")).toBe(resetKey);
