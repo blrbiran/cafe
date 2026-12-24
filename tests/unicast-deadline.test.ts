@@ -180,7 +180,7 @@ describe("thread_busy gives a way out (#60)", () => {
 
     await expect(c.ask({ body: "again", threadId: first.threadId })).rejects.toMatchObject({
       code: "thread_busy",
-      message: expect.stringContaining(`cafe cancel ${first.threadId}`),
+      message: expect.stringMatching(new RegExp(`cafe cancel ${first.threadId}.*cafe ask --thread ${first.threadId} --replace`)),
     });
     await expect(c.ask({ body: "invalid replacement", to: "unknown-address", threadId: first.threadId, replaceOrderId: first.orderId })).rejects.toMatchObject({ code: "replacement_unroutable" });
     expect(d.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
