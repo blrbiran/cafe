@@ -196,7 +196,7 @@ export const api = {
     return Array.isArray(result) ? { children: result, partial: false } : result;
   },
   /** New question, or a follow-up when `threadId` is set (rejects with `thread_busy` while a turn is open). */
-  createOrder: (p: { body: string; to?: string; broadcast?: boolean; kind?: "order" | "notice"; threadId?: string; channel?: string; attachments?: Attachment[] }) =>
+  createOrder: (p: { body: string; to?: string; broadcast?: boolean; kind?: "order" | "notice"; threadId?: string; channel?: string; attachments?: Attachment[]; replaceOrderId?: string; replaceQueuedOnly?: boolean }) =>
     call<{ orderId: string; threadId: string; decision: RoutingDecision }>("POST", "/api/orders", { ...p, as: "web", origin: "human" }, undefined, orderOwnerKey()),
   answerClarification: (parent: string, child: string, clarificationOrderId: string, text: string) =>
     call<{ orderId: string }>("POST", `/api/threads/${encodeURIComponent(parent)}/clarifications/${encodeURIComponent(child)}/answer`, { clarificationOrderId, text }, undefined, orderOwnerKey()),
