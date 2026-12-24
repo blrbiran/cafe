@@ -502,7 +502,8 @@ team
     const lines = [`relocated ${oldSpec.name} (#${oldSpec.channel}) from ${source} to ${destination}`,
       ...(result.staleTuiReservations.length ? [`old terminal scopes remain reserved: ${result.staleTuiReservations.map((entry) => `${entry.member} ${entry.path} (${entry.reservationId})`).join(", ")}`] : []),
       ...(result.publishPending ? ["local relocation is complete; roster publication is pending"] : [])];
-    out(lines.join("\n"), result);
+    const leftover = await readLeftover({ rosterDirs: [source] });
+    out([...lines, ...leftoverLines(leftover)].join("\n"), { ...result, ...(leftover ? { leftover } : {}) });
   });
 team
   .command("context")

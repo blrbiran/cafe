@@ -11,8 +11,11 @@ const execFileAsync = promisify(execFile);
 const IDENTITY = /\sCAFE_AGENT_RESUME_FILE=(\/.*?)\/agent-identities\/([0-9a-f]{64})\.json(?=\s|$)/;
 const RUNTIMES = new Set(["pi", "omp", "codex", "claude"]);
 
-/** `ps` prints the environment behind the command: the value ends where the next variable starts. */
-const variable = (text: string, name: string) => new RegExp(`\\s${name}=(.*?)(?=\\s[A-Za-z_][A-Za-z0-9_]*=|$)`).exec(text)?.[1];
+/**
+ * `ps` prints the variables one after another and escapes nothing, so where a value with a space ends
+ * cannot be told, and what follows may be anyone's secret. Read only values that have no space.
+ */
+const variable = (text: string, name: string) => new RegExp(`\\s${name}=(\\S+)`).exec(text)?.[1];
 
 function isRuntime(text: string): boolean {
   const [program = "", script = ""] = text.split(/\s+/, 2);
@@ -77,8 +80,8 @@ export async function leftoverProcesses(home: string, running: ReadonlyMap<strin
         if (since === null || startedAt >= since) continue;
       }
       const member = variable(text, "CAFE_TEAM_MEMBER");
-      const dir = variable(text, member ? "CAFE_TEAM_DIR" : "CAFE_AGENT_DIR");
-      found.set(pid, { startedAt: startedAt * 1000, ...(dir ? { dir } : {}), ...(member ? { member } : {}) });
+      const dir = variable(text, "CAFE_AGENT_DIR");
+      found.set(pid, { startedAt: startedAt * 1000, ...(dir ? { dir: decodeURIComponent(dir) } : {}), ...(member ? { member } : {}) });
     }
     if (!found.size) return [];
     // Asked again without the environment: the two cannot be told apart in one line.
@@ -90,8 +93,8 @@ export async function leftoverProcesses(home: string, running: ReadonlyMap<strin
       const known = pid && found.get(Number(pid));
       if (!known || !text) return [];
       const [program, first] = text.split(/\s+/);
-      // The first argument only when it reads like a script's path: a URL can carry a password.
-      const command = [program!, ...(first && /^[\w./][\w./+-]*$/.test(first) ? [first] : [])].map((word) => basename(word)).join(" ");
+      // The first argument only when it reads like a script's path: any other word can be a secret.
+      const command = [program!, ...(first && /^(\.{0,2}\/[\w./+-]+|[\w-]+\.([cm]?[jt]sx?|py|rb|sh))$/.test(first) ? [first] : [])].map((word) => basename(word)).join(" ");
       return [{ pid: Number(pid), command, ...known }];
     });
   } catch {

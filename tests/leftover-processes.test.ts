@@ -36,10 +36,10 @@ describe("programs that outlived the background agent that started them (#553)",
     const home = realpathSync(tempDir(cleanup));
     const root = join(home, "咖啡 shop");
     const script = server(home);
-    const team = { ...mark(home, id("a")), CAFE_TEAM_DIR: root, CAFE_TEAM_MEMBER: "dev", SECRET_FOR_TEST: "hunter2" };
+    const team = { ...mark(home, id("a")), CAFE_AGENT_DIR: encodeURIComponent(root), CAFE_TEAM_MEMBER: "dev", SECRET_FOR_TEST: "hunter2" };
     const [mine, alone, old] = await Promise.all([
       leave(script, team, "--token", "hunter2"),
-      leave(script, { ...mark(home, id("b")), CAFE_AGENT_DIR: join(home, "solo") }),
+      leave(script, { ...mark(home, id("b")), CAFE_AGENT_DIR: encodeURIComponent(join(home, "solo")) }),
       leave(script, mark(home, id("c"))), // started before this version: nothing says where
       leave(script, mark(join(home, "other"), id("a"))), // another Home
       leave(script, {}),
@@ -117,16 +117,21 @@ ${alive};
     expect(await sup.leftovers()).toEqual([{ pid, command: "node preview.js", startedAt: expect.any(Number), dir: root, ...(kind === "team" ? { member: "dev" } : {}) }]);
   });
 
-  it("does not repeat an argument that is not a script's path", async () => {
+  // Bash exports a function as a variable whose name is no identifier and whose value is its body.
+  it.each([
+    ["curl https://user:hunter2@host", "curl"], ["mytool hunter2", "mytool"], ["mytool eyJhbGci.hunter2.x-y_z", "mytool"],
+    ["node ./srv.js hunter2", "node srv.js"], ["python3 /opt/app/run hunter2", "python3 run"],
+  ])("repeats neither other variables nor a possible secret: %s", async (line, command) => {
     const home = realpathSync(tempDir(cleanup));
     const ps = join(home, "ps");
+    const odd = "BASH_FUNC_deploy%%=() { curl -H hunter2 }";
     writeFileSync(ps, `#!/bin/sh
-[ "$1" = axeww ] && printf '77 1 Thu Dec 24 01:15:20 2026 ' || printf '77 '
-printf 'curl https://user:hunter2@host'
-[ "$1" = axeww ] && printf ' CAFE_AGENT_RESUME_FILE=${home}/agent-identities/${id("a")}.json CAFE_TEAM_DIR=/t CAFE_TEAM_MEMBER=dev'
-echo
+if [ "$1" = axeww ]; then cat <<'EOF'
+ 77     1 Thu Dec 24 01:15:20 2026 ${line} CAFE_AGENT_RESUME_FILE=${home}/agent-identities/${id("a")}.json CAFE_AGENT_DIR=${encodeURIComponent("/t/a b=c")} ${odd} CAFE_TEAM_MEMBER=dev ${odd}
+EOF
+else echo '77 ${line}'; fi
 `, { mode: 0o755 });
-    expect(await leftoverProcesses(home, new Map(), ps)).toEqual([{ pid: 77, command: "curl", startedAt: Date.UTC(2026, 11, 24, 1, 15, 20), dir: "/t", member: "dev" }]);
+    expect(await leftoverProcesses(home, new Map(), ps)).toEqual([{ pid: 77, command, startedAt: Date.UTC(2026, 11, 24, 1, 15, 20), dir: "/t/a b=c", member: "dev" }]);
   });
 
   it("says it does not know when the process table cannot be read", async () => {
@@ -140,12 +145,13 @@ echo
 describe("where a person sees them (#553)", () => {
   /** A daemon whose agents each leave one server behind. */
   async function shop() {
-    const base = realpathSync(tempDir(cleanup));
+    const base = join(realpathSync(tempDir(cleanup)), "a b=c");
+    mkdirSync(base);
     const runtime = join(base, "runtime.mjs");
     writeFileSync(runtime, `#!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-const c = spawn(process.execPath, [${JSON.stringify(server(base))}], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+const c = spawn(process.execPath, [${JSON.stringify(server(realpathSync(tempDir(cleanup))))}], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
 c.stdout.once("data", () => { c.unref(); writeFileSync("left.pid", String(c.pid)); });
 ${alive};
 `);

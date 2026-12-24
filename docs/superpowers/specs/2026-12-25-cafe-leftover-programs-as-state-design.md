@@ -33,7 +33,7 @@
 - 查询在名册锁之外执行。查询失败不影响已经成功的停止：CLI 说“没能检查”，退出码仍是 0。
 - 移除团队后查不到名册目录，所以 `DELETE /api/teams` 返回 `rosterDirs`。
 - `POST /api/team-stop` 不再带 `leftover`。停止就是停止，查询就是查询。
-- 每项：`{ pid, command, startedAt, dir?, member? }`。`dir` 是名册目录，或单独 agent 的目录。后者今天在环境里没有，新增 `CAFE_AGENT_DIR`，用于显示和按目录过滤，并列入 `WORKER_IDENTITY_VARS`；升级前启动的程序没有它，显示为“一个后台 agent”。
+- 每项：`{ pid, command, startedAt, dir?, member? }`。`dir` 是名册目录，或单独 agent 的目录。两者都从新变量 `CAFE_AGENT_DIR` 读，并列入 `WORKER_IDENTITY_VARS`。值经过百分号编码，不含空格：`ps` 不转义环境，含空格的值在哪里结束无法判断，后面的内容（例如 bash 导出的函数）会混进来。升级前启动的程序没有它，只在 `cafe doctor` 里列出。
 - 读取方：
   - `cafe team stop`、`cafe team sync`、`cafe team remove`：只列这个名册的。
   - `cafe barista stop`：只列这个 agent 的。
@@ -65,13 +65,21 @@
 ## 6. 看不到的情况
 
 - macOS 不显示系统自带程序（`/bin/sh`、`/bin/sleep`）和改过进程标题的程序（如 `npm`）的环境，它们不会列出。因此空结果只表示“没有发现”，任何文案都不能说成“没有遗留”。
-- 名册搬到新目录后，旧程序带着旧目录，只在 `cafe doctor` 里列出。
+- 名册搬到新目录后，旧程序带着旧目录：`cafe team relocate` 当时会列出，之后只在 `cafe doctor` 里。在网页上移除团队后，团队页不再存在，也只在 `cafe doctor` 里。
+- 脚本路径含空格时，显示的脚本名不完整；进程号是对的。
 - BusyBox 的 `ps`（Alpine）没有 `lstart`，结果总是“没能检查”。
 - daemon 是容器里的 1 号进程时，孤儿进程都挂在它下面，不会列出。
 
 ## 7. 评审结论
 
 独立评审提出 12 条必改和建议，全部采纳，已写进上文。改变设计的有：运行时按祖先排除；同一次 `ps` 内比较启动时间，不用固定余量；等待范围包括单独 agent；启动恢复期间不回答；固定 `ps` 的 locale。4 条可选意见写在第 6 节，不处理。
+
+实现评审 5 条：
+- 目录和成员名会混进后面的变量内容，既泄漏又让停止命令漏报。已修，做法见第 2 节。
+- 第一个参数是普通单词时也会显示，可能是密钥。已改为只显示像脚本路径的参数。
+- 含 ` word=` 的目录被截断。随第一条一起修好。
+- 脚本路径含空格时名字不完整。接受，写在第 6 节。
+- `team relocate` 不列。已加。网页移除团队后看 `cafe doctor`，发布说明已写明。
 
 ## 8. 实现步骤
 

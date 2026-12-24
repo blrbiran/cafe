@@ -1918,7 +1918,9 @@ export class Supervisor {
     const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
-      } : { CAFE_AGENT_DIR: w.spec.dir }),
+      } : {}),
+      // Where the agent belongs, for `leftoverProcesses`: encoded, as a path may hold a space.
+      CAFE_AGENT_DIR: encodeURIComponent(w.rosterDir ?? w.spec.dir),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
       ...(runtime && w.spec.access !== "workspace-write" ? { CAFE_READONLY_TOOLS: READONLY_TOOLS[runtime] } : {}),
     });
