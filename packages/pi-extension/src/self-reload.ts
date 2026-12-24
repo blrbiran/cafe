@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { ChannelDigest, Order } from "@cafe/protocol";
 import type { AgentResumeState, CafeClient, OrderHandle } from "@cafe/protocol/client";
 import { reloads } from "@cafe/protocol/self-reload";
+import type { CancelledOrder } from "./cafe.ts";
 
 export const RELOAD_COMMAND = "cafe-reload";
 
@@ -33,7 +34,9 @@ export interface Handover {
     seenWaits: string[];
   };
   /** Results that arrived but have not woken the model yet. */
-  wakes: Array<{ message: { customType: string; content: string; display: boolean; details?: unknown }; pairs: Pair[]; notice: string }>;
+  wakes: Array<{ message: { customType: string; content: string; display: boolean; details?: unknown }; pairs: Pair[]; notice: string; /** Round 192: its run had begun, or it comes again after such a run was cut off. */ run?: "begun" | "again" }>;
+  /** Round 192: what the continued conversation still shows and the model must leave alone. */
+  over?: { withdrawn: Array<[string, string]>; cancelled: CancelledOrder[]; untold: CancelledOrder[] };
 }
 
 function leaveHandover(h: Handover): void {

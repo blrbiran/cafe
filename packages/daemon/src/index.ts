@@ -607,6 +607,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
         daemonAddr: `127.0.0.1:${server.port}`,
         log: (m) => daemon.log(m),
         onTeamMemberStopping: (rosterDir, member) => daemon.quarantineTeamMember(rosterDir, member),
+        onMemberLeft: (file, reason) => daemon.memberLeft(file, reason),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
       daemon.prepareSupervisorRestore(supervisor);
@@ -644,6 +645,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   };
   daemon.recover();
   daemon.finishOrderRecovery();
+  daemon.supervisor?.finishLeaving();
   // Round 93: the search index is a catch-up projection; resume it once the registry can name agents.
   daemon.store.startSearchCatchUp();
   daemon.retention.backfillSearchIndex();

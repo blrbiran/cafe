@@ -18,6 +18,7 @@ import { RpcDialogCanceller } from "./rpc-ui.ts";
 import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 import type { LeftoverProcess } from "@cafe/protocol/views";
 import { leftoverProcesses } from "./proc/leftover.ts";
+import { MemberFiles, type Leaving } from "./proc/member-files.ts";
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
@@ -178,6 +179,11 @@ export function resumeOptions<T extends { dir?: unknown; agent?: unknown; access
 }
 
 /** #469: the key a plain worker is found by (see `Worker.cafe`). */
+const teamIdentity = (rosterDir: string, member: string): string => MemberFiles.id([rosterDir, member]);
+function identityOf(w: Worker): string {
+  return w.rosterDir && w.member ? teamIdentity(w.rosterDir, w.member) : MemberFiles.id([workerKey(w)]);
+}
+
 function workerKey(w: Worker): string {
   return w.cafe ?? w.spec.dir;
 }
@@ -227,6 +233,8 @@ export interface SupervisorOptions {
   log?: (msg: string) => void;
   /** Remove a member from routing after its revocation intent is durable and before signaling its group. */
   onTeamMemberStopping?: (rosterDir: string, member: string) => void;
+  /** End the Orders a member that left had received; `file` is its state file. False: not possible yet. */
+  onMemberLeft?: (file: string, reason: string) => boolean;
   /**
    * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime.
    * Production never sets this; an unknown read-only binary stays refused.
@@ -357,7 +365,8 @@ export class Supervisor {
   private readonly failAfter: number;
   private readonly quickExitMs: number;
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
-  private readonly home: string;
+  private readonly onMemberLeft?: (file: string, reason: string) => boolean;
+  private readonly files: MemberFiles;
   private readonly trustUnverifiedRuntime: boolean;
   private shuttingDown = false;
 
@@ -374,7 +383,8 @@ export class Supervisor {
     this.failAfter = opts.failAfter ?? 3;
     this.quickExitMs = opts.quickExitMs ?? 30_000;
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
-    this.home = opts.home;
+    this.onMemberLeft = opts.onMemberLeft;
+    this.files = new MemberFiles(opts.home);
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = workerBaseEnv({ addr: opts.daemonAddr, graceMs: this.graceMs });
   }
@@ -638,11 +648,75 @@ export class Supervisor {
     return pending;
   }
 
-  async retireTeamWorkers(rosterDir: string, member?: string): Promise<{ stopped: number; pending: boolean }> {
+  async retireTeamWorkers(rosterDir: string, member: string | undefined, why: Leaving): Promise<{ stopped: number; pending: boolean }> {
     const dir = canonicalPathOrMissing(rosterDir);
+    const members = member === undefined ? this.backgroundMembers(dir) : [member];
+    this.markTeamLeft(dir, members, why);
     const stopped = this.killTeam(dir, member);
     await this.teamGroupsGone(dir, member === undefined ? undefined : [member]);
-    return { stopped, pending: this.hasRetiringTeamGroup(dir, member) };
+    const pending = this.hasRetiringTeamGroup(dir, member);
+    if (!pending) await Promise.all(members.map((name) => this.leaving.get(teamIdentity(dir, name))));
+    return { stopped, pending };
+  }
+
+  /** Background members of the last sync, and any other one that still has a worker. */
+  private backgroundMembers(dir: string): string[] {
+    return [...new Set([
+      ...(this.syncStates()[dir]?.spec.members ?? []).filter((member) => member.mode !== "tui").map((member) => member.name),
+      ...this.workers.flatMap((worker) => worker.rosterDir === dir && worker.member ? [worker.member] : []),
+    ])];
+  }
+
+  private markTeamLeft(dir: string, members: readonly string[], why: Leaving): void {
+    for (const member of members) this.leave(teamIdentity(dir, member), why);
+  }
+
+  /** Process groups told to stop, by the member each one was. */
+  private readonly stoppingIdentities = new Map<number, string>();
+  private readonly leaving = new Map<string, Promise<void>>();
+
+  private stoppingGroup(identity: string): number | undefined {
+    for (const [pgid, id] of this.stoppingIdentities) {
+      if (probeGroup(pgid) === "gone") this.stoppingIdentities.delete(pgid);
+      else if (id === identity) return pgid;
+    }
+    return undefined;
+  }
+
+  /**
+   * Round 192: this member does not come back by itself (a restart does, and never calls this). It is
+   * marked before anything is signalled. Once its process is gone the daemon ends the Orders it had
+   * received, and only then may it start again. A mark that outlives the daemon is finished at its next start.
+   */
+  private leave(identity: string, why: Leaving): void {
+    if (!this.files.known(identity)) return;
+    try { this.files.markLeft(identity, why); }
+    catch (error) { this.log(`could not record that a member was stopped: ${(error as Error).message}`); return; }
+    this.finishLeave(identity);
+  }
+
+  private finishLeave(identity: string): void {
+    if (this.leaving.has(identity)) return;
+    const done = (async () => {
+      // The caller signals the process right after the mark.
+      await sleep(0);
+      for (;;) {
+        const pgid = this.stoppingGroup(identity);
+        if (pgid === undefined) break;
+        await waitGone(pgid, this.graceMs + 500);
+      }
+      const why = this.files.left(identity);
+      if (this.shuttingDown || !why) return;
+      if (this.onMemberLeft?.(this.files.state(identity), why.reason) === false) return;
+      this.files.clearLeft(identity);
+    })().catch((error: Error) => this.log(`could not end the Orders of a stopped member: ${error.message}`))
+      .finally(() => this.leaving.delete(identity));
+    this.leaving.set(identity, done);
+  }
+
+  /** After Order recovery: members stopped by a daemon that ended before it could finish. */
+  finishLeaving(): void {
+    for (const identity of this.files.allLeft()) this.finishLeave(identity);
   }
 
   /** Wait until the stopped workers of a roster (or of these members) have exited, at most the grace. */
@@ -1280,6 +1354,9 @@ export class Supervisor {
       throw error;
     }
     this.interruptedTeamRestores.delete(dir);
+    // A member the file no longer runs in the background. The others were only restarted.
+    this.markTeamLeft(dir, [...oldMembers.values()].filter((old) => old.mode !== "tui" && (!desired.has(old.name) || desired.get(old.name)!.mode === "tui")).map((old) => old.name),
+      { reason: "the member was removed from the team", forget: true });
     const desiredNow = new Set(this.desiredMembers(state, dir));
     const restart = team.members.filter((member) => restartNames.has(member.name) && desiredNow.has(member.name));
     // v4-31 (review): never throw past the commit; a member that cannot restart is reported.
@@ -1357,6 +1434,7 @@ export class Supervisor {
     }
     input.quarantineSource?.();
     const selected = this.workers.filter((worker) => worker.rosterDir === fromPath);
+    this.markTeamLeft(fromPath, this.backgroundMembers(fromPath), { reason: "the team moved to another directory", forget: true });
     for (const worker of selected) this.kill(worker);
     this.workers = this.workers.filter((worker) => !selected.includes(worker));
     this.save();
@@ -1468,6 +1546,7 @@ export class Supervisor {
       states[dir] = state;
       this.writeSyncStates(states);
     }
+    this.markTeamLeft(dir, members.length ? members : this.backgroundMembers(dir), { reason: "the member was stopped", forget: true });
     return this.killTeamWorkers(dir, members);
   }
 
@@ -1502,11 +1581,11 @@ export class Supervisor {
    * Kill a roster's workers without recording a person's intent (a path revoke, a takeover, an internal
    * stop). `personStop` is the person's command; it writes `stopped` and then calls this.
    */
-  killTeam(rosterDir: string, member?: string, exactPath?: string): number {
-    return this.killTeamWorkers(rosterDir, member ? [member] : [], exactPath);
+  killTeam(rosterDir: string, member?: string, exactPath?: string, why?: Leaving): number {
+    return this.killTeamWorkers(rosterDir, member ? [member] : [], exactPath, why);
   }
 
-  private killTeamWorkers(rosterDir: string, members: readonly string[], exactPath?: string): number {
+  private killTeamWorkers(rosterDir: string, members: readonly string[], exactPath?: string, why?: Leaving): number {
     const target = resolve(rosterDir);
     const matching = (dir: string) => this.workers.filter((w) => w.rosterDir === dir && (!members.length || members.includes(w.member!)) && (!exactPath || w.cwd === exactPath));
     let ws = matching(target);
@@ -1519,7 +1598,10 @@ export class Supervisor {
         if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
       }
     }
-    for (const w of ws) this.kill(w);
+    for (const w of ws) {
+      if (why) this.leave(identityOf(w), why);
+      this.kill(w);
+    }
     this.workers = this.workers.filter((w) => !ws.includes(w));
     this.save();
     return ws.length;
@@ -1547,7 +1629,10 @@ export class Supervisor {
       ...(w.failed && w.lastError ? { failure: { reason: w.lastError.slice(0, 800), ...(w.failureCode ? { code: w.failureCode } : {}) } } : {}),
     }] as const] : []));
     if (remembered.length) this.persistQuietly("agent memory", () => { for (const [key, value] of remembered) this.store.state.put("barista_last", key, value); });
-    for (const w of ws) this.kill(w);
+    for (const w of ws) {
+      this.leave(identityOf(w), { reason: "the agent was stopped", forget: true });
+      this.kill(w);
+    }
     this.workers = this.workers.filter((w) => !ws.includes(w));
     this.save();
     return ws.length;
@@ -1643,7 +1728,7 @@ export class Supervisor {
     if (current && !current.spec.session) {
       return { joined: false, member, reason: `a ${current.spec.agent ?? "pi"} Barista someone started already serves ${current.spec.dir}` };
     }
-    if (current) this.dropSession(current, `a newer Codex session (${r.thread}) joined`, false);
+    if (current) this.dropSession(current, `a newer Codex session (${r.thread}) joined`, true);
     this.start({ dir, agent: "codex", tui: true, thread: r.thread, session: { parent: r.parent } });
     this.watchSessions();
     return { joined: true, member };
@@ -1663,11 +1748,12 @@ export class Supervisor {
     }
   }
 
-  private dropSession(w: Worker, why: string, save = true): void {
+  private dropSession(w: Worker, why: string, replaced = false): void {
     this.log(`codex session ${w.spec.thread} in ${w.spec.dir}: ${why}; its member leaves`);
+    if (!replaced) this.leave(identityOf(w), { reason: why, forget: true });
     this.kill(w);
     this.workers = this.workers.filter((x) => x !== w);
-    if (save) this.save();
+    if (!replaced) this.save();
   }
 
   /**
@@ -1821,6 +1907,14 @@ export class Supervisor {
 
   private launch(w: Worker): void {
     if (this.shuttingDown || w.stopping) return;
+    // Two processes never use one identity, and what a stopped member left is ended first.
+    const identity = identityOf(w);
+    const left = this.files.left(identity);
+    if (left || this.stoppingGroup(identity) !== undefined) {
+      if (left) this.finishLeave(identity);
+      this.scheduleLaunch(w, EXIT_DRAIN_MS);
+      return;
+    }
     if (w.writeScope) {
       const scope = w.writeScope;
       const retiring = this.reservedWriter(scope);
@@ -1897,7 +1991,9 @@ export class Supervisor {
     }
     const tools = !kind ? ["-e", extension]
       : w.spec.access === "workspace-write" ? isolationArgs(kind, extension) : readonlyToolArgs(kind, extension);
-    return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
+    // A member goes on with its conversation after a restart. Only Pi and OMP are known to have one.
+    const session = kind ? ["--session-dir", this.files.conversation(identityOf(w), [kind, workDir, w.spec.access ?? "read-only"]), "--continue"] : ["--no-session"];
+    return ["--mode", "rpc", ...session, ...tools, ...(w.spec.args ?? [])];
   }
 
   private spawn(w: Worker, bin: string, runtime: "pi" | "omp" | undefined): void {
@@ -1918,12 +2014,11 @@ export class Supervisor {
     };
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
     const args = [GUARD, bin, ...this.runtimeArgs(w, runtime)];
-    const scope = createHash("sha256").update(JSON.stringify([w.rosterDir ?? null, w.member ?? null, workDir, w.slot, w.spec.agent ?? w.spec.bin ?? this.piBin, w.spec.access ?? "read-only", Boolean(w.spec.tui)])).digest("hex");
     const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
       } : {}),
-      CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
+      CAFE_AGENT_RESUME_FILE: this.files.state(identityOf(w)),
       ...(runtime && w.spec.access !== "workspace-write" ? { CAFE_READONLY_TOOLS: READONLY_TOOLS[runtime] } : {}),
     });
     w.runtimeLaunch = runtime ? observeRuntimeLaunch(runtime, bin, workDir, env.PATH) : undefined;
@@ -2049,6 +2144,7 @@ export class Supervisor {
     const child = w.child;
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     const pgid = child.pid;
+    this.stoppingIdentities.set(pgid, identityOf(w));
     if (w.rosterDir && w.member) this.retiringTeamGroups.set(pgid, { dir: w.rosterDir, member: w.member });
     this.retainWriter(w, pgid);
     if (w.writeScope) this.saveRuntime();

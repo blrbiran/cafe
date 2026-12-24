@@ -26,14 +26,16 @@ function killOwnGroup() {
   }
 }
 
-function stop(reason) {
+function stop(reason, tellWorker = false) {
   if (stopping) return;
   stopping = true;
   process.stderr.write(`[cafe-guard] stopping worker: ${reason}\n`);
-  try {
-    child?.kill("SIGTERM");
-  } catch {
-    /* exited */
+  if (tellWorker) {
+    try {
+      child?.kill("SIGTERM");
+    } catch {
+      /* exited */
+    }
   }
   // Whatever happens, nothing in this group outlives the grace.
   setTimeout(killOwnGroup, GRACE_MS).unref?.();
@@ -45,14 +47,14 @@ function watchParent() {
   try {
     watch = new Socket({ fd: 3, readable: true, writable: false });
   } catch {
-    stop("parent watch pipe unavailable");
+    stop("parent watch pipe unavailable", true);
     return;
   }
   const gone = () => {
     process.stdout.on("error", () => {});
     process.stderr.on("error", () => {});
     process.on("exit", killOwnGroup);
-    stop("supervisor (cafe daemon) is gone");
+    stop("supervisor (cafe daemon) is gone", true);
   };
   watch.on("end", gone);
   watch.on("close", gone);
@@ -62,6 +64,7 @@ function watchParent() {
 }
 
 // A SIGTERM/SIGINT sent to the group reaches the worker directly; the guard waits for it, bounded by the grace.
+// It does not send its own: pi takes a second SIGTERM as "skip the cleanup".
 process.on("SIGTERM", () => stop("SIGTERM"));
 process.on("SIGINT", () => stop("SIGINT"));
 process.on("SIGHUP", () => stop("SIGHUP"));

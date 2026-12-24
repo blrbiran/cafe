@@ -72,7 +72,7 @@ import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-stor
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
 import { LinkTable } from "./services/link-table.ts";
-import { memberLaunchHash, rosterSuggestionKey } from "@cafe/protocol/cafe-file";
+import { managedAgentResumeStore, memberLaunchHash, rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
   AgentIdentity,
@@ -2007,9 +2007,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         supervisor.holdByTerminal(takeover, name);
         this.saveTerminalHints();
         try {
-          if (headless) this.retireMemberOrders(headless, "the member was taken over at its terminal");
-          const retired = await supervisor.retireTeamWorkers(takeover, name);
+          const retired = await supervisor.retireTeamWorkers(takeover, name, { reason: "the member was taken over at its terminal", forget: false });
           if (retired.pending) throw new RpcError("team_handover", `${name}'s background worker is still stopping`);
+          if (headless) this.dropAgent(headless.agentId);
           return register();
         } finally {
           if (!this.terminalClaims.get(key)?.agentId) this.scheduleTerminalRelease(key);
@@ -2333,6 +2333,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private agentEvent(peer: Peer, p: { orderId: string; threadId: string; assignmentId?: string }, event: ThreadEventBody): {} {
     const agentId = peer.meta.agentId as string | undefined;
     if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
+    return this.recordAgentEvent(agentId, p, event);
+  }
+
+  private recordAgentEvent(agentId: string, p: { orderId: string; threadId: string; assignmentId?: string }, event: ThreadEventBody): {} {
     if (typeof p?.orderId !== "string" || !p.orderId || typeof p.threadId !== "string" || !p.threadId) {
       throw new RpcError("bad_request", "orderId and threadId are required");
     }
@@ -2767,7 +2771,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (cwd === undefined || cwd === grant.target) this.agents.get(record.agentId)?.close();
     }
     this.supervisor?.holdAfterSafetyStop(grant.rosterRoot, grant.member);
-    this.supervisor?.killTeam(grant.rosterRoot, grant.member, grant.target);
+    this.supervisor?.killTeam(grant.rosterRoot, grant.member, grant.target, { reason: "the member may no longer use its directory", forget: true });
     return this.localTeamPathGrants().find((entry) => entry.grantId === grantId)!;
   }
 
@@ -3124,31 +3128,42 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { purged, wouldPurge, skipped };
   }
 
-  private retireMemberOrders(record: AgentRecord, reason: string): void {
-    const peer = this.agents.get(record.agentId);
+  /** The process behind this connection is gone; do not wait for the socket to say so. */
+  private dropAgent(agentId: string): void {
+    const peer = this.agents.get(agentId);
     if (!peer) return;
-    let cursor: { createdAt: number; threadId: string } | undefined;
-    while (true) {
-      const page = this.store.threads.openPage(200, cursor);
-      if (!page.length) break;
-      for (const meta of page) {
-        const order = this.findParentOrder(meta.orderId, meta.threadId);
-        if (!order) continue;
-        const delivery = this.findDelivery(order, record.agentId, this.host);
-        if (!delivery) continue;
-        const events = this.store.readOrderEvents(meta.file, order.orderId).map(({ event }) => event)
-          .filter((event) => "agentId" in event && event.agentId === record.agentId);
-        if (events.some((event) => event.type === "order.declined" || (event.type === "order.replied" && event.final))) continue;
-        this.agentEvent(peer, { orderId: order.orderId, threadId: meta.threadId, assignmentId: delivery.assignmentId }, {
-          type: "order.declined", agentId: record.agentId, reason, unavailable: true,
-          ...(events.some((event) => event.type === "order.acked") ? { started: true } : {}),
-        });
-      }
-      const last = page.at(-1)!;
-      cursor = { createdAt: last.createdAt, threadId: last.threadId };
-    }
     peer.close();
     this.onPeerClosed(peer);
+  }
+
+  /**
+   * Round 192: a background member left (stopped, removed, taken over) and its process is gone. End the
+   * Orders it had received, from its own queue file: only that says which ones its runtime was given.
+   * False while Orders are still being recovered; the supervisor asks again.
+   */
+  memberLeft(file: string, reason: string): boolean {
+    if (this.stopped || this.recoveringOrders) return false;
+    const queue = managedAgentResumeStore(file)!.queue!;
+    let agentId: string | undefined;
+    let left: Array<{ order: Order; assignmentId: string; started?: boolean }> = [];
+    try {
+      agentId = managedAgentResumeStore(file)!.load()?.agentId;
+      // One that was put off was read by the model first, so nobody can say that nothing was done.
+      left = queue.list().map(({ order, assignmentId }) => ({ order, assignmentId,
+        ...(queue.isClaimed(assignmentId) ? { started: true } : queue.isHeld(assignmentId) ? {} : { started: false }) }));
+    } catch (error) {
+      this.log(`could not read what a stopped member had received: ${(error as Error).message}`);
+    }
+    if (!agentId) return true;
+    this.dropAgent(agentId);
+    for (const { order, assignmentId, ...started } of left) {
+      try {
+        this.recordAgentEvent(agentId, { orderId: order.orderId, threadId: order.threadId, assignmentId }, { type: "order.declined", agentId, reason, unavailable: true, ...started });
+      } catch (error) {
+        this.log(`could not end Order ${order.orderId} of a stopped member: ${(error as Error).message}`);
+      }
+    }
+    return true;
   }
 
   async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number }> {
@@ -3170,8 +3185,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.terminalClaims.delete(claimKey);
       }
       this.saveTerminalHints();
-      for (const record of live) this.retireMemberOrders(record, "the team was removed");
-      const results = sup ? await Promise.all([...dirs].map((dir) => sup.retireTeamWorkers(dir))) : [];
+      const results = sup ? await Promise.all([...dirs].map((dir) => sup.retireTeamWorkers(dir, undefined, { reason: "the team was removed", forget: true }))) : [];
       if (results.some((result) => result.pending)) throw new RpcError("revocation_pending", `waiting for ${teamName}'s workers to stop; retry cafe team remove ${teamName}`);
       sup?.dropTeamRecords(teamName, channel);
       this.removingTeams.delete(key);

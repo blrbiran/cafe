@@ -13,7 +13,7 @@ import { keepAlive, type OrderHandle } from "@cafe/protocol/client";
  *   - `take()`: remove the next entry and stop its heartbeat (the caller's `run` starts its own);
  *   - `cancel(orderId)`: drop a still-queued entry and stop its heartbeat, returning whether it was
  *     there (the caller aborts/kills whatever is currently running);
- *   - `drain(reason)`: decline every queued Order as unavailable and stop their heartbeats.
+ *   - `drain(reason)`: stop the heartbeats and hand back every queued Order nobody can come back for.
  *
  * It deliberately does NOT schedule, dispatch, watch idle gates or decide `markDispatched` timing.
  */
@@ -63,16 +63,18 @@ export class OrderQueue {
   }
 
   /**
-   * Shut down: decline every queued Order with `reason` and stop their heartbeats. A worker already
+   * Shut down: stop every heartbeat and decline with `reason`, except an Order in a durable queue: the
+   * next process of this member starts it, and the daemon ends it if the member was stopped. A worker already
    * running is the caller's to stop (serve kills the process, barista aborts, session-host sends a
    * cancel); only the waiters are drained here.
    */
-  drain(reason: string): void {
-    for (const entry of this.entries.splice(0)) {
-      entry.stopBeat();
-      void entry.h.decline(reason, { unavailable: true, started: false }).catch((err) => {
-        this.log(`cannot decline ${entry.h.order.orderId} on shutdown: ${(err as Error).message}`);
+  async drain(reason: string): Promise<void> {
+    await Promise.all(this.entries.splice(0).map(async ({ h, stopBeat }) => {
+      stopBeat();
+      if (h.markDispatched) return;
+      await h.decline(reason, { unavailable: true, started: false }).catch((err) => {
+        this.log(`cannot decline ${h.order.orderId} on shutdown: ${(err as Error).message}`);
       });
-    }
+    }));
   }
 }
