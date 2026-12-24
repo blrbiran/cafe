@@ -60,7 +60,7 @@ async function delegated(params: Record<string, unknown> = { delegate: true }) {
   await runTurn(s.pi, "delegated");
   await untilClosed(s.c, goal.threadId);
   await waitFor(() => held.length === 1);
-  return { ...s, goal, finish: () => held[0]!.reply("the grammar is done") };
+  return { ...s, goal, finish: () => held[0]!.reply("the grammar is done"), fail: () => held[0]!.decline("its session ended before it answered", { unavailable: true, started: true }) };
 }
 const status = (s: { root: any }, threadId: string) => s.root.daemon.thread(threadId).meta;
 
@@ -74,6 +74,7 @@ describe("Orders it received", () => {
     await s.pi.fire("message_end", { type: "message_end", message: asCustom(orders(s.pi)[0]!) }, dir);
     await quit(s.pi);
     await waitFor(() => status(s, busy.threadId).status === "failed");
+    expect(status(s, busy.threadId).declines).toMatchObject([{ started: true }]);
     const next = await start();
     await waitFor(() => orders(next).length === 1);
     expect(texts(next, "cafe-order")[0]).toContain("two");
@@ -129,6 +130,13 @@ describe("work it handed out", () => {
     const third = await start();
     await new Promise((r) => setTimeout(r, 400));
     expect(wakes(third)).toHaveLength(0);
+  });
+
+  it("says that a failed step is the front door's to hand out again", async () => {
+    const s = await delegated();
+    await s.fail();
+    await waitFor(() => wakes(s.pi).length === 1);
+    expect(String(wakes(s.pi)[0]!.message.content)).toMatch(/did not finish, and nobody else sends it again: .* hand out the rest/);
   });
 
   it("does not take an answer for shown that was still being held back when the process ended", async () => {

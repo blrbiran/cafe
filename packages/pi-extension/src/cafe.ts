@@ -968,7 +968,7 @@ export default function cafe(pi: ExtensionAPI) {
             `☕ Delegated child ${env.threadId} finished (${env.event.status}).`,
             ...(body ? [body] : []),
             `Parent Thread ${del.parentThreadId} · parent Order ${del.parentOrderId}.`,
-            `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
+            `${env.event.status === "failed" ? "The step did not finish, and nobody else sends it again: if it is still needed, look at what it already did and hand out the rest. " : ""}When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
           ];
           const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
           const content = lines.join("\n\n");
@@ -1498,7 +1498,7 @@ export default function cafe(pi: ExtensionAPI) {
       reason = progress || ending?.text ? "the run ended without a verified final answer" : "no answer produced";
     }
     if (progress && !failure) reason += interimStored ? " (partial answer posted as interim progress)" : " (interim progress could not be confirmed)";
-    const started = !w.seen ? notStarted(w).started : w.sawToolWork || w.interims.length || progress ? true : undefined;
+    const started = !w.seen ? notStarted(w).started : end.host === "shutdown" || w.sawToolWork || w.interims.length || progress ? true : undefined;
     await persist(async () => {
       if (canWrite()) await w.handle.decline(reason, { unavailable: true, started });
     }, exiting() ? 1 : 30).catch(() => {});
