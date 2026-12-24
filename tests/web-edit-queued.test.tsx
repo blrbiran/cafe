@@ -58,11 +58,13 @@ it("edits the queued request in place and gives the unsent follow-up back", asyn
 it("keeps the text when the request has started meanwhile", async () => {
   page({ post: () => new Response(JSON.stringify({ error: "order_started", message: "x" }), { status: 400 }) });
   await open();
+  type("and a red one");
   await click(t.editQueued);
+  expect(document.activeElement).toBe(box());
   type("blue theme");
   await click(t.editQueuedSave);
   expect((await screen.findByRole("alert")).textContent).toBe(t.editQueuedStarted);
-  expect(box().value).toBe("blue theme");
+  expect(box().value).toBe("blue theme\n\nand a red one");
 });
 
 it("is not offered to someone who did not ask, nor once the work has begun", async () => {
@@ -87,11 +89,12 @@ it("does not carry a draft into another conversation", async () => {
 it("shows an edited request once, with its earlier wording on demand", async () => {
   page({ detail: () => ({
     meta: meta({ orderId: "o2", summary: "blue theme", turns: 2, summaryTurn: 2 }), viewer: { cancel: true, replace: true, stop: false },
-    events: [...queuedEvents(), event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision, assignments: [] })],
+    events: [...queuedEvents(), event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision: { ...decision, router: "followup" }, assignments: [] })],
   }) });
   await open();
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("blue theme");
   expect(screen.queryByText("dark theme")).toBeNull();
+  expect(screen.getByText(t.whyExplicit, { exact: false })).toBeTruthy();
   await click(t.earlierWordingShow);
   expect(screen.getByText("dark theme")).toBeTruthy();
 });

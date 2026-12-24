@@ -1,5 +1,5 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
@@ -289,6 +289,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const hiddenTurns = turns.filter((turn) => turn.replacedBy && !turn.replies.some((r) => r.final) && !turn.linked.length);
   const shownTurns = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
+  // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
+  const chosenBy = (turn: Turn | undefined) => (turn?.decision?.router === "followup" ? hiddenTurns.find((old) => standsFor(old) === turn)?.decision : undefined) ?? turn?.decision;
   const first = shownTurns[0];
   const last = turns.at(-1);
   // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
@@ -314,7 +316,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           ? [{ agent, waiting }] : [];
       })
     : [];
-  const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
+  const router = chosenBy(last)?.router;
+  const routerText = router ? (t.router[router] ?? router) : "—";
 
   const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
   const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
@@ -439,7 +442,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         const o = turnOutcome(t, turn, active, agents, meta, now, mineThread);
         const isFirst = i === 0;
         const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
-        const why = whyText(t, turn.decision, agents, meta);
+        const why = whyText(t, chosenBy(turn), agents, meta);
         const targets = turn.decision?.targets ?? [];
         return (
           <div key={turn.orderId} className="flex flex-col gap-3.5">
@@ -770,18 +773,24 @@ function EarlierWording({ turns }: { turns: Turn[] }) {
 /** `queued`: the current Order, while it waits in its member's queue and this viewer may edit it. */
 function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; busy: boolean; queued?: Order; drawer?: boolean }) {
   const t = useT();
+  const input = useRef<HTMLTextAreaElement>(null);
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string>();
   /** The Order being edited, and the follow-up that was being typed before. */
   const [editing, setEditing] = useState<{ orderId: string; draft: string }>();
+  const [refused, setRefused] = useState(false);
   // It started, ended or was edited elsewhere: what was typed stays, as a follow-up.
-  const missed = !!editing && !sending && queued?.orderId !== editing.orderId;
+  const missed = !!editing && !sending && (refused || queued?.orderId !== editing.orderId);
   useEffect(() => {
     if (!missed) return;
+    // Both texts are the person's: neither is dropped.
+    const { draft } = editing!;
+    if (draft.trim()) setBody((edited) => `${edited}\n\n${draft}`);
     setEditing(undefined);
+    setRefused(false);
     setErr(t.editQueuedStarted);
-  }, [missed, t]);
+  }, [missed, editing, t]);
   const disabled = sending || (busy && !editing);
 
   const stopEditing = () => {
@@ -798,10 +807,8 @@ function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; bu
       else setBody("");
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
-      if (editing && (code === "order_started" || code === "stale_order")) {
-        setEditing(undefined);
-        setErr(t.editQueuedStarted);
-      } else setErr(code === "thread_busy" ? t.threadBusy : (e as Error).message);
+      if (editing && (code === "order_started" || code === "stale_order")) setRefused(true);
+      else setErr(code === "thread_busy" ? t.threadBusy : (e as Error).message);
     } finally {
       setSending(false);
     }
@@ -820,7 +827,7 @@ function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; bu
           {editing ? t.editQueued : t.followUpTitle}
         </label>
         {queued && !editing && (
-          <button type="button" className="btn-sm" onClick={() => { setErr(undefined); setEditing({ orderId: queued.orderId, draft: body }); setBody(queued.body); }}>
+          <button type="button" className="btn-sm" onClick={() => { setErr(undefined); setEditing({ orderId: queued.orderId, draft: body }); setBody(queued.body); input.current?.focus(); }}>
             {t.editQueued}
           </button>
         )}
@@ -828,6 +835,7 @@ function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; bu
       <div className="flex flex-wrap gap-2">
         <textarea
           id="cafe-fu"
+          ref={input}
           className="field flex-[1_1_280px]"
           rows={editing ? 4 : 2}
           placeholder={t.followUpPh}
