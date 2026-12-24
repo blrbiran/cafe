@@ -66,6 +66,8 @@ export interface Worker {
   spec: BaristaSpec;
   instanceId: string;
   guardGeneration?: number;
+  /** The name of its identity file, which everything it starts inherits in the environment (#553). */
+  identity?: string;
   registration?: { address: string; online: () => boolean };
   slot: number;
   /** Roster member this worker runs (team specs only). */
@@ -641,14 +643,9 @@ export class Supervisor {
   async retireTeamWorkers(rosterDir: string, member?: string): Promise<{ stopped: number; pending: boolean }> {
     const dir = canonicalPathOrMissing(rosterDir);
     const stopped = this.killTeam(dir, member);
-    await this.teamGroupsGone(dir, member === undefined ? undefined : [member]);
-    return { stopped, pending: this.hasRetiringTeamGroup(dir, member) };
-  }
-
-  /** Wait until the stopped workers of a roster (or of these members) have exited, at most the grace. */
-  private async teamGroupsGone(dir: string, members?: readonly string[]): Promise<void> {
-    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!members || members.includes(group.member)));
+    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!member || group.member === member));
     await Promise.all(groups.map(([pid]) => waitGone(pid, this.graceMs + 500)));
+    return { stopped, pending: this.hasRetiringTeamGroup(dir, member) };
   }
 
   restoreTeamMember(rosterDir: string, name: string): void {
@@ -1471,17 +1468,16 @@ export class Supervisor {
     return this.killTeamWorkers(dir, members);
   }
 
+  /** Groups told to stop, until their grace is over. */
+  private readonly stoppingGroups = new Set<number>();
+
   /**
-   * What these just stopped members left running (#553); `undefined` when that is not known. Their
-   * own process groups end first, so a command the runtime is about to end is not listed.
+   * The programs that outlived the background agents that started them (#553); `undefined` when that is
+   * not known. Agents told to stop end first, so a command their runtime is about to end is not listed.
    */
-  async leftover(rosterDir: string, members: readonly string[]): Promise<LeftoverProcess[] | undefined> {
-    if (!members.length) return [];
-    const dir = canonicalPathOrMissing(rosterDir);
-    await this.teamGroupsGone(dir, members);
-    const found = await leftoverProcesses(dir, members, this.env.CAFE_DAEMON!);
-    // Started again meanwhile: its processes are at work.
-    return found?.filter(({ member }) => !this.workers.some((w) => w.rosterDir === dir && w.member === member));
+  async leftovers(): Promise<LeftoverProcess[] | undefined> {
+    await Promise.all([...this.stoppingGroups].map((pid) => waitGone(pid, this.graceMs + 500)));
+    return leftoverProcesses(this.home, new Map(this.workers.flatMap((w) => (w.identity && this.live(w) ? [[w.identity, w.child!.pid!] as const] : []))));
   }
 
   holdAfterSafetyStop(rosterDir: string, member: string): void {
@@ -1922,7 +1918,7 @@ export class Supervisor {
     const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
-      } : {}),
+      } : { CAFE_AGENT_DIR: w.spec.dir }),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
       ...(runtime && w.spec.access !== "workspace-write" ? { CAFE_READONLY_TOOLS: READONLY_TOOLS[runtime] } : {}),
     });
@@ -1930,6 +1926,7 @@ export class Supervisor {
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
     w.child = child;
+    w.identity = scope;
     w.guardGeneration = ++this.guardGeneration;
     if (child.pid) this.guards.set(child.pid, w);
     w.launchedAt = Date.now();
@@ -2049,12 +2046,13 @@ export class Supervisor {
     const child = w.child;
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     const pgid = child.pid;
+    this.stoppingGroups.add(pgid);
     if (w.rosterDir && w.member) this.retiringTeamGroups.set(pgid, { dir: w.rosterDir, member: w.member });
     this.retainWriter(w, pgid);
     if (w.writeScope) this.saveRuntime();
     signalGroup(pgid, "SIGTERM");
     const startedAt = w.startedAt;
-    setTimeout(() => { void killVerifiedGroup(pgid, startedAt, true); }, this.graceMs).unref?.();
+    setTimeout(() => { void killVerifiedGroup(pgid, startedAt, true).finally(() => this.stoppingGroups.delete(pgid)); }, this.graceMs).unref?.();
   }
 
   /**

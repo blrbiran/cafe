@@ -27,7 +27,8 @@ it.each(["en", "zh"] as const)("stops and starts this machine's team, and shows 
     "/api/snapshot": snapshot({ host: "here" }),
     "/api/channels": [],
     "/api/teams": () => [team("here", run)],
-    "/api/team-stop": () => { run = "stopped"; return { stopped: 1, members: ["dev"], stillOnline: ["orch"], leftover: [{ member: "dev", pid: 4242, command: "node preview.js" }] }; },
+    "/api/team-stop": () => { run = "stopped"; return { stopped: 1, members: ["dev"], stillOnline: ["orch"] }; },
+    "/api/leftovers": () => ({ leftover: run === "stopped" ? [{ member: "dev", pid: 4242, command: "node preview.js", startedAt: 0 }] : [] }),
     "/api/team-start": () => {
       if (refuse) return new Response(JSON.stringify({ error: "team_sync_required", message: "dev held after a safety stop" }), { status: 409 });
       run = "running";
@@ -41,15 +42,39 @@ it.each(["en", "zh"] as const)("stops and starts this machine's team, and shows 
   await act(async () => { fireEvent.click(await screen.findByRole("button", { name: t.teamStop })); });
   const call = api.calls.find((c) => c.url.pathname === "/api/team-stop");
   expect(call?.method).toBe("POST");
-  // #553: what the stopped member started keeps running; say so until the next action.
+  // #553: what the stopped member started keeps running; say so for as long as it does.
   expect((await screen.findByRole("status")).textContent).toMatch(/4242.*node preview\.js.*dev/);
   refuse = true;
   await act(async () => { fireEvent.click(await screen.findByRole("button", { name: t.teamStart })); });
   expect((await screen.findByRole("alert")).textContent).toContain("dev held after a safety stop");
+  expect(screen.getByRole("status").textContent).toContain("4242");
+  // Closing the drawer does not lose it.
+  await act(async () => { location.hash = "#/teams"; window.dispatchEvent(new HashChangeEvent("hashchange")); });
   expect(screen.queryByRole("status")).toBeNull();
+  await act(async () => { location.hash = "#/teams?host=here&team=lab&channel=lab"; window.dispatchEvent(new HashChangeEvent("hashchange")); });
+  expect((await screen.findByRole("status")).textContent).toContain("4242");
   refuse = false;
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: t.teamStart })); });
   expect(await screen.findByRole("button", { name: t.teamStop })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("a failed check is not a failed stop", async () => {
+  setLang("en");
+  const t = dictFor("en");
+  let run = "running";
+  stubApi({
+    "/api/snapshot": snapshot({ host: "here" }), "/api/channels": [], "/api/teams": () => [team("here", run)],
+    "/api/team-stop": () => { run = "stopped"; return { stopped: 1 }; },
+    "/api/leftovers": () => new Response(JSON.stringify({ error: "unavailable", message: "the process table could not be read" }), { status: 503 }),
+  });
+  await act(async () => refreshStore());
+  location.hash = "#/teams?host=here&team=lab&channel=lab";
+  await act(async () => { render(<TeamsPage />); });
+  expect(screen.queryByRole("status")).toBeNull();
+  await act(async () => { fireEvent.click(await screen.findByRole("button", { name: t.teamStop })); });
+  expect((await screen.findByRole("status")).textContent).toBe(t.teamLeftoverUnknown);
   expect(screen.queryByRole("alert")).toBeNull();
 });
 

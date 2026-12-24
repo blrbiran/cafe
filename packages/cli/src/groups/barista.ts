@@ -2,6 +2,7 @@ import { basename, resolve } from "node:path";
 import { Command, Option } from "commander";
 import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { SupervisedWorker } from "@cafe/protocol/views";
+import { leftoverLines, readLeftover } from "../leftover.ts";
 import { replacedItself } from "../self-replace.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
@@ -94,7 +95,9 @@ barista
     const dir = resolve(o.dir);
     const res = await api<{ stopped: number }>(`/api/baristas?dir=${encodeURIComponent(dir)}`, { method: "DELETE" });
     // #469: the agent of this directory's .cafe stops wherever in its tree it runs; nothing stopped is said.
-    out(res.stopped ? `stopped ${res.stopped} worker(s)` : `no agent of ${dir} is running\nnext: cafe barista list`, res);
+    if (!res.stopped) return out(`no agent of ${dir} is running\nnext: cafe barista list`, res);
+    const leftover = await readLeftover({ dir });
+    out([`stopped ${res.stopped} worker(s)`, ...leftoverLines(leftover)].join("\n"), { ...res, ...(leftover ? { leftover } : {}) });
   });
 barista
   .command("list")

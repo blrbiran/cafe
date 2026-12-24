@@ -14,6 +14,8 @@ import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { configKeysCheck, rootCheck, routerCheck } from "../../daemon/src/health.ts";
 import { CLOSED_HISTORY, type RefusalSummary } from "../../daemon/src/replication-refusals.ts";
 import type { ClosedHistoryStatus } from "../../daemon/src/closed-history.ts";
+import type { LeftoverProcess } from "@cafe/protocol/views";
+import { leftoverText } from "./leftover.ts";
 import { drainAdvice, updateCheck } from "./update-line.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type OmpExtensionState, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
@@ -243,6 +245,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
     // discovered at the next restart.
     checks.push(...teamRosterChecks(rosters));
+    // #553: not a fault, but the answer to "what still holds that port?" after an agent has stopped.
+    const leftover = await get(`${opts.base}/api/leftovers`, { signal: AbortSignal.timeout(1500), headers })
+      .then(async (r) => (r.ok ? ((await r.json()) as { leftover?: LeftoverProcess[] } | undefined)?.leftover ?? [] : undefined))
+      .catch(() => undefined);
+    if (!leftover) checks.push({ name: "left running", level: "ok", detail: "could not check whether stopped background agents left programs running" });
+    else if (leftover.length) checks.push({ name: "left running", level: "ok", detail: `started by background agents that have stopped since: ${leftover.map(leftoverText).join("; ")}` });
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).

@@ -38,7 +38,7 @@ Keep your longer plans in your project, where people already plan: a backlog fil
 
 The front door handles one Order at a time and cannot see a new message while it is working. To interrupt the current goal, a person runs `cafe stop <thread>` with the goal's Thread and then sends the new request.
 
-For something short-lived, such as a preview server for a review, add a member with its own directory and a duty such as `preview`, and say in its `description` what it runs and when to shut it down. Stop it with `cafe team stop <team> <member>`. Cafe stops the agent and names the programs it left running, so you can end the ones you do not need.
+For something short-lived, such as a preview server for a review, add a member with its own directory and a duty such as `preview`, and say in its `description` what it runs and when to shut it down. Stop it with `cafe team stop <team> <member>`. Cafe stops the agent and names the programs it finds that the agent left running. It does not end them, because someone may still be using one. `cafe doctor` shows them again later.
 
 ## Settle a genuine disagreement
 

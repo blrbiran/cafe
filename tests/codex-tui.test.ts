@@ -363,7 +363,7 @@ describe("barista start reports a Barista that cannot start (#82)", () => {
     }]);
     const stopped = await cli(root.addr, {}, "barista", "stop", "--dir", dir, "--json");
     expect(stopped.status, stopped.stderr).toBe(0);
-    expect(JSON.parse(stopped.stdout)).toEqual({ stopped: 1 });
+    expect(JSON.parse(stopped.stdout)).toEqual({ stopped: 1, leftover: [] });
     expect(root.daemon.supervisor!.list()).toEqual([]);
   }, 30_000);
 });

@@ -3151,13 +3151,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.onPeerClosed(peer);
   }
 
-  async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number }> {
+  async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number; rosterDirs: string[] }> {
     const key = rosterKey({ host: this.host, team: teamName, channel });
     const sup = this.supervisor;
     const owner = this.rosterOwnerOf(key);
     const dirs = new Set(sup?.syncedRosters().filter(({ spec }) => spec.name === teamName && spec.channel === channel).map(({ rosterDir }) => rosterDir));
     if (owner) dirs.add(owner);
-    const remove = async (): Promise<{ removed: number; stopped: number }> => {
+    const remove = async (): Promise<{ removed: number; stopped: number; rosterDirs: string[] }> => {
       const live = [...this.local.values()].filter((record) => record.team === teamName && record.teamChannel === channel);
       const terminals = live.filter((record) => record.mode === "tui").map((record) => record.member ?? record.name);
       if (terminals.length) throw new RpcError("conflict", `team ${teamName} has terminal members open: ${terminals.join(", ")}; close those terminals first`);
@@ -3175,7 +3175,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (results.some((result) => result.pending)) throw new RpcError("revocation_pending", `waiting for ${teamName}'s workers to stop; retry cafe team remove ${teamName}`);
       sup?.dropTeamRecords(teamName, channel);
       this.removingTeams.delete(key);
-      return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0) };
+      return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0), rosterDirs: [...dirs] };
     };
     let operation = remove;
     if (sup) for (const dir of [...dirs].sort().reverse()) {
