@@ -221,6 +221,25 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     expect(orders(pi)).toHaveLength(2);
   }, 30_000);
 
+  it("does only the new request when its asker replaces a queued one", async () => {
+    const { pi, c, root, wake, finish } = await withGoal();
+    const later = await c.ask({ body: "add a dark theme", to: "widgets" });
+    await injected(pi, 2);
+    await putOff(pi);
+    await c.ask({ body: "add a blue theme", threadId: later.threadId, replaceOrderId: later.orderId });
+    await injected(pi, 3);
+    expect(root.daemon.thread(later.threadId)!.meta.queued).toBeUndefined();
+    await putOff(pi); // the new one has a wait of its own
+    await finish();
+    await waitFor(() => !!wake());
+    await run(pi, [asCustom(wake()!), assistant("reported")]);
+    await injected(pi, 4);
+    expect(bodyOf(pi, 3)).toBe("add a blue theme");
+    await runTurn(pi, "blue theme added");
+    await waitFor(() => root.daemon.thread(later.threadId)!.meta.status === "done");
+    expect(orders(pi)).toHaveLength(4);
+  }, 40_000);
+
   it("drops a queued Order its asker cancels, and hands one back when the session closes", async () => {
     const { pi, c, root, wake, finish } = await withGoal();
     const gone = await c.ask({ body: "cancelled", to: "widgets" });
@@ -279,6 +298,30 @@ describe("a queued Order across a restart and at the daemon (#552)", () => {
     await next.got[0]!.resume("Starting on this now.");
     expect(root.daemon.thread(threadId)!.meta.queued).toBeUndefined();
   }, 20_000);
+
+  it("waits on another machine for longer than the work itself may take", async () => {
+    // The asker's daemon keeps the time, the member's keeps the row, and the Root passes both on.
+    const timing = { ...FAST, unicastDeadlineMs: 800, deadlineIdleMs: 800, deadlineHardMs: 1_200 };
+    const root = await startDaemon("root", { mode: "root", timing });
+    cleanup.push(root.stop);
+    const [asks, works] = await Promise.all(["asks", "works"].map((host) => startDaemon(host, { config: { root: root.addr }, timing })));
+    cleanup.push(asks!.stop, works!.stop);
+    await waitFor(() => asks!.daemon.rootOnline && works!.daemon.rootOnline);
+    const got: OrderHandle[] = [];
+    const { client } = await barista(works!.addr, identity("dev"), async (h) => { await h.ack(); await h.hold("behind the parser"); keepAlive(h, 50); got.push(h); });
+    cleanup.push(() => client.close());
+    const c = await customer(asks!.addr);
+    cleanup.push(() => c.close());
+    await waitFor(() => asks!.daemon.snapshot().agents.some((a) => a.name === "dev"));
+    const { threadId } = await c.ask({ body: "later", to: "dev" });
+    for (const d of [asks!, root, works!]) await waitFor(() => d.daemon.thread(threadId)?.meta.queued === true);
+    await new Promise((r) => setTimeout(r, 2_000)); // past the cap on work
+    await got[0]!.resume("Starting on this now.");
+    await got[0]!.reply("done");
+    await untilClosed(c, threadId);
+    expect(asks!.daemon.thread(threadId)!.meta).toMatchObject({ status: "done", replies: [{ text: "done" }] });
+    expect(asks!.daemon.thread(threadId)!.meta.queued).toBeUndefined();
+  }, 30_000);
 
   it("is refused for an Order several members received", async () => {
     const root = await startDaemon("root", { mode: "root" });

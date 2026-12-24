@@ -163,10 +163,13 @@ export interface SearchHit {
   at: number;
 }
 
-/** A process a stopped background member started that is still running (#553). */
+/** A program that outlived the background agent that started it (#553), from `/api/leftovers`. */
 export interface LeftoverProcess {
-  member: string;
   pid: number;
   /** The program and its first argument, file names only: a command line can hold a secret. */
   command: string;
+  startedAt: number;
+  /** The team's roster directory, or the directory of an agent started by itself; absent when unknown. */
+  dir?: string;
+  member?: string;
 }

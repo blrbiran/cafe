@@ -1330,7 +1330,7 @@ const ROUTES: Route[] = [
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = rosterDirOf(daemon, input);
-    const stopped = await sup.withRosterOperation(rosterDir, () => {
+    return sup.withRosterOperation(rosterDir, () => {
       const spec = sup.syncedSpec(rosterDir);
       const dir = canonicalPathOrMissing(rosterDir);
       const background = new Set([
@@ -1346,15 +1346,31 @@ const ROUTES: Route[] = [
       const stillOnline = roster.filter((member) => (!names || names.includes(member.name)) &&
         (member.mode === "tui" || run[member.name] === "terminal") && member.status && member.status !== "offline").map((member) => member.name);
       const members = [...background].filter((name) => !names || names.includes(name));
-      return {
+      return send(res, 200, {
         ...(spec ? { team: spec.name, channel: spec.channel } : {}),
         stopped: members.length ? sup.personStop(rosterDir, ...members) : 0,
         members,
         stillOnline,
-      };
+      });
     });
-    const leftover = await sup.leftover(rosterDir, stopped.members);
-    return send(res, 200, { ...stopped, ...(leftover ? { leftover } : {}) });
+  } },
+  // #553: what stopped background agents left running, of these rosters or of one agent started by
+  // itself, or all. A question of its own, so every way an agent can stop is covered by the same answer.
+  { method: "GET", path: "/api/leftovers", handler: async ({ daemon, res, url }) => {
+    const sup = daemon.supervisor;
+    if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+    daemon.assertSupervisorReady(); // the previous daemon's agents may still be stopping
+    const team = url.searchParams.get("team") ?? undefined;
+    const channel = url.searchParams.get("channel") ?? undefined;
+    const rosters = url.searchParams.getAll("rosterDir");
+    if (team !== undefined || channel !== undefined) rosters.push(rosterDirOf(daemon, { team, channel }));
+    const dir = url.searchParams.get("dir");
+    const all = await sup.leftovers();
+    if (!all) throw new RpcError("unavailable", "the process table could not be read");
+    if (!rosters.length && !dir) return send(res, 200, { leftover: all });
+    const wanted = new Set(rosters.map(canonicalPathOrMissing));
+    const key = dir ? sup.agentKey(dir) : undefined;
+    return send(res, 200, { leftover: all.filter((p) => p.dir !== undefined && (p.member ? wanted.has(p.dir) : key !== undefined && sup.agentKey(p.dir) === key)) });
   } },
   { method: "GET", path: "/api/teams", handler: async ({ daemon, res }) => {
     return send(res, 200, daemon.teamsWithRosterFiles());

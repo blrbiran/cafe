@@ -147,7 +147,7 @@ describe("cafe doctor", () => {
 
     expect(result.ok).toBe(true);
     expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-      "/api/health", "/api/team-rosters", "/api/agents", "/api/baristas", "/api/doctor",
+      "/api/health", "/api/team-rosters", "/api/agents", "/api/baristas", "/api/leftovers", "/api/doctor",
     ]);
     const checks = result.checks.filter((check) => check.name === "team sessions");
     if (!local) {
