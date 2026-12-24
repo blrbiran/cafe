@@ -562,7 +562,7 @@ describe("follow() names members that had not answered when the question closed"
 
 it("points at the question that took the place of the followed one (Round 193)", async () => {
   const stream = scriptedStream([{ threadId: "T", orderId: "O", event: { type: "order.closed", status: "cancelled", replacedBy: "O2" } }]);
-  const d = deps({ stream, api: async <T>(path: string) => (path === "/api/agents" || path.includes("?parent=") ? [] : {}) as T });
+  const d = deps({ stream, api: async <T>(path: string) => (path === "/api/agents" || path.includes("?parent=") ? [] : { meta: {} }) as T });
   expect(await follow("T", { orderId: "O" }, d)).toBe("cancelled");
   expect(d.lines.join("\n")).toMatch(/— cancelled\nA newer question took the place of this one\. Follow it with `cafe wait T --order O2`/);
 });
