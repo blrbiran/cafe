@@ -6,9 +6,9 @@ import { WebSocketServer } from "ws";
 import cafe from "@cafe/pi-extension";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { fakePi } from "./harness/pi-extension.ts";
+import { fakePi, orders } from "./harness/pi-extension.ts";
 import { freePort } from "./harness/ports.ts";
-import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); delete process.env.CAFE_RELOADS; });
@@ -28,9 +28,9 @@ async function newerDaemon(port = 0, protocolVersion = PROTOCOL_VERSION + 1) {
 }
 
 /** A pi session whose daemon speaks a newer protocol (or `addr`'s, for now). */
-async function refused(agent: "pi" | "omp", idle: boolean, addr?: string) {
+async function refused(agent: "pi" | "omp", idle: boolean, addr?: string, more = "") {
   const dir = tempDir(cleanup);
-  writeFileSync(join(dir, ".cafe"), "name: widgets\n");
+  writeFileSync(join(dir, ".cafe"), `name: widgets\n${more}`);
   vi.stubEnv("CAFE_DAEMON", addr ?? (await newerDaemon()).addr);
   vi.stubEnv("CAFE_HOST_AGENT", agent);
   const pi = fakePi();
@@ -54,6 +54,32 @@ it("a daemon restart does not deliver an answer the session already has again", 
   const { pi } = await refused("pi", true, root.addr);
   await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
   await pi.tools.get("cafe_ask").execute("t1", { body: "now?", to: "quick" });
+  const replies = () => pi.sent.filter((m) => m.message.customType === "cafe-reply");
+  await waitFor(() => replies().length === 1);
+  await root.stop();
+  const back = await daemon();
+  await waitFor(() => back.daemon.registry.all().some((r) => r.name === "widgets" && r.status !== "offline"), 20_000);
+  await new Promise((r) => setTimeout(r, 1_000));
+  expect(replies()).toHaveLength(1);
+}, 40_000);
+
+it("nor one that a wait at its limit already showed", async () => {
+  const port = await freePort();
+  const home = tempDir(cleanup);
+  const daemon = async () => { const d = await startDaemon("root", { home, mode: "root", config: { port } }); cleanup.push(d.stop); return d; };
+  const root = await daemon();
+  let answer!: () => void;
+  const go = new Promise<void>((r) => { answer = r; });
+  const quick = await barista(root.addr, identity("aa"), async (h) => { await h.ack(); await h.reply("ANSWER-A", true); });
+  cleanup.push(() => quick.client.close());
+  const slow = await barista(root.addr, identity("bb"), async (h) => { await h.ack(); await go; await h.reply("ANSWER-B", true); });
+  cleanup.push(() => slow.client.close());
+  vi.stubEnv("CAFE_TOKEN", "t0k");
+  vi.stubEnv("CAFE_ASK_WAIT_MS", "1000");
+  const { pi } = await refused("pi", true, root.addr);
+  const shown = await pi.tools.get("cafe_ask").execute("t1", { body: "q", broadcast: true, collect: "all", wait: true });
+  expect(JSON.stringify(shown)).toContain("ANSWER-A");
+  answer();
   const replies = () => pi.sent.filter((m) => m.message.customType === "cafe-reply");
   await waitFor(() => replies().length === 1);
   await root.stop();
@@ -133,6 +159,69 @@ describe("a pi session whose machine runs a newer cafe", () => {
     expect(replies(two)).toHaveLength(1);
     expect(process.env.CAFE_RELOADS).toBeUndefined();
   }, 60_000);
+
+  it.each(["reload", "new"])("an Order it had not started runs after the reload, but not in another conversation (%s)", async (reason) => {
+    const port = await freePort();
+    const home = tempDir(cleanup);
+    const daemon = async () => { const d = await startDaemon("root", { home, mode: "root", config: { port } }); cleanup.push(d.stop); return d; };
+    const root = await daemon();
+    vi.stubEnv("CAFE_TOKEN", "t0k");
+    const { pi, dir, dispatched } = await refused("pi", false, root.addr, "role: barista\ndescription: w\n");
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
+    const { agentId } = root.daemon.registry.all().find((r) => r.name === "widgets")!;
+    const c = await customer(root.addr);
+    const o = await c.ask({ body: "queued question", to: "widgets" });
+    await waitFor(() => root.daemon.thread(o.threadId)?.meta.status === "working" || !!pi.statuses.at(-1)?.includes("waiting"));
+    c.close();
+    await root.stop();
+    const newer = await newerDaemon(port);
+    await waitFor(() => !!pi.statuses.at(-1)?.includes("newer version"), 20_000);
+    pi.setIdle(true);
+    await waitFor(() => dispatched.length === 1, 5_000);
+    expect(orders(pi)).toHaveLength(0);
+    const next = fakePi();
+    const start = async () => {
+      await pi.fire("session_shutdown", { type: "session_shutdown", reason }, dir);
+      await newer.stop();
+      cafe(next.api as any);
+      await next.fire("session_start", { type: "session_start", reason }, dir);
+    };
+    // "new": pi refuses to reload, and the person starts another conversation before the next attempt.
+    const reload = reason === "reload" ? start : async () => { throw new Error("Wait for compaction to finish before reloading."); };
+    await pi.commands.get("cafe-reload").handler("", { reload }).catch(() => {});
+    if (reason === "new") await start();
+    cleanup.push(() => next.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir));
+    const back = await daemon();
+    const online = () => back.daemon.registry.all().find((r) => r.name === "widgets" && r.status !== "offline");
+    await waitFor(() => !!online(), 20_000);
+    if (reason === "new") {
+      expect(online()!.agentId).not.toBe(agentId);
+      expect(orders(next)).toHaveLength(0);
+      return;
+    }
+    expect(online()!.agentId).toBe(agentId);
+    await waitFor(() => orders(next).length === 1, 5_000);
+    expect(orders(next)[0]!.message.content).toContain("queued question");
+    expect(back.daemon.thread(o.threadId)?.meta.status).not.toBe("failed");
+  }, 60_000);
+
+  it("can still report a delegated child that finished before the reload", async () => {
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    vi.stubEnv("CAFE_TOKEN", "t0k");
+    const { pi, dir } = await refused("pi", true, root.addr);
+    await pi.fire("session_shutdown", { type: "session_shutdown", reason: "reload" }, dir);
+    (globalThis as any)[Symbol.for("cafe.pi-reload")] = {
+      v: 1, asked: [], reports: [], lastAsked: [], wakes: [], queue: [], observed: { failed: [], waiting: [], seenOrders: [], seenWaits: [] },
+      delegations: [{ parentThreadId: "PARENT", parentOrderId: "PO", childThreadId: "CHILD", wokeAt: Date.now(), closed: true }], lastDelegationWake: "CHILD",
+    };
+    const next = fakePi();
+    cafe(next.api as any);
+    await next.fire("session_start", { type: "session_start", reason: "reload" }, dir);
+    cleanup.push(() => next.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir));
+    // The daemon does not know this made-up parent: the point is that the report is addressed to it.
+    await expect(next.tools.get("cafe_reply").execute("x", { finalResult: true, text: "done" })).rejects.not.toThrow("no delegated task to report");
+  }, 20_000);
 
   it.each([
     ["the old daemon is back after a reload", "1", PROTOCOL_VERSION - 1],

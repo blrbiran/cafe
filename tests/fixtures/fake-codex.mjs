@@ -51,6 +51,7 @@ async function runTurn(threadId, turnId, text) {
     return fail({ message: "the model stopped", codexErrorInfo: "other" });
   }
   await ask("item/commandExecution/requestApproval", { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" });
+  if (q.includes("STUCK")) return; // never ends, whatever is asked
   if (q.includes("SLOW")) {
     // `turn/interrupt` can arrive before this waiter is registered (the bridge aborts the moment the
     // test cancels, and runTurn is not awaited): remember early interrupts so the SLOW turn still ends.
@@ -86,7 +87,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id: m.id, result: process.env.FAKE_CODEX_AUTH === "none" ? { account: null, requiresOpenaiAuth: true } : { account: { type: "apiKey" }, requiresOpenaiAuth: true } });
     case "config/read":
       return send({ id: m.id, result: { config: { mcp_servers: { "can.ary": { command: "x", enabled: true } } } } });
+    case "thread/archive":
+    case "thread/backgroundTerminals/clean":
+      return send({ id: m.id, result: {} });
     case "thread/start": {
+      if (process.env.FAKE_CODEX_HANG === "thread/start") return;
       const id = randomUUID();
       writeFileSync(threadFile(id), JSON.stringify({ turns: [], params: p }));
       return send({ id: m.id, result: { thread: { id }, sandbox: p.sandbox, approvalPolicy: p.approvalPolicy } });

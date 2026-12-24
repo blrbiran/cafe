@@ -10,6 +10,8 @@ export interface TurnRequest {
   followup: string;
   /** External session to continue (Codex thread id, Claude session id). */
   resume?: string;
+  /** Nobody will resume this session: free what it holds after the turn. */
+  oneShot?: boolean;
   signal: AbortSignal;
   /** Called once the session id is known, before the turn finishes (so a crash mid-turn still resumes). */
   onSession?: (sessionId: string) => void;

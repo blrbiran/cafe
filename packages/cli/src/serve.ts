@@ -20,7 +20,7 @@ export const PRESETS = ["claude", "codex"] as const;
  * person's configuration, which run outside its sandbox.
  */
 export function preset(name: string, dir: string, write = false): string | Engine | undefined {
-  if (name === "codex") return new CodexEngine({ dir: resolve(dir), access: write ? "workspace-write" : "read-only" });
+  if (name === "codex") return new CodexEngine({ dir: resolve(dir), access: write ? "workspace-write" : "read-only", log: (m) => console.error(`[cafe serve] ${m}`) });
   if (name !== "claude") return undefined;
   const tools = `Read,Grep,Glob${write ? ",Edit,Write" : ""}`;
   return `claude -p --permission-mode dontAsk${write ? "" : " --strict-mcp-config"} --tools ${tools} --allowedTools ${tools}`;
@@ -228,10 +228,10 @@ const engineAnswer = (engine: Engine): Answerer => async (prompt, timeoutMs, onK
   const cancel = new AbortController();
   onKill(() => cancel.abort());
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-  const r = await engine.run({ prompt, followup: prompt, signal: timeout ? AbortSignal.any([cancel.signal, timeout]) : cancel.signal });
+  const r = await engine.run({ prompt, followup: prompt, oneShot: true, signal: timeout ? AbortSignal.any([cancel.signal, timeout]) : cancel.signal });
   if (cancel.signal.aborted) return { cancelled: true };
   if (r.status === "completed") return { text: r.text };
-  return { failed: r.status === "interrupted" ? `${engine.kind} ${timeout?.aborted ? "timed out" : "was interrupted"}` : turnFailure(engine.kind, r), started: r.started };
+  return { failed: timeout?.aborted ? `${engine.kind} timed out` : r.status === "interrupted" ? `${engine.kind} was interrupted` : turnFailure(engine.kind, r), started: r.started };
 };
 
 interface ExecResult {

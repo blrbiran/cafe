@@ -1,9 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import { RELOADS_ENV } from "@cafe/protocol/self-reload";
 import type { Engine, EngineOptions, TurnRequest, TurnResult } from "./engine.ts";
 import { codexActed, codexErrorKind } from "./failure.ts";
 
 type Json = Record<string, any>;
+/** How long an aborted turn may take to end before the app-server counts as stuck. */
+const STOP_GRACE_MS = 5_000;
+const PREFLIGHT_MS = 60_000;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
 
 /**
@@ -42,7 +46,7 @@ export class AppServer {
 
   constructor(bin: string, cwd: string, log: (m: string) => void) {
     // Not detached: the bridge runs inside the supervisor's guard group, which takes app-server down with it.
-    this.child = spawn(bin, ["app-server"], { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CAFE_HEADLESS: "1" } });
+    this.child = spawn(bin, ["app-server"], { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CAFE_HEADLESS: "1", [RELOADS_ENV]: undefined } });
     this.child.on("error", (err) => this.gone(`cannot start ${bin}: ${err.message}`));
     this.child.on("exit", (code, signal) => this.gone(`${bin} app-server exited (code ${code}, signal ${signal})`));
     this.child.stdin?.on("error", () => {});
@@ -108,8 +112,12 @@ export class AppServer {
     return () => this.exitListeners.delete(fn);
   }
 
-  kill(): void {
-    if (!this.exited) this.child.kill("SIGTERM");
+  /** SIGTERM lets it end its commands and MCP servers. With `why`, what waits for it fails now, not when it exits. */
+  kill(why?: string): void {
+    if (this.exited) return;
+    this.child.kill("SIGTERM");
+    setTimeout(() => { if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL"); }, 3_000).unref();
+    if (why) this.gone(why);
   }
 }
 
@@ -154,7 +162,17 @@ export class CodexEngine implements Engine {
    * app-server without `account/read` (older Codex) is not judged.
    */
   async preflight(): Promise<void> {
-    const server = await this.start();
+    const starting = this.start();
+    const server = this.server;
+    const limit = setTimeout(() => server?.kill(`codex app-server did not answer within ${PREFLIGHT_MS / 1000} s`), PREFLIGHT_MS);
+    try {
+      await this.checkAccount(await starting);
+    } finally {
+      clearTimeout(limit);
+    }
+  }
+
+  private async checkAccount(server: AppServer): Promise<void> {
     let account: { account?: unknown; requiresOpenaiAuth?: boolean };
     try {
       account = await server.request<{ account?: unknown; requiresOpenaiAuth?: boolean }>("account/read", {});
@@ -191,24 +209,54 @@ export class CodexEngine implements Engine {
   }
 
   async run(req: TurnRequest): Promise<TurnResult> {
+    if (req.signal.aborted) return { status: "interrupted", text: "", started: false };
+    const starting = this.start();
+    const used = this.server;
+    // A stuck app-server answers no interrupt. Ending it settles every request; the next turn starts another.
+    let stuck: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => { stuck = setTimeout(() => used?.kill("codex app-server did not stop the turn; restarting it"), STOP_GRACE_MS); };
+    req.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await this.turn(starting, req);
+    } finally {
+      clearTimeout(stuck);
+      req.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async turn(starting: Promise<AppServer>, req: TurnRequest): Promise<TurnResult> {
     let server: AppServer;
     try {
-      server = await this.start();
+      server = await starting;
     } catch (err) {
       const tail = this.server?.stderrTail.trim();
       return { status: "failed", text: "", error: `${(err as Error).message}${tail ? `: ${tail.slice(-300)}` : ""}`, started: false };
     }
 
     const first = await this.attempt(server, req, req.resume);
+    if (first.sessionId) this.cleanUp(server, first.sessionId, req, first);
     // A resumed thread the server no longer knows (turn/start refused, no model call made): start over.
     if (first.rejected && first.resumed) {
       this.log(`codex: thread ${first.sessionId} refused the turn (${first.error}); starting a new one`);
       if (first.sessionId) this.loaded.delete(first.sessionId);
       const { rejected: _r, resumed: _s, ...again } = await this.attempt(server, req, undefined);
+      if (again.sessionId) this.cleanUp(server, again.sessionId, req, again);
       return again;
     }
     const { rejected: _r, resumed: _s, ...result } = first;
     return result;
+  }
+
+  /**
+   * An interrupt ends the turn, not a command it started; a loaded thread also keeps its own MCP servers.
+   * Archiving ends both and keeps the transcript. A thread that will be resumed only loses its commands,
+   * and only when it was interrupted.
+   */
+  private cleanUp(server: AppServer, threadId: string, req: TurnRequest, r: TurnResult): void {
+    if (!req.oneShot && r.status !== "interrupted") return;
+    if (req.oneShot) this.loaded.delete(threadId);
+    const method = req.oneShot ? "thread/archive" : "thread/backgroundTerminals/clean";
+    server.request(method, { threadId }).catch((e) => { if (!server.exited) this.log(`codex: ${method} failed: ${(e as Error).message}`); });
   }
 
   private async attempt(server: AppServer, req: TurnRequest, resume: string | undefined): Promise<TurnResult & { rejected?: boolean; resumed?: boolean }> {
@@ -234,6 +282,7 @@ export class CodexEngine implements Engine {
     this.loaded.add(threadId);
     req.onSession?.(threadId);
     const tid = threadId;
+    if (req.signal.aborted) return { status: "interrupted", text: "", started: false, sessionId: tid, resumed };
 
     return new Promise((resolve) => {
       let turnId: string | undefined;

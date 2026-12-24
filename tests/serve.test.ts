@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { preset, serve } from "@cafe/cli/serve";
 import { customer, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
@@ -132,6 +132,8 @@ describe("cafe serve --exec", () => {
 
     const starts = logged().filter((m) => m.method === "thread/start");
     expect(starts).toHaveLength(4);
+    // Each session is let go afterwards, whatever its outcome: that ends its commands and MCP servers.
+    await waitFor(() => logged().filter((m) => m.method === "thread/archive").length === 4);
     for (const m of starts) expect(m.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "never", config: { mcp_servers: { "can.ary": { enabled: false } } } });
     s.stop();
 
@@ -145,6 +147,28 @@ describe("cafe serve --exec", () => {
     process.env.FAKE_CODEX_AUTH = "none";
     await expect(serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, log: () => {} })).rejects.toThrow("codex login");
   });
+});
+
+describe("a Codex app-server that stopped answering", () => {
+  it.each(["thread/start", "turn"])("--timeout and cancel still end the question (%s), and the next one gets a new app-server", async (hang) => {
+    const work = barDir("name: cx\ndescription: codex\n");
+    vi.stubEnv("FAKE_CODEX_STATE", work);
+    vi.stubEnv("CAFE_CODEX_BIN", join(import.meta.dirname, "fixtures/fake-codex.mjs"));
+    if (hang === "thread/start") vi.stubEnv("FAKE_CODEX_HANG", hang);
+    cleanup.push(() => { vi.unstubAllEnvs(); });
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    const s = await serve({ exec: preset("codex", work)!, dir: work, daemon: root.addr, timeoutMs: 300, log: () => {} });
+    cleanup.push(s.stop);
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+    const o = await c.ask({ body: "STUCK", to: "cx" });
+    const events = await untilClosed(c, o.threadId, o.orderId);
+    expect(events.map((e) => e.event as any).find((e) => e.type === "order.declined").reason).toBe("codex timed out");
+    vi.stubEnv("FAKE_CODEX_HANG", "");
+    const next = await c.ask({ body: "one", to: "cx" });
+    expect((await untilClosed(c, next.threadId, next.orderId)).map((e) => e.event as any).find((e) => e.type === "order.replied").text).toContain("q=one");
+  }, 30_000);
 });
 
 // Round 90 (#319 v7 C2): the shared queue skeleton must not silently serialize `serve`. With

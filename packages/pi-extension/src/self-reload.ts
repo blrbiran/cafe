@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AgentResumeState, CafeClient } from "@cafe/protocol/client";
+import type { ChannelDigest, Order } from "@cafe/protocol";
+import type { AgentResumeState, CafeClient, OrderHandle } from "@cafe/protocol/client";
 import { reloads } from "@cafe/protocol/self-reload";
 
 export const RELOAD_COMMAND = "cafe-reload";
@@ -18,23 +19,33 @@ export interface Handover {
   resume?: AgentResumeState;
   asked: Array<Pair & { handedBack?: boolean; concluded?: boolean; seenIds: string[]; collected?: Array<[string, string]> }>;
   reports: Array<Pair & { closedAt: number; woke: boolean; seen: string[] }>;
-  delegations: Array<{ parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean }>;
+  delegations: Array<{ parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean; finals?: string[] }>;
+  lastDelegationWake?: string;
   lastAsked: Array<[string, string]>;
   lastFinished?: Pair & { from: string; at: number };
+  /** Orders received and not started. Members with a queue file get theirs from the daemon again. */
+  queue: Array<{ order: Order; attachments?: OrderHandle["attachments"]; arrivedAt: number }>;
+  /** An observer's failures and waiting members it has not reviewed, and those it has. */
+  observed: {
+    failed: Array<[string, Pick<ChannelDigest["threads"][number], "threadId" | "summary">]>;
+    waiting: Array<[string, NonNullable<ChannelDigest["waiting"]>[number], string]>;
+    seenOrders: string[];
+    seenWaits: string[];
+  };
   /** Results that arrived but have not woken the model yet. */
   wakes: Array<{ message: { customType: string; content: string; display: boolean; details?: unknown }; pairs: Pair[]; notice: string }>;
 }
 
-export function leaveHandover(h: Handover): void {
+function leaveHandover(h: Handover): void {
   (globalThis as Record<symbol, unknown>)[SLOT] = structuredClone(h);
 }
 
-/** Taken once, and only by reloaded code: a new session in the same process has its own identity. */
+/** Taken once, on `session_start` with reason `reload`. The slot is empty unless a reload is running. */
 export function takeHandover(): Handover | undefined {
   const slots = globalThis as Record<symbol, unknown>;
   const left = slots[SLOT] as Handover | undefined;
   delete slots[SLOT];
-  return reloads.count() > 0 && left?.v === 1 ? left : undefined;
+  return left?.v === 1 ? left : undefined;
 }
 
 /**
@@ -44,7 +55,7 @@ export function takeHandover(): Handover | undefined {
  *
  * omp cannot: its reload keeps the loaded extension code, and it sends the command to the model.
  */
-export function selfReload(pi: ExtensionAPI, opts: { supported: boolean; ready(): boolean; before(): void; notice(): void }) {
+export function selfReload(pi: ExtensionAPI, opts: { supported: boolean; ready(): boolean; handover(): Handover; notice(): void }) {
   let pending = false;
   let client: CafeClient | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -53,8 +64,9 @@ export function selfReload(pi: ExtensionAPI, opts: { supported: boolean; ready()
       description: "internal: cafe loads its new version",
       handler: async (_args, ctx) => {
         if (!pending) return;
-        opts.before();
-        await ctx.reload();
+        leaveHandover(opts.handover());
+        // pi can refuse (it is compacting). The next conversation in this process must not find it.
+        try { await ctx.reload(); } finally { takeHandover(); }
       },
     });
     // A pi that does not dispatch the command must not send its text to the model.

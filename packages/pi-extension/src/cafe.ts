@@ -17,7 +17,7 @@ import { discoverRoster } from "./roster.ts";
 import { objectParams, strictTool, strictToolProblem } from "./params.ts";
 import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
-import { leaveHandover, selfReload, takeHandover, typing, type Handover, type Pair } from "./self-reload.ts";
+import { selfReload, takeHandover, typing, type Handover, type Pair } from "./self-reload.ts";
 import { ownGroups, reapRunGroups } from "./reap.ts";
 import { reloads } from "@cafe/protocol/self-reload";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
@@ -656,7 +656,7 @@ export default function cafe(pi: ExtensionAPI) {
    * alpha's binding, so alpha's close came back without parent IDs. A close removes its entry, and
    * the map is bounded so a long session cannot grow it without limit.
    */
-  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean }>();
+  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean; /** Event IDs of its final answers. */ finals?: string[] }>();
   const DELEGATIONS_MAX = 32;
   /** #260: bound the per-child map; the oldest finished child is the least useful to keep. */
   const trimDelegations = () => {
@@ -882,8 +882,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (env.event.type === "order.closed" && env.event.status === "done" &&
       (asked.get(env.threadId)?.orderId === env.orderId || delegations.has(env.threadId)) && !awaitingReports.has(env.orderId)) {
       awaitingReports.set(env.orderId, { threadId: env.threadId, closedAt: Date.now(), woke: false,
-        // Round 188: a reconnect replays the final answer; one this session already has is not a later one.
-        seen: new Set(asked.get(env.threadId)?.seenIds) });
+        // Round 188: a reconnect replays the final answers; one this session already has is not a later one.
+        seen: new Set([...(asked.get(env.threadId)?.seenIds ?? []), ...(delegations.get(env.threadId)?.finals ?? [])]) });
       pruneAwaitingReports();
     }
     // #120/#197 rev.4: a delegated child's close wakes this session once, with the exact parent IDs,
@@ -896,7 +896,10 @@ export default function cafe(pi: ExtensionAPI) {
       // Remember the child's answer as it arrives, so the close wake can carry it.
       const reply = orderReplyView(env.event);
       // v4-21: only a conclusion is the child's answer; an interim is a progress note.
-      if (reply?.text && reply.final) del.lastReply = reply.text;
+      if (reply?.text && reply.final) {
+        del.lastReply = reply.text;
+        if (!del.finals?.includes(env.eventId)) (del.finals ??= []).push(env.eventId);
+      }
       if (env.event.type === "order.declined") del.lastDecline = `${env.event.reason}${declineStartedNote(env.event)}`;
       if (env.event.type === "order.closed") {
         // r57: a later Order asked on this Thread is not this delegation any more (see track()).
@@ -1418,6 +1421,11 @@ export default function cafe(pi: ExtensionAPI) {
     for (const e of h.delegations) delegations.set(e.childThreadId, e);
     for (const [threadId, orderId] of h.lastAsked) lastAskedOrder.set(threadId, orderId);
     lastFinished = h.lastFinished;
+    lastDelegationWake = h.lastDelegationWake;
+    for (const [orderId, f] of h.observed.failed) failedOrders.set(orderId, f);
+    for (const [key, w, channel] of h.observed.waiting) { waitingMembers.set(key, w); waitingChannel.set(key, channel); }
+    for (const id of h.observed.seenOrders) observedOrders.add(id);
+    for (const key of h.observed.seenWaits) observedWaits.add(key);
     wakes.push(...h.wakes);
   }
 
@@ -1426,7 +1434,7 @@ export default function cafe(pi: ExtensionAPI) {
     supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
     ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef) && ![...asked.values()].some((e) => e.timer),
     notice: () => setUiStatus("☕ cafe: a newer version is on this machine; loading it when this session is idle"),
-    before: () => leaveHandover({
+    handover: () => ({
       v: 1,
       resume: client?.resumeAs(),
       asked: [...asked].map(([threadId, e]) => ({ threadId, orderId: e.orderId, handedBack: e.handedBack, concluded: e.concluded, seenIds: [...(e.seenIds ?? [])], collected: e.collected && [...e.collected] })),
@@ -1434,12 +1442,19 @@ export default function cafe(pi: ExtensionAPI) {
       delegations: [...delegations.values()],
       lastAsked: [...lastAskedOrder],
       lastFinished,
-      // An observer's combined wake is rebuilt from the next digest.
-      wakes: wakes.flatMap(({ message, pairs, notice }) => typeof message === "function" ? [] : [{ message: message as Handover["wakes"][number]["message"], pairs, notice }]),
+      lastDelegationWake,
+      queue: queue.flatMap(({ handle, arrivedAt }) => handle.markDispatched ? [] : [{ order: handle.order, attachments: handle.attachments, arrivedAt }]),
+      observed: {
+        failed: [...failedOrders].map(([orderId, { threadId, summary }]) => [orderId, { threadId, summary }]),
+        waiting: [...waitingMembers].map(([key, w]) => [key, w, waitingChannel.get(key) ?? ""]),
+        seenOrders: [...observedOrders],
+        seenWaits: [...observedWaits],
+      },
+      wakes: wakes.map(({ message, pairs, notice }) => ({ message: (typeof message === "function" ? message(pairs) : message) as Handover["wakes"][number]["message"], pairs, notice })),
     }),
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     ctxRef = ctx;
     startupError = undefined;
     startupNext = undefined;
@@ -1467,7 +1482,7 @@ export default function cafe(pi: ExtensionAPI) {
       const addr = daemonAddr();
       // After a self-reload the update can still be restarting the daemon: the client redials.
       reloaded = reloads.count() > 0;
-      const left = takeHandover();
+      const left = event.reason === "reload" ? takeHandover() : undefined;
       if (left) takeOver(left);
       const ready = reloaded || await ensureDaemon(addr, undefined, attempt.controller.signal);
       if (startup !== attempt) return;
@@ -1480,6 +1495,13 @@ export default function cafe(pi: ExtensionAPI) {
       const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity) ?? (left?.resume && { load: () => left.resume, save: () => {} }), log: (m) => { if (!reload.pending) setUiStatus(`☕ cafe: ${m}`); }, outdated: reload.outdated });
       reload.watch(c);
       attempt.client = c;
+      const adopted = new Set<OrderHandle>();
+      for (const { order, attachments, arrivedAt } of left?.queue ?? []) {
+        const handle = c.adoptOrder(order, attachments);
+        known.add(order.orderId);
+        adopted.add(handle);
+        queue.push({ handle, stopHeartbeat: keepAlive(handle, heartbeatMs()), arrivedAt });
+      }
       c.onOrder((h) => {
         if (shuttingDown) return;
         if (pendingDialogDeclines.has(h.order.orderId)) {
@@ -1577,7 +1599,10 @@ export default function cafe(pi: ExtensionAPI) {
         if (anonymousCustomer) setUiStatus("☕ cafe: customer (no .cafe)");
         else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
-        if (wakes.length) void drain();
+        // Another Agent ID (the daemon lost the old one): those Orders are not this Agent's to answer.
+        if (left?.resume && rec && rec.agentId !== left.resume.agentId) for (const q of queue.filter((q) => adopted.has(q.handle))) { q.stopHeartbeat(); queue.splice(queue.indexOf(q), 1); }
+        adopted.clear();
+        if (wakes.length || queue.length) void drain();
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {
           void c.resumeOrderResults(entry.threadId, orderId).then((events) => {
@@ -1611,7 +1636,7 @@ export default function cafe(pi: ExtensionAPI) {
         });
         if (startup !== attempt) return;
         client = c;
-        if (wakes.length) void drain();
+        if (wakes.length || queue.length || failedOrders.size || waitingMembers.size) void drain();
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.
         for (const w of c.drainWarnings()) {
           try {
@@ -2249,7 +2274,7 @@ export default function cafe(pi: ExtensionAPI) {
           // Stop waiting, never cancel. The Order goes back on the ordinary path, exactly as if it had
           // been asked without wait (collect mode kept): later replies wake this session. A delegated
           // child's close still wakes through the delegation branch (which also clears this entry).
-          const collect = params.collect === "all" ? { collected: new Map<string, string>() } : {};
+          const collect = { seenIds: asked.get(threadId)?.seenIds, ...(params.collect === "all" ? { collected: new Map<string, string>() } : {}) };
           const del = delegated ? delegations.get(threadId) : undefined;
           if (del) {
             // Its final was already shown in this tool result: the close wake must not repeat it.

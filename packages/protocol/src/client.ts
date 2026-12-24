@@ -392,6 +392,11 @@ export class CafeClient {
     return agentId && this.resumeScope ? { agentId, proof: this.resumeProof, scope: this.resumeScope } : undefined;
   }
 
+  /** An Order an earlier client of this same Agent received and did not start (`resumeAs`). */
+  adoptOrder(order: Order, attachments: OrderHandle["attachments"]): OrderHandle {
+    return { ...this.handle(order), ...(attachments ? { attachments } : {}) };
+  }
+
   /** Dial again with the identity of the last `connect`: for a holder whose `outdated.replace` did not work out. */
   redial(): void {
     void this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`));
