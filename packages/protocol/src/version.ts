@@ -4,7 +4,7 @@
  * bumps it, and every connection (Host link, CLI/Web request, agent client) is refused on another one.
  * There is no feature negotiation inside a protocol.
  */
-export const PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 12;
 
 /*
  * The cross-version contract (Round 171, #27; docs/superpowers/specs/2026-12-21-cafe-hub-release-follow-design.md

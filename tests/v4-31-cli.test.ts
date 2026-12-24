@@ -312,7 +312,7 @@ it("start, stop and sync take a team's name from any directory; a member's name 
     const r = await run(cwd, d.home, d.addr, "--json", "team", "stop", ...args);
     return { status: r.status, body: JSON.parse(r.stdout) };
   };
-  expect(await stop(elsewhere, "lab")).toEqual({ status: 0, body: { team: "lab", rosterDir: lab, stopped: 0, members: [], stillOnline: [] } });
+  expect(await stop(elsewhere, "lab")).toEqual({ status: 0, body: { team: "lab", rosterDir: lab, stopped: 0, members: [], stillOnline: [], leftover: [] } });
   expect((await stop(elsewhere, "lab", "nobody")).body.message).toContain("unknown member(s): nobody; roster: orch, ops");
   expect((await stop(elsewhere, "nothing")).body.error).toBe("no_roster");
   // In lab's directory `ops` is lab's member; in any other it is the team.

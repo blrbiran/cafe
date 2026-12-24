@@ -113,6 +113,7 @@ A registering member receives a **team playbook** (its duty, the roster, how
 to assign/report/escalate) in the registration result. When `.cafe` membership
 changes, online members get one short `team/roster` note — not an Order and
 not a turn. `cafe team stop` only stops workers; the roster stays.
+It lists programs the stopped members left running, such as a preview server, and does not end them.
 
 - `escalate`: a Barista can ask the sender of the Order it is handling a
   clarifying question. It creates a linked sub-Thread in the same channel and

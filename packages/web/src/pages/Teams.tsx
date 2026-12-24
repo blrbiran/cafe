@@ -1,6 +1,6 @@
 import { isOrchestratorDuty } from "@cafe/protocol";
 import { useEffect, useState } from "react";
-import { api, type TeamView } from "../api.ts";
+import { api, type LeftoverProcess, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
 import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
 import { backgroundControls } from "../teams.ts";
@@ -61,10 +61,13 @@ export function TeamsPage() {
   // #252: a stale roster (old team, nobody online) had no way out of the Web UI.
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ key: string; text: string }>();
+  /** #553: what the members stopped here left running. */
+  const [leftover, setLeftover] = useState<{ key: string; processes?: LeftoverProcess[] }>();
   const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
   const act = async (x: TeamView, run: () => Promise<unknown>) => {
     setBusy(true);
     setFailure(undefined);
+    setLeftover(undefined);
     try {
       await run();
     } catch (err) {
@@ -75,7 +78,11 @@ export function TeamsPage() {
   };
   const reload = async () => setTeams(await api.teams());
   // #551: no confirmation. The roster stays, and the other button undoes it.
-  const stopTeam = (x: TeamView) => act(x, async () => { await api.stopTeam(x.team, x.channel); await reload(); });
+  const stopTeam = (x: TeamView) => act(x, async () => {
+    const { leftover } = await api.stopTeam(x.team, x.channel);
+    setLeftover({ key: keyOf(x), processes: leftover });
+    await reload();
+  });
   const startTeam = (x: TeamView) => act(x, async () => { await api.startTeam(x.team, x.channel); await reload(); });
   const removeTeam = async (x: TeamView) => {
     if (!window.confirm(t.teamRemoveConfirm.replace("{team}", x.team))) return;
@@ -186,6 +193,15 @@ export function TeamsPage() {
             {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {failure?.key === keyOf(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
+            {leftover?.key === keyOf(team) && !leftover.processes && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
+            {leftover?.key === keyOf(team) && !!leftover.processes?.length && (
+              <div role="status" className="text-xs">
+                <p className="m-0">{t.teamLeftover}</p>
+                <ul className="mono m-0 pl-4">
+                  {leftover.processes.map((p) => <li key={p.pid}>{p.pid} · {p.command} · {p.member}</li>)}
+                </ul>
+              </div>
+            )}
             {team.rosterFile && team.rosterFile.state !== "matches" && <RosterFileNotice file={team.rosterFile} />}
             <div className="well overflow-x-auto">
               <table className="w-full text-left text-sm">

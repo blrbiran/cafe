@@ -52,3 +52,9 @@ describe("r55 waiting and unavailable in the Web outcome", () => {
     });
   }
 });
+
+it.each(["zh", "en"] as const)("%s: an Order its member put off reads as queued, not as being worked on (#552)", (lang) => {
+  const t = dictFor(lang);
+  expect(outcome(t, meta({ queued: true }), { tui: agent() }, undefined, 1_000)).toEqual({ tone: "info", text: t.queuedAt("tui") });
+  expect(outcome(t, meta(), { tui: agent() }, undefined, 1_000).text).not.toContain(t.statusQueued);
+});

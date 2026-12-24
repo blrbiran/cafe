@@ -162,3 +162,11 @@ export interface SearchHit {
   text: string;
   at: number;
 }
+
+/** A process a stopped background member started that is still running (#553). */
+export interface LeftoverProcess {
+  member: string;
+  pid: number;
+  /** The program and its first argument, file names only: a command line can hold a secret. */
+  command: string;
+}

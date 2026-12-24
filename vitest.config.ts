@@ -27,7 +27,7 @@ for (const name of AGENT_HOST_MARKERS) delete process.env[name];
 // their own group, after the in-process group and with fewer workers, so a full run is
 // reproducible at the default concurrency. A new test that spawns a process belongs here.
 const PROCESS_TESTS = [
-  "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-agent", "caller-defaults", "cli-follow-timeout", "cli-issue-followups", "first-run-hints", "key-file", "cli-init", "cli-usage-errors", "cli", "codex-engine",
+  "agent-hosts", "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "caller-agent", "caller-defaults", "cli-follow-timeout", "cli-issue-followups", "first-run-hints", "key-file", "leftover-processes", "cli-init", "cli-usage-errors", "cli", "codex-engine",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
 "host-names-cli", "lan-https", "maintenance-lock", "maintenance-wait", "release-route", "release-stage", "handover-exec", "release-contract", "release-tar", "mcp-retired", "readonly-runtime", "self-reload-runtime", "self-replace", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",

@@ -1,6 +1,9 @@
 import { eventRoute, orderReplyView, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./settlement.ts";
 
+/** #552: how long an Order may wait in a member's queue. A fixed bound: a member whose goal never ends, or two that wait for each other, must not hold it forever. */
+export const QUEUED_MAX_MS = 24 * 60 * 60_000;
+
 /**
  * Phase 3 (#319): the one delivery state machine. Before this file the same transition existed in
  * `Daemon.track()` (live), in `Daemon.recover()`'s inline replay loop, and again in the timer
@@ -29,6 +32,8 @@ export interface OrderState {
   status: "open" | "done" | "failed" | "cancelled";
   lastProgressAt?: number;
   hardDeadlineAt?: number;
+  /** #552: the member put this Order back in its own queue; `hardDeadlineAt` bounds that wait. */
+  queued?: true;
   deadlineAt?: number;
   graceAt?: number;
 }
@@ -143,6 +148,12 @@ export function routeDeadlines(order: Order, decision: RoutingDecision, timing: 
   return { deadlineAt: state.deadlineAt!, ...(state.hardDeadlineAt !== undefined ? { hardDeadlineAt: state.hardDeadlineAt } : {}) };
 }
 
+/** #552: the wait in a member's queue is over (its turn came, or another candidate takes over): the cap on the work starts now. */
+function leaveQueue(state: OrderState, at: number, timing: OrderTiming): OrderState {
+  if (!state.queued) return state;
+  return withDeadline({ ...state, queued: undefined, hardDeadlineAt: at + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY), lastProgressAt: at }, timing);
+}
+
 /** `settledStatus` + close, as one transition. */
 function settle(state: OrderState, effects: OrderEffect[]): OrderState {
   if (state.status !== "open") return state;
@@ -169,7 +180,7 @@ export function hasFallback(state: OrderState): boolean {
 }
 
 /** `targetFailed`, including its unicast fallback and settle step. */
-function failTarget(state: OrderState, agentId: string, reason: string, emit: boolean): { state: OrderState; effects: OrderEffect[] } {
+function failTarget(state: OrderState, agentId: string, reason: string, emit: boolean, at: number, timing: OrderTiming): { state: OrderState; effects: OrderEffect[] } {
   const effects: OrderEffect[] = [];
   if (state.status !== "open") return { state, effects };
   const phase = state.targets.get(agentId);
@@ -183,7 +194,7 @@ function failTarget(state: OrderState, agentId: string, reason: string, emit: bo
     const candidate = next.candidates.shift();
     if (candidate) {
       effects.push({ kind: "dispatch", agentId: candidate });
-      return { state: next, effects };
+      return { state: leaveQueue(next, at, timing), effects };
     }
   }
   next = settle(next, effects);
@@ -236,7 +247,12 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       const reply = orderReplyView(ev);
       if (!reply) break;
       if (!reply.final) {
-        if (ev.type === "order.replied") effects.push({ kind: "arm-heartbeat", agentId: reply.agentId });
+        if (ev.type !== "order.replied") break;
+        effects.push({ kind: "arm-heartbeat", agentId: reply.agentId });
+        // #552: put back in the member's queue. The wait has a cap of its own, so two members that wait
+        // for each other still end; only `queued: false` says the turn came, not any progress note.
+        if (ev.queued && state.decision?.mode === "unicast") return { state: withDeadline({ ...state, queued: true, hardDeadlineAt: env.at + QUEUED_MAX_MS, lastProgressAt: env.at }, ctx.timing), effects };
+        if (ev.queued === false) return { state: leaveQueue(state, env.at, ctx.timing), effects };
         break;
       }
       effects.push({ kind: "clear", agentId: reply.agentId });
@@ -262,7 +278,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
         const candidate = next.candidates.shift();
         if (candidate) {
           effects.push({ kind: "dispatch", agentId: candidate });
-          return { state: next, effects };
+          return { state: leaveQueue(next, env.at, ctx.timing), effects };
         }
       }
       next = settle(next, effects);
@@ -282,12 +298,12 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
     case "order.dispatch-failed": {
       if (state.targets.get(ev.agentId) !== "pending") break;
       if (ctx.assignmentIdOf(ev.agentId) !== ev.assignmentId) break;
-      return failTarget(state, ev.agentId, ev.reason, true);
+      return failTarget(state, ev.agentId, ev.reason, true, env.at, ctx.timing);
     }
     case "order.failed": {
       if (!ev.agentId) break;
       // The `order.failed` event is the record; the transition must not append a duplicate.
-      return failTarget(state, ev.agentId, ev.reason, false);
+      return failTarget(state, ev.agentId, ev.reason, false, env.at, ctx.timing);
     }
     default:
       break;
@@ -305,18 +321,18 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
       // Round 102: a target never handed off has no lease to miss. The only lease it can hold is the
       // one reconnect window recovery gives it when a fallback candidate exists (`armFromState`).
       if (!state.sent.has(agentId)) {
-        return hasFallback(state) ? failTarget(state, agentId, "recipient unavailable after restart", true) : { state, effects };
+        return hasFallback(state) ? failTarget(state, agentId, "recipient unavailable after restart", true, ctx.now, ctx.timing) : { state, effects };
       }
       // Clarification answers retry delivery instead of failing: there is a person at the other end
       // and #208 keeps the roster identity across a restart. The retry is a new hand-off: not sent.
       if (state.order.clarificationRecipient) return { state: withSent(state, agentId, false), effects: [{ kind: "retry-ack", agentId }] };
       effects.push({ kind: "probe", agentId });
-      const failed = failTarget(state, agentId, "no ack", true);
+      const failed = failTarget(state, agentId, "no ack", true, ctx.now, ctx.timing);
       return { state: failed.state, effects: [...effects, ...failed.effects] };
     }
     case "heartbeat": {
       if (!agentId) return { state, effects };
-      return failTarget(state, agentId, "lost (missed heartbeats)", true);
+      return failTarget(state, agentId, "lost (missed heartbeats)", true, ctx.now, ctx.timing);
     }
     case "deadline": {
       if (state.order.kind === "notice") {
@@ -390,7 +406,7 @@ function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "comman
       return { state: withSent(state, input.agentId, true), effects };
     }
     case "fail-target":
-      return failTarget(state, input.agentId, input.reason, input.emit);
+      return failTarget(state, input.agentId, input.reason, input.emit, ctx.now, ctx.timing);
     case "unsent":
       if (state.targets.get(input.agentId) !== "pending") return { state, effects };
       effects.push({ kind: "clear", agentId: input.agentId });

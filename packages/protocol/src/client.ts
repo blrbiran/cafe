@@ -60,6 +60,9 @@ export interface AgentResumeStore {
     list(): AgentAssignment[];
     claim(assignmentId: string): boolean;
     isClaimed(assignmentId: string): boolean;
+    /** #552: not started after all: redeliver it after a restart, and say it was put off. */
+    hold(assignmentId: string): void;
+    isHeld(assignmentId: string): boolean;
     forgetOrder(orderId: string, threadId: string): void;
   };
 }
@@ -119,6 +122,11 @@ export interface OrderHandle {
    */
   markDispatched?(): void;
   heartbeat(note?: string): Promise<void>;
+  /** #552: put this Order back in the member's own queue, saying what it waits behind; `resume` when its turn comes. */
+  hold(text: string): Promise<void>;
+  resume(text: string): Promise<void>;
+  /** #552: an earlier process of this Agent put it off. */
+  held?: true;
   reply(text: string, final?: boolean, attachments?: Attachment[]): Promise<void>;
   /**
    * `unavailable`: declined for an operational reason (timeout, shutdown, crash), not because the topic is not ours.
@@ -667,7 +675,9 @@ export class CafeClient {
     if (this.acceptingAssignments.get(assignmentId) === peer) return;
     this.acceptingAssignments.set(assignmentId, peer);
     try {
-      const deadline = order.createdAt + (order.deadlineMs ?? 7_200_000);
+      // Whether an Order without a deadline of its own is still open is the daemon's to say: it may have
+      // waited in the queue for hours (#552).
+      const deadline = order.deadlineMs === undefined ? Date.now() + 7_200_000 : order.createdAt + order.deadlineMs;
       while (!peer.isClosed && this.peer === peer && Date.now() < deadline) {
         let receipt: { active: boolean };
         try {
@@ -693,6 +703,7 @@ export class CafeClient {
         // injected" a dead end. The consumer calls markDispatched at hand-off; until then the row
         // stays acked-only and is recoverable after a restart.
         if (queue) handle.markDispatched = () => { queue.claim(assignmentId); };
+        if (queue.isHeld(assignmentId)) handle.held = true;
         for (const listener of this.orderListeners) listener(handle);
         return;
       }
@@ -714,6 +725,11 @@ export class CafeClient {
         this.clarificationDeliveries.set(order.orderId, true);
       },
       heartbeat: (note) => this.req(Methods.orderHeartbeat, { ...base, note }),
+      hold: async (text) => {
+        await this.req(Methods.orderReply, { ...base, text, final: false, queued: true });
+        if (assignmentId) this.opts.resumeStore?.queue?.hold(assignmentId);
+      },
+      resume: (text) => this.req(Methods.orderReply, { ...base, text, final: false, queued: false }),
       reply: (text, final = true, attachments) => this.req(Methods.orderReply, { ...base, text, final, ...(attachments?.length ? { attachments } : {}) }),
       decline: (reason, opts) => this.req(Methods.orderDecline, { ...base, reason, ...(opts?.unavailable ? { unavailable: true, ...(typeof opts.started === "boolean" ? { started: opts.started } : {}) } : {}) }),
     };

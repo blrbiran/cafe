@@ -14,7 +14,7 @@ import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
 import { CliError, PlainCliError, splitNext } from "../errors.ts";
 import { usageError } from "../usage.ts";
 
-import type { SupervisedWorker } from "@cafe/protocol/views";
+import type { LeftoverProcess, SupervisedWorker } from "@cafe/protocol/views";
 import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time, workerStartupText } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
@@ -426,13 +426,18 @@ team
     await ensureDaemon();
     await requireProtocol();
     const { rosterDir, names } = await locateRoster(o, "stop", args);
-    const r = await api<{ team?: string; stopped: number; members: string[]; stillOnline: string[] }>("/api/team-stop", {
+    const r = await api<{ team?: string; stopped: number; members: string[]; stillOnline: string[]; leftover?: LeftoverProcess[] }>("/api/team-stop", {
       method: "POST", body: JSON.stringify({ rosterDir, ...(names.length ? { members: names } : {}) }),
     });
     out([
       `stopped ${r.stopped} background member(s)${r.team ? ` of ${r.team}` : ""}; ${r.members.length ? `${r.members.join(", ")} will not run again until you start them` : "no background member to stop"}`,
       ...(r.stillOnline.length ? [`still open in a terminal: ${r.stillOnline.join(", ")} (close it there)`] : []),
-    ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline });
+      ...(!r.leftover ? ["could not check whether they left anything running"] : r.leftover.length ? [
+        "still running, started by a stopped member (Cafe stops agents, not what they started):",
+        ...r.leftover.map((p) => `  ${p.pid}  ${p.command}  (${p.member})`),
+        `next: if you do not need them, kill ${r.leftover.map((p) => p.pid).join(" ")}`,
+      ] : []),
+    ].join("\n"), { ...(r.team ? { team: r.team } : {}), rosterDir, stopped: r.stopped, members: r.members, stillOnline: r.stillOnline, ...(r.leftover ? { leftover: r.leftover } : {}) });
   });
 team
   .command("sync [team]")

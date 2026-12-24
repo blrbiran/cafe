@@ -368,9 +368,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // r48: told by the monitor that a person's request had failed, the front door resent it on its
       // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
       // #552: a front door sent the same idle members a second goal, and both slowed down or conflicted.
-      `- A new, unrelated request while work you delegated for an earlier goal is unfinished waits its turn, unless the asker says it is urgent: assign nobody to do it yet. ${readOnly ? "Have a member that can write add it" : "Add it"} to the project's own backlog file if there is one, with its Thread and Order IDs. ${hasTool("report")
-        ? "Answer with cafe_reply({ finalResult: true, resultPending: true }) that it is queued and behind what. When the current goal is finished, do the oldest queued request and send its result with reportThreadId and reportOrderId."
-        : "Answer that it is queued, behind what, and that the asker can follow up in this conversation once the current goal is finished."}`,
+      hasTool("queue")
+        ? "- A new, unrelated request while work you delegated or asked for is unfinished waits its turn, unless the asker says it is urgent: assign nobody to do it yet. Call cafe_reply({ queue: true, text }) with what it waits behind, and end the turn. Cafe gives you the request again when that work is finished; answer it then as usual. A question you can answer now is not such a request: answer it."
+        : "- Requests reach you one at a time: a later one waits in line by itself until this run ends. Finish the goal you have before you end the run; do not mix a second goal into it.",
       "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
       // #350: routine observer work must not keep the requester's result behind a busy session.
       ...(observers.length
@@ -1052,6 +1052,8 @@ export const ThreadEvent = z.discriminatedUnion("type", [
      * Explicit only — never inferred from the text.
      */
     resultPending: z.literal(true).optional(),
+    /** #552, on an interim reply: `true` = the member put this Order back in its queue, behind the work it has under way; `false` = its turn came. */
+    queued: z.boolean().optional(),
     attachments: z.array(Attachment).optional(),
   }),
   /** #319 v17 §3.B (protocol 6): the answer is the reply the id names; `text`/`attachments` are present
@@ -1442,6 +1444,8 @@ export const ThreadMeta = z.object({
    * (`resultPending` on `order.replied`). A matching `order.reported` clears it.
    */
   resultPending: z.literal(true).optional(),
+  /** #552: the member put the latest Order back in its queue and has not started it. */
+  queued: z.literal(true).optional(),
   lastActivityAt: z.number().optional(),
   /**
    * #261: when the Thread's *content* last changed (created, delivered, acked, replied, declined,

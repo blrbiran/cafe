@@ -52,7 +52,7 @@ function saveAgentState(file: string, state: unknown): void {
 export function managedAgentResumeStore(file = process.env.CAFE_AGENT_RESUME_FILE): AgentResumeStore | undefined {
   if (!file) return undefined;
   const queueFile = `${file}.queue`;
-  type Entry = { item: AgentAssignment; claimed: boolean };
+  type Entry = { item: AgentAssignment; claimed: boolean; held?: true };
   const readQueue = () => loadAgentState<Entry[]>(queueFile, 64 * 1024 * 1024) ?? [];
   const storeQueue = (entries: Entry[]) => {
     if (Buffer.byteLength(JSON.stringify(entries)) > 64 * 1024 * 1024) throw new Error("managed Agent queue is full");
@@ -97,6 +97,14 @@ export function managedAgentResumeStore(file = process.env.CAFE_AGENT_RESUME_FIL
         storeQueue(entries);
         return true;
       },
+      hold(assignmentId) {
+        const entries = readQueue();
+        const entry = entries.find(({ item }) => item.assignmentId === assignmentId);
+        if (!entry) return;
+        Object.assign(entry, { claimed: false, held: true });
+        storeQueue(entries);
+      },
+      isHeld: (assignmentId) => readQueue().find(({ item }) => item.assignmentId === assignmentId)?.held ?? false,
       forgetOrder(orderId, threadId) {
         const entries = readQueue();
         const remaining = entries.filter(({ item }) => item.order.orderId !== orderId || item.order.threadId !== threadId);
