@@ -17,7 +17,7 @@
  * Scratch only: never ~/.cafe, never a service job. It ends what it started, on both machines.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 const port = () => 47_900 + Math.floor(Math.random() * 1_000) * 2;
 
-interface Result { ok: boolean; out: string }
+/** `out` is everything it printed, for messages; only `stdout` is parsed (ssh may add a warning of its own). */
+interface Result { ok: boolean; out: string; stdout: string }
 /** A machine is a way to run a shell script on it. */
 interface Machine { node: string; work: string; sh(script: string, input?: Buffer): Result }
 
@@ -43,7 +44,7 @@ function machine(target: string | undefined, node: string): Machine {
   if (!prefix) throw new Error(`--remote takes orb:<vm> or ssh:<host>, not ${target}`);
   const sh = (script: string, input?: Buffer): Result => {
     const r = spawnSync(prefix[0]!, [...prefix.slice(1), script], { input: input ?? "", timeout: 90_000, maxBuffer: 64 << 20 });
-    return { ok: r.status === 0, out: `${r.stdout}${r.stderr}${r.error ? `\n${r.error.message}` : ""}` };
+    return { ok: r.status === 0, stdout: String(r.stdout), out: `${r.stdout}${r.stderr}${r.error ? `\n${r.error.message}` : ""}` };
   };
   return { node, sh, work: "" };
 }
@@ -70,7 +71,7 @@ class Home {
   }
   json<T>(...args: string[]): T {
     const r = must(this.cafe("--json", ...args), args.join(" "));
-    return JSON.parse(r.out.slice(r.out.search(/[[{]/))) as T;
+    return JSON.parse(r.stdout) as T;
   }
   startMember(): void {
     must(this.on.sh(`cd ${q(this.on.work)} && (${this.env()} ${q(this.on.node)} member.mjs 127.0.0.1:${this.port} ${q(`${this.dir}/member.json`)} > member.log 2>&1 & echo $! > member.pid)`), "start the member");
@@ -105,7 +106,7 @@ async function until<T>(what: string, read: () => T | undefined | false, ms = 45
   }
 }
 
-interface Thread { meta: { orderId: string; status: string; queued?: true; summary: string; replies: { text: string }[] }; events: { event: { type: string } }[] }
+interface Thread { meta: { orderId: string; status: string; queued?: true; summary: string; replies: { text: string }[] }; events: { orderId: string; event: { type: string; final?: boolean } }[] }
 interface Receipt { threadId: string; orderId: string }
 interface Answer { did: string; files: Record<string, string>; past: string[] }
 
@@ -123,19 +124,22 @@ async function main(): Promise<void> {
   mkdirSync(join(work, "user"));
   writeFileSync(join(work, "spec.txt"), "the spec");
   if (remote) {
-    there.work = must(there.sh("mktemp -d /tmp/cafe-machines-XXXXXX"), "reach the remote machine").out.trim();
+    const made = must(there.sh("mktemp -d /tmp/cafe-machines-XXXXXX"), "reach the remote machine");
+    const dir = /^\/tmp\/cafe-machines-\w+$/m.exec(made.stdout)?.[0];
+    if (!dir) throw new Error(`the remote machine named no scratch directory: ${made.out}`);
+    there.work = dir;
     const tar = execFileSync("tar", ["-czf", "-", "-C", work, "release", "member.mjs", "user"], { maxBuffer: 256 << 20, env: { ...process.env, COPYFILE_DISABLE: "1" } });
     must(there.sh(`tar -xzf - -C ${q(there.work)}`, tar), "copy the release");
   } else there.work = work;
 
   const hub = new Home(here, "hub", address!);
   const asker = new Home(here, "asker", address!);
-  const farAddress = flag("--member-address") ?? (!remote ? "127.0.0.1" : must(there.sh("hostname -I 2>/dev/null || ipconfig getifaddr en0"), "remote address").out.trim().split(/\s+/)[0]!);
+  const farAddress = flag("--member-address") ?? (!remote ? "127.0.0.1" : must(there.sh("hostname -I 2>/dev/null || ipconfig getifaddr en0"), "remote address").stdout.trim().split(/\s+/)[0]!);
   const far = new Home(there, "far", farAddress);
   homes.push(hub, asker, far);
 
   const ask = (...args: string[]) => asker.json<Receipt>("ask", "--async", ...args);
-  const read = (id: string, home = asker) => { const r = home.cafe("--json", "thread", id); return r.ok ? JSON.parse(r.out.slice(r.out.indexOf("{"))) as Thread : undefined; };
+  const read = (id: string, home = asker) => { const r = home.cafe("--json", "thread", id); return r.ok ? JSON.parse(r.stdout) as Thread : undefined; };
   const done = async (r: Receipt) => {
     const t = await until(`an answer in ${r.threadId}`, () => { const x = read(r.threadId); return x?.meta.orderId === r.orderId && ["done", "failed", "cancelled"].includes(x.meta.status) && x; });
     same(t.meta.status, "done", "the Order's end");
@@ -178,6 +182,8 @@ async function main(): Promise<void> {
     same(read(old.threadId)!.meta.summary, "later blue theme", "the title");
     await done(ask("--to", "far", "go"));
     same(await done(edited), { did: "later blue theme", files: { "spec.txt": "the spec" }, past: [] }, "the answer");
+    const finals = read(old.threadId)!.events.filter(({ event }) => event.type === "order.final-accepted" || (event.type === "order.replied" && event.final));
+    same([...new Set(finals.map((e) => e.orderId))], [edited.orderId], "the Orders that were answered");
   });
 
   await check("a queued request survives a restart of the member's daemon", async () => {
@@ -218,19 +224,23 @@ async function main(): Promise<void> {
   });
 }
 
-main()
-  .catch((error: unknown) => { failures++; console.error(error); })
-  .finally(() => {
-    // The member first: its client would start nothing, but it holds a log in the scratch directory.
-    if (there.work) there.sh(`[ -f ${q(`${there.work}/member.pid`)} ] && kill "$(cat ${q(`${there.work}/member.pid`)})"`);
-    for (const home of homes) home.cafe("daemon", "stop");
-    for (const m of remote && there.work ? [here, there] : [here]) {
-      // The bracket keeps this very command out of its own list.
-      const left = m.sh(`pgrep -fl ${q(`[${m.work[0]}]${m.work.slice(1)}`)}`).out.trim();
-      if (left) { failures++; console.log(`FAIL processes left behind:\n${left}`); }
-      if (!process.argv.includes("--keep")) m.sh(`rm -rf ${q(m.work)}`);
-    }
-    if (!process.argv.includes("--keep")) rmSync(work, { recursive: true, force: true });
-    console.log(failures ? `${failures} check(s) failed` : "all checks passed");
-    process.exit(failures ? 1 : 0);
-  });
+let ended = false;
+function end(): void {
+  if (ended) return;
+  ended = true;
+  // The member first: its client would start nothing, but it holds a log in the scratch directory.
+  if (there.work) there.sh(`[ -f ${q(`${there.work}/member.pid`)} ] && kill "$(cat ${q(`${there.work}/member.pid`)})"`);
+  for (const home of homes) home.cafe("daemon", "stop");
+  for (const m of remote && there.work ? [here, there] : [here]) {
+    // The bracket keeps this very command out of its own list. Only this run's processes name its directory.
+    const mine = q(`[${m.work[0]}]${m.work.slice(1)}`);
+    const left = m.sh(`pgrep -fl ${mine}`).stdout.trim();
+    if (left) { failures++; console.log(`FAIL processes left behind (ending them):\n${left}`); m.sh(`pkill -f ${mine}`); }
+    if (!process.argv.includes("--keep")) m.sh(`rm -rf ${q(m.work)}`);
+  }
+  console.log(failures ? `${failures} check(s) failed` : "all checks passed");
+  process.exit(failures ? 1 : 0);
+}
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { failures++; console.log(`stopped by ${signal}`); end(); });
+
+main().catch((error: unknown) => { failures++; console.error(error); }).finally(end);

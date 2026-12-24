@@ -319,7 +319,7 @@ export function cancelledNote(cancelled: readonly CancelledOrder[]): string {
 }
 
 /** Round 193: `replaced` is not a person's name. */
-const endedBy = (c: CancelledOrder) => (c.by === "replaced" ? "was replaced by a newer one from its asker" : `was cancelled by ${c.by}`);
+const endedBy = (c: { by: string }) => (c.by === "replaced" ? "was replaced by a newer one from its asker" : `was cancelled by ${c.by}`);
 
 /** v4-29: the cafe_reply error for a cancelled Order. */
 function cancelledError(c: CancelledOrder): Error {
@@ -1417,8 +1417,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (open) checkDialog();
     if (ctxRef?.hasUI) ctxRef.ui.notify(
       open
-        ? `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
-        : `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}`,
+        ? `☕ cafe Order from ${w.handle.order.from.address} ${endedBy(x)}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
+        : `☕ cafe Order from ${w.handle.order.from.address} ${endedBy(x)}`,
       "warning",
     );
     // Abort only the run that is working on this Order; a not-yet-processed message

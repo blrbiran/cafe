@@ -17,7 +17,7 @@ interface Turn {
   order?: Order;
   startedAt: number;
   decision?: RoutingDecision;
-  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean }[];
+  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; /** Only says that the request waits (#552). */ queued?: true }[];
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
@@ -82,7 +82,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (ev.type === "order.replied" && ev.awaitingOwner && !ev.auditOnly) break;
         const reply = ev.type === "order.replied" ? ev : orderReplyView(ev);
         const late = Boolean(turn.closed || (ev.type === "order.replied" && ev.auditOnly));
-        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) });
+        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), ...(ev.type === "order.replied" && ev.queued ? { queued: true } : {}) });
         break;
       }
       case "order.declined":
@@ -285,8 +285,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     : taskStatus === "unknown" ? t.taskStatusUnknown
     : undefined;
   const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;
-  // Round 193: a request that was edited before anyone answered it is shown under the one that took its place.
-  const hiddenTurns = turns.filter((turn) => turn.replacedBy && !turn.replies.some((r) => r.final) && !turn.linked.length);
+  // Round 193: a request that was edited before it started is shown under the one that took its place.
+  // One that had started stays a card of its own: its notes, reports and linked tasks are real.
+  const hiddenTurns = turns.filter((turn) => turn.replacedBy && turn.replies.every((r) => r.queued) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
   const shownTurns = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
   // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
@@ -450,7 +451,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
               <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
                 {shownTurns.length > 1 && (
                   <Pill tone={undefined} dot={false}>
-                    {t.turnLabel(turn.order ? turn.order.turn - hiddenTurns.filter((old) => old.order && old.order.turn < turn.order!.turn).length : i + 1)}
+                    {t.turnLabel(turn.order?.turn ?? i + 1)}
                   </Pill>
                 )}
                 <span className="mono text-fg">{asker.who}</span>

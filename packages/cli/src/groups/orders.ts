@@ -84,10 +84,7 @@ program
     if (o.replace) {
       // Replacing needs exact Order authorization, which only the daemon holding the Thread has.
       if (!isLocalDaemon()) throw new PlainCliError("wrong_host", "replacing an Order works only on the machine that holds its Thread\nnext: run cafe ask --replace there");
-      const { meta, events } = await api<{ meta: ThreadMeta; events: ThreadEnvelope[] }>(`/api/threads/${encodeURIComponent(o.thread)}`);
-      replaceOrderId = meta.orderId;
-      const files = events.flatMap(({ event: e }) => ((e.type === "order.created" || e.type === "order.replaced") && e.order.orderId === replaceOrderId ? e.order.attachments ?? [] : []));
-      if (files.length && !(o.attach as string[]).length) warnings.push(`the files of the replaced question stay with the new one: ${files.map((a) => a.name).join(", ")}`);
+      replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
     }
     // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,
     // so the front door does not have to copy two ULIDs. Never --thread: that is a follow-up in the
@@ -140,6 +137,12 @@ program
     const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision }>("/api/orders", {
       method: "POST", headers, redirect: "error", body: payload,
     });
+    if (replaceOrderId && !attachments.length) {
+      // The new Order's creation is the newest turn, so the ordinary page holds it.
+      const events = await api<{ events: ThreadEnvelope[] }>(`/api/threads/${encodeURIComponent(o.thread)}`).then((t) => t.events, () => []);
+      const files = events.flatMap(({ event: e }) => (e.type === "order.replaced" && e.order.orderId === res.orderId ? e.order.attachments ?? [] : []));
+      if (files.length) warnings.push(`the files of the replaced question stay with the new one: ${files.map((a) => a.name).join(", ")}`);
+    }
     const receipt: AskReceipt | undefined = jsonOut() && res.threadId && res.orderId ? {
       threadId: res.threadId, orderId: res.orderId,
       bodyBytes: Buffer.byteLength(body), bodySha256: createHash("sha256").update(body).digest("hex"),

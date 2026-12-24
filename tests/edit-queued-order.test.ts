@@ -10,8 +10,8 @@ import { FAST, barista, customer, identity, startDaemon, useCleanup, waitFor } f
 const cleanup = useCleanup();
 const OWNER = "a".repeat(64);
 
-async function setup() {
-  const d = await startDaemon("pc1", { timing: { ...FAST, unicastDeadlineMs: 60_000, deadlineIdleMs: 60_000 } });
+async function setup(config = {}) {
+  const d = await startDaemon("pc1", { config, timing: { ...FAST, unicastDeadlineMs: 60_000, deadlineIdleMs: 60_000 } });
   cleanup.push(d.stop);
   const got: OrderHandle[] = [];
   const b = await barista(d.addr, identity("dev"), async (h) => { got.push(h); await h.ack(); await new Promise(() => {}); });
@@ -80,11 +80,10 @@ describe("editing a queued request (#552)", () => {
   }, 20_000);
 
   it("keeps the files and the deadline unless the edit names its own", async () => {
-    const { post, upload, queued, next, d } = await setup();
-    const a = await upload("a.txt", "aaaa");
+    // One copy fits the conversation's limit and two do not.
+    const { post, upload, queued, next } = await setup({ attachments: { maxMb: 1, threadMaxMb: 1 } });
+    const a = await upload("a.txt", "a".repeat(700_000));
     const asked = await queued({ body: "see the file", attachments: [a], deadlineMs: 600_000 });
-    // A file that is already in the conversation is not counted twice against its limit.
-    d.daemon.artifacts.inspect([a as never], asked.threadId);
     const kept = await post({ threadId: asked.threadId, replaceOrderId: asked.orderId, body: "see the file please" });
     expect(await next(2)).toMatchObject({ attachments: [{ id: a.id, name: "a.txt" }], deadlineMs: 600_000 });
     const b = await upload("b.txt", "bbbb");

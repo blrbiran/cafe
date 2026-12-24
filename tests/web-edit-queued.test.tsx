@@ -98,3 +98,17 @@ it("shows an edited request once, with its earlier wording on demand", async () 
   await click(t.earlierWordingShow);
   expect(screen.getByText("dark theme")).toBeTruthy();
 });
+
+it("keeps a replaced request that had started, with its report and its running linked task", async () => {
+  const replaced = event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision, assignments: [] });
+  const detail = (events: object[]) => () => ({ meta: meta({ orderId: "o2", turns: 2, queued: undefined }), viewer: { cancel: true, replace: true, stop: false }, events: [...queuedEvents(), ...events] });
+  page({ detail: detail([replaced, event(4, "o1", { type: "order.reported", agentId: "dev", text: "I had already changed the header", reportId: "r" } as never)]) });
+  await open();
+  expect(screen.getByText("I had already changed the header")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t.earlierWordingShow })).toBeNull();
+  cleanup();
+  const child = thread({ threadId: "c", orderId: "co", parentThreadId: "q", parentOrderId: "o1", status: "working", summary: "paint the header" });
+  stubApi({ "/api/threads/q": detail([replaced]), "/api/threads": { children: [child], partial: false } });
+  await open();
+  expect(await screen.findByText(/paint the header/)).toBeTruthy();
+});
