@@ -94,7 +94,7 @@ npm 上是 0.3.0，本轮改动不在其中。协议 11、schema 15，本轮未�
 
 **升级后会话自己换新版本（[设计](../superpowers/specs/2026-12-24-cafe-sessions-replace-themselves-design.md)）。** 本机 daemon 拒绝会话时带上自己的协议号；比会话的新，就说明本机已有新代码。Claude Code 的 session-host、`cafe serve`、前台 `cafe barista run` 在原进程里换成新代码，pi 空闲时重新加载扩展，对话都保留。oh-my-pi 做不到，只提示人重启。规则在 [`rules/clients.md`](rules/clients.md)。
 
-**CI。** Claude 插件测试以前因为缺命令一直没有真正运行，现在装固定版本后运行。GitHub Actions 升到当前版本。测试用的空闲端口统一由 `tests/harness/ports.ts` 分配，避开系统自动分配的范围。
+**CI。** Claude 插件测试以前因为缺命令一直没有真正运行，现在装固定版本后运行。GitHub Actions 升到当前版本。CI 机器没有 pi/omp，发布冒烟测试在那里明确跳过真实运行时的 3 个用例并打印 `skip`，所以它们只在本机验证。测试用的空闲端口统一由 `tests/harness/ports.ts` 分配，避开系统自动分配的范围。
 
 **评审。** 两份设计各由独立评审看过；代码评审查出 3 处要紧的问题，都在“新代码第一次连接失败”的路径上（daemon 还没起来、回退到旧版本、尝试次数用完），以前会让会话退出或不再重连，现在都会继续重连，并各有测试。全量测试还查出一处本轮引入的回归（PATH 里含 `链接/..` 时找不到 omp），已修。
 
