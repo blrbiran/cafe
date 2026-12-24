@@ -13,7 +13,6 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 function scratchConfigs(): Array<{ file: string; text: string }> {
   return [
     { file: "scripts/test-release.mjs", text: readFileSync(join(repo, "scripts/test-release.mjs"), "utf8") },
-    { file: "scripts/sim-hosts.sh", text: readFileSync(join(repo, "scripts/sim-hosts.sh"), "utf8") },
   ];
 }
 
@@ -23,4 +22,8 @@ describe("scratch Daemon configs stay off the TLS port", () => {
       expect(text).toMatch(/security:\s*\\?n?\s*mode:\s*plaintext|mode: plaintext/);
     });
   }
+
+  it("scripts/check-machines.ts uses TLS on a port of its own", () => {
+    expect(readFileSync(join(repo, "scripts/check-machines.ts"), "utf8")).toMatch(/tls:\\n +port: \$\{this\.port \+ 1\}/);
+  });
 });

@@ -129,5 +129,5 @@ for (const row of rows) {
   console.log(`${row.scenario.padEnd(width)}  p50 ${String(row.p50).padStart(9)} ms   max ${String(row.max).padStart(9)} ms   n=${row.samples}`);
 }
 console.log("\nSegments 2–4 (receive / runtime / visible) need two live daemons and are measured by");
-console.log("`scripts/sim-hosts.sh` plus `cafe stats`; this script covers segments 1 and the read/list axis.\n");
+console.log("`cafe stats`; this script covers segments 1 and the read/list axis.\n");
 assert(rows.length > 0, "no rows measured");
