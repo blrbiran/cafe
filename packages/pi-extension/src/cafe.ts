@@ -581,9 +581,9 @@ export default function cafe(pi: ExtensionAPI) {
     return tool;
   };
   const toolProblem = () => strictToolProblem(cafeTools);
-  /** Received Orders waiting their turn; acked and heartbeating from arrival. */
   /** `held` (#552): the model put it off; it waits until nothing this session handed out is unfinished. */
   type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number; held?: true; resumed?: true };
+  /** Received Orders waiting their turn; acked and heartbeating from arrival. */
   const queue: QueuedOrder[] = [];
   let current: Working | undefined;
   let shuttingDown = false;
