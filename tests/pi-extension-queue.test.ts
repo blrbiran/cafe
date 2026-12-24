@@ -62,7 +62,10 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
 
     await finish();
     await waitFor(() => !!wake());
-    // The wake about the goal goes first, and its run decides whether the goal goes on.
+    // The wake about the goal goes first, and its run decides whether the goal goes on. The model
+    // remembers the queued request; starting it here would do it twice.
+    expect(wake()!.message.content).toContain("Do not start them now");
+    await expect(pi.tools.get("cafe_ask").execute("early", { body: "theme", to: "worker", delegate: true, parentThreadId: later.threadId, parentOrderId: later.orderId })).rejects.toThrow(/back in the queue/);
     expect(orders(pi)).toHaveLength(3);
     await run(pi, [asCustom(wake()!), assistant("reported")]);
     await injected(pi, 4);

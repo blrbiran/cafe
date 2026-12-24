@@ -1189,7 +1189,10 @@ export default function cafe(pi: ExtensionAPI) {
       // A wake about several Orders carries only those still allowed to start work.
       const allowed = wake.pairs.filter((_, i) => answers[i]?.granted);
       wokenBy = allowed[0];
-      pi.sendMessage(typeof wake.message === "function" ? wake.message(allowed) : wake.message, { triggerTurn: true, deliverAs: "followUp" });
+      const message = typeof wake.message === "function" ? wake.message(allowed) : wake.message;
+      // #552: a model that remembers what it put off would start it here, and then once more when its turn comes.
+      const later = queue.some((q) => q.held) ? "\n\nThe requests you put in your queue are not part of this: Cafe gives them to you again after this turn. Do not start them now." : "";
+      pi.sendMessage(later && typeof message.content === "string" ? { ...message, content: message.content + later } : message, { triggerTurn: true, deliverAs: "followUp" });
       again = wakes.length > 0;
     } finally {
       draining = false;
@@ -2217,7 +2220,8 @@ export default function cafe(pi: ExtensionAPI) {
       const parent = params.escalate || params.delegate ? current?.handle.order : undefined;
       const parentOrderId = params.parentOrderId?.trim() || parent?.orderId;
       const parentThreadId = params.parentThreadId?.trim() || parent?.threadId;
-      if (current?.putOff && parentOrderId === current.handle.order.orderId) throw new Error("You put this Order back in the queue. Cafe gives it to you again when its turn comes; start it then.");
+      const isParent = (o: OrderHandle) => o.order.orderId === parentOrderId;
+      if ((current?.putOff && isParent(current.handle)) || queue.some((q) => q.held && isParent(q.handle))) throw new Error("You put this Order back in the queue. Cafe gives it to you again when its turn comes; start it then.");
       if (params.delegate && (!parentOrderId || !parentThreadId)) {
         throw new Error("Delegation requires the parent Thread and Order: pass parentThreadId and parentOrderId from the wake, or delegate from inside an active Order.");
       }
