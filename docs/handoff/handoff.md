@@ -138,7 +138,7 @@ npm 上是 0.3.0，Round 187 到本轮的改动都不在其中。协议 11、sch
 #550｜建议复验后关闭，判据改为：from.address 是 omp@host，via 是具体成员。复验：在真实 omp 成员的 shell 里执行 cafe ask，cafe thread 应显示该成员；向它自己的团队名或职责提问，不应派回给它。
 #551｜建议复验后关闭，判据改为：接口是 POST /api/team-stop，旧的 DELETE /api/baristas?team=1 返回 400。复验：在任意目录执行 cafe team stop <团队名> 和 cafe team start <团队名>；团队页点停止和启动；终端成员不受影响。
 #552｜建议拆开。团队约定部分（判据 3）已做，可复验：目标进行中提一个不紧急的需求，应回复已排队，并在当前目标后完成。原生需求条目、优先级和自动抢占不采纳：项目自己的待办文件已够用，立刻打断用 cafe stop。
-#553｜建议按不采纳关闭，不算完成。临时角色用普通 .cafe 加 cafe barista start 和 stop，预览应用由项目自己的脚本管理，做法已写进团队目标指南。
+#553｜建议按不采纳关闭，不算完成。临时角色在团队名册里加一个成员，用完用 cafe team stop <团队> <成员> 停止；预览应用的进程由它自己负责关闭。做法已写进团队目标指南。
 ```
 
 Earlier rounds (Round 188 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
