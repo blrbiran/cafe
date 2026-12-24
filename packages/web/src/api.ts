@@ -10,8 +10,8 @@ export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: stri
  * #319 v18 §3.B.6: the HTTP view types live in @cafe/protocol/views so the Daemon's producers and
  * this consumer share one shape; these names are the historical import surface.
  */
-import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit, InboxView, SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
-export type { SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
+import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit, InboxView, LeftoverProcess, SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
+export type { LeftoverProcess, SupervisedWorker as BaristaInfo } from "@cafe/protocol/views";
 export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit, InboxView };
 
 /**
@@ -247,7 +247,7 @@ export const api = {
     ? call<{ stopped: number }>("POST", "/api/team-stop", { rosterDir: dir, members: [member] })
     : call<{ stopped: number }>("DELETE", `/api/baristas?${new URLSearchParams({ dir })}`),
   /** Stop or start every background member of a team this machine publishes; its roster stays. */
-  stopTeam: (team: string, channel: string) => call<{ members: string[]; stillOnline: string[] }>("POST", "/api/team-stop", { team, channel }),
+  stopTeam: (team: string, channel: string) => call<{ leftover?: LeftoverProcess[] }>("POST", "/api/team-stop", { team, channel }),
   startTeam: (team: string, channel: string) => call<BaristaInfo[]>("POST", "/api/team-start", { team, channel }),
   /** Root and a masked token for the Settings panel; never the full secret. */
   // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.

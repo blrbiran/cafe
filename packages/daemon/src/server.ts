@@ -1330,7 +1330,7 @@ const ROUTES: Route[] = [
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
     const rosterDir = rosterDirOf(daemon, input);
-    return sup.withRosterOperation(rosterDir, () => {
+    const stopped = await sup.withRosterOperation(rosterDir, () => {
       const spec = sup.syncedSpec(rosterDir);
       const dir = canonicalPathOrMissing(rosterDir);
       const background = new Set([
@@ -1346,13 +1346,15 @@ const ROUTES: Route[] = [
       const stillOnline = roster.filter((member) => (!names || names.includes(member.name)) &&
         (member.mode === "tui" || run[member.name] === "terminal") && member.status && member.status !== "offline").map((member) => member.name);
       const members = [...background].filter((name) => !names || names.includes(name));
-      return send(res, 200, {
+      return {
         ...(spec ? { team: spec.name, channel: spec.channel } : {}),
         stopped: members.length ? sup.personStop(rosterDir, ...members) : 0,
         members,
         stillOnline,
-      });
+      };
     });
+    const leftover = await sup.leftover(rosterDir, stopped.members);
+    return send(res, 200, { ...stopped, ...(leftover ? { leftover } : {}) });
   } },
   { method: "GET", path: "/api/teams", handler: async ({ daemon, res }) => {
     return send(res, 200, daemon.teamsWithRosterFiles());

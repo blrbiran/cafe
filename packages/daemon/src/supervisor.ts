@@ -16,6 +16,8 @@ import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
 import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
+import type { LeftoverProcess } from "@cafe/protocol/views";
+import { leftoverProcesses } from "./proc/leftover.ts";
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
@@ -639,9 +641,14 @@ export class Supervisor {
   async retireTeamWorkers(rosterDir: string, member?: string): Promise<{ stopped: number; pending: boolean }> {
     const dir = canonicalPathOrMissing(rosterDir);
     const stopped = this.killTeam(dir, member);
-    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!member || group.member === member));
-    await Promise.all(groups.map(([pid]) => waitGone(pid, this.graceMs + 500)));
+    await this.teamGroupsGone(dir, member === undefined ? undefined : [member]);
     return { stopped, pending: this.hasRetiringTeamGroup(dir, member) };
+  }
+
+  /** Wait until the stopped workers of a roster (or of these members) have exited, at most the grace. */
+  private async teamGroupsGone(dir: string, members?: readonly string[]): Promise<void> {
+    const groups = [...this.retiringTeamGroups].filter(([, group]) => group.dir === dir && (!members || members.includes(group.member)));
+    await Promise.all(groups.map(([pid]) => waitGone(pid, this.graceMs + 500)));
   }
 
   restoreTeamMember(rosterDir: string, name: string): void {
@@ -1462,6 +1469,17 @@ export class Supervisor {
       this.writeSyncStates(states);
     }
     return this.killTeamWorkers(dir, members);
+  }
+
+  /**
+   * What these just stopped members left running (#553); `undefined` when that is not known. Their
+   * own process groups end first, so a command the runtime is about to end is not listed.
+   */
+  async leftover(rosterDir: string, members: readonly string[]): Promise<LeftoverProcess[] | undefined> {
+    if (!members.length) return [];
+    const dir = canonicalPathOrMissing(rosterDir);
+    await this.teamGroupsGone(dir, members);
+    return leftoverProcesses(dir, members);
   }
 
   holdAfterSafetyStop(rosterDir: string, member: string): void {
