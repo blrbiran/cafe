@@ -16,11 +16,16 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **Stop or start a team by name.** `cafe team stop shop` and `cafe team start shop` work from any directory, and the Teams page has both buttons. `cafe team stop` in a directory whose team was never started now says so instead of reporting success.
 - **A new request does not interrupt a goal.** A pi or oh-my-pi front door puts an unrelated request in its queue, unless you say it is urgent. The request shows as queued, starts by itself when the work under way is finished, and is answered in the same conversation. See the team goals guide.
 - **Edit a request that still waits.** Use **Edit the queued request** on its Web page, or `cafe ask --thread <id> --replace "<new text>"`. Its files, deadline and place as the conversation's title stay, and the agent sees only the new text. Before, a replacement lost the files without saying so and still gave the agent the old text. `cafe wait` on the old request names the new one.
+- **"Queued" is now exact for every agent.** Cafe records when an agent begins on a request. Until then the request shows as queued and can be edited, also with Codex, Claude Code and `cafe serve`. The time shown as "working" starts when the work does.
+- **Waiting no longer uses up the time for the work.** A request may wait a day for its agent and then has six hours. Before, one that had waited long could fail right after it began.
+- A request that was cancelled, replaced or answered by someone else while it waited is not started any more. This also holds for a question to several agents.
+- `cafe stats` shows waiting, first reply and work separately. "First reply" was wrong for conversations with follow-ups.
+- An edited request counts as one turn in the lists.
 - On a conversation's Web page you can write the next question while the last one is being answered.
 - A follow-up after a cancelled question tells the agent that the question was cancelled.
 - **A restart no longer interrupts a team's goal.** When Cafe restarts (an update, a changed setting, a crash), background pi and oh-my-pi members keep their conversation, the requests they had not started, and the work they handed out. Only the step in progress fails; the front door hands out what is missing.
 - **Stopping a member hands its waiting requests back at once** and says for each whether anything may have been changed. Its next start is a new conversation.
-- Ctrl-C while `cafe ask` waits for a queued request stops waiting; the request stays. Before, it was cancelled.
+- Ctrl-C while `cafe ask` waits for a request that no agent has started stops waiting; the request stays, with any agent. Before, it was cancelled. `cafe cancel` cancels it.
 - The CLI and the Web no longer say "finished it alone" about a request that failed.
 - **Cafe shows what stopped agents left running**, such as a preview server that still holds a port: when a command stops, syncs, moves or removes a team or stops an agent, and at any time in `cafe doctor`. The Teams page shows them for its team. It does not end these programs, because someone may be using one, and it cannot see every program.
 - **Every setting that waits for a restart is shown** by `cafe config diff` and on the Settings page.
