@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installConnector, removeConnector, restartConnector, superviseConnector, startConnector, statusConnector, stopConnector } from "../packages/cli/src/connector.ts";
@@ -131,6 +131,22 @@ describe("connector supervisor exit semantics (#56)", () => {
     expect(s.status).toBe("crashed");
     expect(s.restarts).toBeGreaterThan(0);
     expect(s.lastError).toMatch(/exited 3/);
+  });
+
+  it("keeps its log under a cap without losing the newest lines", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-conn-"));
+    homes.push(home);
+    fixture(home, "chatty", 3);
+    writeFileSync(join(home, "connectors", "chatty", "index.mjs"), 'console.log("hello"); console.error("oops"); process.exitCode = 3;\n');
+    const log = join(home, "logs", "connector-chatty.log");
+    mkdirSync(join(home, "logs"), { recursive: true });
+    writeFileSync(log, `${"x".repeat(1023)}\n`.repeat(16 * 1024)); // at the cap
+    await superviseConnector(home, "chatty", { maxRestarts: 1, windowMs: 60_000, baseDelayMs: 20 });
+    const text = readFileSync(log, "utf8");
+    expect(text.match(/hello/g)).toHaveLength(2); // two runs share the log
+    expect(text).toMatch(/oops/);
+    expect(text.length).toBeLessThan(4_096);
+    expect(statSync(`${log}.1`).size).toBe(16 * 1024 * 1024);
   });
 
   it("does not count a manual start as a crash restart", async () => {

@@ -4,6 +4,62 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 194 — 开始工作是一条正式记录
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 没有遗留的开发项。测试者按下面的台账建议复验；有新问题先修。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+
+npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。源码是协议 13、schema 15。未修改外部台账。
+
+**本轮改了什么（[设计](../superpowers/specs/2026-12-25-cafe-order-started-design.md)，[计划](../superpowers/plans/2026-12-25-cafe-order-started.md)）。** 以前没有记录 agent 什么时候开始做，各处自己猜，于是只有 pi/omp 主动排队的需求才显示“排队中”，排队还会用掉工作时限。
+
+- 新事件 `order.started`，由 `order/begin` 写入。pi/omp、Codex、Claude Code、`cafe serve` 都在交给模型之前登记。收到但没开始就是“排队中”，都能修改。
+- 等待最多 24 小时，工作从开始算最多 6 小时，互不占用。以前排过队的需求可能刚开始就因超时失败。
+- 等待期间已取消、已被取代、别人已答完的需求不会再开始。
+- `cafe stats` 分开显示等待、首次答复和工作时间；带追问的会话以前首次答复算错。
+- 改过的需求只算一轮（原 Q163）。
+
+规则在 [`rules/orders.md`](rules/orders.md)。
+
+**自行决定、待维护者审核（Q167–Q172）。**
+
+- Q167：任何 agent 的需求还没开始时，在 `cafe ask` 里按 Ctrl-C 只停止等待，不取消需求。以前只有主动排队的才这样。要取消用 `cafe cancel`。
+- Q168：群发的问题已有人答完时，还没开始的成员不再开始（改了 #332 的一条规则）。
+- Q169：Claude Code 会话和 Codex 终端以“交给会话”算开始，会话实际动手可能再晚最多 120 秒。
+- Q170：“已回答，用了多久”仍从提问算起，包含排队，因为这是提问者等的时间。
+- Q171：同时发给几个成员的问题和通知不显示排队，仍是 2 分钟窗口。
+- Q172：已连接的 agent 会话要更新到协议 13：pi 和 Claude Code 自动，omp 要重启一次。
+
+Q158–Q162、Q164、Q165 已按建议执行，维护者在 2026-12-25 批准了本轮范围。
+
+**验证。**
+
+- 设计评审 9 条全部采纳（一条部分采纳）。代码评审 7 条全部修正；最重的一条是进程自我更新时会等自己的队列，永远离线，已用评审者的复现脚本确认修好。
+- 真实付费模型各一轮：pi 1.7.0、omp 19.4.1、Claude Code 2.1.358、Codex 0.176.1（`--model group/smart`）。第一题进行中发第二题，显示排队，把 RED 改成 BLUE，第一题做完后自动开始，只答 BLUE，仍算一轮。这些在代码评审修正之前跑的。没有取得花费金额。本机 Codex 的默认模型当时没有响应，与 Cafe 无关。
+- 没有用真模型再跑“目标进行中主动排队”，它由扩展测试覆盖。
+- `check-machines.ts` 在本机和 Mac ↔ Linux 虚拟机之间各七项全部通过。
+- 真浏览器走了排队、修改、自动开始、计时。
+- 全量 3384 通过、4 跳过、0 失败，之后只改了一句 Web 文案并重跑了 Web 测试。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟都通过。
+- 没有实测：两台实体机、睡眠唤醒、换网络、重启后自启动。
+
+**需要人处理。**
+
+- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
+- `~/.cafe/runtime-probe-home/` 是旧文件，已批准删除，但权限规则不允许 agent 执行，要维护者自己删。
+- 真实 Discord 测试需要维护者的 bot token。
+- 实体机上的三项检查（§6）。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后在测试机上看一次 cafe stats，旧的 tester@host 行消失即可关闭。注意 cafe stats 的时间一行换了写法，现在是等待、首次答复、工作三个平均值。
+#552｜建议改判据后复验，通过即关闭。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消后不再执行；在网页会话里点“修改排队中的需求”，或用 cafe ask --thread <会话> --replace "<新需求>"，只执行新的内容，附件保留，会话标题变成新的，轮次仍算一轮；修改时它已经开始，网页会说明没有修改并保留你写的文字；目标进行中执行 cafe daemon restart，排队的需求仍会完成；cafe team stop 后，排队的需求立即失败并写明没有开始。新增：Codex、Claude Code 和 cafe serve 正忙时，后来的需求同样显示“排队中”，可以修改，“处理中”的计时从真正开始算起。原生需求条目、优先级和自动抢占不采纳。追问不排队，等上一问回答后再发，网页上可以先写好。
+#553｜台账里已按“决定不改”关闭。建议重新打开并收窄范围，复验后关闭。新判据：后台成员用 node 等启动一个服务后停止该成员，cafe team stop 的输出列出该服务的进程号、程序名、成员和启动时间，之后 cafe doctor 和团队页仍能看到；cafe barista stop 对单独的 agent 同样如此；Cafe 不结束它，也不给结束命令；oh-my-pi 的共用后台服务不出现在列表里。临时角色和预览实例的管理不采纳。
+归档文件｜expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 不会找回来了。issuemd check 的 W278 警告由此而来，可以用 issuemd sync FILE --archive-lost --dry-run 预览后处理，不影响未关闭的条目。
+```
+
 ### Round 193 — 修改排队中的需求，跨机器自动检查
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。

@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { cafeHome, loadConfig } from "../../daemon/src/config.ts";
+import { capAppendedLog } from "../../daemon/src/proc/cappedLog.ts";
 import { Store } from "../../daemon/src/store.ts";
 import { acquireMaintenanceLock, createMaintenanceScratch, maintenancePathInside } from "../../daemon/src/release/maintenance-lock.ts";
 
@@ -639,8 +640,8 @@ export async function superviseConnector(home: string, name: string, opts: Super
     } catch {
       // gone
     }
-    for (let i = 0; i < 60 && c.exitCode === null; i++) await new Promise((r) => setTimeout(r, 50));
-    if (c.exitCode === null) {
+    for (let i = 0; i < 60 && c.exitCode === null && c.signalCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+    if (c.exitCode === null && c.signalCode === null) {
       try {
         c.kill("SIGKILL");
       } catch {
@@ -660,8 +661,10 @@ export async function superviseConnector(home: string, name: string, opts: Super
   process.once("SIGINT", onSignal);
 
   writeRunState({ status: "running", pid: process.pid, startedAt: Date.now() });
+  setInterval(() => capAppendedLog(logPath), 60_000).unref();
 
   for (;;) {
+    capAppendedLog(logPath);
     const fd = openSync(logPath, "a");
     try {
       child = spawn(process.execPath, ["--no-warnings", entry], { cwd: dir, stdio: ["ignore", fd, fd], env });
