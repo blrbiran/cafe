@@ -26,4 +26,6 @@ it.each(["en", "zh"] as const)("says in the conversation that the Order waits in
   await act(async () => openThread("q"));
   render(<ConversationPage threadId="q" />);
   expect((await screen.findAllByText((text) => text.startsWith(t.statusQueued))).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(t.noRepliesQueued)).toHaveLength(1);
+  expect(screen.queryByText(t.noRepliesYet)).toBeNull();
 });

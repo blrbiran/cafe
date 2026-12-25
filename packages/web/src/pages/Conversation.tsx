@@ -757,7 +757,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
+      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : isQueued(meta) ? t.noRepliesQueued : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }
