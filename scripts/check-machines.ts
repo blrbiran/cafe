@@ -22,6 +22,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { isQueued, type ThreadMeta } from "../packages/protocol/src/index.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const flag = (name: string) => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
@@ -106,7 +107,7 @@ async function until<T>(what: string, read: () => T | undefined | false, ms = 45
   }
 }
 
-interface Thread { meta: { orderId: string; status: string; queued?: true; summary: string; replies: { text: string }[] }; events: { orderId: string; event: { type: string; final?: boolean } }[] }
+interface Thread { meta: ThreadMeta; events: { orderId: string; event: { type: string; final?: boolean } }[] }
 interface Receipt { threadId: string; orderId: string }
 interface Answer { did: string; files: Record<string, string>; past: string[] }
 
@@ -145,7 +146,7 @@ async function main(): Promise<void> {
     same(t.meta.status, "done", "the Order's end");
     return JSON.parse(t.meta.replies[0]!.text) as Answer;
   };
-  const queued = (r: Receipt) => until("the request to show as queued", () => { const x = read(r.threadId); return x?.meta.orderId === r.orderId && x.meta.queued; });
+  const queued = (r: Receipt) => until("the request to show as queued", () => { const x = read(r.threadId); return x?.meta.orderId === r.orderId && isQueued(x.meta); });
   const online = (home: Home) => until(`${home.name} to see the member`, () => { const r = home.cafe("--json", "agents"); return r.ok && /"name": ?"far"/.test(r.out) && !/"status": ?"offline"/.test(r.out); });
 
   await check("two machines join the hub with one-use invites", async () => {
@@ -191,7 +192,7 @@ async function main(): Promise<void> {
     await queued(waiting);
     must(far.cafe("daemon", "restart"), "restart");
     await online(asker);
-    same(read(waiting.threadId)!.meta.queued, true, "still queued");
+    same(isQueued(read(waiting.threadId)!.meta), true, "still queued");
     await done(ask("--to", "far", "go"));
     same((await done(waiting)).did, "later green theme", "the answer");
   });

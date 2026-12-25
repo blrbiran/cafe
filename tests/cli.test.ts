@@ -1082,13 +1082,12 @@ describe("cafe thread last-reported terminal wait (#293)", () => {
     const http = await import("node:http");
     const active = { threadId: "t1", orderId: "o2" };
     const busy = {
-      status: "busy", activeOrders: [active], activeThreadId: "t1", activeOrderId: "o2",
+      status: "busy", activeOrders: [active],
       waitingFor: { ...active, kind: "select", since: 10, title: "private question" },
     };
     const agents = [
       { ...busy, agentId: "omp", address: "omp#1@stub" },
       { ...busy, agentId: "remote", host: "remote", address: "pi#1@remote" },
-      { ...busy, agentId: "legacy", address: "legacy#1@stub", activeOrders: undefined },
       { ...busy, agentId: "empty", address: "empty#1@stub", activeOrders: [] },
       { ...busy, agentId: "other", address: "other#1@stub", activeOrders: [{ threadId: "t1", orderId: "o1" }] },
       { ...busy, agentId: "offline", address: "offline#1@stub", status: "offline" },
@@ -1117,7 +1116,6 @@ describe("cafe thread last-reported terminal wait (#293)", () => {
       expect(waits.map((line) => line.split(" (since")[0])).toEqual([
         "Last reported: omp#1@stub is waiting for an answer in its terminal",
         "Last reported: pi#1@remote is waiting for an answer in its terminal",
-        "Last reported: legacy#1@stub is waiting for an answer in its terminal",
       ]);
       expect(result.stdout).not.toContain("private question");
     }

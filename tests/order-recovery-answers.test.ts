@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixture from "./fixtures/order-recovery-answers.json" with { type: "json" };
 import { capture } from "../scripts/capture-order-recovery-answers.ts";
+import { QUEUED_MAX_MS } from "../packages/daemon/src/domain/order-core.ts";
 
 /**
  * Phase 3 (#319) control arm: `tests/fixtures/order-recovery-answers.json` was captured from the
@@ -58,6 +59,9 @@ describe("order recovery answers (Phase 3 control arm)", () => {
       if (!row) throw new Error(`intended change names unknown order ${orderId} in ${name}`);
       Object.assign(row, patch);
     }
+    // Round 194: no scenario has an `order.started`, so each Order still waits for its turn: one day, not
+    // the six hours for the work.
+    for (const row of Object.values(expected.tracking)) if (row.hardDeadlineFromCreated === 6 * 3_600_000) row.hardDeadlineFromCreated = QUEUED_MAX_MS;
     expect(got[name]).toEqual(expected);
   });
 });

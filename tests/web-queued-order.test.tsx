@@ -13,7 +13,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it.each(["en", "zh"] as const)("says in the conversation that the Order waits in its member's queue (%s)", async (lang) => {
   setLang(lang);
   const t = dictFor(lang);
-  const meta = thread({ threadId: "q", orderId: "o", status: "working", summary: "theme", queued: true, targets: ["dev"] });
+  const meta = thread({ threadId: "q", orderId: "o", status: "working", summary: "theme", mode: "unicast", targetStates: [{ agentId: "dev", state: "acked" }], targets: ["dev"] });
   const event = (n: number, e: object) => ({ eventId: `e${n}`, threadId: "q", orderId: "o", host: "h", at: n, event: e });
   stubApi({
     "/api/threads/q": { meta, events: [

@@ -104,15 +104,6 @@ describe("rules routing decisions (#39)", () => {
     expect(d.variants).toBeUndefined();
   });
 
-  it("uses legacy activity only when the current activity list is absent", async () => {
-    const billing = BARISTAS.find((b) => b.name === "billing")!;
-    const legacy = { ...billing, agentId: "legacy", activeThreadId: "t" };
-    const available = { ...billing, agentId: "available", activeThreadId: "t", activeOrders: [] };
-    const d = await new RulesRouter().decide({ order: evalOrder("invoice"), candidates: [legacy, available] });
-    expect(d.targets).toEqual(["available"]);
-    expect(d.whyNot).toEqual([{ agentId: "legacy", reason: "at its order limit" }]);
-  });
-
   it("credits availability ahead of decline history and explains an equal match honestly", async () => {
     const billing = BARISTAS.find((b) => b.name === "billing")!;
     const waiting = { ...billing, agentId: "waiting", waitingFor: { kind: "select" as const, since: 1 } };

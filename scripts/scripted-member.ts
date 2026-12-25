@@ -24,17 +24,19 @@ async function answer(h: OrderHandle): Promise<void> {
 
 async function serve(h: OrderHandle): Promise<void> {
   await h.ack();
-  h.markDispatched?.();
-  if (h.held || h.order.body.startsWith("later ")) {
+  if (h.order.body.startsWith("later ")) {
     waiting.set(h.order.orderId, { h, stop: keepAlive(h) });
-    if (!h.held) await h.hold("Queued until I am told to go.");
     return;
   }
+  if (!await h.begin()) return;
+  h.markDispatched?.();
   await answer(h);
   if (h.order.body !== "go") return;
   for (const [orderId, entry] of [...waiting]) {
-    await entry.h.resume("Starting on this now.");
-    await answer(entry.h);
+    if (await entry.h.begin()) {
+      entry.h.markDispatched?.();
+      await answer(entry.h);
+    }
     drop(orderId);
   }
 }

@@ -17,7 +17,7 @@ describe("routingStats", () => {
     expect(s).toMatchObject({ threads: 4, unicast: 1, multicast: 1, broadcast: 1, unknownMode: 1, open: 1 });
     expect(s.avgFanout).toBe(2); // (1 + 2 + 3) / 3 selected routes
     expect(s.avgFirstReplyMs).toBe(750); // (1000 + 500) / 2
-    expect(s.avgCloseMs).toBe(2500); // (2000 + 3000) / 2
+    expect(s.avgWorkMs).toBeUndefined(); // nothing says when these began
   });
 
   it("does not count empty routes or previous-turn targets as broadcasts", () => {
@@ -47,11 +47,23 @@ describe("routingStats", () => {
     expect(formatRoutingStats(s)).toContain("1 open");
   });
 
+  it("measures the latest turn, and the wait apart from the work", () => {
+    const began = (startedAt: number) => [{ agentId: "x", state: "replied" as const, startedAt }];
+    const s = routingStats([
+      // Asked a day after the first turn, waited 60 s, worked 5 s.
+      meta({ mode: "unicast", targets: ["x"], status: "done", turns: 2, turnStartedAt: 90_000_000, firstReplyAt: 90_065_000, closedAt: 90_065_000, targetStates: began(90_060_000) }),
+      // An older row still holds the first reply of an earlier turn.
+      meta({ mode: "unicast", targets: ["x"], status: "done", turns: 2, turnStartedAt: 90_000_000, firstReplyAt: 2_000, closedAt: 90_020_000, targetStates: began(90_000_000) }),
+    ]);
+    expect(s).toMatchObject({ avgWaitMs: 30_000, avgFirstReplyMs: 65_000, avgWorkMs: 12_500 });
+    expect(formatRoutingStats(s)).toContain("waiting 30.0s · first reply 65.0s · work 12.5s");
+  });
+
   it("returns zeroed averages for an empty list", () => {
     const s = routingStats([]);
     expect(s).toMatchObject({ threads: 0, avgFanout: 0, open: 0 });
     expect(s.avgFirstReplyMs).toBeUndefined();
-    expect(s.avgCloseMs).toBeUndefined();
+    expect(s.avgWorkMs).toBeUndefined();
   });
 
   it("counts decisions the model asked for more than it got (#331)", () => {

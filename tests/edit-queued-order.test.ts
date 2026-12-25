@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Order, ThreadEnvelope } from "@cafe/protocol";
+import { isQueued, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import type { OrderHandle } from "@cafe/protocol/client";
 import { FAST, barista, customer, identity, startDaemon, useCleanup, waitFor } from "./helpers.ts";
 
@@ -36,7 +36,7 @@ async function setup(config = {}) {
     await waitFor(() => got.length === n + 1);
     await waitFor(() => meta(asked.threadId).status === "working");
     await got[n]!.hold("behind the parser");
-    await waitFor(() => meta(asked.threadId).queued === true);
+    await waitFor(() => isQueued(meta(asked.threadId)));
     return asked;
   };
   const next = async (n: number): Promise<Order> => { await waitFor(() => got.length === n); return got[n - 1]!.order; };
@@ -114,8 +114,8 @@ describe("editing a queued request (#552)", () => {
     const asked = await queued({ body: "dark theme" });
     expect((await viewer(asked.threadId))?.replace).toBe(true);
     expect((await viewer(asked.threadId, "b".repeat(64)))?.replace).toBe(false);
-    await got[0]!.resume("Starting on this now.");
-    await waitFor(() => meta(asked.threadId).queued === undefined);
+    await got[0]!.begin();
+    await waitFor(() => !isQueued(meta(asked.threadId)));
     const events = () => d.daemon.thread(asked.threadId)!.events.map((e: ThreadEnvelope) => e.eventId);
     const before = events();
     const late = await post({ threadId: asked.threadId, replaceOrderId: asked.orderId, replaceQueuedOnly: true, body: "blue theme" });
@@ -130,7 +130,7 @@ describe("editing a queued request (#552)", () => {
     const asked = await queued({ body: "dark theme" });
     const daemon = d.daemon as any;
     const route = daemon.route.bind(daemon);
-    daemon.route = async (...args: unknown[]) => { const r = await route(...args); await got[0]!.resume("Starting on this now."); return r; };
+    daemon.route = async (...args: unknown[]) => { const r = await route(...args); await got[0]!.begin(); return r; };
     const late = await post({ threadId: asked.threadId, replaceOrderId: asked.orderId, replaceQueuedOnly: true, body: "blue theme" });
     expect(late).toMatchObject({ error: "order_started" });
     expect(meta(asked.threadId)).toMatchObject({ orderId: asked.orderId, status: "working" });
