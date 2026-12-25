@@ -83,7 +83,7 @@ import {
   HEARTBEAT_MISSES,
   InitializeParams,
   MAX_ORDER_DEPTH,
-  Methods,
+  MAX_CLIENT_REQUEST_BYTES, Methods,
   PROTOCOL_VERSION,
   RegistryDelta,
   channelsOf,
@@ -1735,7 +1735,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   accept(ws: WebSocket, local: boolean, secure = false, certificate?: X509Certificate): void {
     const peer = new Peer(batchedFrames(ws));
     peer.gate = this.outboundGate;
-    ws.on("message", (data) => void peer.receive(data.toString()));
+    ws.on("message", (data: Buffer) => {
+      const hostLink = peer.meta.kind === "daemon" || peer.meta.kind === "peer";
+      const refusal = !hostLink && data.length > MAX_CLIENT_REQUEST_BYTES
+        ? new RpcError("too_large", `the message is larger than ${MAX_CLIENT_REQUEST_BYTES >> 20} MB\nnext: attach the text as a file`)
+        : undefined;
+      void peer.receive(data.toString(), refusal);
+    });
     ws.on("close", () => {
       this.dropHostCertificate(peer);
       peer.closed();

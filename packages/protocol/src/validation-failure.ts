@@ -38,6 +38,7 @@ export function issueText(issue: core.$ZodIssue): string {
   // Zod writes a limit as "Too small: expected number to be >0"; a limit with its own message stays as it is.
   return issue.message
     .replace(/^Too (?:small|big): expected \w+ to (be|have) ([<>]=?)/, (_, verb: string, sign: string) => `Must ${verb} ${LIMITS[sign]} `)
+    .replace(/^Invalid input: expected record/, "Expected object")
     .replace(/^Invalid input: e/, "E");
 }
 
@@ -50,7 +51,14 @@ export function issueText(issue: core.$ZodIssue): string {
  * field name the known one it is close to.
  */
 export function validationFailure(raw: readonly core.$ZodIssue[], schema?: ZodType) {
-  const errors = raw.flatMap((issue) => perField(issue, schema));
+  // Zod also checks the length of a value of the wrong type; the type says it all.
+  const wrongType = new Set<string>();
+  const errors = raw.flatMap((issue) => perField(issue, schema)).filter((issue) => {
+    const path = issue.path.join(".");
+    if (wrongType.has(path)) return false;
+    if (issue.code === "invalid_type") wrongType.add(path);
+    return true;
+  });
   const issues = errors.slice(0, 8).map((issue) => ({
     path: inlineValidationText(issue.path.join(".") || "(root)", 80),
     code: issue.code,

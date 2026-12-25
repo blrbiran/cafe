@@ -172,7 +172,8 @@ export class Peer {
     this.transmit(`{"method":${JSON.stringify(batch.method)},"params":{"events":[${batch.items.join(",")}]}}`);
   }
 
-  async receive(raw: string): Promise<void> {
+  /** `refusal`: answer a request with this error instead of running it; a notification is dropped. */
+  async receive(raw: string, refusal?: RpcError): Promise<void> {
     if (this.isClosed) return;
     let frame: Frame;
     try {
@@ -192,6 +193,10 @@ export class Peer {
     if (isRequest(frame)) {
       const sync = this.syncHandlers.get(frame.method);
       if (sync) return this.receiveSync(sync, frame.id, frame.params);
+    }
+    if (refusal) {
+      if (isRequest(frame)) this.respond({ id: frame.id, error: { code: refusal.code, message: refusal.message } });
+      return;
     }
     const handler = this.handlers.get(frame.method);
     const run = handler ? () => handler(frame.params, this) : this.fallback ? () => this.fallback!(frame.method, frame.params, this) : undefined;

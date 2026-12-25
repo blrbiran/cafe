@@ -10,8 +10,10 @@ export { DEFAULT_PORT, onlineVersions, PROTOCOL_VERSION } from "./version.ts";
 
 /** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
 export const MAX_HTTP_JSON_BYTES = 1024 * 1024;
-/** The largest message a daemon reads from an agent, a page or anyone not known yet. Files travel over HTTP. */
+/** The largest message a daemon reads from a connection without a client certificate. Files travel over HTTP. */
 export const MAX_CLIENT_FRAME_BYTES = 16 * 1024 * 1024;
+/** The largest request an agent or a page may send: the event it becomes must fit a Host link of a plaintext network. */
+export const MAX_CLIENT_REQUEST_BYTES = MAX_CLIENT_FRAME_BYTES / 2;
 
 export const MAX_TIMER_MS = 2_147_483_647;
 /** Keep the update drain's response allowance within the timer budget too. */

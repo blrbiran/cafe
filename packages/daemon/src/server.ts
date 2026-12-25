@@ -293,8 +293,9 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
     }
     return behind;
   };
-  // `ws` accepts 100 MB by default, also before the token is checked. A Host link keeps that: it carries
-  // events that already came in, and one it refused would stop the link for good.
+  // `ws` accepts 100 MB by default, also before the token is checked. A Host link with a certificate keeps
+  // that: refusing an event that already came in would stop the link for good. On a plaintext network a
+  // link cannot be told apart here; `MAX_CLIENT_REQUEST_BYTES` keeps every new event well below its limit.
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_CLIENT_FRAME_BYTES });
   const linkWss = new WebSocketServer({ noServer: true });
   // #319 v18 §3.A: the key an API request's latency is counted under: method + the first path
