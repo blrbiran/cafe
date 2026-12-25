@@ -23,6 +23,8 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - An edited request counts as one turn in the lists.
 - When the disk or the database refuses a write, an answer that was not saved is no longer shown as given.
 - A connector's log stays under 16 MB, with one older part beside it, like the logs of members.
+- **A malformed message can no longer exhaust the daemon's memory** (zod advisory GHSA-mrhx-c7xc-m3w5). It took the network token or a program on the same machine. A request from an agent or a page is now at most 8 MB; a larger one gets a clear error.
+- Input errors read more plainly, such as "Must be at least 1". In `--json` output, `issues[].code` has new names, for example `invalid_value` instead of `invalid_enum_value`.
 - On a conversation's Web page you can write the next question while the last one is being answered.
 - A follow-up after a cancelled question tells the agent that the question was cancelled.
 - **A restart no longer interrupts a team's goal.** When Cafe restarts (an update, a changed setting, a crash), background pi and oh-my-pi members keep their conversation, the requests they had not started, and the work they handed out. Only the step in progress fails; the front door hands out what is missing.

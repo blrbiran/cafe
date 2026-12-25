@@ -4,6 +4,41 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 195 — 写入失败不留痕迹，Connector 日志有上限
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 没有遗留的开发项，没有待审核的决定。测试者按下面的台账建议复验；有新问题先修。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+
+npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。源码是协议 13、schema 15，本轮未变。未修改外部台账。
+
+**本轮改了什么。**
+
+- 事件没能写进数据库时，内存里的会话恢复原样，对所有要保存的事件都一样。以前只有新建和替换会恢复，一条没写成的答复会显示成已完成，重启后又消失。每个事件多一次会话副本，本机 67 个会话实测中位数约 5 微秒。
+- 答复已保存、但会话的结束记录没写成时，Cafe 会自己重试，不会一直停在“处理中”。
+- Connector 的日志超过 16 MB 就转存成一份旧的并清空，每分钟检查一次。以前会一直增长。
+- 停止 Connector 时，如果它被信号结束，不再多等 3 秒。
+
+规则在 [`rules/core.md`](rules/core.md) 和 [`rules/clients.md`](rules/clients.md)。
+
+**决定。** Q167–Q172 维护者在 2026-12-25 全部批准。不做“Claude 会话开始时刻更精确”：最多差 120 秒，Codex 终端做不到。
+
+**验证。**
+
+- 真实付费模型，在 Round 194 的评审修正之后：pi 1.7.0 和 omp 19.4.1 各一次“目标进行中主动排队、修改、再次排队、目标完成后自动开始”；Codex 0.176.1（`--model group/smart`）和 Claude Code 2.1.358 各一次基本排队。都只做了修改后的内容。没有取得花费金额。
+- 上面四次付费运行在本轮代码评审修正之前；之后的修正只涉及写入失败和 Connector 日志。
+- 代码评审 6 条，全部处理。最重的一条是我第一版带来的：结束记录写失败后会话会永远停在“处理中”。
+- 全量 3388 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
+- Connector 日志只用测试 connector 验证，没有连真实 Discord。
+- 没有实测：两台实体机、睡眠唤醒、换网络、重启后自启动。
+
+**需要人处理。**
+
+- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
+- 真实 Discord 测试需要维护者的 bot token。
+- 实体机上的三项检查（§6）。
+
 ### Round 194 — 开始工作是一条正式记录
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
