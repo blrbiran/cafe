@@ -15,15 +15,12 @@ export type WorkState =
   | { kind: "waiting-input"; waiting: NonNullable<AgentRecord["waitingFor"]>; threadId: string; orderId: string }
   | { kind: "stale"; claim: "working" | "waiting-input" };
 
-type LiveState = Pick<AgentRecord, "status" | "activeOrders" | "activeThreadId" | "activeOrderId" | "waitingFor">;
+type LiveState = Pick<AgentRecord, "status" | "activeOrders" | "waitingFor">;
 
-/** The Agent's current binding: the newest active Order, else the legacy single pair. */
+/** The Agent's current binding: the Order it started last. One that only waits in its queue is not its work. */
 function binding(agent: LiveState): { threadId?: string; orderId?: string } {
-  if (agent.activeOrders !== undefined) return agent.activeOrders.at(-1) ?? {};
-  return {
-    ...(agent.activeThreadId ? { threadId: agent.activeThreadId } : {}),
-    ...(agent.activeOrderId ? { orderId: agent.activeOrderId } : {}),
-  };
+  const current = agent.activeOrders?.findLast((order) => order.started);
+  return current ? { threadId: current.threadId, orderId: current.orderId } : {};
 }
 
 function matches(waiting: NonNullable<AgentRecord["waitingFor"]>, thread: { threadId: string; orderId: string }): boolean {
@@ -46,8 +43,7 @@ export function projectWorkState(
 
   if (agent.status === "busy" && bound) {
     if (!thread) return { kind: "waiting-input", waiting, threadId: waiting.threadId!, orderId: waiting.orderId! };
-    const active = agent.activeOrders?.some((order) => matches(waiting, order))
-      ?? (agent.activeThreadId === thread.threadId && agent.activeOrderId === thread.orderId);
+    const active = agent.activeOrders?.some((order) => matches(waiting, order));
     if (active && matches(waiting, thread)) {
       if (!thread.open) return { kind: "stale", claim: "waiting-input" };
       return { kind: "waiting-input", waiting, threadId: thread.threadId, orderId: thread.orderId };

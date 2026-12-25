@@ -132,6 +132,7 @@ import {
   renderTeamPlaybook,
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
+  hasStarted,
   isOpenStatus,
   TaskGrant,
   TaskRef,
@@ -388,6 +389,11 @@ interface ClosedHistoryScan {
   done: boolean;
   unverified: number;
   recent: ClosedHistoryStatus["recent"];
+}
+
+/** The Threads this Agent works on right now, the one started last being last. */
+function currentThreads(agent: AgentRecord): string[] {
+  return [...new Set((agent.activeOrders ?? []).filter((o) => o.started).map((o) => o.threadId))];
 }
 
 /** #414: the answer to a children cursor that is not a linked task of that Thread here. */
@@ -1934,14 +1940,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
           ...(dirMismatch ? { memberDirMismatch: true } : {}),
         };
-        // #293 (r76): after a daemon restart `recover()` re-tracks the open Orders but the Agent record
-        // starts empty, so the Thread said "acked" while the Agent looked free. An Order still open and
-        // acked by this same Agent ID is still its work: put it back on the record.
-        // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
-        const held = [...this.tracking.values()]
-          .filter((t) => t.state.status === "open" && t.state.targets.get(record.agentId) === "acked")
-          .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
-        if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
+        // #293 (r76): after a daemon restart the Agent record starts empty, so the Thread said "acked"
+        // while the Agent looked free. An Order still open and acked by this same Agent ID is still its
+        // work: put it back on the record. Matched by Agent ID only, so a new process (a new ID) never
+        // inherits another's work. A copy whose owner is gone (a marked mirror) is nobody's work now.
+        const held = record.agentId === resumeAgentId ? this.heldOrders(record.agentId) : [];
+        if (held.length) record.activeOrders = held;
         if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
         peer.meta.agentId = record.agentId;
         peer.meta.loopback = local;
@@ -2047,16 +2051,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.orderReceive, (p: { orderId: string; threadId: string; assignmentId: string }) => this.acceptRecipientAssignment(peer, p));
     peer.on(Methods.orderAck, (p: { orderId: string; threadId: string }) => this.agentEvent(peer, p, { type: "order.acked", agentId: peer.meta.agentId }));
-    peer.on(Methods.orderHeartbeat, (p: { orderId: string; threadId: string; note?: string }) =>
-      this.agentEvent(peer, p, { type: "order.heartbeat", agentId: peer.meta.agentId, note: p.note }),
-    );
+    peer.on(Methods.orderBegin, (p: { orderId: string; threadId: string; assignmentId?: string }) => this.beginOrder(peer, p));
+    peer.on(Methods.orderHeartbeat, (p: { orderId: string; threadId: string; assignmentId?: string; note?: string }) => {
+      const result = this.agentEvent(peer, p, { type: "order.heartbeat", agentId: peer.meta.agentId, note: p.note });
+      // #552: the row's own deadline is the one the Order was routed with; it may wait or work for much longer.
+      if (p.assignmentId) this.store.keepRecipientAssignment(p.assignmentId, Date.now() + QUEUED_MAX_MS);
+      return result;
+    });
     peer.on(Methods.orderReply, (p: { orderId: string; threadId: string; assignmentId?: string; text: string; final?: boolean; queued?: boolean; attachments?: Attachment[] }) => {
-      const queued = typeof p.queued === "boolean" ? p.queued : undefined;
-      if (queued !== undefined && p.final !== false) throw new RpcError("bad_request", "only an interim reply can say whether the Order is queued");
+      const queued = p.queued === true;
+      if (queued && p.final !== false) throw new RpcError("bad_request", "only an interim reply can put the Order back in the queue");
       // Another recipient's answer or the short broadcast window would end it while it still waits.
       if (queued && this.metaOf(p.threadId)?.mode !== "unicast") throw new RpcError("queue_unsupported", "only an Order sent to one member can wait in its queue");
-      const result = this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(queued !== undefined ? { queued } : {}), ...(p.attachments?.length ? { attachments: p.attachments } : {}) });
-      if (queued && p.assignmentId) this.store.keepRecipientAssignment(p.assignmentId, Date.now() + QUEUED_MAX_MS);
+      const result = this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(queued ? { queued } : {}), ...(p.attachments?.length ? { attachments: p.attachments } : {}) });
+      if (queued) this.noteOrder(peer.meta.agentId as string, p, "waits");
       return result;
     });
     peer.on(Methods.orderDefer, (p: { orderId: string; threadId: string; text: string }) => this.deferAgentResult(peer, p));
@@ -2336,6 +2344,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.recordAgentEvent(agentId, p, event);
   }
 
+  /**
+   * Round 194: the one place where work begins. Check and record are one synchronous step, so a
+   * replacement on this Host sees either a waiting Order or a started one. A refusal means: drop it.
+   * It reads this Host's own copy (`targetStates`): only the owner has `tracking`.
+   */
+  private beginOrder(peer: Peer, p: { orderId: string; threadId: string; assignmentId?: string }): {} {
+    const agentId = peer.meta.agentId as string | undefined;
+    if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
+    if (typeof p?.orderId !== "string" || typeof p.threadId !== "string") throw new RpcError("bad_request", "orderId and threadId are required");
+    const meta = this.metaOf(p.threadId);
+    const order = meta && this.findParentOrder(p.orderId, p.threadId);
+    if (!meta || order?.threadId !== p.threadId) throw new RpcError("not_found", "no matching Order on this Thread");
+    const target = () => meta.orderId === p.orderId ? this.metaOf(p.threadId)?.targetStates?.find((t) => t.agentId === agentId) : undefined;
+    const close = this.closingEvent(p.threadId, p.orderId);
+    const tracking = this.tracking.get(p.orderId);
+    if (close || (tracking && tracking.state.status !== "open") || !this.taskAdmits(order)) {
+      // A Notice closes after a short window, read or not: a member that was busy still reads it.
+      if (order.kind === "notice" && close?.event.type === "order.closed" && close.event.status === "done" && this.taskAdmits(order)) return {};
+      throw new RpcError("order_closed", "that Order has ended; do not start it");
+    }
+    const state = target()?.state;
+    if (state && state !== "pending" && state !== "acked") throw new RpcError("order_inactive", "that Order is not this Agent's any more; do not start it");
+    if (target()?.startedAt === undefined) {
+      this.recordAgentEvent(agentId, p, { type: "order.started", agentId });
+      if (target()?.startedAt === undefined) throw new RpcError("order_inactive", "the start was not recorded; do not start it");
+    }
+    this.noteOrder(agentId, p, "started");
+    return {};
+  }
+
   private recordAgentEvent(agentId: string, p: { orderId: string; threadId: string; assignmentId?: string }, event: ThreadEventBody): {} {
     if (typeof p?.orderId !== "string" || !p.orderId || typeof p.threadId !== "string" || !p.threadId) {
       throw new RpcError("bad_request", "orderId and threadId are required");
@@ -2365,7 +2403,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       accepted = { ...event, attachments: this.artifacts.commit(event.attachments, p.threadId) };
     }
     const assignmentId = p.assignmentId ?? (this.tlsContext?.network ? delivery.assignmentId : undefined);
-    if (assignmentId && (accepted.type === "order.acked" || accepted.type === "order.heartbeat" || accepted.type === "order.replied" || accepted.type === "order.declined")) {
+    if (assignmentId && (accepted.type === "order.acked" || accepted.type === "order.started" || accepted.type === "order.heartbeat" || accepted.type === "order.replied" || accepted.type === "order.declined")) {
       accepted = { ...accepted, assignmentId };
     }
     if (!closed && ((accepted.type === "order.replied" && accepted.final) || accepted.type === "order.declined")) {
@@ -2510,7 +2548,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(reportedTerminalWait(a) ? { waitingFor: a.waitingFor } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(currentThreads(a).length ? { currentThread: currentThreads(a).at(-1)! } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(reportedTerminalWait(a) ? { waitingFor: a.waitingFor } : {}) } : {}),
           };
         });
         const threads = threadsByChannel.get(t.channel) ?? [];
@@ -3946,8 +3984,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let replacing: Tracking | undefined;
     if (p.replaceQueuedOnly && !p.replaceOrderId) throw new RpcError("bad_request", "replaceQueuedOnly needs replaceOrderId");
     const assertNotStarted = () => {
-      if (!p.replaceQueuedOnly || !prior || this.metaOf(prior.threadId)?.queued) return;
-      throw new RpcError("order_started", `the request is not waiting in a queue (any more), so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
+      if (!p.replaceQueuedOnly || !prior || !hasStarted(this.metaOf(prior.threadId) ?? prior)) return;
+      throw new RpcError("order_started", `the request has already started, so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
     };
     if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", "the Order selected for replacement is no longer current");
     if (prior) {
@@ -4178,6 +4216,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const references = prepared.map(({ assignment }) => assignment);
       const replacement = this.emitEvent(order, {
         type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
+        ...(hasStarted(this.metaOf(threadId)!) ? {} : { unstarted: true as const }),
       }, { actor });
       created = replacement;
       for (const assignment of references) {
@@ -4653,7 +4692,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #207/#130: the same current-thread projection the Teams page uses, so `cafe agents`, the
     // Agents page and the Teams roster agree instead of only the Teams drawer knowing.
     return this.registry.all().map((r) => {
-      const threads = [...new Set([...(r.activeOrders ?? []).map((a) => a.threadId), ...(r.activeThreadId ? [r.activeThreadId] : [])])];
+      const threads = currentThreads(r);
       return {
         ...r,
         ...(r.team && r.teamChannel ? { inRoster: this.inTeamRoster(r) } : {}),
@@ -5947,16 +5986,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const file = this.metaOf(order.threadId)?.file;
       if (file && this.facts.deliveryEvidence(file, { orderId: order.orderId, threadId: order.threadId, agentId, assignmentId: assignment.assignment.assignmentId })) return;
     }
-    const rec = this.local.get(agentId);
-    if (rec) {
-      // #130: an Agent may hold several Orders; keep the whole set, not just the latest.
-      const active = rec.activeOrders ?? (rec.activeThreadId ? [{ threadId: rec.activeThreadId, orderId: rec.activeOrderId ?? "" }] : []);
-      if (!active.some((a) => a.orderId === order.orderId)) {
-        const next = { ...rec, activeOrders: [...active, { threadId: order.threadId, orderId: order.orderId }], activeThreadId: order.threadId, activeOrderId: order.orderId };
-        this.local.set(agentId, next);
-        this.publishAgents([next]);
-      }
-    }
+    this.noteOrder(agentId, order, "held");
     const foreign = (order.attachments ?? []).some((a) => a.host && a.host !== this.host);
     if (!foreign) return this.notifyLocal(order, agentId, peer, assignment);
     // The origin may be another Host: fetch the blobs before the Barista starts.
@@ -7382,7 +7412,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return;
     }
-    if (event.type !== "order.acked" && event.type !== "order.heartbeat" && event.type !== "order.replied" &&
+    if (event.type !== "order.acked" && event.type !== "order.started" && event.type !== "order.heartbeat" && event.type !== "order.replied" &&
         event.type !== "order.declined" && event.type !== "order.reported" && event.type !== "order.delivered" &&
         event.type !== "order.dispatch-failed") return;
     if (!event.agentId) throw new RpcError("bad_identity", "Agent event requires a nonempty Agent ID");
@@ -7922,19 +7952,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private clearActiveOrder(agentId: string, threadId: string, orderId: string): void {
     const rec = this.local.get(agentId);
     if (!rec) return;
-    // #130: drop exactly this Order and fall back to another still-active one, so cancelling the
-    // "current" Order never leaves the Agent busy with no pointer.
-    const active = rec.activeOrders ?? (rec.activeThreadId ? [{ threadId: rec.activeThreadId, orderId: rec.activeOrderId ?? "" }] : []);
-    const remaining = active.filter((a) => a.orderId !== orderId);
-    if (remaining.length === active.length && !(rec.activeOrderId === orderId)) return;
-    const next = { ...rec, ...(remaining.length ? { activeOrders: remaining, activeThreadId: remaining.at(-1)!.threadId, activeOrderId: remaining.at(-1)!.orderId } : {}) };
-    if (!remaining.length) {
-      delete next.activeOrders;
-      delete next.activeThreadId;
-      delete next.activeOrderId;
-    }
+    // #130: drop exactly this Order; the Agent may hold others.
+    const remaining = rec.activeOrders?.filter((a) => a.orderId !== orderId);
+    if (!remaining || remaining.length === rec.activeOrders!.length) return;
+    const { activeOrders: _, ...rest } = rec;
+    const next = remaining.length ? { ...rest, activeOrders: remaining } : rest;
     this.local.set(agentId, next);
     this.publishAgents([next]);
+  }
+
+  /** An Order this Agent holds: just delivered (`held`), begun, or put back in its queue. The one started last is last. */
+  private noteOrder(agentId: string, { threadId, orderId }: { threadId: string; orderId: string }, now: "held" | "started" | "waits"): void {
+    const rec = this.local.get(agentId);
+    if (!rec) return;
+    const known = rec.activeOrders?.find((a) => a.orderId === orderId);
+    if (known && (now === "held" || !!known.started === (now === "started"))) return;
+    const others = (rec.activeOrders ?? []).filter((a) => a !== known);
+    const next = { ...rec, activeOrders: [...others, { threadId, orderId, ...(now === "started" ? { started: true as const } : {}) }] };
+    this.local.set(agentId, next);
+    this.publishAgents([next]);
+  }
+
+  /** What the open Threads say this Agent holds, any owner; a started one comes last. */
+  private heldOrders(agentId: string): NonNullable<AgentRecord["activeOrders"]> {
+    const held: Array<{ threadId: string; orderId: string; startedAt?: number }> = [];
+    for (const { threadId, orderId, targetStates } of this.openThreads()) {
+      const target = targetStates?.find((t) => t.agentId === agentId);
+      if (target?.state === "acked" && !this.mirrors.markFor(threadId, orderId)) held.push({ threadId, orderId, startedAt: target.startedAt });
+    }
+    return held.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
+      .map(({ threadId, orderId, startedAt }) => ({ threadId, orderId, ...(startedAt !== undefined ? { started: true as const } : {}) }));
   }
 
   /** Tell local Agents that were sent this Order that it was cancelled. Every Host in the Thread sees the event. */

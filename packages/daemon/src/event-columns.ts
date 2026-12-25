@@ -48,7 +48,7 @@ export function textHash(text: string): string {
 
 /** #319 v18 §3.B.5: built once; the per-event call used to allocate a Set every time. */
 const AGENT_EVENTS = new Set([
-  "order.delivered", "order.acked", "order.heartbeat", "order.replied", "order.final-accepted",
+  "order.delivered", "order.acked", "order.started", "order.heartbeat", "order.replied", "order.final-accepted",
   "order.reported", "order.declined", "order.dispatch-failed", "order.failed",
 ]);
 

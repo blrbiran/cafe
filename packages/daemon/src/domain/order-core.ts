@@ -31,9 +31,8 @@ export interface OrderState {
   replied: boolean;
   status: "open" | "done" | "failed" | "cancelled";
   lastProgressAt?: number;
+  /** Round 194: the cap on what the Order does now. Waiting for its turn: `QUEUED_MAX_MS`; once started: `deadlineHardMs`. */
   hardDeadlineAt?: number;
-  /** #552: the member put this Order back in its own queue; `hardDeadlineAt` bounds that wait. */
-  queued?: true;
   deadlineAt?: number;
   graceAt?: number;
 }
@@ -124,15 +123,14 @@ function deadlineFor(state: OrderState, timing: OrderTiming): number | undefined
     : unicast
       ? (state.lastProgressAt ?? order.createdAt) + idleMs
       : order.createdAt + idleMs;
-  const hard = state.hardDeadlineAt ?? order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
-  return Math.min(at, hard);
+  return Math.min(at, state.hardDeadlineAt ?? order.createdAt + QUEUED_MAX_MS);
 }
 
 function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
   // A notice is bounded by its own broadcast window; `armDeadline` never applied the hard cap to it.
   const hardDeadlineAt = state.order.kind === "notice"
     ? state.hardDeadlineAt
-    : state.hardDeadlineAt ?? (state.status === "open" ? state.order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY) : undefined);
+    : state.hardDeadlineAt ?? (state.status === "open" ? state.order.createdAt + QUEUED_MAX_MS : undefined);
   const next = hardDeadlineAt === state.hardDeadlineAt ? state : { ...state, hardDeadlineAt };
   const deadlineAt = deadlineFor(next, timing);
   return deadlineAt === next.deadlineAt ? next : { ...next, deadlineAt };
@@ -148,10 +146,10 @@ export function routeDeadlines(order: Order, decision: RoutingDecision, timing: 
   return { deadlineAt: state.deadlineAt!, ...(state.hardDeadlineAt !== undefined ? { hardDeadlineAt: state.hardDeadlineAt } : {}) };
 }
 
-/** #552: the wait in a member's queue is over (its turn came, or another candidate takes over): the cap on the work starts now. */
-function leaveQueue(state: OrderState, at: number, timing: OrderTiming): OrderState {
-  if (!state.queued) return state;
-  return withDeadline({ ...state, queued: undefined, hardDeadlineAt: at + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY), lastProgressAt: at }, timing);
+/** Round 194: from `at` the Order waits for a member's turn (put back, or another candidate takes over), or is worked on. Waiting never uses up the time for the work. */
+function enter(phase: "wait" | "work", state: OrderState, at: number, timing: OrderTiming): OrderState {
+  const cap = phase === "wait" ? QUEUED_MAX_MS : timing.deadlineHardMs ?? Number.POSITIVE_INFINITY;
+  return withDeadline({ ...state, hardDeadlineAt: at + cap, lastProgressAt: at }, timing);
 }
 
 /** `settledStatus` + close, as one transition. */
@@ -194,7 +192,7 @@ function failTarget(state: OrderState, agentId: string, reason: string, emit: bo
     const candidate = next.candidates.shift();
     if (candidate) {
       effects.push({ kind: "dispatch", agentId: candidate });
-      return { state: leaveQueue(next, at, timing), effects };
+      return { state: enter("wait", next, at, timing), effects };
     }
   }
   next = settle(next, effects);
@@ -233,6 +231,15 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
       return { state: withDeadline({ ...state, targets, lastProgressAt: env.at }, ctx.timing), effects };
     }
+    case "order.started": {
+      // It proves the receipt too: the ack may have been lost.
+      const phase = state.targets.get(ev.agentId);
+      if (phase !== "pending" && phase !== "acked") break;
+      const targets = new Map(state.targets);
+      targets.set(ev.agentId, "acked");
+      effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
+      return { state: enter("work", { ...state, targets }, env.at, ctx.timing), effects };
+    }
     case "order.heartbeat": {
       if (state.targets.get(ev.agentId) === "acked") effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
       // E3 (#293): a heartbeat at a bound dialog proves the lease, not progress. Keeping the idle
@@ -250,9 +257,8 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
         if (ev.type !== "order.replied") break;
         effects.push({ kind: "arm-heartbeat", agentId: reply.agentId });
         // #552: put back in the member's queue. The wait has a cap of its own, so two members that wait
-        // for each other still end; only `queued: false` says the turn came, not any progress note.
-        if (ev.queued && state.decision?.mode === "unicast") return { state: withDeadline({ ...state, queued: true, hardDeadlineAt: env.at + QUEUED_MAX_MS, lastProgressAt: env.at }, ctx.timing), effects };
-        if (ev.queued === false) return { state: leaveQueue(state, env.at, ctx.timing), effects };
+        // for each other still end; only `order.started` says the turn came, not any progress note.
+        if (ev.queued && state.decision?.mode === "unicast") return { state: enter("wait", state, env.at, ctx.timing), effects };
         break;
       }
       effects.push({ kind: "clear", agentId: reply.agentId });
@@ -278,7 +284,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
         const candidate = next.candidates.shift();
         if (candidate) {
           effects.push({ kind: "dispatch", agentId: candidate });
-          return { state: leaveQueue(next, env.at, ctx.timing), effects };
+          return { state: enter("wait", next, env.at, ctx.timing), effects };
         }
       }
       next = settle(next, effects);

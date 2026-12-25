@@ -29,6 +29,8 @@ import {
 import { Peer, RpcCodes, RpcError } from "./peer.ts";
 
 const assignmentRetryCodes: ReadonlySet<string> = new Set([RpcCodes.assignmentPending, RpcCodes.timeout, RpcCodes.closed]);
+/** `begin()`: the daemon gave no verdict on the Order (yet). */
+const undecidedCodes: ReadonlySet<string> = new Set([...assignmentRetryCodes, "not_registered", "not_ready"]);
 
 export interface OrderResultReply {
   agentId: string;
@@ -124,9 +126,14 @@ export interface OrderHandle {
    */
   markDispatched?(): void;
   heartbeat(note?: string): Promise<void>;
-  /** #552: put this Order back in the member's own queue, saying what it waits behind; `resume` when its turn comes. */
+  /**
+   * Round 194: record that work on this Order begins now. Call it before the runtime gets the Order.
+   * `false`: the Order ended meanwhile (or is not this Agent's any more), so drop it. It throws when the
+   * daemon did not answer: keep the Order and ask again. Asking twice is safe.
+   */
+  begin(): Promise<boolean>;
+  /** #552: put this Order back in the member's own queue, saying what it waits behind; `begin` again when its turn comes. */
   hold(text: string): Promise<void>;
-  resume(text: string): Promise<void>;
   /** #552: an earlier process of this Agent put it off. */
   held?: true;
   reply(text: string, final?: boolean, attachments?: Attachment[]): Promise<void>;
@@ -746,12 +753,21 @@ export class CafeClient {
         await this.ackClarification(order, base);
         this.clarificationDeliveries.set(order.orderId, true);
       },
+      begin: async () => {
+        try {
+          await this.req(Methods.orderBegin, base);
+          return true;
+        } catch (error) {
+          // Only these mean "nobody decided". Any other refusal is final: retrying it would block the queue behind it.
+          if (!(error instanceof RpcError) || undecidedCodes.has(error.code)) throw error;
+          return false;
+        }
+      },
       heartbeat: (note) => this.req(Methods.orderHeartbeat, { ...base, note }),
       hold: async (text) => {
         await this.req(Methods.orderReply, { ...base, text, final: false, queued: true });
         if (assignmentId) this.opts.resumeStore?.queue?.hold(assignmentId);
       },
-      resume: (text) => this.req(Methods.orderReply, { ...base, text, final: false, queued: false }),
       reply: (text, final = true, attachments) => this.req(Methods.orderReply, { ...base, text, final, ...(attachments?.length ? { attachments } : {}) }),
       decline: (reason, opts) => this.req(Methods.orderDecline, { ...base, reason, ...(opts?.unavailable ? { unavailable: true, ...(typeof opts.started === "boolean" ? { started: opts.started } : {}) } : {}) }),
     };
