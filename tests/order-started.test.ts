@@ -114,6 +114,45 @@ describe("order.started at the daemon", () => {
     expect(starts(a.threadId)).toBe(1);
   });
 
+  it("leaves no trace of an answer that could not be written, and takes it when it comes again", async () => {
+    const { d, ask, meta } = await setup();
+    const a = await ask("a");
+    await a.h.begin();
+    const before = structuredClone(meta(a.threadId));
+    vi.spyOn(d.daemon.store as any, "group").mockImplementationOnce(() => { throw Object.assign(new Error("disk is full"), { code: "ERR_SQLITE_ERROR" }); });
+    await expect(a.h.reply("done")).rejects.toThrow();
+    expect(meta(a.threadId)).toEqual(before);
+    await a.h.reply("done");
+    await waitFor(() => meta(a.threadId).status === "done");
+    expect(meta(a.threadId).replies.map((r) => r.text)).toEqual(["done"]);
+  });
+
+  it("does not count a start when the log itself could not be opened", async () => {
+    const { d, ask, starts } = await setup();
+    const a = await ask("a");
+    vi.spyOn(d.daemon.store, "ensureLogOpen").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    await expect(a.h.begin()).rejects.toMatchObject({ code: "not_ready" });
+    expect(await a.h.begin()).toBe(true);
+    expect(starts(a.threadId)).toBe(1);
+  });
+
+  it("writes the close of an answered Order again when it failed the first time", async () => {
+    const { d, c, ask, meta } = await setup();
+    const a = await ask("a");
+    await a.h.begin();
+    const append = d.daemon.store.appendEvent.bind(d.daemon.store);
+    let failed = 0;
+    vi.spyOn(d.daemon.store, "appendEvent").mockImplementation((file, env) => {
+      if (env.event.type === "order.closed" && failed++ < 1) throw new Error("database is locked");
+      return append(file, env);
+    });
+    await a.h.reply("done"); // the answer is saved, so its sender hears nothing of this
+    expect(meta(a.threadId).status).toBe("working");
+    await waitFor(() => meta(a.threadId).status === "done");
+    expect(d.daemon.thread(a.threadId)!.events.filter((e) => e.event.type === "order.closed")).toHaveLength(1);
+    await c.ask({ body: "next", threadId: a.threadId });
+  });
+
   it("lets a busy member read a Notice whose short window is over", async () => {
     const { d, got, c, starts } = await setup({ timing: { ...FAST, broadcastDeadlineMs: 300 } });
     const { threadId } = await c.ask({ body: "lunch", to: "dev", kind: "notice" });

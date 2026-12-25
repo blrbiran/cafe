@@ -2370,9 +2370,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try {
         this.recordAgentEvent(agentId, p, { type: "order.started", agentId });
       } catch (error) {
-        // The fold runs before the write. A start that is not in the journal must not count as one.
-        const mine = target();
-        if (mine) { delete mine.startedAt; if (state) mine.state = state; }
         if (error instanceof RpcError) throw error;
         this.log(`cannot record the start of ${p.orderId}: ${(error as Error).message}`);
         throw new RpcError("not_ready", "the start could not be recorded; try again");
@@ -6108,13 +6105,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.closeMinted) return;
     t.closeMinted = true;
     this.finishTracking(t, status);
+    this.recordClose(t, status);
+  }
+
+  /** The state is terminal and nobody closes this Order again, so a close that cannot be written is retried here. */
+  private recordClose(t: Tracking, status: "done" | "failed" | "cancelled", retryMs = 1_000): void {
     // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
     // close itself, so the asker is not invited to chase a result that will come as a report.
     const linkedOpen = status === "done"
       ? this.views.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
         isOpenStatus(c.status)).length
       : 0;
-    this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
+    try {
+      this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
+    } catch (error) {
+      if (this.closingEvent(t.order.threadId, t.order.orderId)) throw error; // it was written; something after it failed
+      this.log(`cannot record the close of ${t.order.orderId}, trying again: ${(error as Error).message}`);
+      setTimeout(() => { if (!this.stopped) this.recordClose(t, status, Math.min(retryMs * 2, 60_000)); }, retryMs).unref?.();
+      return;
+    }
     this.noteChildClosed(t, status);
   }
 
@@ -7731,11 +7740,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
-    // v14 L9: a creation that fails to commit must not leave the cached Thread on its new turn (a
-    // retry would read "already answered"/"busy"); keep what the cache held to put it back.
-    const creating = event.type === "order.created" || event.type === "order.replaced";
-    const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
-    const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
+    // v14 L9, Round 195: the Thread is folded before the write. An event that is not written must leave no
+    // trace in the cached Thread (a retry would read "already answered"/"busy"/"started").
+    const cachedBefore = disposition === "live-only" ? undefined : this.metas.get(env.threadId);
+    const restoreMeta = cachedBefore && structuredClone(cachedBefore);
     // #319 v17 §3.B: the row stores a reference to its answer; every view, the Thread metadata and the
     // live push read the hydrated event. `raw` is what the log keeps.
     const raw = env;
@@ -7806,8 +7814,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.scheduleMeta(meta);
       }
     };
-    this.store.ensureLogOpen();
     try {
+      this.store.ensureLogOpen();
       this.store.group(durable);
     } catch (error) {
       // Review C1: nothing may claim the event landed unless it committed. The id remembered before
@@ -7817,9 +7825,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
       const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
       if (witness && landed) witness.state = "appended";
-      if (restoreMeta !== undefined && !landed) {
-        if (restoreMeta) this.metas.set(env.threadId, restoreMeta);
-        else this.metas.delete(env.threadId);
+      if (!landed) {
+        if (cachedBefore) {
+          // In place: a caller may still hold this Thread.
+          for (const key of Object.keys(cachedBefore)) delete cachedBefore[key as keyof ThreadMeta];
+          this.metas.set(env.threadId, Object.assign(cachedBefore, restoreMeta));
+          this.scheduleMeta(cachedBefore); // the failed unit may have dropped a pending flush of what came before
+        } else this.metas.delete(env.threadId);
       }
       throw error;
     }
