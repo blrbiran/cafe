@@ -10,7 +10,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     assetsDir: ".",
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         // Content-hashed names: the daemon can then mark them immutable for a year (#69), and an
         // upgrade changes the name the HTML points at instead of living on in a warm browser cache.
