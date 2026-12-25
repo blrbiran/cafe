@@ -81,34 +81,39 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 195 — 写入失败不留痕迹，Connector 日志有上限
+### Round 196 — 依赖漏洞清零，每周自动检查
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
 1. 没有遗留的开发项，没有待审核的决定。测试者按下面的台账建议复验；有新问题先修。
 2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
 
-npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。源码是协议 13、schema 15，本轮未变。未修改外部台账。
+npm 上是 0.3.0（协议 11，带有漏洞的 zod 3），Round 187 到本轮的改动都不在其中。源码是协议 13、schema 15，本轮未变。未修改外部台账。
 
 **本轮改了什么。**
 
-- 事件没能写进数据库时，内存里的会话恢复原样，对所有要保存的事件都一样。以前只有新建和替换会恢复，一条没写成的答复会显示成已完成，重启后又消失。每个事件多一次会话副本，本机 67 个会话实测中位数约 5 微秒。
-- 答复已保存、但会话的结束记录没写成时，Cafe 会自己重试，不会一直停在“处理中”。
-- Connector 的日志超过 16 MB 就转存成一份旧的并清空，每分钟检查一次。以前会一直增长。
-- 停止 Connector 时，如果它被信号结束，不再多等 3 秒。
+- zod 3 升到 4.6.7，消除高危漏洞 GHSA-mrhx-c7xc-m3w5。以前一条 8 MB 的恶意消息会占用约 1.5–1.8 GB 内存，更大的会让进程崩溃。只有持有令牌的机器或本机程序能触发，因为令牌先于内容检查。解析一条事件从约 1.6 微秒降到 0.2 微秒，模块加载多约 25 毫秒。
+- agent 或网页的一条请求最大 8 MB，超过就返回 `too_large`，连接不断；没有客户端证书的连接超过 16 MB 会被断开（以前是 `ws` 默认的 100 MB）。
+- 校验报错改成给人看的写法，例如 `Must be at least 1`。`--json` 里的 `issues[].code` 换成 zod 4 的名字，例如 `invalid_value`。
+- 网页不再打包 zod：JS 从 566 KB 减到约 479 KB。
+- 占用中的文件锁不会再因垃圾回收而悄悄释放。正式代码没有触发过，是测试暴露的。
+- Connector 日志转存时保留最后 64 KB，状态和最近的错误不会短暂丢失。这是 Round 195 带来的问题。
+- Vite 6 升到 8，React 插件升到 6，esbuild 升到 0.28。
+- 新增 `.github/workflows/audit.yml`：每周查全部依赖，有高危就失败并由 GitHub 通知。不影响推送。
 
-规则在 [`rules/core.md`](rules/core.md) 和 [`rules/clients.md`](rules/clients.md)。
+规则在 [`rules/core.md`](rules/core.md)、[`rules/network.md`](rules/network.md) 和 [`rules/clients.md`](rules/clients.md)。
 
-**决定。** Q167–Q172 维护者在 2026-12-25 全部批准。不做“Claude 会话开始时刻更精确”：最多差 120 秒，Codex 终端做不到。
+**决定。** 维护者在 2026-12-25 选了：升级 zod、每周检查、升级 Web 构建工具、付费模型各跑一次。`semver` 的中危告警来自开发用的 pi 包，要等 pi 更新，不处理。
 
 **验证。**
 
-- 真实付费模型，在 Round 194 的评审修正之后：pi 1.7.0 和 omp 19.4.1 各一次“目标进行中主动排队、修改、再次排队、目标完成后自动开始”；Codex 0.176.1（`--model group/smart`）和 Claude Code 2.1.358 各一次基本排队。都只做了修改后的内容。没有取得花费金额。
-- 上面四次付费运行在本轮代码评审修正之前；之后的修正只涉及写入失败和 Connector 日志。
-- 代码评审 6 条，全部处理。最重的一条是我第一版带来的：结束记录写失败后会话会永远停在“处理中”。
-- 全量 3388 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、Claude Code 插件 12/12、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
-- Connector 日志只用测试 connector 验证，没有连真实 Discord。
-- 没有实测：两台实体机、睡眠唤醒、换网络、重启后自启动。
+- 真实付费模型（zod 4）：由 `magpie/group/smart` 决定的路由一次，选对了成员；pi、omp、Codex 各答对一次；Claude Code 收到问题后以“不是国际象棋开局的问题”拒答，因为测试给它的介绍就是这样写的，所以没有验证它的正常答复。没有取得花费金额。
+- 上面的付费运行在代码评审修正之前；之后只改了超大请求的处理、校验报错的文字和每周检查的范围。
+- 独立代码评审 4 条，处理了 3 条半：明文网络上超大消息会让机器之间的连接一直断开、每周检查漏了 pi 依赖、超大答复没有说明原因，都已修；重复的报错已去掉，`z.union` 里的错误位置不如以前具体，没有处理，因为不影响 HTTP 和 `cafe ask` 的输入。
+- 评审用约 10 万个输入对比了 zod 3 和 4：都接受的值，结果完全一样。只有超过 2^53 的整数等不合理的值现在会被拒绝。
+- 全量 3394 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、真实浏览器打开首页且控制台无报错、Claude Code 插件 12/12、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
+- 没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
 
 **需要人处理。**
 
@@ -125,7 +130,7 @@ npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。
 归档文件｜expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 不会找回来了。issuemd check 的 W278 警告由此而来，可以用 issuemd sync FILE --archive-lost --dry-run 预览后处理，不影响未关闭的条目。
 ```
 
-Earlier rounds (Round 194 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 195 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test
 

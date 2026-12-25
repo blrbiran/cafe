@@ -45,7 +45,7 @@ const JSON_OUT = process.env.CAFE_TEST_JSON_OUT;
 export default defineConfig({
   // The Web render tests (tests/*.test.tsx) sit under the root tsconfig, which has no `jsx` setting;
   // use React 19's automatic runtime like packages/web does.
-  esbuild: { jsx: "automatic" },
+  oxc: { jsx: { runtime: "automatic" } },
   test: {
     // #265: the default output plus one line per failed test with its duration and budget.
     reporters: ["default", "./scripts/vitest-budget-reporter.ts", ...(JSON_OUT ? [["json", { outputFile: JSON_OUT }] as const] : [])],

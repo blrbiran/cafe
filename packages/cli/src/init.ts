@@ -5,6 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME, CafeFileError, parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { issueText } from "@cafe/protocol/validation";
 import { makeDirectory } from "../../daemon/src/path-errors.ts";
 import { CliError, PlainCliError } from "./errors.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
@@ -157,7 +158,7 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
     concurrency: Number(concurrency ?? 1),
   });
   if (!identity.success) {
-    const issues = identity.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`);
+    const issues = identity.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${issueText(i)}`);
     throw new CliError("bad_request", `invalid .cafe: ${issues.join("; ")}\nnext: cafe init --help`, issues);
   }
   makeDirectory(dir);

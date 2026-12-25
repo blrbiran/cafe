@@ -72,7 +72,7 @@ describe("config keys reach every leaf (#94)", () => {
 it.each([
   ["port", "0", /1.*65535/], ["port", "70000", /1.*65535/], ["port", "-1", /1.*65535/],
   ["port", "1.5", /integer/i], ["port", "abc", /number/i], ["port", "", /number/i],
-  ["security.tls.port", "70000", /65535/], ["router.timeoutMs", "-5", /greater than 0/i],
+  ["security.tls.port", "70000", /65535/], ["router.timeoutMs", "-5", /more than 0/i],
 ])("rejects invalid %s = %j without writing the file", (key, value, reason) => {
   const h = home();
   const file = join(h, "config.yml");

@@ -8,6 +8,9 @@ export function acquireWriterLease(home: string): (() => void) | undefined {
   return acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
 }
 
+/** Open until released: a lock whose connection is garbage-collected is gone without a word. */
+const heldLocks = new Set<DatabaseSync>();
+
 export function acquireSidecarLock(home: string, name: string, description: string, waitMs = 0): (() => void) | undefined {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const file = join(realpathSync(home), name);
@@ -28,10 +31,10 @@ export function acquireSidecarLock(home: string, name: string, description: stri
     if (typeof (error as { errcode?: unknown }).errcode === "number" && (((error as { errcode: number }).errcode & 0xff) === 5)) return undefined;
     throw error;
   }
-  let released = false;
+  heldLocks.add(db);
   return () => {
-    if (released) return;
+    if (!heldLocks.has(db)) return;
     db.close();
-    released = true;
+    heldLocks.delete(db);
   };
 }

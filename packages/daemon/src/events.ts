@@ -2,7 +2,7 @@ import { ThreadEvent, type ThreadEnvelope } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
 
 /** #420: every event type a Thread journal can hold, from the protocol's own union. */
-export const EVENT_TYPES: readonly string[] = [...ThreadEvent.optionsMap.keys()].map(String).sort();
+export const EVENT_TYPES: readonly string[] = ThreadEvent.options.map((option) => option.shape.type.value).sort();
 
 /** Filters for the global event stream (`GET /api/events`, `cafe tail`). */
 interface EventFilter {

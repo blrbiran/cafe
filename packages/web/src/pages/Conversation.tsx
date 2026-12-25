@@ -1,6 +1,7 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { clarificationProgress, isQueued, orderReplyView, shownTurns, workStartedAt, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import type { AgentRecord, Attachment, Order, RoutingDecision, TaskStopView, ThreadEnvelope, ThreadMeta, ThreadStatus } from "@cafe/protocol";
+import { clarificationProgress, isQueued, orderReplyView, shownTurns, workStartedAt, SUBTHREAD_REPLY_CHARS } from "@cafe/protocol/thread-facts";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";

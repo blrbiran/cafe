@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./client.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
-import { z, type ZodIssue } from "zod";
+import { z } from "zod";
 import { CafeDocument, CafeFile, TeamLaunchSpec, isOrchestratorDuty, isRosterRoot, type AgentIdentity, type TeamMember, type TeamSpec } from "./index.ts";
 import { RpcError } from "./peer.ts";
 import { validationFailure } from "./validation-failure.ts";
@@ -161,7 +161,7 @@ export function readCafeFile(path: string, options?: CafeFileReadOptions): CafeD
 const LaunchMember = TeamLaunchSpec.shape.members.element;
 const AuthoredMember = LaunchMember.omit({ gitTree: true }).extend({
   // #170: it looked like a working setting while nothing consumed it.
-  collect: z.never({ invalid_type_error: "collect belongs to the asker; use `cafe ask --collect all` instead of a roster member field" }).optional(),
+  collect: z.never({ error: "collect belongs to the asker; use `cafe ask --collect all` instead of a roster member field" }).optional(),
 }).strict();
 const AuthoredCafe = CafeFile.extend({
   team: TeamLaunchSpec.extend({ members: z.array(AuthoredMember).min(1) }).strict().optional(),
@@ -220,11 +220,11 @@ const teamNames = (doc: Record<string, unknown>, team: Record<string, unknown>) 
  * The rules between fields. They look at the raw value and skip what they cannot read, so a wrong type in
  * one place does not hide a finding in another (a zod refinement would not run at all then).
  */
-function checkTeam(raw: unknown): ZodIssue[] {
+function checkTeam(raw: unknown): z.core.$ZodIssue[] {
   const doc = record(raw);
   const team = record(doc?.team);
   if (!doc || !team || !Array.isArray(team.members)) return [];
-  const issues: ZodIssue[] = [];
+  const issues: z.core.$ZodIssue[] = [];
   const add = (path: (string | number)[], message: string) => issues.push({ code: "custom", path: ["team", ...path], message });
   const { name: teamName, channel } = teamNames(doc, team);
   // A channel written with other characters is already an issue of the field itself.

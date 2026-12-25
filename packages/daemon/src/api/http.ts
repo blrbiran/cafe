@@ -150,7 +150,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
  * does not compile). An empty body reads as `{}`. Call it after the transport and credential checks, so
  * those refusals come first.
  */
-export async function readBody<S extends z.ZodRawShape>(req: IncomingMessage, schema: z.ZodObject<S, "strict">): Promise<z.output<z.ZodObject<S, "strict">>> {
+export async function readBody<S extends z.ZodRawShape>(req: IncomingMessage, schema: z.ZodObject<S, z.core.$strict>): Promise<z.output<z.ZodObject<S, z.core.$strict>>> {
   const body = await readJson(req);
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new RpcError("bad_request", "expected a JSON object");
   const parsed = schema.safeParse(body);

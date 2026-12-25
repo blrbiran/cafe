@@ -25,11 +25,11 @@ it("reports an invalid sibling through the same config error in text and JSON", 
   const { home, path } = fixture(text);
   const json = await run(home, "port", "--json");
   expect(json.rc).toBe(1);
-  expect(JSON.parse(json.stdout)).toMatchObject({ error: "bad_config", message: `${path}: router.timeoutMs -5: Number must be greater than 0`, next: `fix router.timeoutMs in ${path}, then retry` });
+  expect(JSON.parse(json.stdout)).toMatchObject({ error: "bad_config", message: `${path}: router.timeoutMs -5: Must be more than 0`, next: `fix router.timeoutMs in ${path}, then retry` });
   const plain = await run(home);
   expect(plain.rc).toBe(1);
   expect(plain.stderr.trim().split("\n")).toEqual([
-    `cafe: bad_config: ${path}: router.timeoutMs -5: Number must be greater than 0`,
+    `cafe: bad_config: ${path}: router.timeoutMs -5: Must be more than 0`,
     `next: fix router.timeoutMs in ${path}, then retry`,
   ]);
   expect(readFileSync(path, "utf8")).toBe(text);

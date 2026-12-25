@@ -1,4 +1,4 @@
-import type { ZodIssue, ZodTypeAny } from "zod";
+import type { core, ZodType } from "zod";
 import type { Frame, Response } from "./index.ts";
 import { isNotification, isRequest, isResponse } from "./index.ts";
 import { validationFailure } from "./validation-failure.ts";
@@ -27,7 +27,7 @@ export class RpcError extends Error {
   }
 }
 
-export function invalidInput(errors: readonly ZodIssue[], schema?: ZodTypeAny): RpcError {
+export function invalidInput(errors: readonly core.$ZodIssue[], schema?: ZodType): RpcError {
   const { message, issues } = validationFailure(errors, schema);
   return new RpcError("bad_request", message, issues);
 }
@@ -172,7 +172,8 @@ export class Peer {
     this.transmit(`{"method":${JSON.stringify(batch.method)},"params":{"events":[${batch.items.join(",")}]}}`);
   }
 
-  async receive(raw: string): Promise<void> {
+  /** `refusal`: answer a request with this error instead of running it; a notification is dropped. */
+  async receive(raw: string, refusal?: RpcError): Promise<void> {
     if (this.isClosed) return;
     let frame: Frame;
     try {
@@ -192,6 +193,10 @@ export class Peer {
     if (isRequest(frame)) {
       const sync = this.syncHandlers.get(frame.method);
       if (sync) return this.receiveSync(sync, frame.id, frame.params);
+    }
+    if (refusal) {
+      if (isRequest(frame)) this.respond({ id: frame.id, error: { code: refusal.code, message: refusal.message } });
+      return;
     }
     const handler = this.handlers.get(frame.method);
     const run = handler ? () => handler(frame.params, this) : this.fallback ? () => this.fallback!(frame.method, frame.params, this) : undefined;
