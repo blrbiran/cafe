@@ -1,5 +1,5 @@
 import { clock } from "./clock.ts";
-import { addressOn, clarificationProgress, isOpenStatus, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
+import { addressOn, clarificationProgress, isOpenStatus, isQueued, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
 
@@ -37,7 +37,7 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "queued" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses" | "to">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "mode" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses" | "to">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {
@@ -50,7 +50,7 @@ export function formatThreadRow(
   const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : t.to ? `${t.to} (not delivered)` : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
-  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : t.queued ? "queued" : t.status);
+  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : isQueued(t) ? "queued" : t.status);
   return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${stop ? `  [task: ${stop}]` : ""}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
 }
 

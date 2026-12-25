@@ -119,7 +119,6 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   const run = async (h: OrderHandle) => {
     // #257: serve hands the prompt to the command now; that is the dispatch point (no message_end).
     h.markDispatched?.();
-    active++;
     void client.setStatus("busy").catch(() => {});
     const stopBeat = keepAlive(h);
     const notes = [teamNote, ...rosterNotes.splice(0)].filter(Boolean) as string[];
@@ -148,17 +147,21 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     } finally {
       stopBeat();
       running.delete(h.order.orderId);
-      active--;
-      if (active === 0 && queue.length === 0) void client.setStatus("idle").catch(() => {});
-      pump();
     }
   };
 
+  /** One slot: taken before the start is asked for, so the concurrency holds while the daemon answers. */
+  const slot = async () => {
+    active++;
+    const h = await queue.next();
+    if (h) await run(h);
+    active--;
+    if (active === 0 && queue.length === 0) void client.setStatus("idle").catch(() => {});
+    pump();
+  };
+
   const pump = () => {
-    while (!replacement.pending && active < (identity.concurrency ?? 1) && queue.length) {
-      const next = queue.take()!; // stops the wait heartbeat; `run` takes over with its own
-      void run(next.h);
-    }
+    while (!replacement.pending && active < (identity.concurrency ?? 1) && queue.length) void slot();
   };
 
   client.onOrder((h) => {

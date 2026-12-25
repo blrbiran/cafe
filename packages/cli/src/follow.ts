@@ -1,4 +1,4 @@
-import { clarificationProgress, isOpenStatus, orderReplyView, relayUnverified, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress, isOpenStatus, isQueued, orderReplyView, relayUnverified, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
@@ -262,10 +262,10 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
       const open = await openQuestions(threadId, selected, deps);
       if (open?.length) return stoppedWithQuestion(threadId, selected, deps, reason!, open, state);
     }
-    // Round 192: a request waiting behind a member's goal starts by itself later; Ctrl-C only ends this wait.
+    // Round 192: a request waiting in a member's queue starts by itself later; Ctrl-C only ends this wait.
     if (reason === "intr" && selected.orderId) {
       const meta = (await deps.api<{ meta?: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined))?.meta;
-      if (meta?.queued && meta.orderId === selected.orderId && isOpenStatus(meta.status)) {
+      if (meta && meta.orderId === selected.orderId && isQueued(meta)) {
         if (deps.jsonOut) writeResult(deps, opts, { threadId, orderId: selected.orderId, status: "working", orderStatus: "open", ...consumedEvidence(state) });
         else deps.logError(`\nstopped waiting; thread ${threadId} is still queued and starts by itself, nothing was cancelled. Follow it again with \`${waitCommand(threadId, selected)}\`, or cancel it with \`cafe cancel ${threadId} --order ${selected.orderId}\`.`);
         return "working";

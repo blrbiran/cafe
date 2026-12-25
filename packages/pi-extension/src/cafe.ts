@@ -589,7 +589,7 @@ export default function cafe(pi: ExtensionAPI) {
   };
   const toolProblem = () => strictToolProblem(cafeTools);
   /** `held` (#552): the model put it off; it waits until nothing this session handed out is unfinished. */
-  type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number; held?: true; resumed?: true };
+  type QueuedOrder = { handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number; held?: true; begun?: true };
   /** Received Orders waiting their turn; acked and heartbeating from arrival. */
   const queue: QueuedOrder[] = [];
   let current: Working | undefined;
@@ -688,21 +688,17 @@ export default function cafe(pi: ExtensionAPI) {
   const notStarted = (x: { held?: true }): { started?: false } => (x.held ? {} : { started: false });
   /** The next Order to start: new ones first, one that was put off only when nothing is under way. */
   function takeNext(): QueuedOrder | undefined {
-    const i = queue.findIndex((q) => !q.held || q.resumed); // an announced start is not taken back
+    const i = queue.findIndex((q) => !q.held || q.begun); // a recorded start is not taken back
     if (i >= 0) return queue.splice(i, 1)[0];
     if (wakes.length || underWay() || [...grants.values()].some((g) => g.run === undefined)) return undefined;
     return queue.shift();
   }
-  /** #552: tell the asker its turn came. The daemon's refusal is how a member learns the Order ended meanwhile. */
-  async function resumeHeld(q: QueuedOrder): Promise<"ready" | "ended" | "retry"> {
-    if (!q.held || q.resumed) return "ready";
-    try {
-      await q.handle.resume("Starting on this now.");
-      q.resumed = true;
-      return "ready";
-    } catch (error) {
-      return finalReplyWasRejected(error) && (error as { code?: string }).code !== "not_registered" ? "ended" : "retry";
-    }
+  /** Round 194: the start is recorded before the injection. `false`: the Order ended meanwhile; undefined: no answer, ask again. */
+  async function begin(q: QueuedOrder): Promise<boolean | undefined> {
+    if (q.begun) return true;
+    const verdict = await q.handle.begin().catch(() => undefined);
+    if (verdict) q.begun = true;
+    return verdict;
   }
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
   const delegationFor = (child: string) => delegations.get(child);
@@ -1144,12 +1140,16 @@ export default function cafe(pi: ExtensionAPI) {
       const attempt = { order: next, cancelled: false };
       starting = attempt;
       let grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
-      const held = grant?.granted && !attempt.cancelled && !exiting() && client === c ? await resumeHeld(next) : "ready";
-      if (starting === attempt) starting = undefined;
-      if (held !== "ready" && grant) {
-        settleGrants([grant.grantId], c);
-        grant = held === "retry" ? undefined : { ...grant, granted: false };
+      await readonly?.hide(); // omp can start this run without `before_agent_start`
+      const proceeds = () => !!grant?.granted && !attempt.cancelled && !exiting() && client === c;
+      if (proceeds() && isIdle()) {
+        const begun = await begin(next);
+        if (!begun) {
+          settleGrants([grant!.grantId], c);
+          grant = begun === undefined ? undefined : { ...grant!, granted: false };
+        }
       }
+      if (starting === attempt) starting = undefined;
       if (exiting() || client !== c) {
         if (grant?.granted) settleGrants([grant.grantId], c);
         return;
@@ -1168,8 +1168,8 @@ export default function cafe(pi: ExtensionAPI) {
         again = true;
         return;
       }
-      await readonly?.hide(); // omp can start this run without `before_agent_start`
-      if (current || !isIdle()) {
+      if (current || !next.begun || !isIdle()) {
+        // A person's run came first. An Order that has begun by then keeps its start and goes first after it.
         settleGrants([grant.grantId]);
         queue.unshift(next);
         return;
