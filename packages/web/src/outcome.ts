@@ -1,5 +1,5 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { clarificationProgress, isAbortableOrderPrompt, recordedAddresses, relayUnverified, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
+import { clarificationProgress, isAbortableOrderPrompt, isQueued, recordedAddresses, relayUnverified, workStartedAt, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
@@ -172,8 +172,9 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
         return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
       });
       if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-      if (meta.queued) return { tone: "info", text: t.queuedAt(names(targets)) };
-      return { tone: "info", text: t.working(names(targets), startedAt ? t.dur(now - startedAt) : "…") };
+      if (isQueued(meta)) return { tone: "info", text: t.queuedAt(names(targets)) };
+      const since = workStartedAt(meta) ?? startedAt;
+      return { tone: "info", text: t.working(names(targets), since ? t.dur(now - since) : "…") };
     }
     case "answered": {
       if (followupAnswer(meta)) return { tone: "warn", text: t.followupNotDelivered };

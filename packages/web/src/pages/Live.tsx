@@ -27,6 +27,8 @@ function eventText(t: Dict, agents: Record<string, { address: string }>, env: Th
       return t.eventDelivered(name(ev.agentId));
     case "order.acked":
       return t.eventAcked(name(ev.agentId));
+    case "order.started":
+      return t.eventStarted(name(ev.agentId));
     case "order.reported":
       return `${name(ev.agentId)} · ${t.resultReport}`;
     case "order.replied":
@@ -57,7 +59,7 @@ function eventText(t: Dict, agents: Record<string, { address: string }>, env: Th
 }
 
 function tagClass(type: string): string {
-  if (type === "order.acked" || type === "order.replied") return "text-ok bg-ok-subtle border-ok";
+  if (type === "order.acked" || type === "order.started" || type === "order.replied") return "text-ok bg-ok-subtle border-ok";
   if (type === "order.failed") return "text-danger bg-danger-subtle border-danger";
   if (type === "order.declined" || type === "order.cancelled") return "text-warn bg-warn-subtle border-warn";
   if (type === "order.routed" || type === "order.delivered") return "text-info bg-info-subtle border-info";
