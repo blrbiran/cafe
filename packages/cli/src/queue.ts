@@ -33,9 +33,12 @@ export class OrderQueue {
   private readonly asking = new Set<QueuedOrder>();
   private drains = 0;
   private readonly log: (message: string) => void;
+  /** This process is about to be replaced: start nothing more. */
+  private readonly leaving: () => boolean;
 
-  constructor(log: (message: string) => void = () => {}) {
+  constructor(log: (message: string) => void = () => {}, leaving: () => boolean = () => false) {
     this.log = log;
+    this.leaving = leaving;
   }
 
   get length(): number {
@@ -48,6 +51,9 @@ export class OrderQueue {
    */
   enqueue(h: OrderHandle): QueuedOrder {
     void h.ack().catch(() => {});
+    // A reconnect delivers an Order that has not started once more.
+    const known = [...this.asking, ...this.entries].find((q) => q.h.order.orderId === h.order.orderId);
+    if (known) return known;
     const entry: QueuedOrder = { h, stopBeat: keepAlive(h) };
     this.entries.push(entry);
     return entry;
@@ -55,12 +61,12 @@ export class OrderQueue {
 
   /**
    * Round 194: the oldest Order that may start now, its start recorded. Undefined when none is left, or
-   * the queue was drained meanwhile. Ended Orders are dropped on the way. Without an answer from the
-   * daemon the Order keeps its place and its heartbeat, and is asked about again.
+   * the queue was drained or its process is `leaving`. Ended Orders are dropped on the way. Without an
+   * answer from the daemon the Order keeps its place and its heartbeat, and is asked about again.
    */
   async next(): Promise<OrderHandle | undefined> {
     const drains = this.drains;
-    while (this.drains === drains) {
+    while (this.drains === drains && !this.leaving()) {
       const entry = this.entries.shift();
       if (!entry) return undefined;
       this.asking.add(entry);

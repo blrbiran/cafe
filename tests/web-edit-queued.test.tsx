@@ -112,3 +112,14 @@ it("keeps a replaced request that had started, with its report and its running l
   await open();
   expect(await screen.findByText(/paint the header/)).toBeTruthy();
 });
+
+it("keeps an edited request whose answer was already on its way", async () => {
+  page({ detail: () => ({
+    meta: meta({ orderId: "o2", summary: "blue theme", turns: 2, editedTurns: 1 }), viewer: { cancel: true, replace: true, stop: false },
+    events: [...queuedEvents(),
+      event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision, assignments: [], unstarted: true }),
+      event(4, "o1", { type: "order.replied", agentId: "dev", text: "the dark theme is in", final: true })],
+  }) });
+  await open();
+  expect(screen.getByText("the dark theme is in")).toBeTruthy();
+});

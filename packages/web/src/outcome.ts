@@ -132,6 +132,12 @@ export function askerOf(
   return { who: partyLabel(source.from, agents), verb: followUp ? t.followUpLabel : t.askedVerb };
 }
 
+/** Whoever has the running request now. It may have gone to the next candidate, so its first targets are not enough. */
+export function holders(meta: ThreadMeta, targets: string[]): string[] {
+  const now = (meta.targetStates ?? []).filter((t) => t.state === "acked").map((t) => t.agentId);
+  return now.length ? now : targets;
+}
+
 /**
  * The one-line outcome of a Thread's latest turn, in plain language.
  * `live` supplies the turn start (for follow-ups) and the current targets. `mine`: a question here
@@ -172,9 +178,9 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
         return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
       });
       if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-      if (isQueued(meta)) return { tone: "info", text: t.queuedAt(names(targets)) };
+      if (isQueued(meta)) return { tone: "info", text: t.queuedAt(names(holders(meta, targets))) };
       const since = workStartedAt(meta) ?? startedAt;
-      return { tone: "info", text: t.working(names(targets), since ? t.dur(now - since) : "…") };
+      return { tone: "info", text: t.working(names(holders(meta, targets)), since ? t.dur(now - since) : "…") };
     }
     case "answered": {
       if (followupAnswer(meta)) return { tone: "warn", text: t.followupNotDelivered };

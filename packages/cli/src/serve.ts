@@ -101,7 +101,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, outdated: replacement });
   replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for a free slot.
-  const queue = new OrderQueue();
+  const queue = new OrderQueue(undefined, () => replacement.pending);
   const running = new Map<string, () => void>(); // orderId → kill
   let active = 0;
   // v4-13: the team playbook is delivered once per process, before the first Order; roster
@@ -168,6 +168,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     queue.enqueue(h); // ack + heartbeat are the queue's
     pump();
   });
+  client.onConnect(() => pump()); // a replacement that could not be loaded left its queue waiting
   client.onCancel(({ orderId, by }) => {
     queue.cancel(orderId);
     running.get(orderId)?.();

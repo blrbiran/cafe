@@ -1,10 +1,10 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { clarificationProgress, isQueued, orderReplyView, shownTurns, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import { clarificationProgress, isQueued, orderReplyView, shownTurns, workStartedAt, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, holders, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hostLabel } from "../display.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
@@ -25,8 +25,6 @@ interface Turn {
   linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string; truncated?: true; length?: number }; at: number }[];
   failures: { agentId?: string; reason: string; at: number }[];
   acked: Set<string>;
-  /** When each target began to work on it; one that waits in its queue is absent. */
-  started: Map<string, number>;
   /** Round 193: the turn whose request took the place of this one. */
   replacedBy?: Turn;
   /** … before anybody had started on this one: it was only edited. */
@@ -46,7 +44,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
   for (const env of events) {
     let turn = byId.get(env.orderId);
     if (!turn) {
-      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], linked: [], acked: new Set(), started: new Map() };
+      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], linked: [], acked: new Set() };
       byId.set(env.orderId, turn);
       turns.push(turn);
     }
@@ -73,11 +71,8 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.decision = ev.decision;
         break;
       case "order.acked":
-        turn.acked.add(ev.agentId);
-        break;
       case "order.started":
         turn.acked.add(ev.agentId);
-        turn.started.set(ev.agentId, env.at);
         break;
       case "order.reported":
         turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
@@ -92,7 +87,6 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         const reply = ev.type === "order.replied" ? ev : orderReplyView(ev);
         const late = Boolean(turn.closed || (ev.type === "order.replied" && ev.auditOnly));
         if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), });
-        if (ev.type === "order.replied" && ev.queued) turn.started.delete(ev.agentId);
         break;
       }
       case "order.declined":
@@ -118,7 +112,6 @@ function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: 
 function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number, mine = false): { tone: Tone; text: string } {
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
   const finals = turn.replies.filter((r) => r.final && !r.late);
-  const began = (ids: string[]) => { const at = ids.flatMap((id) => turn.started.get(id) ?? []); return at.length ? Math.min(...at) : undefined; };
   if (turn.decision?.needsHuman) {
     return (meta.clarification?.orderId === turn.orderId ? clarificationOutcome(t, meta, mine) : undefined) ?? { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
   }
@@ -130,8 +123,8 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
     const waiting = pending.filter((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId));
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-    if (meta.orderId === turn.orderId && isQueued(meta)) return { tone: "info", text: t.queuedAt(names(pending.length ? pending : targets)) };
-    return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - (began(pending) ?? turn.startedAt))) };
+    if (meta.orderId === turn.orderId && isQueued(meta)) return { tone: "info", text: t.queuedAt(names(holders(meta, targets))) };
+    return { tone: "info", text: t.working(names(holders(meta, pending.length ? pending : targets)), t.dur(now - (workStartedAt(meta) ?? turn.startedAt))) };
   }
   if (turn.closed?.status === "cancelled") return { tone: undefined, text: t.cancelled };
   const operatorFinals = finals.filter((reply) => reply.source === "operator");
@@ -297,8 +290,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     : undefined;
   const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;
   // Round 193: a request that was edited before it started is shown under the one that took its place.
-  // One that had started stays a card of its own: its notes, reports and linked tasks are real.
-  const hiddenTurns = turns.filter((turn) => turn.unstarted);
+  // One that had started stays a card of its own: its notes, reports and linked tasks are real. So does one
+  // whose start or answer was on its way here when the edit was made.
+  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
   const cards = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
   // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).

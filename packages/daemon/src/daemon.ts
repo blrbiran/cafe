@@ -2367,7 +2367,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const state = target()?.state;
     if (state && state !== "pending" && state !== "acked") throw new RpcError("order_inactive", "that Order is not this Agent's any more; do not start it");
     if (target()?.startedAt === undefined) {
-      this.recordAgentEvent(agentId, p, { type: "order.started", agentId });
+      try {
+        this.recordAgentEvent(agentId, p, { type: "order.started", agentId });
+      } catch (error) {
+        // The fold runs before the write. A start that is not in the journal must not count as one.
+        const mine = target();
+        if (mine) { delete mine.startedAt; if (state) mine.state = state; }
+        if (error instanceof RpcError) throw error;
+        this.log(`cannot record the start of ${p.orderId}: ${(error as Error).message}`);
+        throw new RpcError("not_ready", "the start could not be recorded; try again");
+      }
       if (target()?.startedAt === undefined) throw new RpcError("order_inactive", "the start was not recorded; do not start it");
     }
     this.noteOrder(agentId, p, "started");

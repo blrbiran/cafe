@@ -130,7 +130,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, outdated: replacement });
   replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for the session's current turn.
-  const queue = new OrderQueue();
+  const queue = new OrderQueue(undefined, () => replacement.pending);
   /** Threads this session has answered in: their follow-ups need no repeated history. */
   const answered = new Set<string>();
   let current: { h: OrderHandle; started: boolean; cancelled: boolean; timer?: NodeJS.Timeout; stopBeat: () => void } | undefined;
@@ -260,6 +260,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   });
   let ready = false;
   client.onConnect((rec) => {
+    void pump(); // a replacement that could not be loaded left its queue waiting
     if (ready) return opts.send({ type: "status", address: rec?.address, paused });
     ready = true;
     log(`${opts.agent} session ${rec?.address} ready in ${dir}`);

@@ -58,3 +58,11 @@ it.each(["zh", "en"] as const)("%s: an Order its member put off reads as queued,
   expect(outcome(t, meta({ mode: "unicast", targetStates: [{ agentId: "tui", state: "acked" }] }), { tui: agent() }, undefined, 1_000)).toEqual({ tone: "info", text: t.queuedAt("tui") });
   expect(outcome(t, meta(), { tui: agent() }, undefined, 1_000).text).not.toContain(t.statusQueued);
 });
+
+it("names the candidate that has the request now, not the one that gave it up", () => {
+  const t = dictFor("en");
+  const gaveUp = { agentId: "other", state: "declined" as const, startedAt: 1 };
+  const next = (startedAt?: number) => meta({ mode: "unicast", targets: ["other", "tui"], targetStates: [gaveUp, { agentId: "tui", state: "acked", ...(startedAt ? { startedAt } : {}) }] });
+  expect(outcome(t, next(), { tui: agent() }, undefined, 1_000).text).toBe(t.queuedAt("tui"));
+  expect(outcome(t, next(61_000), { tui: agent() }, undefined, 121_000).text).toBe(t.working("tui", t.dur(60_000)));
+});

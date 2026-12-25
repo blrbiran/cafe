@@ -104,6 +104,16 @@ describe("order.started at the daemon", () => {
     expect(await got[0]!.begin()).toBe(false);
   }, 20_000);
 
+  it("does not count a start that could not be written", async () => {
+    const { d, ask, meta, starts } = await setup();
+    const a = await ask("a");
+    vi.spyOn(d.daemon.store as any, "group").mockImplementationOnce(() => { throw Object.assign(new Error("disk is full"), { code: "ERR_SQLITE_ERROR" }); });
+    await expect(a.h.begin()).rejects.toMatchObject({ code: "not_ready" });
+    expect(isQueued(meta(a.threadId))).toBe(true);
+    expect(await a.h.begin()).toBe(true);
+    expect(starts(a.threadId)).toBe(1);
+  });
+
   it("lets a busy member read a Notice whose short window is over", async () => {
     const { d, got, c, starts } = await setup({ timing: { ...FAST, broadcastDeadlineMs: 300 } });
     const { threadId } = await c.ask({ body: "lunch", to: "dev", kind: "notice" });
@@ -190,6 +200,20 @@ describe("the queue of serve, the bridges and Claude sessions", () => {
       expect(await next).toBeUndefined();
       expect(h.decline).toHaveBeenCalledTimes(end === "drain" ? 1 : 0);
     }
+  });
+
+  it("leaves the Order queued when its process is to be replaced, and queues a redelivery once", async () => {
+    vi.useFakeTimers();
+    let leaving = false;
+    const queue = new OrderQueue(undefined, () => leaving);
+    const h = handle("a", async () => { leaving = true; throw new RpcError("closed", "gone"); });
+    queue.enqueue(h);
+    queue.enqueue(handle("a", async () => true));
+    const next = queue.next();
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(await next).toBeUndefined(); // the holder is idle now, and may be replaced
+    expect(queue.length).toBe(1);
+    expect(h.decline).not.toHaveBeenCalled();
   });
 
   it("stops asking when the queue is drained while it waits to ask again", async () => {

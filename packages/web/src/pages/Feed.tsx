@@ -1,6 +1,6 @@
 import { projectWorkState } from "@cafe/protocol/work-state";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isOrchestratorDuty, isQueued, shownTurns, threadParticipants, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, isQueued, shownTurns, workStartedAt, threadParticipants, type ThreadMeta } from "@cafe/protocol";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
@@ -321,7 +321,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const timing =
     bucket === "active"
       ? started
-        ? <ElapsedText since={started} />
+        ? <ElapsedText since={workStartedAt(meta) ?? started} />
         : undefined
       : bucket === "answered" && started && end
         ? t.dur(end - started)
