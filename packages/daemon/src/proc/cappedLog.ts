@@ -1,4 +1,4 @@
-import { closeSync, constants, copyFileSync, fstatSync, ftruncateSync, openSync, renameSync, statSync, truncateSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants, copyFileSync, fstatSync, ftruncateSync, openSync, readSync, renameSync, statSync, truncateSync, writeSync } from "node:fs";
 
 // Adapted from ccloop src/runtime/streamLines.ts (CappedLineFile): positional writes through a kept-open
 // descriptor (bytes are on disk when write() returns, so a SIGKILLed daemon loses nothing it accepted); when a
@@ -80,16 +80,31 @@ export function openWorkerLog(path: string, cap = LOG_CAP_BYTES): RotatingLog {
   return new RotatingLog(path, cap, logTruncatedMarker);
 }
 
+/** The whole lines in the last `bytes` of a file. */
+function lastLines(path: string, bytes: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY);
+  try {
+    const size = fstatSync(fd).size;
+    const tail = Buffer.alloc(Math.min(size, bytes));
+    readSync(fd, tail, 0, tail.length, size - tail.length);
+    return tail.length < size ? tail.subarray(tail.indexOf(10) + 1) : tail;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Keep a log under the cap that another process appends to by itself (O_APPEND): copy it to `<path>.1` and
- * empty it. Its writer needs no pipe, so it loses nothing when it exits or when this process does. Lines
- * written during the copy are lost.
+ * keep only its last lines, which say how the writer is doing. The writer needs no pipe, so it loses nothing
+ * when it exits or when this process does. Lines written during the copy are lost.
  */
 export function capAppendedLog(path: string, cap = LOG_CAP_BYTES): void {
   try {
     if (statSync(path).size < cap) return;
     copyFileSync(path, `${path}.1`);
+    const tail = lastLines(`${path}.1`, 64 * 1024);
     truncateSync(path);
+    appendFileSync(path, tail);
   } catch {
     // Best effort: no log yet, or no room for the copy. Logging must never stop the writer.
   }
