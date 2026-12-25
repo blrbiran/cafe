@@ -55,13 +55,15 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       ? new CodexEngine(engineOpts)
       : new ClaudeEngine(engineOpts);
 
-  const replacement = new SelfReplacement({ idle: () => !current, stop: () => stop(), log });
+  const replacement = new SelfReplacement({ idle: () => !running, stop: () => stop(), log });
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, resumeStore: managedAgentResumeStore(), outdated: replacement });
   replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits behind a long turn.
-  const queue = new OrderQueue();
+  const queue = new OrderQueue(undefined, () => replacement.pending);
   let current: { orderId: string; abort: AbortController } | undefined;
   let stopped = false;
+  /** An Order is worked on, or its start is being asked for. */
+  let running = false;
 
   const handle = async (h: OrderHandle) => {
     // #257: the Order is handed to the engine now; a Bridge has no message_end, so hand-off is the
@@ -109,14 +111,13 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
     }
   };
 
-  let running = false;
   const pump = async () => {
     if (running) return;
     running = true;
     try {
       while (queue.length && !stopped && !replacement.pending) {
-        const next = queue.take()!; // stops the wait heartbeat; `handle` takes over with its own
-        await handle(next.h);
+        const h = await queue.next(); // `handle` takes over with a heartbeat of its own
+        if (h) await handle(h);
       }
     } finally {
       running = false;
@@ -128,6 +129,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
     queue.enqueue(h); // ack + heartbeat are the queue's
     void pump();
   });
+  client.onConnect(() => void pump()); // a replacement that could not be loaded left its queue waiting
   client.onCancel(({ orderId, by }) => {
     queue.cancel(orderId);
     if (current?.orderId === orderId) current.abort.abort();

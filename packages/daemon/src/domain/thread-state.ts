@@ -116,7 +116,9 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         const list = (meta.attachments ??= []);
         if (list.length < MAX_META_ATTACHMENTS && !list.some((x) => x.id === a.id)) list.push(a);
       }
+      if (ev.type === "order.replaced" && ev.unstarted) meta.editedTurns = (meta.editedTurns ?? 0) + 1;
       meta.turnStartedAt = ev.order.createdAt;
+      meta.firstReplyAt = undefined;
       meta.origin = ev.order.origin;
       meta.via = ev.order.via;
       meta.provenanceVerified = ev.order.provenanceVerified;
@@ -141,7 +143,6 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.closedAt = undefined;
       meta.finalReplyAt = undefined;
       meta.resultPending = undefined;
-      meta.queued = undefined;
       meta.closedChildren = undefined;
       meta.finalReplyChildren = undefined;
       // A replacement, or (v14 L9) a creation whose route was known, carries the route itself.
@@ -180,18 +181,27 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       setTargetState(ev.agentId, "pending");
       break;
     case "order.acked":
+    case "order.started": {
       if (meta.status === "delivering" || meta.status === "routing") meta.status = "working";
       if (meta.clarification && meta.turns > 1 && ev.agentId === meta.from.id) meta.clarification.acknowledged = true;
       setTargetState(ev.agentId, "acked", true);
+      if (ev.type === "order.acked" || meta.closedAt !== undefined) break;
+      // A target that gave up meanwhile stays what it is.
+      const target = meta.targetStates!.find((x) => x.agentId === ev.agentId)!;
+      if (target.state === "acked") target.startedAt = env.at;
       break;
+    }
     case "order.replied":
     case "order.overridden":
     case "order.final-accepted": {
       const reply = orderReplyView(ev);
       if (!reply) break;
+      if (!reply.final && reply.queued) {
+        const target = meta.targetStates?.find((x) => x.agentId === reply.agentId);
+        if (target) delete target.startedAt;
+        break;
+      }
       meta.firstReplyAt ??= env.at;
-      if (reply.final || reply.queued === false) meta.queued = undefined;
-      else if (reply.queued && meta.closedAt === undefined) meta.queued = true;
       // #237: remember when this Order last answered (an operator override included: a person
       // closing the loop is also a result). A reply after all child work is a report.
       if (reply.final) {
@@ -219,16 +229,13 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
       if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) }, MAX_META_DECLINES);
       setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
-      meta.queued = undefined;
       break;
     case "order.failed":
       if (ev.agentId) setTargetState(ev.agentId, "failed");
-      meta.queued = undefined;
       break;
     case "order.closed":
       meta.status = ev.status;
       meta.closedAt = env.at;
-      meta.queued = undefined;
       // #332 (Round 170): the one place that says "had not answered when this closed". A `done`
       // close ends the wait at the first answer (plus grace); a member that acknowledged and is
       // still without a final is unanswered, not skipped. Its answer may still arrive (see above).

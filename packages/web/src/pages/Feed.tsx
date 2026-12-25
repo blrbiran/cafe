@@ -1,6 +1,6 @@
 import { projectWorkState } from "@cafe/protocol/work-state";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, isQueued, shownTurns, workStartedAt, threadParticipants, type ThreadMeta } from "@cafe/protocol";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
@@ -321,7 +321,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const timing =
     bucket === "active"
       ? started
-        ? <ElapsedText since={started} />
+        ? <ElapsedText since={workStartedAt(meta) ?? started} />
         : undefined
       : bucket === "answered" && started && end
         ? t.dur(end - started)
@@ -342,7 +342,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         : meta.taskStatus === "unknown"
           ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
           : bucket === "active"
-            ? { tone: "info" as Tone, text: meta.queued ? t.statusQueued : t.statusWorking }
+            ? { tone: "info" as Tone, text: isQueued(meta) ? t.statusQueued : t.statusWorking }
             : bucket === "answered" && historical
               ? { tone: "warn" as Tone, text: t.followupNotDelivered }
               : bucket === "answered" && meta.replies.some((reply) => reply.source === "operator")
@@ -386,7 +386,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
           <span className="mono truncate text-fg">{ask.who}</span>
           <span>{ask.verb}</span>
           <span>· {ago(t, cardTime(meta), now)}</span>
-          {meta.turns > 1 && <span>· {t.turns(meta.turns)}</span>}
+          {shownTurns(meta) > 1 && <span>· {t.turns(shownTurns(meta))}</span>}
           {meta.attachments?.length ? <span>· 📎 {meta.attachments.length}</span> : null}
         </div>
         <div className="flex flex-none items-center gap-2">

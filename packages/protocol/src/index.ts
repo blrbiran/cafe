@@ -642,14 +642,11 @@ export const AgentRecord = AgentIdentity.extend({
   aliases: z.array(z.string()).default([]),
   /** Names kept for routing only (automatic on rename); never used as the display label. */
   legacyAliases: z.array(z.string()).default([]),
-  /** Thread this Agent is currently handling (v4-11); set by its own daemon. */
-  activeThreadId: z.string().optional(),
-  /** Exact Order being handled; late events must not clear a newer Order in the same Thread. */
-  activeOrderId: z.string().optional(),
   /** #183: this roster member registered outside the directory its roster declares (diagnostic). */
   memberDirMismatch: z.boolean().optional(),
-  /** #130: the Orders this Agent is working on right now, newest last (an Agent may hold several). */
-  activeOrders: z.array(z.object({ threadId: z.string(), orderId: z.string() })).optional(),
+  /** #130, Round 194: the open Orders this Agent holds; set by its own daemon. `started`: it works on
+   * this one; the others wait in its queue. The one started last is last. */
+  activeOrders: z.array(z.object({ threadId: z.string(), orderId: z.string(), started: z.literal(true).optional() })).optional(),
   /** v4-25: the session reported a dialog waiting for the person at its terminal. */
   waitingFor: WaitingFor.optional(),
 });
@@ -1018,7 +1015,9 @@ export const OrderAssignmentReference = OrderAssignment.pick({ assignmentId: tru
 export type OrderAssignmentReference = z.infer<typeof OrderAssignmentReference>;
 const JournalAssignment = z.union([OrderAssignmentReference, OrderAssignment]);
 
-export const OrderReplacement = z.object({ type: z.literal("order.replaced"), previousOrderId: z.string(), order: Order, decision: RoutingDecision, assignments: z.array(JournalAssignment), deadlineAt: z.number().int().positive().optional() });
+export const OrderReplacement = z.object({ type: z.literal("order.replaced"), previousOrderId: z.string(), order: Order, decision: RoutingDecision, assignments: z.array(JournalAssignment), deadlineAt: z.number().int().positive().optional(),
+  /** Round 194: nobody had started the replaced Order, so it was only edited. Written by the owner, never inferred. */
+  unstarted: z.literal(true).optional() });
 
 /**
  * Round 98 (#319 v14 L9): an Order whose route is known when it is created carries the route and
@@ -1036,6 +1035,8 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.assigned"), assignment: JournalAssignment }),
   z.object({ type: z.literal("order.delivered"), agentId: z.string(), assignmentId: z.string().optional(), protectedIdentity: z.literal(true).optional() }),
   z.object({ type: z.literal("order.acked"), agentId: z.string(), assignmentId: z.string().optional() }),
+  /** Round 194: the Agent begins to work on it. Recorded before its runtime gets the Order; received but not started = queued. */
+  z.object({ type: z.literal("order.started"), agentId: z.string(), assignmentId: z.string().optional() }),
   z.object({ type: z.literal("order.heartbeat"), agentId: z.string(), assignmentId: z.string().optional(), note: z.string().optional() }),
   z.object({
     type: z.literal("order.replied"),
@@ -1052,7 +1053,7 @@ export const ThreadEvent = z.discriminatedUnion("type", [
      * Explicit only — never inferred from the text.
      */
     resultPending: z.literal(true).optional(),
-    /** #552, on an interim reply: `true` = the member put this Order back in its queue, behind the work it has under way; `false` = its turn came. */
+    /** #552, on an interim reply: the member put this Order back in its queue, which undoes its start. `false` is only in rows written before `order.started`. */
     queued: z.boolean().optional(),
     attachments: z.array(Attachment).optional(),
   }),
@@ -1425,6 +1426,7 @@ export const ThreadMeta = z.object({
   /** Turn (question) the summary shows; the title stays on the first question. */
   summaryTurn: z.number().int().default(1),
   createdAt: z.number(),
+  /** First answer or progress note of the latest Order. */
   firstReplyAt: z.number().optional(),
   closedAt: z.number().optional(),
   file: z.string(),
@@ -1446,8 +1448,8 @@ export const ThreadMeta = z.object({
    * (`resultPending` on `order.replied`). A matching `order.reported` clears it.
    */
   resultPending: z.literal(true).optional(),
-  /** #552: the member put the latest Order back in its queue and has not started it. */
-  queued: z.literal(true).optional(),
+  /** Round 193: Orders that were replaced before anybody started them; see `shownTurns`. */
+  editedTurns: z.number().int().positive().optional(),
   lastActivityAt: z.number().optional(),
   /**
    * #261: when the Thread's *content* last changed (created, delivered, acked, replied, declined,
@@ -1532,7 +1534,7 @@ export const ThreadMeta = z.object({
   /** Per-target state of the latest Order (v4-11); absent on old rows.
    *  r56: `address` is recorded when the target is first set, so a member later removed from the
    *  roster (gone from the registry) still reads by name, not as an id fragment. */
-  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
+  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional(), /** Round 194: when it began (its latest `order.started`); absent while it waits. */ startedAt: z.number().optional() })).optional(),
   /** r57: addresses recorded in earlier turns of this Thread (targets, repliers, decliners), kept when
    *  a new turn resets the per-turn lists, so a member removed later still reads by name. Bounded. */
   earlierAddresses: z.array(z.object({ agentId: z.string(), address: z.string() })).optional(),
@@ -1546,6 +1548,33 @@ export const ThreadMeta = z.object({
   }).optional(),
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
+
+const working = (t: { state: TargetState; startedAt?: number }) => t.state === "acked" && t.startedAt !== undefined;
+
+/** Round 194: somebody works on the latest Order, or has answered it. A candidate that gave up does not count. */
+export function hasStarted(meta: Pick<ThreadMeta, "targetStates">): boolean {
+  return (meta.targetStates ?? []).some((t) => working(t) || t.state === "replied" || t.state === "overridden");
+}
+
+/**
+ * Round 194: the latest Order waits in its member's queue and starts by itself. The one rule, for every
+ * runtime. Only an Order for one member: a fan-out or a Notice ends after a short window, started or not.
+ */
+export function isQueued(meta: Pick<ThreadMeta, "status" | "kind" | "mode" | "targetStates">): boolean {
+  return isOpenStatus(meta.status) && meta.kind !== "notice" && meta.mode === "unicast" &&
+    !!meta.targetStates?.some((t) => t.state === "acked") && !hasStarted(meta);
+}
+
+/** Round 194: when work on the latest Order began (the one at work now, else whoever answered). */
+export function workStartedAt(meta: Pick<ThreadMeta, "targetStates">): number | undefined {
+  const at = (meta.targetStates ?? []).filter((t) => t.startedAt !== undefined && t.state !== "declined" && t.state !== "failed").map((t) => t.startedAt!);
+  return at.length ? Math.min(...at) : undefined;
+}
+
+/** Round 194: the turns a reader sees; a request that was edited before it started is one, not two. */
+export function shownTurns(meta: Pick<ThreadMeta, "turns" | "editedTurns">): number {
+  return meta.turns - (meta.editedTurns ?? 0);
+}
 
 /** A committed answer can be visible before the Thread's turn counter catches up. */
 export function clarificationProgress(t: Pick<ThreadMeta, "clarification"> & Partial<Pick<ThreadMeta, "turns">>): "awaiting" | "accepted" | "expired" | undefined {
@@ -1981,6 +2010,8 @@ export const Methods = {
   orderReceive: "order/receive",
   assignmentStatus: "order/assignment-status",
   orderHeartbeat: "order/heartbeat",
+  /** Round 194: this Agent begins the Order now (`order.started`). Refused once the Order ended. `order/start` below is about the task's right to a model run. */
+  orderBegin: "order/begin",
   orderReply: "order/reply",
   /** Round 120: declare that an accepted Order has no result yet. Separate from reply so an older
    * daemon refuses the method instead of silently closing it as a finished answer. */

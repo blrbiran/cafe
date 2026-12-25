@@ -948,6 +948,8 @@ export function describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string,
       return routedLine(e.decision, who);
     case "order.acked":
       return `… ${who(e.agentId)} received the request`;
+    case "order.started":
+      return `… ${who(e.agentId)} started on it`;
     case "order.replied":
     case "order.overridden": {
       const reply = orderReplyView(e);

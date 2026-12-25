@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-// #130: `activeThreadId` was one field. With two Orders in flight the later one overwrote the
+// #130: the current Thread was one field. With two Orders in flight the later one overwrote the
 // earlier, and cancelling the "current" one left the agent busy with no pointer at all. An agent now
 // keeps the set of Orders it is actually working on.
 const cleanup = useCleanup();
@@ -19,6 +19,7 @@ describe("an agent's current Threads (#130)", () => {
     const dev = await barista(d.addr, identity("dev"), async (h) => {
       const stop = keepAlive(h, FAST.heartbeatIntervalMs);
       await h.ack();
+      await h.begin();
       await new Promise<void>((resolve) => releases.push(resolve));
       await h.reply("ok");
       stop();

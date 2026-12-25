@@ -19,7 +19,7 @@ const queuedEvents = (threadId = "q") => [
   event(1, "o1", { type: "order.created", order: asked("o1", "dark theme", 1, threadId), decision }, threadId),
   event(2, "o1", { type: "order.replied", agentId: "dev", text: "behind the parser", final: false, queued: true }, threadId),
 ];
-const meta = (over = {}) => thread({ threadId: "q", orderId: "o1", status: "working", summary: "dark theme", queued: true, targets: ["dev"], ...over });
+const meta = (over = {}) => thread({ threadId: "q", orderId: "o1", status: "working", summary: "dark theme", mode: "unicast", targetStates: [{ agentId: "dev", state: "acked" }], targets: ["dev"], ...over });
 
 function page(opts: { viewer?: object; post?: () => unknown; detail?: () => object } = {}) {
   const posted: Record<string, unknown>[] = [];
@@ -72,7 +72,7 @@ it("is not offered to someone who did not ask, nor once the work has begun", asy
   await open();
   expect(screen.queryByRole("button", { name: t.editQueued })).toBeNull();
   cleanup();
-  page({ detail: () => ({ meta: meta({ queued: undefined }), events: queuedEvents(), viewer: { cancel: true, replace: true, stop: false } }) });
+  page({ detail: () => ({ meta: meta({ targetStates: [{ agentId: "dev", state: "acked", startedAt: 3 }] }), events: queuedEvents(), viewer: { cancel: true, replace: true, stop: false } }) });
   await open();
   expect(screen.queryByRole("button", { name: t.editQueued })).toBeNull();
 });
@@ -89,7 +89,7 @@ it("does not carry a draft into another conversation", async () => {
 it("shows an edited request once, with its earlier wording on demand", async () => {
   page({ detail: () => ({
     meta: meta({ orderId: "o2", summary: "blue theme", turns: 2, summaryTurn: 2 }), viewer: { cancel: true, replace: true, stop: false },
-    events: [...queuedEvents(), event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision: { ...decision, router: "followup" }, assignments: [] })],
+    events: [...queuedEvents(), event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision: { ...decision, router: "followup" }, assignments: [], unstarted: true })],
   }) });
   await open();
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("blue theme");
@@ -101,7 +101,7 @@ it("shows an edited request once, with its earlier wording on demand", async () 
 
 it("keeps a replaced request that had started, with its report and its running linked task", async () => {
   const replaced = event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision, assignments: [] });
-  const detail = (events: object[]) => () => ({ meta: meta({ orderId: "o2", turns: 2, queued: undefined }), viewer: { cancel: true, replace: true, stop: false }, events: [...queuedEvents(), ...events] });
+  const detail = (events: object[]) => () => ({ meta: meta({ orderId: "o2", turns: 2, targetStates: [{ agentId: "dev", state: "acked", startedAt: 3 }] }), viewer: { cancel: true, replace: true, stop: false }, events: [...queuedEvents(), ...events] });
   page({ detail: detail([replaced, event(4, "o1", { type: "order.reported", agentId: "dev", text: "I had already changed the header", reportId: "r" } as never)]) });
   await open();
   expect(screen.getByText("I had already changed the header")).toBeTruthy();
@@ -111,4 +111,15 @@ it("keeps a replaced request that had started, with its report and its running l
   stubApi({ "/api/threads/q": detail([replaced]), "/api/threads": { children: [child], partial: false } });
   await open();
   expect(await screen.findByText(/paint the header/)).toBeTruthy();
+});
+
+it("keeps an edited request whose answer was already on its way", async () => {
+  page({ detail: () => ({
+    meta: meta({ orderId: "o2", summary: "blue theme", turns: 2, editedTurns: 1 }), viewer: { cancel: true, replace: true, stop: false },
+    events: [...queuedEvents(),
+      event(3, "o2", { type: "order.replaced", previousOrderId: "o1", order: asked("o2", "blue theme", 2), decision, assignments: [], unstarted: true }),
+      event(4, "o1", { type: "order.replied", agentId: "dev", text: "the dark theme is in", final: true })],
+  }) });
+  await open();
+  expect(screen.getByText("the dark theme is in")).toBeTruthy();
 });

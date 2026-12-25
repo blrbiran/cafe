@@ -1,4 +1,4 @@
-import type { ThreadMeta } from "@cafe/protocol";
+import { workStartedAt, type ThreadMeta } from "@cafe/protocol";
 
 /** Recent routing mix and timings, computed from Thread metadata (no JSONL scan). */
 export interface RoutingStats {
@@ -12,8 +12,12 @@ export interface RoutingStats {
   noTargets?: number;
   /** Average distinct targets observed in a latest turn with recipients, including fallbacks. */
   avgFanout: number;
+  /** Averages of the latest turns. Waiting: from the request until work began. */
+  avgWaitMs?: number;
+  /** From the request to the first answer or progress note. */
   avgFirstReplyMs?: number;
-  avgCloseMs?: number;
+  /** From the start of the work to its end. */
+  avgWorkMs?: number;
   /** Threads not finished yet. */
   open: number;
   /** Threads whose terminal status is failed (distinct from an undelivered Order, #234). */
@@ -41,8 +45,10 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
   let downgraded = 0;
   let firstTotal = 0;
   let firstN = 0;
-  let closeTotal = 0;
-  let closeN = 0;
+  let waitTotal = 0;
+  let waitN = 0;
+  let workTotal = 0;
+  let workN = 0;
   for (const m of threads) {
     // targets is cumulative across turns. An explicitly empty latest turn is not a legacy row.
     const pending = m.status === "routing";
@@ -60,14 +66,19 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     if (!CLOSED.has(m.status)) open++;
     else if (m.status === "failed") failedThreads++;
     else doneThreads++;
-    if (m.firstReplyAt !== undefined && m.firstReplyAt >= m.createdAt) {
-      firstTotal += m.firstReplyAt - m.createdAt;
+    // A row written before Round 194 may hold the first reply of an earlier turn: it lies before this one.
+    const askedAt = m.turnStartedAt ?? m.createdAt;
+    if (m.firstReplyAt !== undefined && m.firstReplyAt >= askedAt) {
+      firstTotal += m.firstReplyAt - askedAt;
       firstN++;
     }
-    if (m.closedAt !== undefined && m.closedAt >= m.createdAt) {
-      closeTotal += m.closedAt - m.createdAt;
-      closeN++;
-    }
+    const startedAt = workStartedAt(m);
+    if (startedAt === undefined) continue;
+    waitTotal += Math.max(0, startedAt - askedAt);
+    waitN++;
+    if (m.closedAt === undefined || m.closedAt < startedAt) continue;
+    workTotal += m.closedAt - startedAt;
+    workN++;
   }
   return {
     threads: threads.length,
@@ -81,8 +92,9 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     noTargets,
     avgFanout: routed ? oneDecimal(fanout / routed) : 0,
     downgraded,
+    ...(waitN ? { avgWaitMs: Math.round(waitTotal / waitN) } : {}),
     ...(firstN ? { avgFirstReplyMs: Math.round(firstTotal / firstN) } : {}),
-    ...(closeN ? { avgCloseMs: Math.round(closeTotal / closeN) } : {}),
+    ...(workN ? { avgWorkMs: Math.round(workTotal / workN) } : {}),
   };
 }
 
@@ -96,8 +108,9 @@ export function formatRoutingStats(s: RoutingStats): string {
   if (s.noTargets) parts.push(`${s.noTargets} without recipients`);
   parts.push(`avg fanout ${s.avgFanout}`);
   if (s.downgraded) parts.push(`${s.downgraded} downgraded`);
+  if (s.avgWaitMs !== undefined) parts.push(`waiting ${seconds(s.avgWaitMs)}`);
   if (s.avgFirstReplyMs !== undefined) parts.push(`first reply ${seconds(s.avgFirstReplyMs)}`);
-  if (s.avgCloseMs !== undefined) parts.push(`close ${seconds(s.avgCloseMs)}`);
+  if (s.avgWorkMs !== undefined) parts.push(`work ${seconds(s.avgWorkMs)}`);
   if (s.open) parts.push(`${s.open} open`);
   if (s.failedThreads || s.doneThreads) parts.push(`${s.failedThreads} failed, ${s.doneThreads} done`);
   return `routing (recent ${s.threads} threads): ${parts.join(" · ")}`;

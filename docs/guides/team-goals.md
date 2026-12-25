@@ -34,7 +34,7 @@ One team works on one goal at a time. The front door queues an unrelated request
 
 If Cafe restarts in the meantime, for an update or a changed setting, the waiting requests, the conversation and the work already handed out all continue. A step that was being worked on fails, and the front door hands out what is missing. If you stop the member, its waiting requests come back to you at once, and it starts a new conversation next time.
 
-This needs a Pi or oh-my-pi front door. Codex and Claude Code members take one request at a time, so a later one waits in line until the current run ends.
+Putting a request behind a whole goal needs a Pi or oh-my-pi front door. A Codex or Claude Code member takes one request at a time: a later one shows as queued until the current run ends, and you can edit it in the same way. The time a request waits does not count against the time its work may take.
 
 Keep your longer plans in your project, where people already plan: a backlog file or your issue tracker, with three groups. **Now** is the goal in progress, **next** is what follows it, **backlog** is everything else. Name that file in the front door's `description` in `.cafe`, and give a member write access to it. Cafe keeps the order of requests you already sent, not a backlog.
 

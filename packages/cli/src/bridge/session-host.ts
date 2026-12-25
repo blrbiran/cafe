@@ -126,14 +126,16 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   const injectTimeoutMs = opts.injectTimeoutMs ?? (Number(process.env.CAFE_INJECT_TIMEOUT_MS) || 120_000);
 
   // A paused session is off the network; it is replaced once it is resumed, so it stays paused until then.
-  const replacement = new SelfReplacement({ idle: () => !current && !paused, stop: () => stop(), log });
+  const replacement = new SelfReplacement({ idle: () => !current && !beginning && !paused, stop: () => stop(), log });
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, outdated: replacement });
   replacement.watch(client);
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for the session's current turn.
-  const queue = new OrderQueue();
+  const queue = new OrderQueue(undefined, () => replacement.pending);
   /** Threads this session has answered in: their follow-ups need no repeated history. */
   const answered = new Set<string>();
   let current: { h: OrderHandle; started: boolean; cancelled: boolean; timer?: NodeJS.Timeout; stopBeat: () => void } | undefined;
+  /** The daemon is being asked whether the next Order may start. */
+  let beginning = false;
   let paused = false;
   let stopped = false;
   // v4-13: deliver the team playbook once, and a roster change with the next Order. Neither
@@ -158,14 +160,15 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       return;
     }
     void client.setStatus("idle").catch(() => {});
-    pump();
+    void pump();
   };
 
-  const pump = () => {
-    if (current || paused || stopped || replacement.pending) return;
-    const next = queue.take(); // stops the wait heartbeat; `current` takes over with its own
-    if (!next) return;
-    const h = next.h;
+  const pump = async () => {
+    if (current || beginning || paused || stopped || replacement.pending || !queue.length) return;
+    beginning = true;
+    const h = await queue.next(); // `current` takes over with a heartbeat of its own
+    beginning = false;
+    if (!h) return pump(); // drained; something may have arrived since
     // #257: the Order is handed to the session (opts.send below); that is the dispatch point.
     h.markDispatched?.();
     const self = { address: client.record?.address ?? baseIdentity.name, description: baseIdentity.description };
@@ -234,7 +237,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       return;
     }
     queue.enqueue(h); // ack + heartbeat are the queue's
-    pump();
+    void pump();
   });
   client.onDigest((d) => {
     // v4-26: the same preview a pi/omp observer sees (who spoke last, start and end of the reply).
@@ -257,6 +260,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   });
   let ready = false;
   client.onConnect((rec) => {
+    void pump(); // a replacement that could not be loaded left its queue waiting
     if (ready) return opts.send({ type: "status", address: rec?.address, paused });
     ready = true;
     log(`${opts.agent} session ${rec?.address} ready in ${dir}`);

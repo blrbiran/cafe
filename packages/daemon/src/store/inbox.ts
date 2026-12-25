@@ -95,6 +95,10 @@ export class RecipientInbox {
     `).run(record.assignmentId, record.orderId, record.threadId, record.targetAgentId, record.targetHostId, JSON.stringify(record), record.receivedAt, record.deadlineAt ?? null);
   }
 
+  expiresBefore(assignmentId: string, at: number): boolean {
+    return !!this.db.prepare("SELECT 1 FROM recipient_assignments WHERE assignment_id = ? AND expires_at < ?").get(assignmentId, at);
+  }
+
   /** #552: keep a row whose Order waits longer than the deadline it was routed with. */
   keepUntil(assignmentId: string, expiresAt: number): void {
     this.db.prepare("UPDATE recipient_assignments SET expires_at = ? WHERE assignment_id = ? AND expires_at < ?").run(expiresAt, assignmentId, expiresAt);

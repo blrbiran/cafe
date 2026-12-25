@@ -83,9 +83,9 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
   });
 
   // Round 192: a request waiting behind a member's goal can wait for hours; Ctrl-C used to cancel it.
-  it("Ctrl-C while the Order is queued behind a goal only stops waiting", async () => {
+  it("Ctrl-C while the Order is queued only stops waiting", async () => {
     let fire!: () => void;
-    const queued = async <T>(path: string) => (path === "/api/agents" || path.includes("?parent=") ? [] : { meta: { threadId: "T2", orderId: "O2", status: "working", queued: true } }) as T;
+    const queued = async <T>(path: string) => (path === "/api/agents" || path.includes("?parent=") ? [] : { meta: { threadId: "T2", orderId: "O2", status: "working", mode: "unicast", targetStates: [{ agentId: "dev", state: "acked" }] } }) as T;
     const d = deps({ stream: stuckStream(), api: queued, sigint: (fn) => ((fire = fn), () => {}) });
     const run = follow("T2", { orderId: "O2" }, d);
     setTimeout(() => fire(), 50);

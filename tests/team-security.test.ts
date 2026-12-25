@@ -481,17 +481,17 @@ describe("active Order identity", () => {
     const second = await c.ask({ body: "second turn", to: "worker", threadId: first.threadId });
     await waitFor(() => handles.has(second.orderId));
     await expect(c.cancel(first.threadId, first.orderId)).rejects.toMatchObject({ code: "stale_order" });
-    expect((d.daemon.registry.get(record!.agentId) as any)?.activeOrderId).toBe(second.orderId);
+    expect(d.daemon.registry.get(record!.agentId)?.activeOrders?.map((o) => o.orderId)).toEqual([second.orderId]);
 
     await handles.get(first.orderId).reply("late first result");
     expect(d.daemon.thread(first.threadId)?.meta.status).toBe("working");
-    expect((d.daemon.registry.get(record!.agentId) as any)?.activeOrderId).toBe(second.orderId);
+    expect(d.daemon.registry.get(record!.agentId)?.activeOrders?.map((o) => o.orderId)).toEqual([second.orderId]);
     const firstTurnEvents = d.daemon.thread(first.threadId)!.events.filter((env) => env.orderId === first.orderId);
     expect(firstTurnEvents.find((env) => env.event.type === "order.closed")?.event).toMatchObject({ status: "cancelled" });
     expect(firstTurnEvents.some((env) => env.event.type === "order.replied" && env.event.text === "late first result")).toBe(true);
     await handles.get(second.orderId).reply("second result");
     await untilClosed(c, first.threadId, second.orderId);
-    expect((d.daemon.registry.get(record!.agentId) as any)?.activeOrderId).toBeUndefined();
+    expect(d.daemon.registry.get(record!.agentId)?.activeOrders).toBeUndefined();
   });
 });
 describe("linked parent authorization", () => {

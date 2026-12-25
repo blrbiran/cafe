@@ -34,7 +34,7 @@ export function allowsEventAfterClose(
 
 /** Journal eligibility only. It does not imply that a legacy append occurs or commits. */
 export function prepareEventDisposition(event: ThreadEventBody, targetAlreadyFailed: boolean): "skip" | "live-only" | "persist" {
-  if (targetAlreadyFailed && (event.type === "order.acked" || event.type === "order.heartbeat" ||
+  if (targetAlreadyFailed && (event.type === "order.acked" || event.type === "order.started" || event.type === "order.heartbeat" ||
       event.type === "order.declined" || event.type === "order.failed")) return "skip";
   return event.type === "order.heartbeat" ? "live-only" : "persist";
 }

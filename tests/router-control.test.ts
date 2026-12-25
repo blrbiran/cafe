@@ -257,14 +257,14 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d).toMatchObject({ router: "rules", targets: ["A"], candidates: [], llmError: expect.stringMatching(/invalid JSON/) });
   });
 
-  it("refreshes the model prompt when legacy activity reaches capacity", async () => {
+  it("refreshes the model prompt when activity reaches capacity", async () => {
     const complete = vi.fn(async (_system: string, _prompt: string) => '{"mode":"unicast","targets":["A"]}');
     const router = new LlmRouter(complete);
     await router.decide(input(three));
-    await router.decide(input([{ ...three[0]!, activeThreadId: "legacy-thread" }, ...three.slice(1)]));
+    await router.decide(input([{ ...three[0]!, activeOrders: [{ threadId: "private-thread", orderId: "o" }] }, ...three.slice(1)]));
     expect(complete).toHaveBeenCalledTimes(2);
     expect(complete.mock.calls[1]?.[1]).toContain("available: 1/1 orders");
-    expect(complete.mock.calls[1]?.[1]).not.toContain("legacy-thread");
+    expect(complete.mock.calls[1]?.[1]).not.toContain("private-thread");
   });
 });
 

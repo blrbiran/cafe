@@ -22,6 +22,7 @@ describe("current-thread projection is shared (#207)", () => {
     const dev = await barista(d.addr, identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", mode: "headless", cwd: join(d.home, "member"), channels: ["lab"] }), async (h) => {
       const stop = keepAlive(h, FAST.heartbeatIntervalMs);
       await h.ack();
+      await h.begin();
       await hold;
       await h.reply("done");
       stop();
@@ -32,8 +33,7 @@ describe("current-thread projection is shared (#207)", () => {
 
     const pending = c.ask({ body: "work", to: "dev", channel: "lab" });
     await waitFor(async () => ((await (await fetch(`http://${d.addr}/api/agents`)).json()) as Array<{ agentId: string; currentThread?: string }>).some((a) => a.agentId === dev.rec.agentId && !!a.currentThread), 6000);
-    const res = { threadId: d.daemon.registry.get(dev.rec.agentId)!.activeThreadId! };
-    await waitFor(() => d.daemon.registry.get(dev.rec.agentId)?.activeThreadId === res.threadId, 4000);
+    const res = { threadId: d.daemon.registry.get(dev.rec.agentId)!.activeOrders![0]!.threadId };
     const agents = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ agentId: string; currentThread?: string }>;
     const teams = await (await fetch(`http://${d.addr}/api/teams`)).json() as Array<{ roster: Array<{ name: string; currentThread?: string }> }>;
     expect(agents.find((a) => a.agentId === dev.rec.agentId)?.currentThread).toBe(res.threadId);

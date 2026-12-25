@@ -1,10 +1,10 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { clarificationProgress, orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import { clarificationProgress, isQueued, orderReplyView, shownTurns, workStartedAt, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type TaskStopView, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, holders, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hostLabel } from "../display.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
@@ -17,7 +17,7 @@ interface Turn {
   order?: Order;
   startedAt: number;
   decision?: RoutingDecision;
-  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; /** Only says that the request waits (#552). */ queued?: true }[];
+  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; }[];
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
@@ -27,6 +27,8 @@ interface Turn {
   acked: Set<string>;
   /** Round 193: the turn whose request took the place of this one. */
   replacedBy?: Turn;
+  /** … before anybody had started on this one: it was only edited. */
+  unstarted?: true;
   closed?: { status: ThreadStatus; at: number };
 }
 
@@ -58,6 +60,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (previous) {
           previous.closed = { status: "cancelled", at: env.at };
           previous.replacedBy = turn;
+          if (ev.unstarted) previous.unstarted = true;
         }
         turn.order = ev.order;
         turn.startedAt = ev.order.createdAt;
@@ -68,6 +71,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.decision = ev.decision;
         break;
       case "order.acked":
+      case "order.started":
         turn.acked.add(ev.agentId);
         break;
       case "order.reported":
@@ -82,7 +86,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (ev.type === "order.replied" && ev.awaitingOwner && !ev.auditOnly) break;
         const reply = ev.type === "order.replied" ? ev : orderReplyView(ev);
         const late = Boolean(turn.closed || (ev.type === "order.replied" && ev.auditOnly));
-        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), ...(ev.type === "order.replied" && ev.queued ? { queued: true } : {}) });
+        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), });
         break;
       }
       case "order.declined":
@@ -119,8 +123,8 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
     const waiting = pending.filter((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId));
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-    if (meta.queued && meta.orderId === turn.orderId) return { tone: "info", text: t.queuedAt(names(pending.length ? pending : targets)) };
-    return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
+    if (meta.orderId === turn.orderId && isQueued(meta)) return { tone: "info", text: t.queuedAt(names(holders(meta, targets))) };
+    return { tone: "info", text: t.working(names(holders(meta, pending.length ? pending : targets)), t.dur(now - (workStartedAt(meta) ?? turn.startedAt))) };
   }
   if (turn.closed?.status === "cancelled") return { tone: undefined, text: t.cancelled };
   const operatorFinals = finals.filter((reply) => reply.source === "operator");
@@ -286,13 +290,14 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     : undefined;
   const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;
   // Round 193: a request that was edited before it started is shown under the one that took its place.
-  // One that had started stays a card of its own: its notes, reports and linked tasks are real.
-  const hiddenTurns = turns.filter((turn) => turn.replacedBy && turn.replies.every((r) => r.queued) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
-  const shownTurns = turns.filter((turn) => !hiddenTurns.includes(turn));
+  // One that had started stays a card of its own: its notes, reports and linked tasks are real. So does one
+  // whose start or answer was on its way here when the edit was made.
+  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
+  const cards = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
   // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
   const chosenBy = (turn: Turn | undefined) => (turn?.decision?.router === "followup" ? hiddenTurns.find((old) => standsFor(old) === turn)?.decision : undefined) ?? turn?.decision;
-  const first = shownTurns[0];
+  const first = cards[0];
   const last = turns.at(-1);
   // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
   const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now, mineThread).tone : undefined;
@@ -371,7 +376,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           </div>
           <div>
             <div className="cap">{t.ctxTurns}</div>
-            <div className="text-fg-strong">{t.turns(shownTurns.length || 1)}</div>
+            <div className="text-fg-strong">{t.turns(shownTurns(meta))}</div>
           </div>
           <div>
             <div className="cap">{t.ctxRouter}</div>
@@ -438,7 +443,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
       {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
       {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
-      {shownTurns.map((turn, i) => {
+      {cards.map((turn, i) => {
         const active = threadActive && turn === last;
         const o = turnOutcome(t, turn, active, agents, meta, now, mineThread);
         const isFirst = i === 0;
@@ -449,7 +454,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           <div key={turn.orderId} className="flex flex-col gap-3.5">
             <div className="card flex flex-col gap-3 px-5.5 py-5">
               <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
-                {shownTurns.length > 1 && (
+                {cards.length > 1 && (
                   <Pill tone={undefined} dot={false}>
                     {t.turnLabel(turn.order?.turn ?? i + 1)}
                   </Pill>
@@ -553,7 +558,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           {t.ctxRouter}: {routerText}
         </div>
         <div className="text-muted">
-          {t.ctxTurns}: {t.turns(shownTurns.length || 1)}
+          {t.ctxTurns}: {t.turns(shownTurns(meta))}
         </div>
       </div>
       <div className="card flex flex-col gap-1 p-3 text-xs">
@@ -567,7 +572,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     </aside>
   );
 
-  const queuedOrder = threadActive && meta.queued && !meta.mirror && viewer?.replace && last?.orderId === meta.orderId ? last.order : undefined;
+  const queuedOrder = threadActive && isQueued(meta) && !meta.mirror && viewer?.replace && last?.orderId === meta.orderId ? last.order : undefined;
   const composer = !meta.clarification && <FollowUp key={meta.threadId} meta={meta} busy={threadActive} queued={queuedOrder} drawer={drawer} />;
 
   if (drawer) {
@@ -752,7 +757,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
+      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : isQueued(meta) ? t.noRepliesQueued : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }
@@ -917,6 +922,9 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
         break;
       case "order.acked":
         text = t.stepAccepted(name(ev.agentId));
+        break;
+      case "order.started":
+        text = t.stepStarted(name(ev.agentId));
         break;
       case "order.replied":
         if (!ev.auditOnly) text = ev.final ? t.stepReplied(name(ev.agentId)) : t.stepPartial(name(ev.agentId));

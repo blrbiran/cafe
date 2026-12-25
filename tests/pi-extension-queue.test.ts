@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { Methods } from "@cafe/protocol";
+import { isQueued, Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
@@ -51,7 +51,8 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await injected(pi, 2);
     await putOff(pi);
     const open = root.daemon.thread(later.threadId)!;
-    expect(open.meta).toMatchObject({ status: "working", queued: true });
+    expect(open.meta.status).toBe("working");
+    expect(isQueued(open.meta)).toBe(true);
     // The asker sees where it stands; the run's closing text is not an answer.
     expect(open.events.flatMap(({ event }) => (event.type === "order.replied" ? [event] : []))).toMatchObject([{ final: false, queued: true, text: "Queued behind the parser." }]);
 
@@ -72,7 +73,7 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await run(pi, [asCustom(wake()!), assistant("reported")]);
     await injected(pi, 4);
     expect(bodyOf(pi, 3)).toBe("add a dark theme");
-    await waitFor(() => root.daemon.thread(later.threadId)!.meta.queued === undefined);
+    await waitFor(() => !isQueued(root.daemon.thread(later.threadId)!.meta));
     await runTurn(pi, "dark theme added");
     await untilClosed(c, later.threadId);
     expect(root.daemon.thread(later.threadId)!.meta).toMatchObject({ status: "done", replies: [{ text: "dark theme added" }] });
@@ -164,14 +165,14 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     const request = Peer.prototype.request;
     const spy = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method: string, params: any, timeoutMs?: number) {
       const r = await request.call(this, method, params, timeoutMs);
-      if (params?.queued === false) pi.setIdle(false);
+      if (method === Methods.orderBegin && params.orderId === later.orderId) pi.setIdle(false);
       return r;
     } as any);
     try {
       await finish();
       await waitFor(() => !!wake());
       await run(pi, [asCustom(wake()!), assistant("ok")]);
-      await waitFor(() => root.daemon.thread(later.threadId)!.meta.queued === undefined);
+      await waitFor(() => !isQueued(root.daemon.thread(later.threadId)!.meta));
     } finally { spy.mockRestore(); }
     await pi.fire("agent_start", { type: "agent_start" }, dir);
     await pi.tools.get("cafe_ask").execute("x", { body: "other work", to: "worker" });
@@ -232,7 +233,7 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     const prompt = String(orders(pi)[2]!.message.content);
     expect(prompt).toMatch(/^Before this Order: the Order from .* was replaced by a newer one/);
     expect(prompt).not.toMatch(/dark theme|follow-up|earlier conversation/);
-    expect(root.daemon.thread(later.threadId)!.meta.queued).toBeUndefined();
+    expect(isQueued(root.daemon.thread(later.threadId)!.meta)).toBe(false);
     await putOff(pi); // the new one has a wait of its own
     await finish();
     await waitFor(() => !!wake());
@@ -254,7 +255,7 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
     await putOff(pi);
     await c.cancel(gone.threadId);
     await waitFor(() => root.daemon.thread(gone.threadId)!.meta.status === "cancelled");
-    expect(root.daemon.thread(gone.threadId)!.meta.queued).toBeUndefined();
+    expect(isQueued(root.daemon.thread(gone.threadId)!.meta)).toBe(false);
     // The model promised it, so its next prompt says it owes nothing.
     await c.ask({ body: "status?", to: "widgets" });
     await injected(pi, 4);
@@ -293,14 +294,15 @@ describe("a queued Order across a restart and at the daemon (#552)", () => {
     await waitFor(() => root.daemon.thread(threadId)!.meta.status === "working");
     first.got[0]!.markDispatched!();
     await first.got[0]!.hold("behind the parser");
+    await first.got[0]!.heartbeat();
     // The recipient's row would otherwise be reclaimed minutes after the deadline it was routed with.
     root.daemon.store.reclaimExpiredRecipientAssignments(Date.now() + 60 * 60_000);
     first.client.close();
     const next = await connect();
     await waitFor(() => next.got.length === 1);
     expect(next.got[0]!.held).toBe(true);
-    await next.got[0]!.resume("Starting on this now.");
-    expect(root.daemon.thread(threadId)!.meta.queued).toBeUndefined();
+    await next.got[0]!.begin();
+    expect(isQueued(root.daemon.thread(threadId)!.meta)).toBe(false);
   }, 20_000);
 
   it("waits on another machine for longer than the work itself may take", async () => {
@@ -318,13 +320,13 @@ describe("a queued Order across a restart and at the daemon (#552)", () => {
     cleanup.push(() => c.close());
     await waitFor(() => asks!.daemon.snapshot().agents.some((a) => a.name === "dev"));
     const { threadId } = await c.ask({ body: "later", to: "dev" });
-    for (const d of [asks!, root, works!]) await waitFor(() => d.daemon.thread(threadId)?.meta.queued === true);
+    for (const d of [asks!, root, works!]) await waitFor(() => isQueued(d.daemon.thread(threadId)!.meta));
     await new Promise((r) => setTimeout(r, 2_000)); // past the cap on work
-    await got[0]!.resume("Starting on this now.");
+    await got[0]!.begin();
     await got[0]!.reply("done");
     await untilClosed(c, threadId);
     expect(asks!.daemon.thread(threadId)!.meta).toMatchObject({ status: "done", replies: [{ text: "done" }] });
-    expect(asks!.daemon.thread(threadId)!.meta.queued).toBeUndefined();
+    expect(isQueued(asks!.daemon.thread(threadId)!.meta)).toBe(false);
   }, 30_000);
 
   it("is refused for an Order several members received", async () => {

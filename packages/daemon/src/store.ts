@@ -1065,7 +1065,8 @@ export class Store {
   }
 
   keepRecipientAssignment(assignmentId: string, expiresAt: number): void {
-    this.transaction(() => this.inbox.keepUntil(assignmentId, expiresAt));
+    // Called on every heartbeat: a read, and at most one write an hour.
+    if (this.inbox.expiresBefore(assignmentId, expiresAt - 60 * 60_000)) this.transaction(() => this.inbox.keepUntil(assignmentId, expiresAt));
   }
 
   getRecipientAssignment(assignmentId: string): RecipientAssignmentRecord | undefined {

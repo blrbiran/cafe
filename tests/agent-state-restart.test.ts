@@ -24,19 +24,18 @@ it("an Agent that still holds an acked Order is busy with it after the daemon re
   const a = new CafeClient({ daemon: addr, reconnect: true, resumeStore: managedAgentResumeStore(join(agentHome, "agent-identities", "worker.json")) });
   try {
     // The session takes the Order and stays on it (e.g. stuck in a dialog): acked, dispatched, busy.
-    a.onOrder((h) => { void h.ack().then(() => { h.markDispatched?.(); return a.setStatus("busy"); }).catch(() => {}); });
+    a.onOrder((h) => { void h.ack().then(() => h.begin()).then(() => { h.markDispatched?.(); return a.setStatus("busy"); }).catch(() => {}); });
     const rec = await a.connect(identity);
     const res = await fetch(`http://${addr}/api/orders`, { method: "POST", headers: { "x-cafe-order-owner": "a".repeat(64) }, body: JSON.stringify({ body: "hold this", to: "worker" }) }).then((r) => r.json()) as { threadId: string; orderId: string };
     const agent = () => d.daemon.registry.all().find((r) => r.agentId === rec!.agentId);
-    await waitFor(() => agent()?.status === "busy" && agent()?.activeOrderId === res.orderId, 5000);
+    await waitFor(() => agent()?.status === "busy" && agent()?.activeOrders?.[0]?.started === true, 5000);
 
     await d.stop();
     d = await runDaemon({ ...opts, port: Number(addr.split(":")[1]) });
     expect(d.daemon.thread(res.threadId)?.meta.status).toBe("working");
     // The same process reconnects: both projections name the Order again.
     await waitFor(() => agent()?.status === "busy", 10_000);
-    expect(agent()?.activeOrderId).toBe(res.orderId);
-    expect(agent()?.activeOrders?.map((o) => o.orderId)).toEqual([res.orderId]);
+    expect(agent()?.activeOrders).toEqual([{ ...res, started: true }].map(({ threadId, orderId, started }) => ({ threadId, orderId, started })));
   } finally {
     a.close();
     await d.stop();
