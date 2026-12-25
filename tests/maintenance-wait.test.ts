@@ -23,11 +23,11 @@ function home(): string {
   return h;
 }
 
-/** Another process that holds the maintenance lock until killed; resolves once it holds it. */
+/** Another process that holds the maintenance lock until killed, also through a garbage collection. */
 async function holder(h: string): Promise<void> {
   const code = `import { acquireMaintenanceLock } from ${JSON.stringify(join(root, "packages/daemon/src/release/maintenance-lock.ts"))};
-acquireMaintenanceLock(${JSON.stringify(h)}); process.stdout.write("held\\n"); setInterval(() => {}, 1000);`;
-  const kid = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
+acquireMaintenanceLock(${JSON.stringify(h)}); await new Promise((r) => setTimeout(r)); gc(); process.stdout.write("held\\n"); setInterval(() => {}, 1000);`;
+  const kid = spawn(process.execPath, ["--expose-gc", "--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
   kids.push(kid);
   await new Promise<void>((r) => kid.stdout.on("data", (d: Buffer) => d.toString().includes("held") && r()));
 }
