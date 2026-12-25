@@ -19,7 +19,6 @@ it.each(["en", "zh"] as const)("says in the conversation that the Order waits in
     "/api/threads/q": { meta, events: [
       event(1, { type: "order.created", order: order({ orderId: "o", threadId: "q", body: "theme" }), decision: { targets: ["dev"], mode: "unicast", reason: "r", router: "explicit", candidates: [] } }),
       event(2, { type: "order.acked", agentId: "dev" }),
-      event(3, { type: "order.replied", agentId: "dev", text: "behind the parser", final: false, queued: true }),
     ] },
     "/api/threads": [],
   });
