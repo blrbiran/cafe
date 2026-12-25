@@ -1,32 +1,44 @@
-import type { ZodIssue, ZodTypeAny } from "zod";
+import type { core, ZodType } from "zod";
 import { didYouMean } from "./suggest.ts";
 
 /** The fields of an object schema, through `optional`, `default` and refinements. */
 export function shapeOf(type: unknown): Record<string, unknown> | undefined {
   let t: any = type;
   for (let i = 0; i < 5 && t; i++) {
-    const shape = t._def?.shape;
-    if (shape) return typeof shape === "function" ? shape() : shape;
-    t = t._def?.innerType ?? t._def?.schema;
+    if (t._def?.shape) return t._def.shape;
+    t = t._def?.innerType;
   }
   return undefined;
 }
 
-function schemaAt(root: ZodTypeAny, path: readonly (string | number)[]): unknown {
+function schemaAt(root: ZodType, path: readonly PropertyKey[]): unknown {
   let t: any = root;
   for (const part of path) {
     if (typeof part === "string") { t = shapeOf(t)?.[part]; continue; }
-    while (t && !t._def?.type?._def) t = t._def?.innerType ?? t._def?.schema;
-    t = t?._def.type;
+    while (t && !t._def?.element) t = t._def?.innerType;
+    t = t?._def.element;
   }
   return t;
 }
 
 /** Zod reports one issue for all unknown keys of an object; a person needs one per key, with its name in the path. */
-function perField(issue: ZodIssue, schema?: ZodTypeAny): ZodIssue[] {
+function perField(issue: core.$ZodIssue, schema?: ZodType): core.$ZodIssue[] {
   if (issue.code !== "unrecognized_keys") return [issue];
   const known = schema ? Object.keys(shapeOf(schemaAt(schema, issue.path)) ?? {}) : [];
   return issue.keys.map((key) => ({ ...issue, keys: [key], path: [...issue.path, key], message: `unknown field${didYouMean(key, known, { prefix: true })}` }));
+}
+
+const LIMITS: Record<string, string> = { ">": "more than", ">=": "at least", "<": "less than", "<=": "at most" };
+
+/** What is wrong with one field, in words for a person and without the rejected input. */
+export function issueText(issue: core.$ZodIssue): string {
+  if (issue.code === "invalid_value") return `Expected ${issue.values.map((value) => `'${String(value)}'`).join(" | ")}`;
+  if (issue.code === "invalid_type" && issue.message.endsWith("received undefined")) return "Required";
+  if (issue.code === "invalid_type" && (issue.expected as string) === "int") return "Expected an integer";
+  // Zod writes a limit as "Too small: expected number to be >0"; a limit with its own message stays as it is.
+  return issue.message
+    .replace(/^Too (?:small|big): expected \w+ to (be|have) ([<>]=?)/, (_, verb: string, sign: string) => `Must ${verb} ${LIMITS[sign]} `)
+    .replace(/^Invalid input: e/, "E");
 }
 
 /**
@@ -37,15 +49,12 @@ function perField(issue: ZodIssue, schema?: ZodTypeAny): ZodIssue[] {
  * the agent/peer RPC entry points use this, so the same bad body reads the same way everywhere. `schema` lets an unknown
  * field name the known one it is close to.
  */
-export function validationFailure(raw: readonly ZodIssue[], schema?: ZodTypeAny) {
+export function validationFailure(raw: readonly core.$ZodIssue[], schema?: ZodType) {
   const errors = raw.flatMap((issue) => perField(issue, schema));
   const issues = errors.slice(0, 8).map((issue) => ({
     path: inlineValidationText(issue.path.join(".") || "(root)", 80),
     code: issue.code,
-    // Zod's default enum message includes the rejected input. The schema's options suffice.
-    message: inlineValidationText(issue.code === "invalid_enum_value"
-      ? `Expected ${issue.options.map((option) => `'${option}'`).join(" | ")}`
-      : issue.message, 200),
+    message: inlineValidationText(issueText(issue), 200),
   }));
   const more = errors.length - issues.length;
   const suffix = more > 0 ? `; and ${more} more issue${more === 1 ? "" : "s"}` : "";

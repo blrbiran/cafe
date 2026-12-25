@@ -1,5 +1,6 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { clarificationProgress, isAbortableOrderPrompt, isQueued, recordedAddresses, relayUnverified, workStartedAt, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
+import type { AgentRecord, ThreadMeta, WaitingFor } from "@cafe/protocol";
+import { clarificationProgress, isAbortableOrderPrompt, isQueued, recordedAddresses, relayUnverified, workStartedAt } from "@cafe/protocol/thread-facts";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";

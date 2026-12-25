@@ -1,6 +1,6 @@
 import { cafeHomeOf } from "@cafe/protocol/home";
 import { closeNames } from "@cafe/protocol/suggest";
-import { shapeOf } from "@cafe/protocol/validation";
+import { issueText, shapeOf } from "@cafe/protocol/validation";
 import { readFileSync, realpathSync, existsSync, lstatSync } from "node:fs";
 import { assertFileImage, readFileImage, replaceFileImage } from "./proc/file-image.ts";
 import { acquireSidecarLock } from "./writer-lease.ts";
@@ -41,7 +41,8 @@ const RouterFields = z.object({
   /** At most this many new Order routings may ask the model at once. */
   concurrency: z.number().int().min(1).default(2),
 });
-const RouterSettings = RouterFields.default({});
+// `prefault`, not `default`: the empty object still goes through the schema and gets each field's own default.
+const RouterSettings = RouterFields.prefault({});
 
 const DaemonAddress = z.string().refine(isDialableAddress, "expected the address of a machine: host:port, ws://host:port or wss://host:port");
 
@@ -58,7 +59,7 @@ export const CafeConfig = z.object({
   /** Address other Daemons should use to reach this one; defaults to first LAN IPv4. */
   advertise: z.string().transform((v, ctx) => {
     const address = parseAdvertiseAddress(v);
-    if (address === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: ADVERTISE_REQUIREMENT });
+    if (address === undefined) ctx.addIssue({ code: "custom", message: ADVERTISE_REQUIREMENT });
     return address ?? z.NEVER;
   }).optional(),
   token: z.string().refine(isNetworkToken, TOKEN_REQUIREMENT).optional(),
@@ -66,7 +67,7 @@ export const CafeConfig = z.object({
   root: z.string().optional(),
   router: RouterSettings,
   /** Automatic pruning: delete finished threads and stats older than `days`. Unset = never (use `cafe prune`). */
-  retention: z.object({ days: z.number().int().positive().optional() }).default({}),
+  retention: z.object({ days: z.number().int().positive().optional() }).prefault({}),
   /** Order / reply files. Blobs live under CAFE_HOME/artifacts, never in the Thread JSONL. */
   attachments: z
     .object({
@@ -74,7 +75,7 @@ export const CafeConfig = z.object({
       threadMaxMb: z.number().int().positive().default(100),
       maxCount: z.number().int().positive().default(10),
     })
-    .default({}),
+    .prefault({}),
   /** LAN discovery over mDNS: the Root answers, a Daemon without `root` looks for one. */
   discovery: z.boolean().default(true),
   /** Root only: last known URLs of Daemons, for dial-back after the Root moves. */
@@ -115,9 +116,9 @@ export const CafeConfig = z.object({
            */
           sans: z.array(z.string().trim().refine(validSanName, SAN_REQUIREMENT)).default([]),
         })
-        .default({}),
+        .prefault({}),
     })
-    .default({}),
+    .prefault({}),
 });
 export type CafeConfig = z.infer<typeof CafeConfig>;
 export type RouterConfig = CafeConfig["router"];
@@ -134,7 +135,7 @@ export function parseRouterEdit(key: unknown, value: unknown): RouterEdit {
   const parsed = RouterSettings.safeParse({ [field]: input === "" ? undefined
     : (field === "timeoutMs" || field === "concurrency") && numericInput.test(input) ? Number(input)
     : field === "learn" && /^(true|false)$/.test(input) ? input === "true" : input });
-  if (!parsed.success) throw new ConfigValidationError("bad_config_value", `${key}: ${parsed.error.issues[0]?.message ?? "invalid value"}`,
+  if (!parsed.success) throw new ConfigValidationError("bad_config_value", `${key}: ${issueText(parsed.error.issues[0]!)}`,
     `cafe config set ${key} <valid-value>`);
   return { key: field, value: parsed.data[field] };
 }
@@ -151,7 +152,7 @@ export function commitRouterEdit(home: string, edit: RouterEdit, expected: unkno
   patchConfig(home, (raw) => {
     const saved = raw.router ?? {};
     const candidate = RouterSettings.safeParse({ ...mapping(home, saved), [edit.key]: edit.value });
-    if (!candidate.success) throw new RpcError("bad_config", `saved router settings: ${candidate.error.issues[0]?.message ?? "invalid value"}`);
+    if (!candidate.success) throw new RpcError("bad_config", `saved router settings: ${issueText(candidate.error.issues[0]!)}`);
     if (!isDeepStrictEqual(saved[edit.key], expected) || (startup && !ROUTER_KEYS.every((key) => key === edit.key || candidate.data[key] === startup[key]))) {
       throw new RpcError("router_conflict", "router settings changed on disk while they were being prepared; retry if you still want to change them");
     }
@@ -378,24 +379,24 @@ export function configuredListenerPort(home: string): number | undefined {
   } catch { return undefined; }
 }
 
-function configIssue(home: string, issue: z.ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
+function configIssue(home: string, issue: z.core.$ZodIssue, raw: unknown, editing?: string): ConfigValidationError {
   const field = issue.path.join(".") || editing || "config";
   const record = RECORD_KEYS.find((name) => field.startsWith(`${name}.`));
   // An entry's name can be sensitive; a machine's is not, and is needed to find the line.
   const key = record && !["knownDaemons", "pinnedDaemons"].includes(record) ? `${record}.<entry>` : field;
   const port = key === "port" || key === "security.tls.port";
-  const value = issue.code === "too_small" || issue.code === "too_big" || issue.code === "not_finite" ? leaf(raw, key) : undefined;
+  const value = issue.code === "too_small" || issue.code === "too_big" ? leaf(raw, key) : undefined;
   // A malformed string can be a secret pasted into the wrong field; only show safe scalars.
   const shown = typeof value === "number" && Number.isFinite(value) ? ` ${value}` : "";
   const part = port && (issue.code === "too_small" || issue.code === "too_big")
     ? `expected a port from ${key === "port" && editing ? 1 : 0} to 65535`
-    : issue.code === "invalid_enum_value" ? `expected one of: ${issue.options.join(", ")}`
-    : issue.message.replace(/\s+/g, " ");
+    : issue.code === "invalid_value" ? `expected one of: ${issue.values.join(", ")}`
+    : issueText(issue).replace(/\s+/g, " ");
   return new ConfigValidationError(editing ? "bad_config_value" : "bad_config", `${configPath(home)}: ${key}${shown}: ${part}`,
     port ? `cafe config set ${key} ${key === "port" ? DEFAULT_PORT : 0}` : editing ? `cafe config set ${key} <valid-value>` : `fix ${key} in ${configPath(home)}, then retry`);
 }
 
-function validatedConfig<T extends z.ZodTypeAny>(home: string, schema: T, text: string | null): z.output<T> {
+function validatedConfig<T extends z.ZodType>(home: string, schema: T, text: string | null): z.output<T> {
   const raw = rawConfig(home, text);
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw configIssue(home, parsed.error.issues[0]!, raw);
@@ -550,14 +551,14 @@ export function setConfigValue(key: string, value: string, home = cafeHome()): C
     const newHome = !configInitialized(home);
     const parts = configKeyPath(key);
     let obj = raw;
-    let schema: z.ZodTypeAny = CafeConfig;
+    let schema: z.ZodType = CafeConfig;
     for (const p of parts.slice(0, -1)) {
       obj = copyBranch(home, obj, p);
-      schema = (shapeOf(schema)?.[p] as z.ZodTypeAny | undefined) ?? schema;
+      schema = (shapeOf(schema)?.[p] as z.ZodType | undefined) ?? schema;
     }
     const last = parts.at(-1)!;
-    let field = (shapeOf(schema)?.[last] as z.ZodTypeAny | undefined) ?? (isRecord(schema) ? schema._def.valueType : undefined);
-    while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType;
+    let field = (shapeOf(schema)?.[last] as z.ZodType | undefined) ?? (isRecord(schema) ? (schema._def as unknown as { valueType: z.ZodType }).valueType : undefined);
+    while (field instanceof z.ZodDefault || field instanceof z.ZodOptional) field = field._def.innerType as z.ZodType;
     const port = key === "port" || key === "security.tls.port";
     let input: unknown = key === "root" ? assertRootAddress(value) : value === "" && !port && key !== "token" && key !== "host" ? undefined : value;
     if (input !== undefined && key === "security.tls.caFingerprint") {

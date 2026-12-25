@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { DEFAULT_THREAD_PAGE, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, MAX_CLIENT_FRAME_BYTES, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { readCafeFile, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
@@ -293,7 +293,10 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
     }
     return behind;
   };
-  const wss = new WebSocketServer({ noServer: true });
+  // `ws` accepts 100 MB by default, also before the token is checked. A Host link keeps that: it carries
+  // events that already came in, and one it refused would stop the link for good.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_CLIENT_FRAME_BYTES });
+  const linkWss = new WebSocketServer({ noServer: true });
   // #319 v18 §3.A: the key an API request's latency is counted under: method + the first path
   // segment below /api, so `/api/threads/<id>` and `/api/threads` share one bounded bucket and the
   // histogram can never grow with the URL space.
@@ -420,13 +423,13 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return socket.destroy();
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    // The same handler serves both listeners; only a socket from the TLS listener is encrypted (#89).
+    const tls = req.socket instanceof TLSSocket ? req.socket : undefined;
+    const certificate = tls?.authorized ? tls.getPeerX509Certificate() : undefined;
+    (certificate ? linkWss : wss).handleUpgrade(req, socket, head, (ws) => {
       const counts = daemon.streamCounts;
       counts.ws++;
       ws.on("close", () => (counts.ws = Math.max(0, counts.ws - 1)));
-      // The same handler serves both listeners; only a socket from the TLS listener is encrypted (#89).
-      const tls = req.socket instanceof TLSSocket ? req.socket : undefined;
-      const certificate = tls?.authorized ? tls.getPeerX509Certificate() : undefined;
       daemon.accept(ws, isLoopback(req), tls?.encrypted === true, certificate);
     });
   };
@@ -438,8 +441,10 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
   // Wait for both close callbacks before a failed startup can relinquish the Home.
   const close = async () => {
     daemon.off("thread", remember);
-    for (const client of wss.clients) client.terminate();
-    wss.close();
+    for (const server of [wss, linkWss]) {
+      for (const client of server.clients) client.terminate();
+      server.close();
+    }
     await Promise.all([server, tlsServer].filter((listener) => listener !== undefined).map((listener) =>
       new Promise<void>((done) => {
         listener.close(() => done());

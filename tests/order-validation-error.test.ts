@@ -27,7 +27,7 @@ describe("POST /api/orders validation errors are one line with bounded issues (#
     expect(body).toEqual({
       error: "bad_request",
       message: "collect: Expected 'any' | 'all'",
-      issues: [{ path: "collect", code: "invalid_enum_value", message: "Expected 'any' | 'all'" }],
+      issues: [{ path: "collect", code: "invalid_value", message: "Expected 'any' | 'all'" }],
     });
   });
 
@@ -51,7 +51,7 @@ describe("POST /api/orders validation errors are one line with bounded issues (#
     const { status, body } = await reject(d.addr, { body: "x", deadlineMs: -5, channel: "has space" });
     expect(status).toBe(400);
     expect(body.issues).toMatchObject([
-      { path: "channel", code: "invalid_string", message: "channel names use a-z, 0-9, _ and -, at most 64 chars" },
+      { path: "channel", code: "invalid_format", message: "channel names use a-z, 0-9, _ and -, at most 64 chars" },
       { path: "deadlineMs", code: "too_small" },
     ]);
     expect(body.message).toBe(body.issues.map(({ path, message }) => `${path}: ${message}`).join("; "));
@@ -139,7 +139,7 @@ describe("agent RPC validation errors are one line with issues (#391)", () => {
     expect(error?.code).toBe("bad_request");
     expect(error?.message).toBe("collect: Expected 'any' | 'all'");
     expect(error?.message).not.toContain("\n");
-    expect(error?.issues).toEqual([{ path: "collect", code: "invalid_enum_value", message: "Expected 'any' | 'all'" }]);
+    expect(error?.issues).toEqual([{ path: "collect", code: "invalid_value", message: "Expected 'any' | 'all'" }]);
     expect(await (await fetch(`http://${d.addr}/api/threads`)).json()).toEqual([]);
   });
 

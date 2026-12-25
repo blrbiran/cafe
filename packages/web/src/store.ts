@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
-import { clarificationProgress, type AgentRecord, type DaemonRecord, type RegistryDelta, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import { clarificationProgress } from "@cafe/protocol/thread-facts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link";

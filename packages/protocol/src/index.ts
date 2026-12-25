@@ -1,13 +1,17 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
+import { isOrchestratorDuty, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
 import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
+export * from "./thread-facts.ts";
 export { hubLink, type HubLink, type HubLinkInput, type RootRefusal } from "./hub-link.ts";
 
 export { DEFAULT_PORT, onlineVersions, PROTOCOL_VERSION } from "./version.ts";
 
 /** HTTP JSON envelope limit, shared by the accepting daemon and input preflight. */
 export const MAX_HTTP_JSON_BYTES = 1024 * 1024;
+/** The largest message a daemon reads from an agent, a page or anyone not known yet. Files travel over HTTP. */
+export const MAX_CLIENT_FRAME_BYTES = 16 * 1024 * 1024;
 
 export const MAX_TIMER_MS = 2_147_483_647;
 /** Keep the update drain's response allowance within the timer budget too. */
@@ -23,12 +27,6 @@ export function parseUnsignedInteger(raw: string, min: number, max = Number.MAX_
 
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
-/** Duty matching is case/whitespace insensitive everywhere (v4-13 §7); `.cafe` normalizes on read,
- * but ad-hoc teams and hand-built records must not have a second, exact-match rule (#116). */
-export function isOrchestratorDuty(duty: string | undefined): boolean {
-  return (duty ?? "").trim().toLowerCase() === "orchestrator";
-}
-
 /** The roster fields that decide a member's access (v4-24). */
 export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write"; gitTree?: boolean }
 export type MemberAccess =
@@ -572,11 +570,6 @@ export const WaitingFor = z.object({
 });
 export type WaitingFor = z.infer<typeof WaitingFor>;
 
-/** OMP handles cancellation of its own built-in ask, not a prompt belonging to other work. */
-export function isAbortableOrderPrompt(waiting: Pick<WaitingFor, "kind" | "threadId" | "orderId">, threadId: string, orderId: string | undefined): boolean {
-  return !!orderId && waiting.kind === "ask" && waiting.threadId === threadId && waiting.orderId === orderId;
-}
-
 export type CancelWaiting = Pick<WaitingFor, "title" | "since"> & { address: string; omitTerminalActionHint?: true };
 
 export const MAX_CANCEL_LINKED_WORK = 12;
@@ -948,14 +941,6 @@ export function orderDeliveryFailure(result: {
   return { code, threadId, orderId, reference, message: `Not delivered: ${decision.reason} (${reference})`, ...(next ? { next } : {}) };
 }
 
-/**
- * Round 165: the one rule for "an agent says it asks for someone, and nobody accountable vouches for
- * it". An authenticated Agent or the Home's own person sending it is not a claim to warn about.
- */
-export function relayUnverified(o: { origin?: string; via?: unknown; provenanceVerified?: boolean; personSent?: true }): boolean {
-  return (o.origin === "agent" || !!o.via) && o.provenanceVerified !== true && !o.personSent;
-}
-
 /** Round 160: how a person gets a first agent that can answer (the README quick start, in one line). */
 export const START_AGENT_NEXT = "to start one for a project, run `cafe init --yes` and then `cafe barista start` in its directory (add --agent codex or --agent claude to use those)";
 
@@ -1101,9 +1086,6 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   }),
 ]);
 
-/** #274: how much of a child's conclusion a `subthread.closed` event carries. */
-export const SUBTHREAD_REPLY_CHARS = 600;
-
 /**
  * #274: a note for a clipped child conclusion, pointing at the full text. Events written before the
  * marker existed carry exactly SUBTHREAD_REPLY_CHARS characters and no flag: they "may" be clipped.
@@ -1141,15 +1123,6 @@ export function afterCancelEventIds(
 /** An acceptance decision does not supply displayable text until its reference is resolved. */
 export function unresolvedAcceptedReply(event: ThreadEventBody): boolean {
   return event.type === "order.final-accepted" && typeof event.text !== "string";
-}
-
-export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
-  if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
-  // #319 v17 §3.B: a stored `order.final-accepted` may name its answer instead of copying it; readers
-  // are handed the hydrated event (`Store.hydrate`), so `text` is present wherever this view is kept.
-  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text ?? "", attachments: event.attachments, ...(event.resultPending ? { resultPending: true as const } : {}) };
-  if (event.type !== "order.overridden") return undefined;
-  return { type: "order.replied", agentId: event.targetAgentId, text: event.text, final: event.final, source: "operator", attachments: event.attachments };
 }
 
 export const ThreadEnvelope = z.object({
@@ -1336,20 +1309,6 @@ export type TaskStatus = z.infer<typeof TaskStatus>;
 /** `unanswered` (Round 170, #332): acknowledged, and had not answered when the turn closed `done`; a late answer turns it into `replied`. */
 export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden", "unanswered"]);
 export type TargetState = z.infer<typeof TargetState>;
-
-/**
- * #255: every Agent that took part in a Thread — who asked, who was targeted, who replied or
- * declined. Pure and derived, so the store's participant index and the Web filter agree.
- */
-export function threadParticipants(meta: Pick<ThreadMeta, "from" | "replies" | "declines">): string[] {
-  const ids = new Set<string>();
-  if (meta.from?.id) ids.add(meta.from.id);
-  // A target is only a routing candidate; it may never have answered. Participation means the
-  // Agent actually replied or declined (the issue's "initiated or replied, including decline").
-  for (const reply of meta.replies ?? []) if (reply.agentId) ids.add(reply.agentId);
-  for (const decline of meta.declines ?? []) if (decline.agentId) ids.add(decline.agentId);
-  return [...ids];
-}
 
 /**
  * #255: participants of a whole Thread across every turn. `ThreadMeta.replies`/`declines` describe
@@ -1549,41 +1508,6 @@ export const ThreadMeta = z.object({
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
 
-const working = (t: { state: TargetState; startedAt?: number }) => t.state === "acked" && t.startedAt !== undefined;
-
-/** Round 194: somebody works on the latest Order, or has answered it. A candidate that gave up does not count. */
-export function hasStarted(meta: Pick<ThreadMeta, "targetStates">): boolean {
-  return (meta.targetStates ?? []).some((t) => working(t) || t.state === "replied" || t.state === "overridden");
-}
-
-/**
- * Round 194: the latest Order waits in its member's queue and starts by itself. The one rule, for every
- * runtime. Only an Order for one member: a fan-out or a Notice ends after a short window, started or not.
- */
-export function isQueued(meta: Pick<ThreadMeta, "status" | "kind" | "mode" | "targetStates">): boolean {
-  return isOpenStatus(meta.status) && meta.kind !== "notice" && meta.mode === "unicast" &&
-    !!meta.targetStates?.some((t) => t.state === "acked") && !hasStarted(meta);
-}
-
-/** Round 194: when work on the latest Order began (the one at work now, else whoever answered). */
-export function workStartedAt(meta: Pick<ThreadMeta, "targetStates">): number | undefined {
-  const at = (meta.targetStates ?? []).filter((t) => t.startedAt !== undefined && t.state !== "declined" && t.state !== "failed").map((t) => t.startedAt!);
-  return at.length ? Math.min(...at) : undefined;
-}
-
-/** Round 194: the turns a reader sees; a request that was edited before it started is one, not two. */
-export function shownTurns(meta: Pick<ThreadMeta, "turns" | "editedTurns">): number {
-  return meta.turns - (meta.editedTurns ?? 0);
-}
-
-/** A committed answer can be visible before the Thread's turn counter catches up. */
-export function clarificationProgress(t: Pick<ThreadMeta, "clarification"> & Partial<Pick<ThreadMeta, "turns">>): "awaiting" | "accepted" | "expired" | undefined {
-  const q = t.clarification;
-  if (!q) return undefined;
-  if (q.state === "accepted" || (t.turns ?? 1) > 1) return "accepted";
-  return q.state ?? "awaiting";
-}
-
 /**
  * v4-31 (#301): how a roster's `.cafe` file differs from the running team (the last `cafe team sync`).
  * Computed by the daemon that runs the team; a `matches` drift has empty lists.
@@ -1634,21 +1558,6 @@ export function declineStartedNote(d: { unavailable?: boolean; started?: boolean
 
 /** r57: at most this many earlier-turn addresses are kept on a Thread. */
 export const MAX_EARLIER_ADDRESSES = 32;
-
-/**
- * r56: every Agent address a Thread recorded (target states, replies, declines, a follow-up's answer,
- * r57: and earlier turns), by Agent ID. Display code falls back to it when the Agent is no longer in the registry.
- */
-export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines"> & Partial<Pick<ThreadMeta, "targetStates" | "followupOutcome" | "earlierAddresses">>): Map<string, string> {
-  const out = new Map<string, string>();
-  const put = (id: string | undefined, address: string | undefined) => { if (id && address && !out.has(id)) out.set(id, address); };
-  for (const s of meta.targetStates ?? []) put(s.agentId, s.address);
-  for (const r of meta.replies ?? []) put(r.agentId, r.address);
-  for (const d of meta.declines ?? []) put(d.agentId, d.address);
-  if (meta.followupOutcome) put(meta.followupOutcome.answer.agentId, meta.followupOutcome.answer.address);
-  for (const e of meta.earlierAddresses ?? []) put(e.agentId, e.address);
-  return out;
-}
 
 /**
  * #451: the one rule for naming an agent on a Thread: its live address when it is online, else the

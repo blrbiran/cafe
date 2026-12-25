@@ -1,4 +1,4 @@
-import { isOrchestratorDuty } from "@cafe/protocol";
+import { isOrchestratorDuty } from "@cafe/protocol/thread-facts";
 import { useEffect, useState } from "react";
 import { api, type LeftoverProcess, type TeamView } from "../api.ts";
 import { stamp } from "../format.ts";
