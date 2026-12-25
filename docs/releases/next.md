@@ -21,6 +21,8 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - A request that was cancelled, replaced or answered by someone else while it waited is not started any more. This also holds for a question to several agents.
 - `cafe stats` shows waiting, first reply and work separately. "First reply" was wrong for conversations with follow-ups.
 - An edited request counts as one turn in the lists.
+- When the disk or the database refuses a write, an answer that was not saved is no longer shown as given.
+- A connector's log stays under 16 MB, with one older part beside it, like the logs of members.
 - On a conversation's Web page you can write the next question while the last one is being answered.
 - A follow-up after a cancelled question tells the agent that the question was cancelled.
 - **A restart no longer interrupts a team's goal.** When Cafe restarts (an update, a changed setting, a crash), background pi and oh-my-pi members keep their conversation, the requests they had not started, and the work they handed out. Only the step in progress fails; the front door hands out what is missing.
