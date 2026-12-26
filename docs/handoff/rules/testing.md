@@ -10,6 +10,9 @@ Part of the [handoff](../handoff.md). Read this before changing this area.
 - **A real runtime in a test gets a cold-start budget (round 54, #295).** The test home is always a cold profile (omp 19.4 once took ~12 s). Local CLI health check budget is 2 s (`LOCAL_HEALTH_TIMEOUT_MS`).
 - **Docs on `main` describe `main` (Round 166).** README, the network guide and `docs/index.html` install `@blrbiran/cafe` without a version; the packed README links to its own `v<version>` tag (`build-release.mjs`). A round that changes what people see ends with a release, so docs never describe two versions. Release notes live in `docs/releases/v<version>.md` (for `gh release create --notes-file`).
 
+- **The page is checked against a real daemon (Round 199).** `npm run check:web` (`scripts/check-web.ts`) starts a daemon in a scratch Home and walks the built page in headless Chromium. Component tests fake the daemon, so a fault between the two shows only here. Add a step for a journey that crosses both, not for what a component test can see; each step opens a fresh page.
+- **A flaky record says where (Round 199).** `tests/.flaky.jsonl` has `at` (file and line of the failure). Read it before guessing.
+
 ## Traps already found
 
 - **Round 166.** Every scratch `cafe` command needs its own `CAFE_HOME` (and a port off 4777/4778): one command without it reached the real Root and left a failed Thread there (deleted with `cafe delete`). Running `omp` once creates `~/.omp/natives`, so `~/.omp` existing proves nothing about omp use; `~/.omp/agent` does. Walk through releases with the packed tarball in a scratch prefix (`npm run release:pack`, `npm i -g --prefix`), not the linked checkout: the tarball is what people install.
@@ -61,3 +64,4 @@ Part of the [handoff](../handoff.md). Read this before changing this area.
 - **Publishing is a workflow, not a command (Round 183).** `release.yml` publishes a `v*` tag after CI and `gate:release`, once a maintainer approves the `npm` environment; it refuses when that environment has no reviewer. Run it by hand for a rehearsal. The Pi and OMP versions CI uses are in `.github/actions/agent-runtimes` only.
 - **Pre-check the ledger before asking for a retest (Round 183).** Running each open issue's own reproduction plus two or three neighbouring inputs against `main` found over a dozen gaps that the fixes' own tests had missed.
 - **A test port that is closed first and bound later comes from `tests/harness/ports.ts` (Round 187).** `listen(0)` and close hands the port back to the OS, which gives it to a test running beside it (`port … is already in use`). `freePort()` stays below the OS's own range.
+- **Only one Web build per checkout at a time (Round 199).** `test:release` and `check-machines.ts` both build it; side by side, one stops at Vite's "another build process" lock. Run them one after the other.
