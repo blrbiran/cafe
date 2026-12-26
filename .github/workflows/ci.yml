@@ -87,6 +87,20 @@ jobs:
       - uses: ./.github/actions/agent-runtimes # #473
       - run: node scripts/check-native-service.ts --real-service --runtimes pi,omp
 
+  web-page:
+    # Round 199: the page against a real daemon in a real browser (paging, a cut connection, filters).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium-headless-shell
+      - run: npm run check:web
+
   hub-follow:
     # Round 171/172 (#27): a child follows its hub's release by itself, on real releases built from this
     # commit (two scratch Homes, no service job, no model calls).
