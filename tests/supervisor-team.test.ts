@@ -245,10 +245,10 @@ describe("supervisor teams (v4-11)", () => {
     for (const dir of ["dev", "rev"]) writeFileSync(join(roster, `worktrees/${dir}/.cafe`), `name: solo-${dir}\n`);
     expect(() => sup.start({ dir: join(roster, "worktrees/rev"), access: "workspace-write" })).toThrow(/reserved by/);
     sup.dropTeamRecords(spec.name!, spec.channel);
-    expect(sup.start({ dir: join(roster, "worktrees/rev"), access: "workspace-write" })).toHaveLength(1);
-    expect(() => sup.start({ dir: join(roster, "worktrees/dev"), access: "workspace-write" })).toThrow(/dev's terminal .* is still open/);
     // Another team here may use the same member name; the open terminal is still not its member's.
     await expect(sup.syncTeam(roster, { ...spec, name: "second", channel: "second" })).rejects.toThrow(/dev's terminal .* is still open/);
+    expect(sup.start({ dir: join(roster, "worktrees/rev"), access: "workspace-write" })).toHaveLength(1);
+    expect(() => sup.start({ dir: join(roster, "worktrees/dev"), access: "workspace-write" })).toThrow(/dev's terminal .* is still open/);
     await terminal.close();
     expect(sup.start({ dir: join(roster, "worktrees/dev"), access: "workspace-write" })).toHaveLength(1);
   });

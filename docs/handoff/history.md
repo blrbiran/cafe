@@ -4,6 +4,55 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 196 — 依赖漏洞清零，每周自动检查
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 没有遗留的开发项，没有待审核的决定。测试者按下面的台账建议复验；有新问题先修。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
+
+npm 上是 0.3.0（协议 11，带有漏洞的 zod 3），Round 187 到本轮的改动都不在其中。源码是协议 13、schema 15，本轮未变。未修改外部台账。
+
+**本轮改了什么。**
+
+- zod 3 升到 4.6.7，消除高危漏洞 GHSA-mrhx-c7xc-m3w5。以前一条 8 MB 的恶意消息会占用约 1.5–1.8 GB 内存，更大的会让进程崩溃。只有持有令牌的机器或本机程序能触发，因为令牌先于内容检查。解析一条事件从约 1.6 微秒降到 0.2 微秒，模块加载多约 25 毫秒。
+- agent 或网页的一条请求最大 8 MB，超过就返回 `too_large`，连接不断；没有客户端证书的连接超过 16 MB 会被断开（以前是 `ws` 默认的 100 MB）。
+- 校验报错改成给人看的写法，例如 `Must be at least 1`。`--json` 里的 `issues[].code` 换成 zod 4 的名字，例如 `invalid_value`。
+- 网页不再打包 zod：JS 从 566 KB 减到约 479 KB。
+- 占用中的文件锁不会再因垃圾回收而悄悄释放。正式代码没有触发过，是测试暴露的。
+- Connector 日志转存时保留最后 64 KB，状态和最近的错误不会短暂丢失。这是 Round 195 带来的问题。
+- Vite 6 升到 8，React 插件升到 6，esbuild 升到 0.28。
+- 新增 `.github/workflows/audit.yml`：每周查全部依赖，有高危就失败并由 GitHub 通知。不影响推送。
+
+规则在 [`rules/core.md`](rules/core.md)、[`rules/network.md`](rules/network.md) 和 [`rules/clients.md`](rules/clients.md)。
+
+**决定。** 维护者在 2026-12-25 选了：升级 zod、每周检查、升级 Web 构建工具、付费模型各跑一次。`semver` 的中危告警来自开发用的 pi 包，要等 pi 更新，不处理。
+
+**验证。**
+
+- 真实付费模型（zod 4）：由 `magpie/group/smart` 决定的路由一次，选对了成员；pi、omp、Codex 各答对一次；Claude Code 收到问题后以“不是国际象棋开局的问题”拒答，因为测试给它的介绍就是这样写的，所以没有验证它的正常答复。没有取得花费金额。
+- 上面的付费运行在代码评审修正之前；之后只改了超大请求的处理、校验报错的文字和每周检查的范围。
+- 独立代码评审 4 条，处理了 3 条半：明文网络上超大消息会让机器之间的连接一直断开、每周检查漏了 pi 依赖、超大答复没有说明原因，都已修；重复的报错已去掉，`z.union` 里的错误位置不如以前具体，没有处理，因为不影响 HTTP 和 `cafe ask` 的输入。
+- 评审用约 10 万个输入对比了 zod 3 和 4：都接受的值，结果完全一样。只有超过 2^53 的整数等不合理的值现在会被拒绝。
+- 全量 3394 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、真实浏览器打开首页且控制台无报错、Claude Code 插件 12/12、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
+- 没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
+
+**需要人处理。**
+
+- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
+- 真实 Discord 测试需要维护者的 bot token。
+- 实体机上的三项检查（§6）。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#482｜继续未决，不改代码。旧统计行约 2026-12-25 自然过期。之后在测试机上看一次 cafe stats，旧的 tester@host 行消失即可关闭。注意 cafe stats 的时间一行换了写法，现在是等待、首次答复、工作三个平均值。
+#552｜建议改判据后复验，通过即关闭。新判据：pi 或 oh-my-pi 前台在目标进行中收到不紧急的新需求，会话显示“排队中”；期间问进度立即有答案；目标结束后该需求自动开始，在原会话里给出普通回复，全程不用人提醒；取消后不再执行；在网页会话里点“修改排队中的需求”，或用 cafe ask --thread <会话> --replace "<新需求>"，只执行新的内容，附件保留，会话标题变成新的，轮次仍算一轮；修改时它已经开始，网页会说明没有修改并保留你写的文字；目标进行中执行 cafe daemon restart，排队的需求仍会完成；cafe team stop 后，排队的需求立即失败并写明没有开始。新增：Codex、Claude Code 和 cafe serve 正忙时，后来的需求同样显示“排队中”，可以修改，“处理中”的计时从真正开始算起。原生需求条目、优先级和自动抢占不采纳。追问不排队，等上一问回答后再发，网页上可以先写好。
+#553｜台账里已按“决定不改”关闭。建议重新打开并收窄范围，复验后关闭。新判据：后台成员用 node 等启动一个服务后停止该成员，cafe team stop 的输出列出该服务的进程号、程序名、成员和启动时间，之后 cafe doctor 和团队页仍能看到；cafe barista stop 对单独的 agent 同样如此；Cafe 不结束它，也不给结束命令；oh-my-pi 的共用后台服务不出现在列表里。临时角色和预览实例的管理不采纳。
+归档文件｜expunged-closed-20261221-r198.md 和 issue-20261119.archive.md 不会找回来了。issuemd check 的 W278 警告由此而来，可以用 issuemd sync FILE --archive-lost --dry-run 预览后处理，不影响未关闭的条目。
+```
+
 ### Round 195 — 写入失败不留痕迹，Connector 日志有上限
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。

@@ -34,8 +34,18 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **Cafe shows what stopped agents left running**, such as a preview server that still holds a port: when a command stops, syncs, moves or removes a team or stops an agent, and at any time in `cafe doctor`. The Teams page shows them for its team. It does not end these programs, because someone may be using one, and it cannot see every program.
 - **Every setting that waits for a restart is shown** by `cafe config diff` and on the Settings page.
 - **A lost or damaged operator key no longer keeps the daemon down.** Restore the file, or run `cafe operator rotate --reset --yes`. A key file whose permissions let other users in is tightened and still counts.
+- **A piece of work keeps one conversation.** A retry, a fix after review or a hand-over continues the linked conversation of that piece, also when a later request asks for it. It shows who has the piece and what happened before, and the next member gets that history. Before, each attempt was a new linked task without it. From a shell: `cafe ask --delegate --thread <linked thread> --parent-thread <thread>`.
+- **Two requests can go on side by side.** A pi or oh-my-pi front door gives an independent request to a developer who is free and has a directory of its own, instead of queueing it, and has the merged result tested.
+- **After more work, a request needs a new report.** A task no longer reads as done because of a report from before the last round.
+- **You can change a member between terminal and background, move it or remove it.** Cafe only asks you to close its terminal if that is still open, and names the process.
+- **Lists and conversations name who has each request**, such as "dev2 is working" or "Queued · dev starts it by itself". `cafe threads --status queued` lists the waiting ones, and `cafe thread` says it too.
+- **The conversation page is much shorter.** The status is in one place, Answers holds only answers, linked tasks are folded until one needs you, and a long request shows its first lines with **Show all**.
+- **Choosing an agent on the Web opens its team's channel with that agent's conversations**; choosing a team opens its channel. An empty filtered list says what is filtered.
 
 ## Removed
+
+- `cafe team release-tui`, `cafe team paths --stale` and `/api/team-tui-reservations`: there is nothing to release by hand any more.
+- The totals of failed and finished conversations in `cafe team status`.
 
 - `cafe serve --preset` and `--write`. Use `cafe barista start --agent codex` or `--agent claude`; `cafe serve --exec "<command>"` stays for your own command.
 - `cafe ask --escalate`. To ask who sent you an Order, put the question in your reply, or use `cafe_ask` with `escalate: true` in pi and oh-my-pi.
