@@ -1,13 +1,20 @@
 import type { ReactNode } from "react";
 import type { AgentRecord } from "@cafe/protocol";
 import { useT } from "../i18n.ts";
-import { clockHM } from "../format.ts";
+import { clockHM, useNow } from "../format.ts";
 import type { Tone } from "./tone.ts";
 export type { Tone } from "./tone.ts";
 
 
 export function Dot({ tone }: { tone?: Tone }) {
   return <span className="dot" data-dot={tone} aria-hidden="true" />;
+}
+
+/** Time since `since`. Only this re-renders each second, not the card or page around it (#33). */
+export function ElapsedText({ since }: { since: number }) {
+  const t = useT();
+  const now = useNow(1_000);
+  return <>{t.dur(now - since)}</>;
 }
 
 /** A status pill: dot + plain-language text, coloured by tone. */

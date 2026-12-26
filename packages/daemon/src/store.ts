@@ -1502,13 +1502,13 @@ export class Store {
     return this.hydrateAll(envelopesOf(rows));
   }
 
-  /** The thread id a journal path names, or undefined when it names none. */
   /** The Thread that holds this Order here. */
   threadIdOfOrder(orderId: string): string | undefined {
     const row = this.db.prepare("SELECT thread_id AS id FROM events WHERE order_id = ? AND type IN ('order.created', 'order.replaced') LIMIT 1").get(orderId) as { id: string } | undefined;
     return row?.id;
   }
 
+  /** The thread id a journal path names, or undefined when it names none. */
   threadIdOf(file: string): string | undefined {
     return this.fileThreadId(file);
   }

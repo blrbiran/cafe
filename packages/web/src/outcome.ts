@@ -1,6 +1,6 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
 import type { AgentRecord, ThreadMeta, WaitingFor } from "@cafe/protocol";
-import { clarificationProgress, isAbortableOrderPrompt, isQueued, recordedAddresses, relayUnverified, workStartedAt } from "@cafe/protocol/thread-facts";
+import { clarificationProgress, holders, isAbortableOrderPrompt, isQueued, recordedAddresses, relayUnverified, workStartedAt } from "@cafe/protocol/thread-facts";
 import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
@@ -133,18 +133,52 @@ export function askerOf(
   return { who: partyLabel(source.from, agents), verb: followUp ? t.followUpLabel : t.askedVerb };
 }
 
-/** Whoever has the running request now. It may have gone to the next candidate, so its first targets are not enough. */
-export function holders(meta: ThreadMeta, targets: string[]): string[] {
-  const now = (meta.targetStates ?? []).filter((t) => t.state === "acked").map((t) => t.agentId);
-  return now.length ? now : targets;
+/** The names of the members, each once, in plain words. */
+const namesOf = (t: Dict, agents: Record<string, AgentRecord>, meta: ThreadMeta) => (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
+
+/** Whether this member waits at a dialog in its terminal, so it is not at work on the latest Order. */
+function atDialog(agent: AgentRecord | undefined, meta: ThreadMeta): boolean {
+  if (!agent) return false;
+  const prompt = reportedTerminalWait(agent);
+  if (prompt?.threadId !== meta.threadId) return !!prompt;
+  return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
+}
+
+/**
+ * Who has the latest, open Order and what they do with it: the one text for the list, the search
+ * results and the conversation page. `now` absent leaves the time out, for a caller that ticks it.
+ */
+export function openOutcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: Pick<LiveTurn, "startedAt" | "targets"> | undefined, now?: number): { tone: Tone; text: string } {
+  const names = namesOf(t, agents, meta);
+  const at = live?.targets ? { ...meta, targets: live.targets } : meta;
+  if (meta.status === "routing" || at.targets.length === 0) return { tone: "info", text: t.routing };
+  const who = holders(at);
+  if (meta.status === "delivering") return { tone: "info", text: t.delivering(names(who)) };
+  // r55 (v4-25): a member waiting at a dialog in its terminal is not working on this task, and one
+  // that already answered or declined is not what this task waits on.
+  const waiting = at.targets.filter((id) => atDialog(agents[id], meta) && !meta.replies.some((r) => r.agentId === id) && !meta.declines.some((d) => d.agentId === id));
+  if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
+  if (isQueued(meta)) return { tone: "info", text: t.queuedAt(names(who)) };
+  const since = openSince(meta, live);
+  return { tone: "info", text: t.working(names(who), now !== undefined && since ? t.dur(now - since) : undefined) };
+}
+
+/** When the work on the latest, open Order began, or the Order itself while nobody has started. */
+export function openSince(meta: ThreadMeta, live: Pick<LiveTurn, "startedAt"> | undefined): number | undefined {
+  return workStartedAt(meta) ?? turnStart(meta, live);
+}
+
+function turnStart(meta: ThreadMeta, live: Pick<LiveTurn, "startedAt"> | undefined): number | undefined {
+  return live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
 }
 
 /**
  * The one-line outcome of a Thread's latest turn, in plain language.
- * `live` supplies the turn start (for follow-ups) and the current targets. `mine`: a question here
- * is this viewer's to answer (its inbox lists it), so "your answer" is true.
+ * `live` supplies the turn start (for follow-ups) and the current targets. `now` absent leaves the
+ * time of running work out. `mine`: a question here is this viewer's to answer (its inbox lists it),
+ * so "your answer" is true.
  */
-export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number, mine = false): { tone: Tone; text: string } {
+export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: Pick<LiveTurn, "startedAt" | "targets"> | undefined, now?: number, mine = false): { tone: Tone; text: string } {
   const question = meta.turns === 1 ? clarificationOutcome(t, meta, mine) : undefined;
   if (question) return question;
   if (meta.openQuestions) return { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
@@ -156,8 +190,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     return { tone: "warn", text: done ? t.taskAwaitingReportDone : t.taskAwaitingReport };
   }
   if (meta.taskStatus === "unknown") return { tone: "warn", text: t.taskStatusUnknown };
-  const startedAt = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
-  const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
+  const startedAt = turnStart(meta, live);
+  const names = namesOf(t, agents, meta);
   switch (bucketOf(meta)) {
     case "waiting_host": {
       const m = meta.mirror!;
@@ -165,24 +199,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
         ? { tone: "warn", text: t.mirrorSetAside }
         : { tone: "warn", text: t.mirrorWaiting(m.owner) };
     }
-    case "active": {
-      const targets = live?.targets ?? meta.targets;
-      if (meta.status === "routing" || targets.length === 0) return { tone: "info", text: t.routing };
-      if (meta.status === "delivering") return { tone: "info", text: t.delivering(names(targets)) };
-      // r55 (v4-25): a target waiting at a dialog in its terminal is not working on this task.
-      // Review r55: a target that already answered or declined is not what this task waits on.
-      const waiting = targets.filter((id) => {
-        const agent = agents[id];
-        if (!agent || meta.replies.some((r) => r.agentId === id) || meta.declines.some((d) => d.agentId === id)) return false;
-        const prompt = reportedTerminalWait(agent);
-        if (prompt?.threadId !== meta.threadId) return !!prompt;
-        return projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input";
-      });
-      if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-      if (isQueued(meta)) return { tone: "info", text: t.queuedAt(names(holders(meta, targets))) };
-      const since = workStartedAt(meta) ?? startedAt;
-      return { tone: "info", text: t.working(names(holders(meta, targets)), since ? t.dur(now - since) : "…") };
-    }
+    case "active":
+      return openOutcome(t, meta, agents, live, now);
     case "answered": {
       if (followupAnswer(meta)) return { tone: "warn", text: t.followupNotDelivered };
       const report = currentReport(meta);
@@ -201,9 +219,13 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
       return { tone: "warn", text: t.taskAwaitingReportDone };
     case "expired":
       return { tone: "warn", text: t.clarificationExpired };
-    case "unanswered":
+    case "unanswered": {
       if (meta.declines.length > 0 && meta.declines.every((d) => d.unavailable)) return { tone: "warn", text: unavailableText(t, meta.declines, names) };
+      // `collect: all`: nobody spoke before the deadline, which is not a refusal (v4-11).
+      const silent = (meta.targetStates ?? []).filter((s) => s.state === "skipped").length;
+      if (!meta.declines.length && silent) return { tone: "info", text: t.skipped(silent) };
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
+    }
   }
 }
 

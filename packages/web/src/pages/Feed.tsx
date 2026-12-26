@@ -1,15 +1,14 @@
-import { projectWorkState } from "@cafe/protocol/work-state";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ThreadMeta } from "@cafe/protocol";
-import { isOrchestratorDuty, isQueued, shownTurns, workStartedAt, threadParticipants } from "@cafe/protocol/thread-facts";
+import { isOrchestratorDuty, shownTurns, threadParticipants } from "@cafe/protocol/thread-facts";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
-import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
+import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, openSince, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddressFormatter, agentLabel, memberLabel } from "../display.ts";
 import { hashFor, navigate, type Filter } from "../route.ts";
 import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
-import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
+import { ElapsedText, Empty, PageHeader, Pill } from "../ui/bits.tsx";
 import { ChannelManager } from "../ui/ChannelManager.tsx";
 
 // The base `label` is a column (styles.css, unlayered); the filter row needs it inline.
@@ -287,13 +286,6 @@ function Highlight({ text, q }: { text: string; q: string }) {
   return <>{parts}</>;
 }
 
-/** The only part of an in-progress card that changes every second (#33). */
-function ElapsedText({ since }: { since: number }) {
-  const t = useT();
-  const now = useNow(1_000);
-  return <>{t.dur(now - since)}</>;
-}
-
 function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) {
   const channel = useStore((s) => s.channel);
   const t = useT();
@@ -317,42 +309,9 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   const report = historical ? undefined : currentReport(meta);
   const latest = meta.replies.at(-1);
   const ask = askerOf(t, meta, false, agents);
-  const started = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
-  const end = bucket === "answered" && !historical ? (report?.at ?? first?.at ?? meta.closedAt) : undefined;
-  const timing =
-    bucket === "active"
-      ? started
-        ? <ElapsedText since={workStartedAt(meta) ?? started} />
-        : undefined
-      : bucket === "answered" && started && end
-        ? t.dur(end - started)
-        : undefined;
-  // v4-25: a member of this running task is waiting at a dialog in its terminal: say so instead of
-  // "in progress", which reads as the member working.
-  const waitingMember = bucket === "active" ? Object.values(agents).find((agent) =>
-    projectWorkState(agent, { threadId: meta.threadId, orderId: meta.orderId, open: true }).kind === "waiting-input") : undefined;
-  const status =
-    waitingMember
-      ? { tone: "warn" as Tone, text: t.waiting }
-      : bucket === "waiting_host"
-      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now, mine).text }
-      : meta.taskStatus === "working"
-      ? { tone: "info" as Tone, text: t.taskWorking }
-      : meta.taskStatus === "awaiting_report"
-        ? outcome(t, meta, agents, undefined, now, mine)
-        : meta.taskStatus === "unknown"
-          ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
-          : bucket === "active"
-            ? { tone: "info" as Tone, text: isQueued(meta) ? t.statusQueued : t.statusWorking }
-            : bucket === "answered" && historical
-              ? { tone: "warn" as Tone, text: t.followupNotDelivered }
-              : bucket === "answered" && meta.replies.some((reply) => reply.source === "operator")
-                ? { tone: "warn" as Tone, text: t.operatorOverride(t.list(meta.replies.filter((reply) => reply.source === "operator").map((reply) => whoAddress(reply.agentId, agents, meta)))) }
-              : bucket === "answered"
-                ? { tone: "ok" as Tone, text: t.statusAnswered }
-                : bucket === "cancelled"
-                  ? { tone: undefined, text: t.statusCancelled }
-                  : { tone: (meta.declines.length ? "warn" : "danger") as Tone, text: t.statusUnanswered };
+  // The one text of the list and the page (#566): it names who has the request. Only its time ticks here.
+  const status = outcome(t, meta, agents, live, undefined, mine);
+  const since = bucket === "active" ? openSince(meta, live) : undefined;
   const preview = historical
     ? plain(followupPreviewText(historical))
     : report
@@ -382,7 +341,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
       }}
       className={`card flex cursor-pointer flex-col gap-1.5 px-3.5 py-2.5 transition-colors hover:border-line-strong ${bucket === "active" ? "card-live" : ""} ${bucket === "waiting_host" ? "border-dashed" : ""}`}
     >
-      <div className="flex items-center justify-between gap-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
         <div className="flex min-w-0 items-center gap-1.5 text-muted">
           <span className="mono truncate text-fg">{ask.who}</span>
           <span>{ask.verb}</span>
@@ -390,9 +349,9 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
           {shownTurns(meta) > 1 && <span>· {t.turns(shownTurns(meta))}</span>}
           {meta.attachments?.length ? <span>· 📎 {meta.attachments.length}</span> : null}
         </div>
-        <div className="flex flex-none items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2">
           <Pill tone={status.tone}>{status.text}</Pill>
-          {timing && <span className="mono text-muted">{timing}</span>}
+          {since !== undefined && <span className="mono flex-none text-muted"><ElapsedText since={since} /></span>}
         </div>
       </div>
       <div className="clamp2 text-[15px] font-semibold leading-snug text-fg-strong">{meta.summary || "—"}</div>
