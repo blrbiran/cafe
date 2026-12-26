@@ -226,16 +226,16 @@ describe("v4-31 helpers", () => {
     expect(matched).toHaveLength(1);
     expect(matched[0]).toMatchObject({ name: "team restore", level: "warn", detail: expect.stringContaining("stopped by you: manual") });
   });
-  it("only suggests restarting the members whose restoration a terminal reservation blocked", () => {
+  it("only suggests restarting the members whose restoration an open terminal blocked", () => {
     const roster = { ...synced("/blocked team", "blocked"), desired: ["writer", "tester", "healthy"], stopped: ["manual"],
-      restoreFailures: [{ code: "terminal_reservation" as const, blocker: "terminal", members: ["writer", "tester"] }] };
+      restoreFailures: [{ code: "terminal_open" as const, blocker: "terminal", members: ["writer", "tester"] }] };
     const [check] = teamRosterChecks([roster]);
     expect(check?.next).toContain("cafe team start --dir '/blocked team' -- 'writer' 'tester'");
     expect(check?.next).not.toMatch(/\b(manual|healthy)\b/);
   });
   it("never suggests starting the whole team for a restore warning with no affected members", () => {
     const roster = { ...synced("/blocked", "blocked"), stopped: ["manual"],
-      restoreFailures: [{ code: "terminal_reservation" as const, members: [] }] };
+      restoreFailures: [{ code: "terminal_open" as const, members: [] }] };
     expect(teamRosterChecks([roster])[0]?.next).not.toContain("cafe team start");
   });
   it("reports the local sync fence even when all applied members are stopped", () => {
@@ -246,7 +246,7 @@ describe("v4-31 helpers", () => {
     }]);
   });
   it("retries a blocked sync with sync itself, not a fenced team start or relocation", () => {
-    for (const code of ["terminal_reservation", "directory_unavailable"] as const) {
+    for (const code of ["terminal_open", "directory_unavailable"] as const) {
       const roster = { ...synced("/blocked", "blocked"), desired: ["writer"],
         syncRecovery: { state: "blocked" as const, reason: { code }, members: ["writer"] } };
       const [check] = teamRosterChecks([roster]);

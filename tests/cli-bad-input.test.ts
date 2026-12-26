@@ -31,7 +31,7 @@ describe("CLI input errors", () => {
     const run = runner(tempDir(cleanup));
     const all = await Promise.all([
       ["channel", "hide", ""], ["channel", "unhide", " "], ["channel", "threads", ""], ["team", "revoke-path", ""],
-      ["team", "release-tui", "", "--closed"], ["thread", ""],
+      ["thread", ""],
       // An option given empty is not an option left out: `--to ""` used to go to whoever the router chose.
       ["ask", "hi", "--to", ""], ["ask", "hi", "--thread", " "], ["inbox", "--as", ""], ["threads", "--channel", ""], ["search", "x", "--channel", ""],
       ["cancel", "t", "--order", ""], ["thread", "t", "--download", "a", "--out", " "], ["team", "start", ""], ["init", "x", "-y", "--name", ""],

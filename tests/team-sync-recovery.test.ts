@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,7 +182,7 @@ describe("team sync recovery", () => {
     const states = readState(home, "team-sync.json") as Record<string, any>;
     const state = Object.values(states)[0]!;
     state.stopped = [];
-    state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: state.committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [] };
+    state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: state.committedHash, phase: "committing", affectedGroups: [] };
     state.pendingSpec = configured;
     writeState(home, "team-sync.json", states);
     writeState(home, "baristas.json", []);
@@ -204,7 +204,7 @@ describe("team sync recovery", () => {
     const key = Object.keys(states)[0]!;
     const saved = states[key]!;
     saved.stopped = ["two"];
-    saved.intent = { rosterRootId: saved.rosterRootId, fromPath: key, committedHash: saved.committedHash, targetHash: saved.committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [] };
+    saved.intent = { rosterRootId: saved.rosterRootId, fromPath: key, committedHash: saved.committedHash, targetHash: saved.committedHash, phase: "committing", affectedGroups: [] };
     let stop: (() => Promise<unknown>) | undefined;
     if (state === "waiting") {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
@@ -259,16 +259,6 @@ describe("team sync recovery", () => {
     expect(Object.values(state)[0]!.stopped).toContain("one");
   });
 
-  it("keeps TUI directory reservations stale when the roster becomes invalid", () => {
-    const { roster, makeSupervisor } = fixture();
-    const supervisor = makeSupervisor();
-    supervisor.commitRosterWriteScopes(roster, rosterSpec([{ ...member("human", "one"), mode: "tui" }]));
-    expect(supervisor.staleTuiReservations()).toEqual([]);
-
-    supervisor.markRosterTuiReservationsStale(roster);
-    expect(supervisor.staleTuiReservations()).toMatchObject([{ member: "human", path: realpathSync(join(roster, "one")) }]);
-  });
-
   it("does not commit or restart a replacement when the roster snapshot changes during stop", async () => {
     const { home, roster, makeSupervisor } = fixture();
     const supervisor = makeSupervisor();
@@ -317,7 +307,7 @@ describe("team sync recovery", () => {
     const livePid = supervisor.list()[0]?.pid!;
     const states = readState(home, "team-sync.json") as Record<string, any>;
     const state = Object.values(states)[0]!;
-    state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: "pending", phase: "stop-pending", affectedGroups: [{ member: "one", pid: livePid, startedAt: "unavailable" }], staleTuiReservationIds: [] };
+    state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: "pending", phase: "stop-pending", affectedGroups: [{ member: "one", pid: livePid, startedAt: "unavailable" }] };
     state.pendingSpec = rosterSpec([{ ...member("one", "one"), access: "read-only", agent: "claude" }]);
     writeState(home, "team-sync.json", (states));
     const updated = state.pendingSpec as TeamSpec;

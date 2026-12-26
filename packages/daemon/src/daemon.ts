@@ -1974,6 +1974,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           claim.agentId = record.agentId;
           peer.meta.terminalClaim = key;
         }
+        const terminalOf = local && teamKey && record.mode === "tui" && record.pid ? this.rosterOwnerOf(teamKey) : undefined;
+        if (terminalOf) this.supervisor?.terminalOpened(terminalOf, record.member ?? record.name, record.pid!);
         this.publishAgents([record]);
         this.learnTeam(record);
         this.log(`registered ${record.address} (${identity.mode}, ${identity.role})`);
@@ -2780,7 +2782,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) for (const child of this.children.values()) if (child !== from) child.notify(Methods.teamUpsert, { team: next });
   }
 
-  quarantineTeamRoster(rosterDir: string): string[] {
+  quarantineTeamRoster(rosterDir: string): void {
     const canonical = canonicalPathOrMissing(rosterDir);
     const owners = this.rosterOwners();
     const affected = new Set<string>();
@@ -2797,7 +2799,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     for (const key of affected) this.store.setKv(`team-tui-launches:${key}`, []);
-    return this.supervisor?.markRosterTuiReservationsStale(canonical) ?? [];
   }
 
   quarantineTeamMember(rosterDir: string, memberName: string): void {
@@ -2861,6 +2862,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const memberName = identity.member ?? identity.name;
     const member = roster?.members.find((entry) => entry.name === memberName);
     if (identity.mode !== "tui" && member?.mode !== "tui") return;
+    // #558: whether its directory is free again is read from the process.
+    if (identity.mode === "tui" && member && !identity.pid) throw new RpcError("bad_request", "a team member's terminal must send its process ID; restart the session to load the current Cafe extension");
     if (!roster?.authoritative || roster.removed) {
       throw new RpcError("team_not_published", "publish this team with cafe team sync before opening its terminal session");
     }
@@ -3247,6 +3250,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A member a person connected by hand has no worker to stop.
       for (const record of live) this.dropAgent(record.agentId);
       sup?.dropTeamRecords(teamName, channel);
+      // A team that was only published has no sync record. Another team may live in the directory by now.
+      const inUse = new Set(Object.values(this.rosterOwners()).map(canonicalPathOrMissing));
+      sup?.releaseRosterScopes([...dirs].filter((dir) => !inUse.has(dir)));
       this.removingTeams.delete(key);
       return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0), rosterDirs: [...dirs] };
     };

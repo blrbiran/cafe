@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 
 // Copied from ccloop src/ownership/ownerLiveness.ts (parseLstartUtc, readProcessStart).
@@ -16,19 +16,40 @@ export function parseLstartUtc(text: string): number | null {
   return Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5])) / 1000;
 }
 
+const startCommand = (pid: number) => ["/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+  encoding: "utf8" as const,
+  env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+  timeout: 1_000,
+  maxBuffer: 16 * 1024,
+}] as const;
+
 /** The process's start time as `ps` prints it (read under TZ=UTC LC_ALL=C), or null when it is gone/unreadable. */
 export async function readProcessStart(pid: number): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
-      timeout: 1_000,
-      maxBuffer: 16 * 1024,
-    });
-    const text = stdout.trim();
-    return text === "" ? null : text;
+    return (await execFileAsync(...startCommand(pid))).stdout.trim() || null;
   } catch {
     return null;
+  }
+}
+
+/** The same where the answer decides something that must not be interleaved. It blocks for some milliseconds. */
+export function readProcessStartSync(pid: number): string | null {
+  try {
+    const [file, args, options] = startCommand(pid);
+    return execFileSync(file, args, { ...options, stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a process with this ID exists. Not being allowed to signal it means that it does. */
+export function processExists(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 

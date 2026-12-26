@@ -73,7 +73,9 @@ export async function startDaemon(host: string, opts: Partial<RunOptions> & { co
 }
 
 export function identity(name: string, extra: Partial<AgentIdentity> = {}): AgentIdentity {
-  return { name, description: "", tags: [], scope: [], role: "barista", concurrency: 1, mode: "headless", cwd: "/tmp", ...extra };
+  return { name, description: "", tags: [], scope: [], role: "barista", concurrency: 1, mode: "headless", cwd: "/tmp",
+    // A terminal session always names its process; this test's own stands for it.
+    ...(extra.mode === "tui" ? { pid: process.pid } : {}), ...extra };
 }
 
 /** A scripted Barista. `behave` decides what to do with each Order. */

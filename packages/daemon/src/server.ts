@@ -1283,15 +1283,13 @@ const ROUTES: Route[] = [
       const targetHash = createHash("sha256").update(readFileSync(file)).digest("hex");
       const result = await daemon.relocateTeam(oldRoot, newRoot, targetSpec, targetHash);
       if (!result.relocated) return send(res, 409, { error: "stop_pending", pending: result.pending });
-      return send(res, 200, { ...result, staleTuiReservations: daemon.supervisor?.staleTuiReservations().filter((entry) => entry.rosterDir === oldRoot) ?? [] });
+      return send(res, 200, { ...result, openTerminals: daemon.supervisor?.leftTerminals(newRoot) ?? [] });
     } catch (err) {
       if (err instanceof RpcError) throw err;
       throw new RpcError("conflict", (err as Error).message);
     }
   } },
   { method: "DELETE", path: /^\/api\/team-paths\/([a-zA-Z0-9-]+)$/, handler: teamPathGrants },
-  { method: "DELETE", path: /^\/api\/team-tui-reservations\/([a-zA-Z0-9-]+)$/, handler: teamPathGrants },
-  { method: "GET", path: "/api/team-tui-reservations", handler: teamPathGrants },
   { method: "GET", path: "/api/team-paths", handler: teamPathGrants },
   { method: "POST", path: "/api/team-paths", handler: teamPathGrants },
   // The only sync: applies the file, or with dryRun says what would change. A file that cannot be read
@@ -1573,24 +1571,14 @@ const ROUTES: Route[] = [
 ];
 
 /**
- * Team path grants and stale terminal reservations: one operator-only handler behind five routes
+ * Team path grants: one operator-only handler behind three routes
  * (it was one combined branch; the shared operator check and error mapping stay together).
  */
 async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): Promise<unknown> {
   const revokeGrant = m === "DELETE" ? /^\/api\/team-paths\/([a-zA-Z0-9-]+)$/.exec(path) : null;
-  const releaseTui = m === "DELETE" ? /^\/api\/team-tui-reservations\/([a-zA-Z0-9-]+)$/.exec(path) : null;
-  if (revokeGrant || releaseTui) daemon.assertSupervisorReady();
+  if (revokeGrant) daemon.assertSupervisorReady();
   requireOperator(daemon, req, "team path grants require the local operator credential");
   try {
-    if (releaseTui || path === "/api/team-tui-reservations") {
-      const supervisor = daemon.supervisor;
-      if (!supervisor) throw new RpcError("unavailable", "barista supervisor disabled");
-      if (releaseTui) {
-        if (!supervisor.releaseTuiReservation(releaseTui[1]!)) throw new RpcError("not_found", "no matching stale terminal reservation");
-        return send(res, 200, { released: true });
-      }
-      return send(res, 200, supervisor.staleTuiReservations());
-    }
     if (revokeGrant) return send(res, 200, daemon.revokeTeamPath(revokeGrant[1]!));
     if (m === "GET") {
       const dir = url.searchParams.get("rosterDir");

@@ -63,7 +63,11 @@ team:
       const c = new CafeClient({ daemon: d.addr, token: "t0k" });
       cleanup.push(() => c.close());
       const hash = memberLaunchHash(dir, spec, spec.members.find((m) => m.name === name)!);
-      expect(await c.connect({ ...member(name, dir), mode: "tui", cwd, memberLaunchHash: hash })).toMatchObject({ member: name, status: "idle" });
+      const terminal = { ...member(name, dir), mode: "tui" as const, cwd, memberLaunchHash: hash };
+      await expect(c.connect(terminal)).rejects.toThrow(/must send its process ID/);
+      expect(await c.connect({ ...terminal, pid: process.pid })).toMatchObject({ member: name, status: "idle" });
+      // #558: whether the directory is free again is read from this process.
+      expect(readState(home, "team-write-scopes.json")).toContainEqual(expect.objectContaining({ member: name, terminals: [expect.objectContaining({ pid: process.pid })] }));
     }
     const start = await post(false);
     expect(await start.json()).toMatchObject([{ member: "mon" }]);
@@ -84,7 +88,7 @@ team:
     const publish = () => d.daemon.publishRoster(d.home, readCafeFile(join(d.home, ".cafe")).team!);
     const launch = (registeredCwd: string) => {
       const spec = readCafeFile(join(d.home, ".cafe")).team!;
-      return { ...member("orch", d.home), mode: "tui" as const, cwd: registeredCwd, memberLaunchHash: memberLaunchHash(d.home, spec, spec.members[0]!) };
+      return { ...member("orch", d.home), mode: "tui" as const, pid: process.pid, cwd: registeredCwd, memberLaunchHash: memberLaunchHash(d.home, spec, spec.members[0]!) };
     };
     const make = () => {
       const c = new CafeClient({ daemon: d.addr });

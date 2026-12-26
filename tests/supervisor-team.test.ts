@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -51,6 +52,15 @@ const team: TeamSpec = {
     { name: "human", duty: "reviewer", description: "", tags: [], scope: [], mode: "tui", dir: "." },
   ],
 };
+
+/** A process that stands for an open terminal. `close` ends it as a person would, and waits until it is gone. */
+function openTerminal(): { pid: number; close(): Promise<void> } {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  const close = async () => { child.kill("SIGKILL"); await gone; };
+  cleanup.push(close);
+  return { pid: child.pid!, close };
+}
 
 function nestedTerminals(roster: string): TeamSpec {
   mkdirSync(join(roster, "worktrees/dev/deeper"), { recursive: true });
@@ -140,20 +150,107 @@ describe("supervisor teams (v4-11)", () => {
     expect(() => sup.commitRosterWriteScopes(other, { ...spec, name: "other", members: [spec.members[0]!] })).toThrow(/overlap/);
   });
 
-  it("lets a team remove a nested TUI member while reserving its former worktree until released", () => {
+  it("lets a team remove a nested terminal member, and keeps its worktree only while the terminal is open", async () => {
     const { home, roster } = setup();
     const spec = nestedTerminals(roster);
     const sup = supervisor(home);
     sup.commitRosterWriteScopes(roster, spec);
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "dev", terminal.pid);
     const remaining = { ...spec, members: spec.members.filter((member) => member.name !== "dev") };
     sup.commitRosterWriteScopes(roster, remaining);
     sup.commitRosterWriteScopes(roster, remaining);
-    const [retired] = sup.staleTuiReservations();
-    expect(retired).toMatchObject({ member: "dev", path: realpathSync(join(roster, "worktrees/dev")) });
-    expect(() => sup.commitRosterWriteScopes(roster, spec)).toThrow(/overlap/);
-    expect(sup.releaseTuiReservation(retired!.reservationId)).toBe(true);
+    const path = realpathSync(join(roster, "worktrees/dev"));
+    expect(sup.leftTerminals(realpathSync(roster))).toEqual([{ member: "dev", path, pid: terminal.pid }]);
+    const other = { ...spec, members: [...remaining.members, { ...spec.members[1]!, name: "dev2" }] };
+    expect(() => sup.commitRosterWriteScopes(roster, other)).toThrow(`dev's terminal (process ${terminal.pid}) is still open in ${path}`);
+    // The same member takes its own place again.
     sup.commitRosterWriteScopes(roster, spec);
+    sup.commitRosterWriteScopes(roster, remaining);
+    await terminal.close();
+    sup.commitRosterWriteScopes(roster, other);
+    expect(sup.leftTerminals(realpathSync(roster))).toEqual([]);
   });
+
+  // #558: this used to conflict with the member's own old reservation, with no way out.
+  it("changes a member from terminal to background in the same directory once its terminal is closed", async () => {
+    const { home, roster } = setup();
+    const { access: _none, ...human } = { access: undefined, ...team.members[3]! };
+    const tui = { ...team, members: [human] };
+    const headless = { ...team, members: [{ ...human, mode: "headless" as const, access: "write" as const }] };
+    const sup = supervisor(home);
+    await sup.syncTeam(roster, tui);
+    expect(sup.planTeamSync(roster, headless).started).toEqual(["human"]);
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "human", terminal.pid);
+    await waitFor(() => (readState(home, "team-write-scopes.json") as Array<{ terminals?: Array<{ startedAt?: string }> }>)[0]?.terminals?.[0]?.startedAt !== undefined);
+    expect(() => sup.planTeamSync(roster, headless)).toThrow(/terminal \(process \d+\) is still open/);
+    await expect(sup.syncTeam(roster, headless)).rejects.toMatchObject({ code: "terminal_open" });
+    expect(sup.list()).toEqual([]);
+    // A second terminal of the member leaves the first one on record.
+    const second = openTerminal();
+    sup.terminalOpened(roster, "human", second.pid);
+    await second.close();
+    expect(() => sup.planTeamSync(roster, headless)).toThrow(`process ${terminal.pid}`);
+    // Another daemon process reads the same record.
+    await sup.shutdown();
+    const restarted = supervisor(home);
+    await restarted.restore();
+    expect(() => restarted.planTeamSync(roster, headless)).toThrow(`process ${terminal.pid}`);
+    await terminal.close();
+    expect((await restarted.syncTeam(roster, headless)).started).toEqual(["human"]);
+    expect(restarted.list().map((worker) => worker.member)).toEqual(["human"]);
+  });
+
+  it("lets the team sync around a background member held at a terminal, and keeps its directory when it is removed", async () => {
+    const { home, roster } = setup();
+    mkdirSync(join(roster, "w"));
+    const writer = { ...team.members[0]!, dir: "w", access: "write" as const };
+    const spec = { ...team, members: [writer] };
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, spec);
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "dev1", terminal.pid);
+    sup.commitRosterWriteScopes(roster, { ...spec, members: [writer, { ...team.members[1]!, access: "read-only" }] });
+    sup.commitRosterWriteScopes(roster, { ...spec, members: [{ ...team.members[1]!, access: "read-only" }] });
+    const taken = { ...spec, members: [{ ...writer, name: "next" }] };
+    expect(() => sup.commitRosterWriteScopes(roster, taken)).toThrow(/dev1's terminal .* is still open/);
+    await terminal.close();
+    sup.commitRosterWriteScopes(roster, taken);
+  });
+
+  it("does not take another process with a reused ID for the terminal", async () => {
+    const { home, roster } = setup();
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, { ...team, members: [team.members[3]!] });
+    sup.terminalOpened(roster, "human", openTerminal().pid);
+    const started = () => (readState(home, "team-write-scopes.json") as Array<{ terminals: Array<{ pid: number; startedAt?: string }> }>);
+    await waitFor(() => started()[0]!.terminals[0]!.startedAt !== undefined);
+    const scopes = started();
+    scopes[0]!.terminals[0]!.startedAt = "Fri Oct  2 04:05:03 2020";
+    await sup.shutdown();
+    writeState(home, "team-write-scopes.json", scopes);
+    const other = supervisor(home);
+    other.commitRosterWriteScopes(roster, { ...team, members: [{ ...team.members[0]!, access: "write" }] });
+    expect(other.leftTerminals(realpathSync(roster))).toEqual([]);
+  });
+
+  it("frees the directories of a removed team, except where a terminal is still open", async () => {
+    const { home, roster } = setup();
+    const spec = nestedTerminals(roster);
+    const sup = supervisor(home);
+    await sup.syncTeam(roster, spec);
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "dev", terminal.pid);
+    for (const dir of ["dev", "rev"]) writeFileSync(join(roster, `worktrees/${dir}/.cafe`), `name: solo-${dir}\n`);
+    expect(() => sup.start({ dir: join(roster, "worktrees/rev"), access: "workspace-write" })).toThrow(/reserved by/);
+    sup.dropTeamRecords(spec.name!, spec.channel);
+    expect(sup.start({ dir: join(roster, "worktrees/rev"), access: "workspace-write" })).toHaveLength(1);
+    expect(() => sup.start({ dir: join(roster, "worktrees/dev"), access: "workspace-write" })).toThrow(/dev's terminal .* is still open/);
+    await terminal.close();
+    expect(sup.start({ dir: join(roster, "worktrees/dev"), access: "workspace-write" })).toHaveLength(1);
+  });
+
   it("starts one worker per headless member with its own cwd, and stops only supervised members", async () => {
     const { home, roster, pidfile } = setup();
     const sup = supervisor(home);
@@ -283,7 +380,7 @@ describe("supervisor teams (v4-11)", () => {
     expect(restored.list()).toHaveLength(0);
   });
 
-  it("holds an old TUI directory until the operator releases its exact reservation", async () => {
+  it("lets a terminal member move, and keeps its old directory only while that terminal is open", async () => {
     const { home, roster } = setup();
     const original = join(roster, "old");
     const replacement = join(roster, "new");
@@ -292,21 +389,21 @@ describe("supervisor teams (v4-11)", () => {
       writeFileSync(join(path, ".cafe"), "name: standalone\n");
     }
     const sup = supervisor(home);
-    const terminal = (dir: string) => ({ ...team, members: [{ ...team.members[3]!, duty: "orchestrator", dir }] });
-    sup.commitRosterWriteScopes(roster, terminal("old"));
+    const member = (dir: string) => ({ ...team, members: [{ ...team.members[3]!, duty: "orchestrator", dir }] });
+    sup.commitRosterWriteScopes(roster, member("old"));
     expect(() => sup.start({ dir: original, access: "workspace-write" })).toThrow(/reserved by human/);
-    sup.commitRosterWriteScopes(roster, terminal("new"));
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "human", terminal.pid);
+    sup.commitRosterWriteScopes(roster, member("new"));
     const restored = supervisor(home);
     await restored.restore();
-    const [stale] = restored.staleTuiReservations();
-    expect(stale).toMatchObject({ member: "human", path: realpathSync(original) });
-    expect(() => restored.start({ dir: original, access: "workspace-write" })).toThrow(/reserved by human/);
-    expect(restored.releaseTuiReservation(stale!.reservationId)).toBe(true);
+    expect(() => restored.start({ dir: original, access: "workspace-write" })).toThrow(/human's terminal .* is still open/);
+    await terminal.close();
     expect(restored.start({ dir: original, access: "workspace-write" })).toHaveLength(1);
     expect(() => restored.start({ dir: replacement, access: "workspace-write" })).toThrow(/reserved by human/);
   });
 
-  it("keeps a terminal reservation whose device ID changed, as after a macOS restart (#335)", async () => {
+  it("keeps a terminal member whose directory got another device ID, as after a macOS restart (#335)", async () => {
     const { home, roster } = setup();
     const headless = { ...team.members[0]!, access: "read-only" as const };
     const spec = { ...team, members: [team.members[3]!, headless] };
@@ -314,7 +411,7 @@ describe("supervisor teams (v4-11)", () => {
     sup.commitRosterWriteScopes(roster, spec);
     sup.startTeam(roster, { ...spec, members: [headless] }, true, spec.members);
     const scopes = readState(home, "team-write-scopes.json") as Array<{
-      scope: { ancestors: string[]; births?: string[] }; tui: { reservationId: string; stale: boolean };
+      scope: { ancestors: string[]; births?: string[] };
     }>;
     // A record from an older release (no birth times) whose boot-time device numbers all changed.
     for (const entry of scopes) {
@@ -327,10 +424,8 @@ describe("supervisor teams (v4-11)", () => {
     const restarted = supervisor(home);
     await restarted.restore();
     expect(restarted.syncedRosters()[0]?.restoreFailures ?? []).toEqual([]);
-    expect(restarted.staleTuiReservations()).toEqual([]);
     expect(restarted.planTeamSync(roster, spec)).toMatchObject({ restarted: [] });
     restarted.commitRosterWriteScopes(roster, spec);
-    expect(restarted.staleTuiReservations()).toEqual([]);
     await restarted.shutdown();
   });
 
@@ -358,53 +453,49 @@ describe("supervisor teams (v4-11)", () => {
     expect(sup.planTeamSync(roster, spec).restarted).toEqual([spec.members[0]!.name]);
   });
 
-  it("keeps an inode-mismatched terminal reservation blocking until explicitly released", async () => {
+  it("restores a team whose terminal member has a replaced directory, unless a terminal is open in the old one", async () => {
     const { home, roster } = setup();
+    mkdirSync(join(roster, "desk"));
     const headless = { ...team.members[0]!, access: "read-only" as const };
-    const spec = { ...team, members: [team.members[3]!, headless] };
+    const spec = { ...team, members: [{ ...team.members[3]!, dir: "desk" }, headless] };
     const sup = supervisor(home);
     sup.commitRosterWriteScopes(roster, spec);
     sup.startTeam(roster, { ...spec, members: [headless] }, true, spec.members);
-    const scopes = readState(home, "team-write-scopes.json") as Array<{
-      scope: { ancestors: string[] }; tui: { reservationId: string; stale: boolean };
-    }>;
-    const [entry] = scopes;
-    const { reservationId } = entry!.tui;
-    expect(sup.releaseTuiReservation(reservationId)).toBe(false);
-    const [dev, ino] = entry!.scope.ancestors[0]!.split(":");
-    entry!.scope.ancestors[0] = `${dev}:${BigInt(ino!) + 1n}`;
-    writeState(home, "team-write-scopes.json", scopes);
+    const terminal = openTerminal();
+    sup.terminalOpened(roster, "human", terminal.pid);
     await sup.shutdown();
+    renameSync(join(roster, "desk"), join(roster, "old-desk"));
+    mkdirSync(join(roster, "desk"));
 
+    const blocked = supervisor(home);
+    await blocked.restore();
+    expect(blocked.syncedRosters()[0]).toMatchObject({ restoreFailures: [{ code: "terminal_open", blocker: "human", members: [headless.name] }] });
+    await blocked.shutdown();
+    await terminal.close();
     const restarted = supervisor(home);
     await restarted.restore();
-    expect(restarted.syncedRosters()[0]).toMatchObject({
-      restoreFailures: [{ code: "terminal_reservation", blocker: "human", members: [headless.name] }],
-    });
-    expect(() => restarted.planTeamSync(roster, spec)).toThrow(`cafe team release-tui ${reservationId} --closed`);
-    expect(() => restarted.commitRosterWriteScopes(roster, spec)).toThrow(/terminal reservation.*directory identity changed/);
-    expect(restarted.staleTuiReservations()).toMatchObject([{ reservationId, member: "human", reason: "directory_identity_changed" }]);
-    expect(readState(home, "team-write-scopes.json")).toEqual(scopes);
-    expect(restarted.releaseTuiReservation("unrelated")).toBe(false);
-    expect(restarted.releaseTuiReservation(reservationId)).toBe(true);
-    restarted.commitRosterWriteScopes(roster, spec);
-    expect(restarted.startTeam(roster, { ...spec, members: [headless] }, true, spec.members).map((worker) => worker.member)).toEqual([headless.name]);
-    expect(restarted.staleTuiReservations()).toEqual([]);
+    expect(restarted.syncedRosters()[0]).not.toHaveProperty("restoreFailures");
+    expect(restarted.list().map((worker) => worker.member)).toEqual([headless.name]);
   });
 
-  it.each([false, true])("offers release for a moved terminal directory (old path kept as symlink: %s)", (alias) => {
+  it.each([false, true])("follows a moved terminal directory (old path kept as symlink: %s)", (alias) => {
     const { home, roster } = setup();
     const sup = supervisor(home);
     mkdirSync(join(roster, "old"));
-    const terminal = (dir: string) => ({ ...team, members: [{ ...team.members[3]!, dir }] });
-    sup.commitRosterWriteScopes(roster, terminal("old"));
+    const member = (dir: string) => ({ ...team, members: [{ ...team.members[3]!, dir }] });
+    sup.commitRosterWriteScopes(roster, member("old"));
     renameSync(join(roster, "old"), join(roster, "moved"));
     if (alias) symlinkSync(join(roster, "moved"), join(roster, "old"));
-    expect(() => sup.commitRosterWriteScopes(roster, terminal("moved"))).toThrow(/overlap/);
-    const [reserved] = sup.staleTuiReservations();
-    expect(reserved).toMatchObject({ member: "human", reason: alias ? "directory_identity_changed" : "directory_missing" });
-    expect(sup.releaseTuiReservation(reserved!.reservationId)).toBe(true);
-    sup.commitRosterWriteScopes(roster, terminal("moved"));
+    sup.commitRosterWriteScopes(roster, member("moved"));
+  });
+
+  it("drops a stale reservation that an older version left for a person to release", () => {
+    const { home, roster } = setup();
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, { ...team, members: [team.members[3]!] });
+    const [entry] = readState(home, "team-write-scopes.json") as Array<Record<string, unknown>>;
+    writeState(home, "team-write-scopes.json", [{ ...entry, tui: { reservationId: "r1", stale: true } }]);
+    supervisor(home).commitRosterWriteScopes(roster, { ...team, members: [{ ...team.members[0]!, access: "write" }] });
   });
 
   it("does not restore a committed writer into a replacement directory without an explicit sync", async () => {

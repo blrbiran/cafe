@@ -72,8 +72,6 @@ const BEFORE: string[] = [
   "DELETE ^\\/api\\/agents\\/([^/]+)$",
   "POST /api/team-relocate",
   "DELETE ^\\/api\\/team-paths\\/([a-zA-Z0-9-]+)$",
-  "DELETE ^\\/api\\/team-tui-reservations\\/([a-zA-Z0-9-]+)$",
-  "GET /api/team-tui-reservations",
   "GET /api/team-paths",
   "POST /api/team-paths",
   "POST /api/team-sync",

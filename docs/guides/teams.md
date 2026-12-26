@@ -90,6 +90,10 @@ ls and the cafe tools), and its playbook says so instead of asking it to run
 tests. `access: read-only` or `access: write` always wins. `cafe team start/sync`
 lists who got which default, and `cafe team status` shows it per member.
 
+You can change a member between `mode: tui` and `mode: headless`, move it, or
+remove it. If its terminal is still open, `cafe team sync` names that process and
+asks you to close it first, so that two agents never write in one directory.
+
 **Channels are message scopes, not permissions.** The Feed has channel chips
 and the composer shows `→ #channel`; `cafe ask --channel <name>` posts
 elsewhere. A member's fresh question defaults to its home channel (the first

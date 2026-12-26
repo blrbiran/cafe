@@ -163,7 +163,7 @@ export type MemberRunState = "running" | "starting" | "stopped" | "held" | "term
 
 /** A saved team could not restore these members. Only the local roster view carries this. */
 export interface TeamRestoreFailure {
-  code: "directory_unavailable" | "directory_changed" | "path_grant" | "terminal_reservation" | "see_log";
+  code: "directory_unavailable" | "directory_changed" | "path_grant" | "terminal_open" | "see_log";
   blocker?: string;
   members: string[];
 }

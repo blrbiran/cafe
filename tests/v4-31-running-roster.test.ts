@@ -142,7 +142,7 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     const states = readState(home, "team-sync.json");
     const state = states[roster];
     state.stopped = ["dev2"];
-    state.intent = { rosterRootId: state.rosterRootId, fromPath: roster, committedHash: state.committedHash, targetHash: "x", phase: "stopping", affectedGroups: [], staleTuiReservationIds: [] };
+    state.intent = { rosterRootId: state.rosterRootId, fromPath: roster, committedHash: state.committedHash, targetHash: "x", phase: "stopping", affectedGroups: [] };
     writeState(home, "team-sync.json", states);
     const second = make();
     await second.restore(undefined, () => undefined);

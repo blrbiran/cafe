@@ -15,12 +15,12 @@ import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveM
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
-import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
+import { probeGroup, processExists, readProcessGroup, readProcessStart, readProcessStartSync, signalGroup } from "./proc/processStart.ts";
 import type { LeftoverProcess } from "@cafe/protocol/views";
 import { leftoverProcesses } from "./proc/leftover.ts";
 import { MemberFiles, type Leaving } from "./proc/member-files.ts";
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
-import { type DirIdentity, captureDirIdentity, sameDir, scopeIdentity } from "./teams/dir-identity.ts";
+import { type DirIdentity, captureDirIdentity, sameDir } from "./teams/dir-identity.ts";
 import { type WriteScope, ancestorIndex, captureWriteScope, overlapFix, sameWriteDirectory, writeScopesOverlap } from "./teams/write-scope.ts";
 import { findExecutable } from "./proc/executable.ts";
 import { isolationArgs, READONLY_TOOLS, readonlyToolArgs } from "./proc/readonly-tools.ts";
@@ -253,33 +253,35 @@ const EXIT_DRAIN_MS = 1000;
 /** Round 162: how often a joined Codex session's parent process is checked. */
 const SESSION_CHECK_MS = 30_000;
 
-type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
+/** A terminal session that joined as a member. The start time tells a reused process ID apart. */
+type TerminalSession = { pid: number; startedAt?: string };
 
-/** An observed change permits explicit release. It never moves or drops the reservation by itself. */
-type TuiReleaseReason = "retired" | "directory_identity_changed" | "directory_missing";
-function tuiReservationReleaseReason(entry: RosterWriteScope): TuiReleaseReason | undefined {
-  if (!entry.tui) return;
-  if (entry.tui.stale) return "retired";
-  try {
-    const path = realpathSync(entry.scope.path);
-    if (path !== entry.scope.path || !sameDir(captureDirIdentity(path), scopeIdentity(entry.scope))) return "directory_identity_changed";
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return "directory_missing";
-    // An unreadable directory is not evidence of a change.
-  }
+/**
+ * A directory that a committed roster gives to a terminal member or to a member that can write. Once the
+ * roster no longer does, the entry stays (`stale`) while a terminal that worked there still runs (#558).
+ */
+type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: true; stale?: true; terminals?: TerminalSession[] };
+
+function terminalRuns({ pid, startedAt }: TerminalSession): boolean {
+  if (!processExists(pid)) return false;
+  const now = startedAt ? readProcessStartSync(pid) : null;
+  // One that cannot be read may still be the same process.
+  return now === null || now === startedAt;
+}
+
+const runningTerminal = (entry: RosterWriteScope) => entry.terminals?.find(terminalRuns);
+
+/** Whether this entry keeps others out. The process is only looked at when the roster no longer decides. */
+const occupied = (entry: RosterWriteScope) => !entry.stale || !!runningTerminal(entry);
+
+function terminalOpenError(who: string, entry: RosterWriteScope): TeamPathError {
+  const pid = runningTerminal(entry)?.pid;
+  return new TeamPathError("terminal_open", entry.member,
+    `${who} cannot use the directory yet: ${entry.member}'s terminal${pid ? ` (process ${pid})` : ""} is still open in ${entry.scope.path}\nnext: close that terminal, then try again`);
 }
 
 function restoreBlock(error: unknown): Omit<TeamRestoreFailure, "members"> {
   return error instanceof TeamPathError ? { code: error.code, blocker: error.member } : { code: "see_log" };
-}
-
-function reservationRecovery(entry: RosterWriteScope): string | undefined {
-  const reason = tuiReservationReleaseReason(entry);
-  if (!reason) return;
-  const detail = reason === "retired" ? "the reservation is stale"
-    : reason === "directory_missing" ? "the reserved directory is missing" : "the reserved directory identity changed";
-  return `terminal reservation for ${entry.member} in ${entry.scope.path} (${detail}); next: close its old terminal, then run cafe team release-tui ${entry.tui!.reservationId} --closed`;
 }
 
 interface TeamSyncIntent {
@@ -290,7 +292,6 @@ interface TeamSyncIntent {
   targetHash: string;
   phase: "stopping" | "stop-pending" | "committing" | "relocating";
   affectedGroups: Array<{ member: string; pid: number; startedAt?: string; scope?: WriteScope }>;
-  staleTuiReservationIds: string[];
 }
 interface TeamSyncState {
   rosterRootId: string;
@@ -326,7 +327,6 @@ export interface TeamRelocation {
   targetHash: string;
   targetSpec: TeamSpec;
   affectedGroups: Array<{ member: string; pid: number; startedAt?: string }>;
-  staleTuiReservationIds: string[];
   phase: "relocating" | "stop-pending" | "committing";
 }
 interface TeamRelocationState {
@@ -633,6 +633,7 @@ export class Supervisor {
       if (remaining.length !== saved.length) this.store.state.replaceList("barista_specs", remaining);
       this.store.state.replaceMap("team_sync", states);
     });
+    this.releaseRosterScopes(directories);
     for (const dir of directories) {
       this.skippedTeamRestores.delete(dir);
       this.interruptedTeamRestores.delete(dir);
@@ -768,9 +769,11 @@ export class Supervisor {
   private prepareRosterWriteScopes(rosterDir: string, team: TeamSpec, current: RosterWriteScope[],
     { stopping, preserveCommittedWriterIdentity }: { stopping?: ReadonlySet<string>; preserveCommittedWriterIdentity?: boolean } = {}): RosterWriteScope[] {
     const root = realpathSync(rosterDir);
-    const otherRosters = current.filter((entry) => entry.rosterDir !== root || entry.tui?.stale);
+    const own = current.filter((entry) => entry.rosterDir === root && !entry.stale);
+    let left = current.filter((entry) => entry.rosterDir === root && entry.terminals?.length);
+    const others = current.filter((entry) => entry.rosterDir !== root && occupied(entry));
     const scopes: RosterWriteScope[] = [];
-    const retainedTerminals = new Set<string>();
+    const kept = new Set<string>();
     const frontDoor = team.members.find((member) => member.duty?.trim().toLowerCase() === "orchestrator")?.name;
     const allowedTuiNesting = (a: RosterWriteScope, b: RosterWriteScope): boolean => {
       if (!a.tui || !b.tui) return false;
@@ -782,77 +785,73 @@ export class Supervisor {
       const scope = captureWriteScope(validateMemberPath(this.store, root, member.name, member.dir).realPath);
       // A start or ordinary restore cannot refresh a committed writer's directory like a sync can.
       if (preserveCommittedWriterIdentity && member.mode !== "tui") {
-        const committed = current.find((entry) => !entry.tui && entry.rosterDir === rosterDir && entry.member === member.name);
+        const committed = own.find((entry) => !entry.tui && entry.member === member.name);
         if (committed && !sameWriteDirectory(committed.scope, scope)) {
           throw new TeamPathError("directory_changed", member.name, `${member.name}'s write directory changed since the roster was committed: ${scope.path}; next: verify the directory, then run cafe team sync from the roster directory`);
         }
       }
-      const prior = member.mode === "tui" ? current.find((entry) => entry.rosterDir === root && entry.member === member.name &&
-        entry.tui && !entry.tui.stale && sameWriteDirectory(entry.scope, scope))?.tui : undefined;
-      const tui = member.mode === "tui" ? prior ?? { reservationId: randomUUID(), stale: false } : undefined;
-      const candidate = { rosterDir: root, member: member.name, scope, ...(tui ? { tui } : {}) };
-      const reserved = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
-        !(prior && entry.rosterDir === root && entry.tui?.stale));
-      const conflict = reserved ?? scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
-      if (conflict) {
-        const recovery = reserved && reservationRecovery(reserved);
-        if (recovery) throw new TeamPathError("terminal_reservation", conflict.member, `${member.name} would overlap the ${recovery}`);
-        throw overlapError(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
-      }
+      const tui = member.mode === "tui";
+      // The same member in the same place goes on; with it the terminals that are open there.
+      const same = (entry: RosterWriteScope) => entry.member === member.name && !!entry.tui === tui && sameWriteDirectory(entry.scope, scope);
+      const terminals = left.filter(same).flatMap((entry) => entry.terminals!).filter(({ pid }) => processExists(pid));
+      left = left.filter((entry) => !same(entry));
+      if (own.some(same)) kept.add(member.name);
+      const candidate: RosterWriteScope = { rosterDir: root, member: member.name, scope, ...(tui ? { tui } : {}), ...(terminals.length ? { terminals } : {}) };
+      const conflict = others.find((entry) => writeScopesOverlap(entry.scope, scope)) ??
+        scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
+      if (conflict?.stale) throw terminalOpenError(member.name, conflict);
+      if (conflict) throw overlapError(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
       const retiring = this.reservedWriter(scope);
       if (retiring) throw retiringError(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && (worker.member === member.name || stopping?.has(worker.member!))) &&
         worker.writeScope && writeScopesOverlap(worker.writeScope, scope));
       if (active) throw overlapError(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
-      if (prior) retainedTerminals.add(prior.reservationId);
       scopes.push(candidate);
     }
-    const retiringTerminals = current.filter((entry) => entry.rosterDir === root && entry.tui && !entry.tui.stale &&
-      !retainedTerminals.has(entry.tui.reservationId));
-    // Removing a terminal preserves its reservation. An unchanged TUI scope can
-    // keep an overlap that was already committed, so the removal itself can succeed.
-    for (const entry of retiringTerminals) {
-      const conflict = scopes.find((scope) => !(scope.tui && retainedTerminals.has(scope.tui.reservationId)) &&
-        writeScopesOverlap(scope.scope, entry.scope));
-      if (conflict) {
-        const recovery = reservationRecovery(entry);
-        if (recovery) throw new TeamPathError("terminal_reservation", entry.member, `${conflict.member} would overlap the ${recovery}`);
-        throw overlapError(`${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
-      }
+    // What a terminal still holds although the roster gives it to nobody or to someone else now.
+    left = left.filter((entry) => runningTerminal(entry));
+    // A front door's terminal that did not change keeps the overlap it already had with a nested one that
+    // leaves, so removing that member can succeed.
+    for (const entry of left) {
+      const conflict = scopes.find((scope) => !(scope.tui && kept.has(scope.member)) && writeScopesOverlap(scope.scope, entry.scope));
+      if (conflict) throw terminalOpenError(conflict.member, entry);
     }
-    return [...otherRosters, ...scopes, ...retiringTerminals.map((entry) => ({ ...entry, tui: { ...entry.tui!, stale: true } }))];
+    return [...others, ...scopes, ...left.map((entry): RosterWriteScope => ({ ...entry, stale: true }))];
   }
 
-  staleTuiReservations(): Array<{ reservationId: string; rosterDir: string; member: string; path: string; reason?: Exclude<TuiReleaseReason, "retired"> }> {
-    return this.rosterWriteScopes.flatMap((entry) => {
-      const reason = tuiReservationReleaseReason(entry);
-      if (!reason) return [];
-      const { tui, rosterDir, member, scope } = entry;
-      return [{ reservationId: tui!.reservationId, rosterDir, member, path: scope.path,
-        ...(reason !== "retired" ? { reason } : {}) }];
-    });
-  }
-
-  markRosterTuiReservationsStale(rosterDir: string): string[] {
+  /** A terminal joined as this member: its directory stays taken while that process runs. */
+  terminalOpened(rosterDir: string, member: string, pid: number): void {
     const root = canonicalPathOrMissing(rosterDir);
-    const reservations: string[] = [];
-    const next = this.rosterWriteScopes.map((entry) => {
-      if (entry.rosterDir !== root || !entry.tui || entry.tui.stale) return entry;
-      reservations.push(entry.tui.reservationId);
-      return { ...entry, tui: { ...entry.tui, stale: true } };
-    });
-    if (reservations.length) {
-      this.saveRosterWriteScopes(next);
-    }
-    return reservations;
+    const scopes = this.rosterWriteScopes;
+    const entry = scopes.find((e) => !e.stale && e.rosterDir === root && e.member === member);
+    if (!entry) return;
+    entry.terminals = [...(entry.terminals ?? []).filter((t) => t.pid !== pid && processExists(t.pid)), { pid }];
+    this.saveRosterWriteScopes(scopes);
+    void readProcessStart(pid).then((startedAt) => {
+      if (!startedAt || this.store.isClosed) return;
+      const latest = this.rosterWriteScopes;
+      const known = latest.find((e) => e.rosterDir === root && e.member === member && e.terminals?.some((t) => t.pid === pid && !t.startedAt));
+      if (!known) return;
+      known.terminals = known.terminals!.map((t) => t.pid === pid ? { pid, startedAt } : t);
+      this.saveRosterWriteScopes(latest);
+    }).catch((error) => this.log(`could not record a terminal of ${member}: ${(error as Error).message}`));
   }
 
-  releaseTuiReservation(reservationId: string): boolean {
-    const current = this.rosterWriteScopes;
-    const next = current.filter((entry) => !(entry.tui?.reservationId === reservationId && tuiReservationReleaseReason(entry)));
-    if (next.length === current.length) return false;
-    this.saveRosterWriteScopes(next);
-    return true;
+  /** These rosters are gone: nothing keeps their directories but a terminal that still runs in one. */
+  releaseRosterScopes(rosterDirs: Iterable<string>): void {
+    const gone = new Set(rosterDirs);
+    const scopes = this.rosterWriteScopes;
+    if (!scopes.some((entry) => gone.has(entry.rosterDir))) return;
+    this.saveRosterWriteScopes(scopes.flatMap((entry): RosterWriteScope[] => !gone.has(entry.rosterDir) ? [entry]
+      : runningTerminal(entry) ? [{ ...entry, stale: true }] : []));
+  }
+
+  /** The terminals still open in a directory that the roster here no longer gives them. */
+  leftTerminals(rosterDir: string): Array<{ member: string; path: string; pid: number }> {
+    return this.rosterWriteScopes.flatMap((entry) => {
+      const terminal = entry.stale && entry.rosterDir === rosterDir ? runningTerminal(entry) : undefined;
+      return terminal ? [{ member: entry.member, path: entry.scope.path, pid: terminal.pid }] : [];
+    });
   }
 
   start(spec: BaristaSpec, persist = true): WorkerInfo[] {
@@ -870,7 +869,8 @@ export class Supervisor {
       throw new RpcError("already_running", `${who} is already running in ${live.spec.dir}${joined}\nnext: ask it (cafe agents shows its address), or stop it first: cafe barista stop --dir ${shellWord(live.spec.dir)}`);
     }
     const writeScope = !spec.tui && spec.access === "workspace-write" ? captureWriteScope(realpathSync(dir)) : undefined;
-    const configured = writeScope && this.rosterWriteScopes.find((entry) => writeScopesOverlap(writeScope, entry.scope));
+    const configured = writeScope && this.rosterWriteScopes.find((entry) => writeScopesOverlap(writeScope, entry.scope) && occupied(entry));
+    if (configured?.stale) throw terminalOpenError(dir, configured);
     if (configured) throw overlapError(`${dir} overlaps a write scope reserved by ${configured.member} in ${configured.scope.path}`);
     const retiring = writeScope && this.reservedWriter(writeScope);
     if (retiring) throw retiringError(`${dir} would overlap a write-enabled worker still stopping in ${retiring.path}`);
@@ -1060,11 +1060,12 @@ export class Supervisor {
     const writeScopes = new Map(writes.map((member) => [member.name, captureWriteScope(validatedPaths.get(member.name)!)]));
     for (const [index, member] of writes.entries()) {
       const target = writeScopes.get(member.name)!;
-      const committed = this.rosterWriteScopes.find((entry) => entry.rosterDir === dir && entry.member === member.name);
+      const committed = this.rosterWriteScopes.find((entry) => !entry.stale && entry.rosterDir === dir && entry.member === member.name);
       if (committed && !sameWriteDirectory(committed.scope, target)) {
         throw syncRequired(`${member.name}'s write directory changed since the roster was committed`, dir);
       }
-      const reserved = this.rosterWriteScopes.find((entry) => !(entry.rosterDir === dir && entry.member === member.name) && writeScopesOverlap(target, entry.scope));
+      const reserved = this.rosterWriteScopes.find((entry) => (entry.stale || entry.rosterDir !== dir || entry.member !== member.name) && writeScopesOverlap(target, entry.scope) && occupied(entry));
+      if (reserved?.stale) throw terminalOpenError(member.name, reserved);
       if (reserved) throw overlapError(`${member.name} would overlap a write scope reserved by ${reserved.member} in ${reserved.scope.path}${overlapFix(member)}`);
       const conflict = writes.slice(0, index).find((other) => writeScopesOverlap(target, writeScopes.get(other.name)!));
       if (conflict) throw overlapError(`${member.name} and ${conflict.name} would write to overlapping directories${overlapFix(member)}`);
@@ -1235,7 +1236,7 @@ export class Supervisor {
       for (const name of names) if (revoked.has(name)) held.add(name);
       latestStates[dir] = { ...state, ...(held.size ? { held: [...held] } : {}), intent: {
         rosterRootId: state.rosterRootId, fromPath: dir, committedHash: oldHash, targetHash,
-        phase, affectedGroups, staleTuiReservationIds: [],
+        phase, affectedGroups,
       }, pendingSpec: targetSpec };
       this.writeSyncStates(latestStates);
       this.interruptedTeamRestores.delete(dir);
@@ -1342,7 +1343,7 @@ export class Supervisor {
     const commitStates = this.syncStates();
     commitStates[dir] = { ...state, intent: {
       rosterRootId: state.rosterRootId, fromPath: dir, committedHash: currentState?.committedHash ?? "",
-      targetHash: committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [],
+      targetHash: committedHash, phase: "committing", affectedGroups: [],
     }, pendingSpec: team };
     // Members the file no longer runs in the background; the others are only restarted. Before the new
     // file is the record of who was a member: a sync that fails after that would never find them again.
@@ -1423,11 +1424,10 @@ export class Supervisor {
       for (const [pid, entry] of this.retiringWriters) {
         if (entry.dir === fromPath && !affectedGroups.some((group) => group.pid === pid)) affectedGroups.push({ member: "retiring process group", pid, startedAt: entry.startedAt });
       }
-      const staleTuiReservationIds = this.rosterWriteScopes.filter((entry) => entry.rosterDir === fromPath && entry.tui && !entry.tui.stale).map((entry) => entry.tui!.reservationId);
       relocation = {
         id: randomUUID(), rosterRootId: input.rosterRootId, ownerKey: input.ownerKey, fromPath, toPath,
         committedHash: input.committedHash, targetHash: input.targetHash, targetSpec,
-        affectedGroups, staleTuiReservationIds, phase: "relocating",
+        affectedGroups, phase: "relocating",
       };
       this.savePendingRelocation(relocation);
     }
@@ -1494,7 +1494,10 @@ export class Supervisor {
   }
 
   private get rosterWriteScopes(): RosterWriteScope[] {
-    return structuredClone(this.store.state.cached("team_write_scopes", () => this.store.state.list<RosterWriteScope>("team_write_scopes")));
+    return structuredClone(this.store.state.cached("team_write_scopes", () =>
+      this.store.state.list<Omit<RosterWriteScope, "tui"> & { tui?: true | { stale: boolean } }>("team_write_scopes").flatMap(({ tui, ...entry }): RosterWriteScope[] =>
+        // Before Round 197 a person released a stale entry by hand; it names no terminal, so none holds it.
+        typeof tui === "object" && tui.stale ? [] : [{ ...entry, ...(tui ? { tui: true } : {}) }])));
   }
 
   /** Every write of the scopes also records that they exist (it was the file's existence, review I3). */
@@ -1522,11 +1525,10 @@ export class Supervisor {
 
   /** The write scopes after a relocation (written by the caller with the relocation's phase). */
   private finishRelocationScopes(relocation: TeamRelocation): RosterWriteScope[] {
-    const stale = this.rosterWriteScopes.flatMap((entry) => {
-      if (entry.rosterDir !== relocation.fromPath) return [entry];
-      return entry.tui ? [{ ...entry, tui: { ...entry.tui, stale: true } }] : [];
-    });
-    return this.prepareRosterWriteScopes(relocation.toPath, relocation.targetSpec, stale);
+    // A member that keeps its directory keeps its open terminal too.
+    const moved = this.rosterWriteScopes.map((entry): RosterWriteScope =>
+      entry.rosterDir === relocation.fromPath ? { ...entry, rosterDir: relocation.toPath, stale: true } : entry);
+    return this.prepareRosterWriteScopes(relocation.toPath, relocation.targetSpec, moved);
   }
 
   /**

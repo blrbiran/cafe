@@ -1052,8 +1052,7 @@ Options:
 Commands:
   trust-path <rosterDir> <member> <path>            allow this team's member to use its declared external directory on this Host
   revoke-path <grantId>                             revoke a local team directory grant and stop its managed member
-  release-tui [options] <reservationId>             release a stale directory reservation after closing its terminal
-  paths [options] [rosterDir]                       list this Host's external team directory grants
+  paths [rosterDir]                                 list this Host's external team directory grants
   start [options] [members...]
   status [options] [team]                           show team status by published name or local roster
   stop [options] [members...]                       stop a team's background members until you start them again; the roster and terminal sessions stay
@@ -1080,22 +1079,12 @@ revoke a local team directory grant and stop its managed member
 Options:
   -h, --help  display help for command
 
-=== cafe team release-tui
-Usage: cafe team release-tui [options] <reservationId>
-
-release a stale directory reservation after closing its terminal
-
-Options:
-  --closed    confirm the old terminal is closed
-  -h, --help  display help for command
-
 === cafe team paths
 Usage: cafe team paths [options] [rosterDir]
 
 list this Host's external team directory grants
 
 Options:
-  --stale     list stale terminal directory reservations
   -h, --help  display help for command
 
 === cafe team start
