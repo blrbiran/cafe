@@ -134,15 +134,15 @@ function rerunFailedFiles(failed) {
 
   const date = new Date().toISOString();
   for (const { file, tests } of intermittent) {
-    for (const { test, error } of tests) appendFileSync(flakyRecord, `${JSON.stringify({ date, file, test, load, error })}\n`);
+    for (const failed of tests) appendFileSync(flakyRecord, `${JSON.stringify({ date, file, load, ...failed })}\n`);
   }
 
   console.log("\n── test summary ──");
   console.log(`real failures: ${real.length}`);
-  for (const { file, tests } of real) for (const { test, error } of tests) console.log(`  FAIL  ${file} > ${test}: ${error}`);
+  for (const { file, tests } of real) for (const { test, error, at } of tests) console.log(`  FAIL  ${file} > ${test}: ${error}${at ? ` (${at})` : ""}`);
   console.log(`intermittent (passed alone on a rerun, recorded in ${flakyRecord}): ${intermittent.length}`);
   for (const { file, tests, passedOn } of intermittent) {
-    for (const { test, error } of tests) console.log(`  FLAKY ${file} > ${test} (passed on rerun ${passedOn}): ${error}`);
+    for (const { test, error, at } of tests) console.log(`  FLAKY ${file} > ${test} (passed on rerun ${passedOn}): ${error}${at ? ` (${at})` : ""}`);
   }
   const top = repeatOffenders();
   if (top.length) {

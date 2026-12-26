@@ -57,7 +57,7 @@ export function failuresFromJson(path, root) {
     const failedTests = (result.assertionResults ?? []).filter((t) => t.status === "failed");
     if (result.status !== "failed" && !failedTests.length) continue;
     const file = relative(root, result.name);
-    const tests = failedTests.map((t) => ({ test: t.fullName, error: firstLine(t.failureMessages?.[0]) }));
+    const tests = failedTests.map((t) => ({ test: t.fullName, error: firstLine(t.failureMessages?.[0]), ...failedAt(t.failureMessages?.[0], file, root) }));
     if (!tests.length) tests.push({ test: "(file)", error: firstLine(result.message) });
     files.push({ file, tests });
   }
@@ -66,6 +66,15 @@ export function failuresFromJson(path, root) {
 
 export function firstLine(text) {
   return String(text ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 300) ?? "";
+}
+
+/** Where a failure happened: the innermost line of the test file itself (a shared helper such as `waitFor`
+ *  says nothing), else the innermost line of this repository. */
+function failedAt(text, file, root) {
+  const lines = String(text ?? "").split("\n").filter((l) => /^\s*at /.test(l) && !l.includes("/node_modules/"))
+    .flatMap((l) => { const at = l.lastIndexOf(`${root}/`); return at < 0 ? [] : [/^(.+?:\d+)(?=[:)]|$)/.exec(l.slice(at + root.length + 1))?.[1]].filter(Boolean); });
+  const at = lines.find((l) => l.startsWith(`${file}:`)) ?? lines[0];
+  return at ? { at } : {};
 }
 
 export function git(args, cwd) {
