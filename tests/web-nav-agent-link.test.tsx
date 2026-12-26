@@ -8,9 +8,8 @@ import { Shell } from "../packages/web/src/Shell.tsx";
 import { refreshStore } from "../packages/web/src/store.ts";
 import { barista, snapshot, stubApi } from "./web-dom.tsx";
 
-// #259: the sidebar's team row is a link, but each member row was a <div>: it looked clickable and
-// did nothing. The routing and filter already exist (#255: `#/?agent=<id>`), so the row itself must
-// navigate to this Agent's conversations while keeping the current channel.
+// #259, #569: a sidebar Agent row opens this Agent's conversations (`#/?agent=<name@host>`) in the channel
+// it works in, whatever channel is open.
 const t = dictFor("en");
 const dev = barista({ name: "dev", agentId: "A1" });
 
@@ -36,20 +35,20 @@ async function renderRail(agent = dev) {
 
 describe("sidebar Agent row navigates to its conversations (#259)", () => {
   it("builds a feed route carrying the agent and the current channel", () => {
-    expect(hashFor({ page: "feed", filter: "all", channel: "teamlab", agent: "A1" })).toBe("#/?channel=teamlab&agent=A1");
-    expect(hashFor({ page: "feed", filter: "all", channel: "default", agent: "A1" })).toBe("#/?agent=A1");
+    expect(hashFor({ page: "feed", filter: "all", channel: "teamlab", agent: "dev@solo" })).toBe("#/?channel=teamlab&agent=dev@solo");
+    expect(hashFor({ page: "feed", filter: "all", channel: "default", agent: "dev@solo" })).toBe("#/?agent=dev@solo");
   });
 
-  it("renders the member row as a link to this Agent's conversations in the current channel", async () => {
-    const row = await renderRail();
+  it("#569 opens an Agent without a team in default, not in the open team channel", async () => {
+    const row = await renderRail(barista({ name: "dev", agentId: "A1", address: "dev#2@solo" }));
     expect(row.tagName).toBe("A");
-    expect(row.getAttribute("href")).toBe("#/?channel=teamlab&agent=A1");
-    expect(parseRoute(row.getAttribute("href")!)).toMatchObject({ page: "feed", channel: "teamlab", agent: "A1" });
+    expect(row.getAttribute("href")).toBe("#/?agent=dev@solo");
+    expect(parseRoute(row.getAttribute("href")!)).toMatchObject({ page: "feed", channel: "default", agent: "dev@solo" });
   });
 
   it("#564 opens the channel the agent works in, whatever channel is open", async () => {
     const row = await renderRail(barista({ name: "dev", agentId: "A1", channels: ["ops", "default"] }));
-    expect(row.getAttribute("href")).toBe("#/?channel=ops&agent=A1");
+    expect(row.getAttribute("href")).toBe("#/?channel=ops&agent=dev@solo");
   });
 
   it("opens the row's menu from its ⋯ button without the row's click closing it", async () => {
@@ -63,7 +62,7 @@ describe("sidebar Agent row navigates to its conversations (#259)", () => {
     // Not a nested <a> (invalid HTML): a button that navigates to the row's own route.
     expect(within(row).queryByRole("link", { name: t.showConversations })).toBeNull();
     fireEvent.click(within(row).getByRole("button", { name: t.showConversations }));
-    expect(location.hash).toBe("#/?channel=teamlab&agent=A1");
+    expect(location.hash).toBe("#/?agent=dev@solo");
     expect(more.getAttribute("aria-expanded")).toBe("false");
   });
 });

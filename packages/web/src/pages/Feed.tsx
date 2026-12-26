@@ -1,13 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { ThreadMeta } from "@cafe/protocol";
-import { isOrchestratorDuty, shownTurns, threadParticipants } from "@cafe/protocol/thread-facts";
+import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
+import { agentKey, workChannel } from "@cafe/protocol/names";
+import { isOrchestratorDuty, shownTurns, threadAgents } from "@cafe/protocol/thread-facts";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
 import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, openSince, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddressFormatter, agentLabel, memberLabel } from "../display.ts";
 import { hashFor, navigate, type Filter } from "../route.ts";
-import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
+import { agentThreads, closeComposer, ensureLive, loadOlder, mineOf, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { ElapsedText, Empty, PageHeader, Pill } from "../ui/bits.tsx";
 import { ChannelManager } from "../ui/ChannelManager.tsx";
 
@@ -16,28 +17,26 @@ const INLINE_LABEL = { flexDirection: "row", alignItems: "center" } as const;
 
 export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: string; agent?: string }) {
   const t = useT();
-  const threads = useStore((s) => s.threads);
+  const loaded = useStore((s) => s.threads);
+  const agentList = useStore((s) => s.agentList);
+  const threads = useMemo(() => (agent ? agentThreads(agent, loaded, agentList) : loaded), [agent, loaded, agentList]);
   const composer = useStore((s) => s.composer);
-  const older = useStore((s) => s.older);
+  const channelOlder = useStore((s) => s.older);
+  const older = agentList ?? channelOlder;
   const search = useStore((s) => s.search);
   const searching = search.q.trim() !== "";
 
-  // #255: an Agent's conversations are filtered server-side by the participant index; the Web only
-  // sees the window it loaded, so it says so instead of implying the filter covers all history.
   const agents = useStore((s) => s.agents);
-  const participant = agent ? agents[agent] : undefined;
-  const filterByAgent = (list: ThreadMeta[]) => (agent ? list.filter((x) => threadParticipants(x).includes(agent)) : list);
   const { active, waiting, done, attention } = useMemo(() => {
-    const scope = filterByAgent(threads);
-    const active = scope.filter((x) => bucketOf(x) === "active");
+    const active = threads.filter((x) => bucketOf(x) === "active");
     // v4-20: copies waiting on an offline machine are not in progress here; their own group.
-    const waiting = scope.filter((x) => bucketOf(x) === "waiting_host");
-    const rest = scope
+    const waiting = threads.filter((x) => bucketOf(x) === "waiting_host");
+    const rest = threads
       .filter((x) => bucketOf(x) !== "active" && bucketOf(x) !== "waiting_host")
       .sort((a, b) => (b.lastActivityAt ?? b.createdAt) - (a.lastActivityAt ?? a.createdAt));
-    const attention = scope.filter((x) => ATTENTION_BUCKETS.includes(bucketOf(x))).length;
+    const attention = threads.filter((x) => ATTENTION_BUCKETS.includes(bucketOf(x))).length;
     return { active, waiting, done: rest.filter((x) => inFilter(x, filter)), attention };
-  }, [threads, filter, agent]);
+  }, [threads, filter]);
   const showActive = (filter === "all" || filter === "active") && active.length > 0;
   const showWaiting = (filter === "all" || filter === "active") && waiting.length > 0;
   const showDone = filter !== "active";
@@ -65,7 +64,14 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   const [sheetOpen, setSheetOpen] = useState(false);
   // Spec 2026-12-19 one person §4.4: questions waiting for this viewer lead to the Mine page.
   const myQuestions = useStore((s) => (s.inbox && !s.inbox.keyless ? s.inbox.questions.length + (s.inbox.questionsOmitted ?? 0) : 0));
-  const participants = useMemo(() => Object.values(agents).filter((a) => a.role === "barista").sort((a, b) => (memberLabel(a) ?? a.address).localeCompare(memberLabel(b) ?? b.address)), [agents]);
+  // One choice per name: the sessions of an Agent share its conversations. Of two teams' members with
+  // one name, the label is the one of this channel. A chosen Agent that is gone keeps its name.
+  const participants = useMemo(() => {
+    const byKey = new Map<string, string>(agent ? [[agent, agent]] : []);
+    const here = (a: AgentRecord) => Number(workChannel(a) === channel);
+    for (const a of Object.values(agents).filter((x) => x.role === "barista").sort((x, y) => here(x) - here(y))) byKey.set(agentKey(a.address), memberLabel(a) ?? agentLabel(a, []));
+    return [...byKey].sort((x, y) => x[1].localeCompare(y[1]));
+  }, [agents, agent, channel]);
 
   return (
     <>
@@ -128,9 +134,7 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
             <label className="cap" htmlFor="cafe-participant" style={INLINE_LABEL}>{t.filterParticipant}</label>
             <select id="cafe-participant" className="field min-h-8 w-auto max-w-full py-1" value={agent ?? ""} onChange={(e) => go({ agent: e.target.value || null })}>
               <option value="">{t.filterAnyone}</option>
-              {participants.map((a) => (
-                <option key={a.agentId} value={a.agentId}>{memberLabel(a) ?? agentLabel(a, [])}</option>
-              ))}
+              {participants.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
             {advancedCount > 0 && (
               <button type="button" className="btn-sm ml-auto" onClick={() => go({ filter: "all", agent: null })}>{t.filterClear}</button>
@@ -146,22 +150,21 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
             )}
             {agent && (
               <button type="button" className="chip" aria-pressed title={t.removeParticipantFilter} onClick={() => go({ agent: null })}>
-                {t.participantFilter(participant ? memberLabel(participant) ?? agentLabel(participant, []) : agent)} ✕
+                {t.participantFilter(participants.find(([key]) => key === agent)?.[1] ?? agent)} ✕
               </button>
             )}
           </div>
         )}
       </div>
       {sheetOpen && <ChannelManager mode="sheet" current={channel} onClose={() => setSheetOpen(false)} />}
-      {searching ? <SearchResults filter={filter} /> : <>
-      {agent && <div className="hint">{t.participantWindow(threads.length)}</div>}
-      {threads.length === 0 && <Empty>{t.emptyFeed}</Empty>}
+      {searching ? <SearchResults filter={filter} agent={agent} /> : <>
+      {threads.length === 0 && (older.loading ? <div className="hint">{t.loadingOlder}</div> : <Empty>{agent ? t.emptyFilter : t.emptyFeed}</Empty>)}
       {showActive && (
         <section className="flex flex-col gap-2.5">
           <h2 className="section-cap">{t.inProgress}</h2>
           <div className="feed-grid flex flex-col gap-2.5">
             {active.map((m) => (
-              <ThreadCard key={m.threadId} meta={m} filter={filter} />
+              <ThreadCard key={m.threadId} meta={m} filter={filter} agent={agent} />
             ))}
           </div>
         </section>
@@ -172,20 +175,20 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
           <div className="hint -mt-1">{t.waitingHostHint}</div>
           <div className="feed-grid flex flex-col gap-2.5">
             {waiting.map((m) => (
-              <ThreadCard key={m.threadId} meta={m} filter={filter} />
+              <ThreadCard key={m.threadId} meta={m} filter={filter} agent={agent} />
             ))}
           </div>
         </section>
       )}
-      {showDone && threads.length > 0 && (
+      {showDone && (threads.length > 0 || (agent && !older.done && !older.loading)) && (
         <section className="flex flex-col gap-2.5">
           <h2 className="section-cap">{t.recent}</h2>
           <div className="feed-grid flex flex-col gap-2.5">
-            {done.length === 0 ? <Empty>{t.emptyFilter}</Empty> : done.map((m) => <ThreadCard key={m.threadId} meta={m} filter={filter} />)}
+            {done.length === 0 ? threads.length > 0 && <Empty>{t.emptyFilter}</Empty> : done.map((m) => <ThreadCard key={m.threadId} meta={m} filter={filter} agent={agent} />)}
           </div>
           {!older.done ? (
             <div className="flex justify-center pt-1">
-              <button type="button" onClick={() => void (agent ? loadOlderParticipant(agent) : loadOlder())} disabled={older.loading} aria-busy={older.loading}>
+              <button type="button" onClick={() => void loadOlder()} disabled={older.loading} aria-busy={older.loading}>
                 {older.loading ? t.loadingOlder : t.loadOlder}
               </button>
             </div>
@@ -200,7 +203,7 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   );
 }
 
-function SearchResults({ filter }: { filter: Filter }) {
+function SearchResults({ filter, agent }: { filter: Filter; agent?: string }) {
   const channel = useStore((s) => s.channel);
   const t = useT();
   // Relative times only ("3 min ago"); a 1 s tick re-rendered every result (#33).
@@ -212,7 +215,7 @@ function SearchResults({ filter }: { filter: Filter }) {
   const q = search.q.trim();
   if (search.error) return <div role="alert" className="well text-sm" data-tone="danger">{search.error}</div>;
   if (!search.results) return <div className="hint">{t.searching}</div>;
-  const rows = search.results.filter((r: SearchResult) => inFilter(r.meta, filter));
+  const rows = search.results.filter((r: SearchResult) => inFilter(r.meta, filter) && (!agent || threadAgents(r.meta).includes(agent)));
   if (rows.length === 0) return <Empty>{t.searchNone(q)}</Empty>;
   return (
     <section className="flex flex-col gap-2.5" aria-busy={search.loading}>
@@ -222,7 +225,7 @@ function SearchResults({ filter }: { filter: Filter }) {
         const historical = followupAnswer(meta);
         const showHistorical = followupSearchPreview(meta, hits);
         const ask = askerOf(t, meta, false, agents);
-        const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel });
+        const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel, agent });
         return (
           <article key={meta.threadId} className="card flex flex-col gap-2.5 px-4.5 py-4">
             <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
@@ -286,7 +289,7 @@ function Highlight({ text, q }: { text: string; q: string }) {
   return <>{parts}</>;
 }
 
-function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) {
+function ThreadCardImpl({ meta, filter, agent }: { meta: ThreadMeta; filter: Filter; agent?: string }) {
   const channel = useStore((s) => s.channel);
   const t = useT();
   const agents = useStore((s) => s.agents);
@@ -297,7 +300,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   // "3 min ago" only; an in-progress card's elapsed time ticks in <ElapsedText>.
   const now = useNow(30_000);
   // The row's own channel: the Mine page lists conversations from every channel.
-  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel: meta.channel ?? channel });
+  const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel: meta.channel ?? channel, agent });
 
   // In-progress cards show "why this agent", which needs the routing decision: fetch it lazily.
   useEffect(() => {
@@ -428,6 +431,9 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
   const [showMembers, setShowMembers] = useState(false);
   const memberPicked = members.some((a) => a.address === to);
   const membersShown = showMembers || memberPicked;
+  // A question to a known agent goes where that agent works; the daemon has the same rule (#569).
+  const recipient = broadcast ? undefined : Object.values(agents).find((a) => a.address === to);
+  const postsIn = recipient ? workChannel(recipient) : channel;
   // Keep a prefilled address selectable even if that agent just went offline.
   const known = !to || choices.some((a) => a.address === to) || doorAddresses.has(to);
 
@@ -443,9 +449,9 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
         attachments.push(await api.uploadAttachment(file, (pct) => setUploading({ name: file.name, pct })));
       }
       setUploading(undefined);
-      const r = await api.createOrder({ body, to: broadcast ? undefined : to || undefined, broadcast: broadcast || undefined, channel, ...(attachments.length ? { attachments } : {}) });
+      const r = await api.createOrder({ body, to: broadcast ? undefined : to || undefined, broadcast: broadcast || undefined, ...(recipient ? {} : { channel }), ...(attachments.length ? { attachments } : {}) });
       closeComposer();
-      navigate({ page: "thread", threadId: r.threadId, channel });
+      navigate({ page: "thread", threadId: r.threadId, channel: postsIn });
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -466,7 +472,7 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
         {t.yourQuestion}
       </label>
       <div className="hint">
-        {t.postTo} <span className="mono">#{channel}</span>
+        {t.postTo} <span className="mono">#{postsIn}</span>
       </div>
       <textarea
         id="cafe-q"

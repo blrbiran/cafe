@@ -1,4 +1,5 @@
 import type { TargetState, ThreadEventBody, ThreadMeta, WaitingFor } from "./index.ts";
+import { agentKey } from "./names.ts";
 import { isOpenStatus } from "./status.ts";
 
 // What a Thread or an event says, as plain functions. The Web page loads this module, so it must not
@@ -36,17 +37,19 @@ export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody,
 }
 
 /**
- * #255: every Agent that took part in a Thread — who asked, who was targeted, who replied or
- * declined. Pure and derived, so the store's participant index and the Web filter agree.
+ * Every Agent a Thread was given to or that asked in it, by `agentKey`: whatever became of it, in any
+ * turn (Round 198, #569). The store's index and the Web's list both use it. A person is no Agent: a
+ * question from a Codex shell is `codex@host`, like an Agent of that name.
  */
-export function threadParticipants(meta: Pick<ThreadMeta, "from" | "replies" | "declines">): string[] {
-  const ids = new Set<string>();
-  if (meta.from?.id) ids.add(meta.from.id);
-  // A target is only a routing candidate; it may never have answered. Participation means the
-  // Agent actually replied or declined (the issue's "initiated or replied, including decline").
-  for (const reply of meta.replies ?? []) if (reply.agentId) ids.add(reply.agentId);
-  for (const decline of meta.declines ?? []) if (decline.agentId) ids.add(decline.agentId);
-  return [...ids];
+export function threadAgents(meta: Pick<ThreadMeta, "from"> & Parameters<typeof recordedAddresses>[0]): string[] {
+  const keys = new Set([...recordedAddresses(meta).values()].map(agentKey));
+  if (meta.from?.address && !isPersonId(meta.from.id)) keys.add(agentKey(meta.from.address));
+  return [...keys];
+}
+
+/** Whether an asker is a person's surface (CLI, Web) and not a registered Agent. */
+export function isPersonId(id: string): boolean {
+  return id.startsWith("cli:");
 }
 
 const working = (t: { state: TargetState; startedAt?: number }) => t.state === "acked" && t.startedAt !== undefined;

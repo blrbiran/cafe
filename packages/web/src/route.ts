@@ -1,10 +1,13 @@
 import { useSyncExternalStore } from "react";
+import { agentKey } from "@cafe/protocol/names";
 
 export type Filter = "all" | "active" | "attention" | "answered" | "unanswered" | "needs_report" | "expired";
 
 export type Route =
+  /** `agent`: whose conversations, by `agentKey` (`dev@mac`), so a link outlives the Agent's session. */
   | { page: "feed"; filter: Filter; channel: string; agent?: string }
-  | { page: "thread"; threadId: string; from?: Filter; channel?: string }
+  /** `from` and `agent` are the list behind the drawer; closing it goes back to them. */
+  | { page: "thread"; threadId: string; from?: Filter; channel?: string; agent?: string }
   | { page: "agents" }
   | { page: "network" }
   | { page: "live" }
@@ -24,9 +27,16 @@ function channelOf(value: string | null): string {
   return value && /^[a-z0-9_-]{1,64}$/.test(value) ? value : "default";
 }
 
-/** #255: an Agent ID (ULID-shaped) or nothing; anything else is ignored rather than echoed. */
-function agentOf(value: string | null): string | undefined {
-  return value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined;
+/** #255: an Agent's name or nothing; anything else is ignored rather than echoed. */
+function agentOf(q: URLSearchParams): { agent?: string } {
+  const value = q.get("agent");
+  return value && /^[a-zA-Z0-9_.-]{1,128}(#\d+)?@[a-zA-Z0-9_.-]{1,128}$/.test(value) ? { agent: agentKey(value) } : {};
+}
+
+/** A query for the address bar; `@` needs no escape there. */
+function queryOf(q: URLSearchParams): string {
+  const s = q.toString().replaceAll("%40", "@");
+  return s ? `?${s}` : "";
 }
 
 /** #309: `?host=…&team=…&channel=…` selects a team; any part missing or malformed means no selection. */
@@ -67,13 +77,13 @@ export function parseRoute(hash: string): Route {
       return teamsRoute(q);
     case "feed":
       // #167: `#/feed/channel/<name>` is a shareable deep link; the path segment is the channel.
-      if (parts[1] === "channel" && parts[2]) return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(decodeURIComponent(parts[2])), ...(agentOf(q.get("agent")) ? { agent: agentOf(q.get("agent")) } : {}) };
+      if (parts[1] === "channel" && parts[2]) return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(decodeURIComponent(parts[2])), ...agentOf(q) };
       break;
     case "threads":
-      if (parts[1]) return { page: "thread", threadId: decodeURIComponent(parts[1]), from: filterOf(q.get("filter")), channel: channelOf(q.get("channel")) };
+      if (parts[1]) return { page: "thread", threadId: decodeURIComponent(parts[1]), from: filterOf(q.get("filter")), channel: channelOf(q.get("channel")), ...agentOf(q) };
       break;
   }
-  return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(q.get("channel")), ...(agentOf(q.get("agent")) ? { agent: agentOf(q.get("agent")) } : {}) };
+  return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(q.get("channel")), ...agentOf(q) };
 }
 
 /** The workspace channel of any route (#119): feed/thread carry it directly; other pages use a prefix. */
@@ -114,16 +124,15 @@ export function hashFor(r: Route): string {
       const q = new URLSearchParams();
       if (r.from && r.from !== "all") q.set("filter", r.from);
       if (r.channel && r.channel !== "default") q.set("channel", r.channel);
-      const s = q.toString();
-      return `#/threads/${encodeURIComponent(r.threadId)}${s ? `?${s}` : ""}`;
+      if (r.agent) q.set("agent", r.agent);
+      return `#/threads/${encodeURIComponent(r.threadId)}${queryOf(q)}`;
     }
     case "feed": {
       const q = new URLSearchParams();
       if (r.filter !== "all") q.set("filter", r.filter);
       if (r.channel !== "default") q.set("channel", r.channel);
       if (r.agent) q.set("agent", r.agent);
-      const s = q.toString();
-      return `#/${s ? `?${s}` : ""}`;
+      return `#/${queryOf(q)}`;
     }
   }
 }

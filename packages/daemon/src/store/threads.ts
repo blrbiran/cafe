@@ -1,4 +1,4 @@
-import { threadParticipants, type ThreadMeta } from "@cafe/protocol";
+import { threadAgents, type ThreadMeta } from "@cafe/protocol";
 import { threadMeta, type SqliteDb } from "./core.ts";
 
 /**
@@ -31,6 +31,9 @@ export type ThreadCursor = { createdAt: number; threadId: string };
 export function orderOwnerSql(orderId: string): string {
   return `COALESCE((SELECT value FROM kv WHERE key = 'cancel-owner:' || ${orderId}), (SELECT value FROM kv WHERE key = 'human-owner:' || ${orderId}))`;
 }
+
+/** What a list of Threads is narrowed to; `before` and `beforeId` are its cursor (exclusive). */
+export interface ThreadQuery { status?: string; channel?: string; agent?: string; before?: number; beforeId?: string }
 
 export class ThreadRows {
   private readonly db: SqliteDb;
@@ -135,9 +138,9 @@ export class ThreadRows {
         .run(json, ...changed.map((name) => columns[name]!), meta.threadId);
     }
     this.bumpChannelStats(meta, prior, +1);
-    // #255: refresh the participant index alongside the row. A caller may already hold a
+    // #255: refresh the index of Agents alongside the row. A caller may already hold a
     // transaction, so this is one statement, never a nested BEGIN.
-    this.writeParticipants(meta.threadId, threadParticipants(meta));
+    this.writeParticipants(meta.threadId, threadAgents(meta));
     return Buffer.byteLength(json);
   }
 
@@ -221,8 +224,8 @@ export class ThreadRows {
     this.db.prepare("UPDATE channel_stats SET last_activity = ?, content_activity = ? WHERE channel = ?").run(row.at ?? 0, row.content ?? 0, channel);
   }
 
-  /** Replace one Thread's participant set, writing only the rows that changed (#255, #319 v8 A3). */
-  writeParticipants(threadId: string, ids: readonly string[]): void {
+  /** Replace one Thread's Agents (`agentKey`s, in the column `agent_id`), writing only the rows that changed (#255, #319 v8 A3). */
+  private writeParticipants(threadId: string, ids: readonly string[]): void {
     // Round 91: this ran on every metadata write (≈150 ms coalesced per event), and each call was a
     // DELETE of the whole set plus one INSERT per id — 1.7 ms of the 4.4 ms putThread with 52
     // participants. Most writes (an activity bump, a status change) do not change the set at all, so
@@ -237,20 +240,36 @@ export class ThreadRows {
 
 
 
-  /** #255: Threads one Agent took part in (asked, answered or declined), newest first.
-   * #319 v17 §3.C: `EXISTS` instead of `IN (subquery)` — `IN` materialised every Thread the Agent
-   * joined and sorted them (55.9 ms at 10k Threads); `EXISTS` seeks the Threads' creation order and
-   * stops at the page (1.8 ms, same rows: the participant key makes each Thread appear once). */
-  listByParticipant(agentId: string, limit = 200, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
-    const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
-    const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
-    const filters = ["EXISTS (SELECT 1 FROM thread_participants p WHERE p.thread_id = threads.thread_id AND p.agent_id = ?)"];
-    const params: Array<string | number> = [agentId];
-    if (beforeId === undefined) { filters.push("created_at < ?"); params.push(at); }
-    else { filters.push("(created_at, thread_id) < (?, ?)"); params.push(at, beforeId); }
-    const rows = this.db.prepare(`SELECT meta FROM threads WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
-      .all(...params, n) as { meta: string }[];
-    return rows.map(({ meta }) => threadMeta(meta));
+  /**
+   * Round 198 (#569): the index held Agent IDs, which a new session changes. Give every Thread that still
+   * has one (a key has an `@`, an ID has not) its keys from `meta`. Runs at each daemon start and needs no
+   * mark: after a fallback, an older release writes whole sets of IDs again, always with the asker's.
+   */
+  convertParticipants(onUnreadable: (threadId: string, error: Error) => void, page = 500): number {
+    const ids = (this.db.prepare("SELECT DISTINCT thread_id FROM thread_participants WHERE instr(agent_id, '@') = 0").all() as { thread_id: string }[]).map((r) => r.thread_id);
+    let converted = 0;
+    for (let at = 0; at < ids.length; at += page) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const id of ids.slice(at, at + page)) {
+          let meta: ThreadMeta | undefined;
+          try {
+            meta = this.get(id);
+          } catch (error) {
+            if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
+            onUnreadable(id, error as Error);
+            continue;
+          }
+          this.writeParticipants(id, meta ? threadAgents(meta) : []);
+          converted++;
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
+    return converted;
   }
 
   get(threadId: string): ThreadMeta | undefined {
@@ -289,23 +308,24 @@ export class ThreadRows {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM threads").get() as { n: number }).n;
   }
 
-  /** Newest first. A timestamp-only cursor still excludes the entire boundary timestamp. */
-  list(limit = 200, status?: string, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
-    return this.listThreadsByCreation(limit, status, before, beforeId);
-  }
-
-  private listThreadsByCreation(limit: number, status: string | undefined, before: number, beforeId?: string, channel?: string): ThreadMeta[] {
+  /**
+   * Newest first. A timestamp-only cursor still excludes the entire boundary timestamp. With `agent`
+   * (an `agentKey`), only the Threads it is part of: `EXISTS` seeks the creation order and stops at the
+   * page, where `IN (subquery)` sorted every Thread of the Agent (#319 v17 §3.C). At 20,000 Threads the
+   * worst case, nothing found in the channel, takes 1–3 ms.
+   */
+  list(limit = 200, { status, channel, agent, before = Number.MAX_SAFE_INTEGER, beforeId }: ThreadQuery = {}): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
     const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
     const filters = [beforeId === undefined ? "created_at < ?" : "(created_at, thread_id) < (?, ?)"];
     const params: Array<string | number> = beforeId === undefined ? [at] : [at, beforeId];
     if (status) { const where = statusFilter(status); filters.push(where.sql); params.push(...where.params); }
     if (channel) { filters.push("channel = ?"); params.push(channel); }
+    if (agent) { filters.push("EXISTS (SELECT 1 FROM thread_participants p WHERE p.thread_id = threads.thread_id AND p.agent_id = ?)"); params.push(agent); }
     const rows = this.db.prepare(`SELECT meta FROM threads WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
       .all(...params, n) as { meta: string }[];
     return rows.map(({ meta }) => threadMeta(meta));
   }
-
 
   /**
    * Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112).
@@ -438,11 +458,6 @@ export class ThreadRows {
       out.set(id, { children, partial: children.length >= cap });
     }
     return out;
-  }
-
-  /** Newest first, restricted to one channel (v4-11). */
-  listIn(channel: string, limit = 200, status?: string, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
-    return this.listThreadsByCreation(limit, status, before, beforeId, channel);
   }
 
   /**

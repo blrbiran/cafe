@@ -1,4 +1,4 @@
-import { eventRoute, MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { eventRoute, isPersonId, MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
 import { pushBounded } from "../bounded.ts";
 import { reportPreview } from "./thread-view.ts";
 
@@ -136,6 +136,9 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
         // Refresh the position of a party seen again, so the bound evicts the least recent first.
         for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
+        // Round 198: an Agent that asks a later turn took part too; `from` stays the first asker.
+        const asker = ev.order.from;
+        if (asker.id !== meta.from.id && !isPersonId(asker.id)) earlier.set(asker.id, asker.address);
         const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
         if (kept.length) meta.earlierAddresses = kept;
       }

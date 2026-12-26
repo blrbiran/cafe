@@ -2,6 +2,7 @@ import { reportedTerminalWait } from "@cafe/protocol/work-state";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
 import type { RoutingHint } from "@cafe/protocol";
+import { workChannel } from "@cafe/protocol/names";
 import { api, type AgentView } from "../api.ts";
 import { agentAddressFormatter, agentLabel, hostLabel, removableAgentAliases } from "../display.ts";
 import { useT, type Dict } from "../i18n.ts";
@@ -251,7 +252,7 @@ function AgentCard({ a, address, daemons, threads, recent, stats, t }: { a: Agen
           disabled={status === "offline"}
           onClick={() => {
             openComposer(a.address);
-            navigate({ page: "feed", filter: "all", channel: "default" });
+            navigate({ page: "feed", filter: "all", channel: workChannel(a) });
           }}
         >
           {t.askIt}

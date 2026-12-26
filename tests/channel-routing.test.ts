@@ -209,6 +209,29 @@ describe("channel suggestions follow the caller's own team (#333)", () => {
     expect(await ask(dir)).toEqual(other.slice(0, 5));
   });
 
+  // Round 198 (#569): where a question goes when nobody names a channel.
+  it("puts a person's question where the agent works, and an agent's own where the asker works", async () => {
+    const cleanup = useCleanup();
+    const d = await startDaemon("ch-home", { mode: "root" });
+    cleanup.push(d.stop);
+    const orch = await barista(d.addr, identity("orch", { team: "lab", teamChannel: "lab", member: "orch", channels: ["ops", "lab"] }));
+    const solo = await barista(d.addr, identity("solo"));
+    const peer = await barista(d.addr, identity("peer", { channels: ["peers", "ops"] }));
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close(), ...[orch, solo, peer].map((b) => () => b.client.close()));
+    const channelOf = async (ask: Promise<{ threadId: string }>) => d.daemon.thread((await ask).threadId)!.meta.channel ?? "default";
+    const to = { orch: orch.rec.address, solo: solo.rec.address, peer: peer.rec.address };
+    expect(await channelOf(c.ask({ body: "q", to: to.orch }))).toBe("lab");
+    expect(await channelOf(c.ask({ body: "q", to: to.solo }))).toBe("default");
+    const parent = c.ask({ body: "q", to: to.peer });
+    expect(await channelOf(parent)).toBe("peers");
+    expect(await channelOf(c.ask({ body: "q", to: to.peer, channel: "ops" }))).toBe("ops");
+    // The asker's home channel is the first of `channels`; an outside agent does not move it.
+    expect(await channelOf(orch.client.ask({ body: "q", to: to.solo }))).toBe("ops");
+    expect(await channelOf(solo.client.ask({ body: "q", to: to.peer }))).toBe("default");
+    expect(await channelOf(solo.client.ask({ body: "q", to: to.orch }))).toBe("lab");
+  });
+
   it("stays neutral without roster context", async () => {
     const cleanup = useCleanup();
     const d = await startDaemon("ch-neutral", { mode: "root" });

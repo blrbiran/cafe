@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, orderReplyView, threadParticipantsFromEvents, unresolvedAcceptedReply, type AgentRecord, type Order, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, orderReplyView, unresolvedAcceptedReply, type AgentRecord, type Order, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -2164,47 +2164,6 @@ export class Store {
       }
       return bytes;
     });
-  }
-
-  /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
-  participantsBackfilled(): boolean {
-    return this.getKv<string>("participantsBackfill") === "done";
-  }
-
-  /**
-   * #255: rebuild the participant index from each Thread's journal once, so history older than this
-   * release is findable. Chunked and idempotent: an interrupted run resumes where it stopped, and a
-   * Thread is only marked done after its rows are written. The journal is the source of truth for
-   * every turn, which `ThreadMeta.replies` no longer is after a follow-up.
-   */
-  backfillParticipants(readEvents: (file: string) => { event: unknown }[], pageSize = 200): { completed: boolean; scanned: number } {
-    if (this.participantsBackfilled()) return { completed: true, scanned: 0 };
-    let scanned = 0;
-    for (;;) {
-      const after = this.getKv<{ createdAt: number; threadId: string }>("participantsBackfillCursor");
-      const rows = this.threads.page(after, pageSize);
-      if (!rows.length) break;
-      this.transaction(() => {
-        for (const row of rows) {
-          let participants: ReturnType<typeof threadParticipantsFromEvents>;
-          try {
-            participants = threadParticipantsFromEvents(readEvents(row.file));
-          } catch (error) {
-            // A failing statement stops the run; one undecodable row must not keep every start repeating it.
-            if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
-            this.logMessage?.(`participants: skipped Thread ${row.threadId}: ${(error as Error).message}`);
-            continue;
-          }
-          this.threads.writeParticipants(row.threadId, participants);
-          scanned++;
-        }
-        const last = rows[rows.length - 1]!;
-        this.setKv("participantsBackfillCursor", { createdAt: last.createdAt, threadId: last.threadId });
-      });
-      if (rows.length < pageSize) break;
-    }
-    this.setKv("participantsBackfill", "done");
-    return { completed: true, scanned };
   }
 
   /**

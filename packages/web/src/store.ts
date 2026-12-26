@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { clarificationProgress } from "@cafe/protocol/thread-facts";
+import { clarificationProgress, threadAgents } from "@cafe/protocol/thread-facts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link";
@@ -57,7 +57,12 @@ export interface State {
   /** The "Ask" composer on the feed; `to` prefilled by "Ask it". */
   composer?: { to?: string };
   /** Older threads fetched with "Load older" (beyond the snapshot's newest SNAPSHOT_LIMIT). */
-  older: { loading: boolean; loaded: boolean; done: boolean; cursor?: Pick<ThreadMeta, "createdAt" | "threadId"> };
+  older: Paging;
+  /**
+   * Round 198 (#569): the older conversations of the Agent whose list is open. `threads` has the newer
+   * ones, so its paging starts where that list ends, and paging it moves nothing in that list.
+   */
+  agentList?: Paging & { agent: string; rows: ThreadMeta[] };
   /**
    * Spec 2026-12-19 one person §4.4: this browser's inbox. `keyless`: this page cannot send its owner
    * key (remote plain HTTP), so it has no inbox here.
@@ -85,6 +90,9 @@ export interface SearchResult {
 const SNAPSHOT_LIMIT = 200;
 const OLDER_PAGE = 50;
 export const SEARCH_LIMIT = 20;
+
+/** Where a list that is loaded page by page stands: the next page is older than `cursor`. */
+export interface Paging { loading: boolean; loaded: boolean; done: boolean; cursor?: Pick<ThreadMeta, "createdAt" | "threadId"> }
 
 export interface LiveTurn {
   orderId: string;
@@ -179,61 +187,42 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],
     older: { ...state.older, cursor, done },
+    // The boundary may have moved, so an Agent's paging starts again there; the rows it has stay.
+    agentList: state.agentList && { ...state.agentList, loading: false, loaded: false, cursor, done },
     webStale: s.webStale,
     // #266: checked on every snapshot — a daemon restart always reconnects, and a reconnect refetches.
     pageStale: LOADED_ENTRY && s.webEntry && pageIsStale(LOADED_ENTRY, s.webEntry) ? { loaded: LOADED_ENTRY, served: s.webEntry } : undefined,
   });
 }
 
-/**
- * #255: page an Agent's conversations from the daemon's participant index. Kept separate from
- * `loadOlder` because the base list is a channel snapshot, not a participant query.
- */
-export async function loadOlderParticipant(agent: string): Promise<void> {
-  if (state.older.loading || state.older.done) return;
-  const channel = state.channel;
-  const gen = channelGen;
-  const before = state.older.cursor;
-  set((s) => ({ older: { ...s.older, loading: true } }));
-  try {
-    const page = (await api.threads(before, OLDER_PAGE, channel, agent)).map(norm);
-    if (gen !== channelGen) return;
-    set((s) => {
-      const ids = new Set(s.threads.map((t) => t.threadId));
-      const previous = new Map(s.threads.map((t) => [t.threadId, t]));
-      return {
-        threads: [...s.threads, ...page.filter((t) => !ids.has(t.threadId)).map((t) => mergeProjectedMeta(previous.get(t.threadId), t, "projected"))],
-        older: { loading: false, loaded: true, done: page.length < OLDER_PAGE, cursor: page.at(-1) ?? before },
-      };
-    });
-  } catch (err) {
-    if (gen !== channelGen) return;
-    set((s) => ({ error: (err as Error).message, older: { ...s.older, loading: false } }));
-  }
-}
-
+/** The next older page of the open list: one Agent's when its list is open, else the channel's. */
 export async function loadOlder(): Promise<void> {
-  if (state.older.loading || state.older.done) return;
-  const channel = state.channel;
-  // A generation that only changes with the channel: a same-channel reconnect/refresh must not
+  const { agentList, channel, older } = state;
+  const agent = agentList?.agent;
+  const list = agentList ?? older;
+  if (list.loading || list.done) return;
+  // A generation that only changes with the list: a same-channel reconnect/refresh must not
   // strand `loading` forever (and hide pagination) (v4-11 review).
   const gen = channelGen;
-  const before = state.older.cursor;
-  set((s) => ({ older: { ...s.older, loading: true } }));
+  const current = () => gen === channelGen && (!agent || state.agentList?.agent === agent);
+  const update = (paging: Partial<Paging>, page: ThreadMeta[] = []) => set((s) => {
+    const fresh = page.map((t) => mergeProjectedMeta(undefined, t, "projected"));
+    if (agent && s.agentList) {
+      // Live updates go to `threads`, whose copy is shown first, so here the page is the newer one.
+      const ids = new Set(page.map((t) => t.threadId));
+      return { agentList: { ...s.agentList, ...paging, rows: [...s.agentList.rows.filter((t) => !ids.has(t.threadId)), ...fresh] } };
+    }
+    const ids = new Set(s.threads.map((t) => t.threadId));
+    return { older: { ...s.older, ...paging }, threads: [...s.threads, ...fresh.filter((t) => !ids.has(t.threadId))] };
+  });
+  update({ loading: true });
   try {
-    const page = (await api.threads(before, OLDER_PAGE, channel)).map(norm);
-    if (gen !== channelGen) return; // the channel changed while this page was in flight
-    set((s) => {
-      const ids = new Set(s.threads.map((t) => t.threadId));
-      const previous = new Map(s.threads.map((t) => [t.threadId, t]));
-      return {
-        threads: [...s.threads, ...page.filter((t) => !ids.has(t.threadId)).map((t) => mergeProjectedMeta(previous.get(t.threadId), t, "projected"))],
-        older: { loading: false, loaded: true, done: page.length < OLDER_PAGE, cursor: page.at(-1) ?? before },
-      };
-    });
+    const page = (await api.threads(list.cursor, OLDER_PAGE, channel, agent)).map(norm);
+    if (current()) update({ loading: false, loaded: true, done: page.length < OLDER_PAGE, cursor: page.at(-1) ?? list.cursor }, page);
   } catch (err) {
-    if (gen !== channelGen) return;
-    set((s) => ({ error: (err as Error).message, older: { ...s.older, loading: false } }));
+    if (!current()) return;
+    update({ loading: false });
+    set({ error: (err as Error).message });
   }
 }
 
@@ -250,6 +239,7 @@ export function setChannel(channel: string): void {
     channel,
     threads: [],
     older: { loading: false, loaded: false, done: false },
+    agentList: undefined,
     search: { q: "", loading: false },
     live: {},
     // Keep `loaded` true: the Feed owns the unsent composer draft, and unmounting it for the
@@ -258,9 +248,35 @@ export function setChannel(channel: string): void {
   void refresh();
 }
 
-/** Call once from the shell when the URL's channel differs from the store (direct link/refresh). */
-export function syncChannel(channel: string): void {
+/**
+ * What the list shows, from the URL: a channel and, with a filter, one Agent in it. An Agent's first
+ * older page loads by itself, but only once the channel's snapshot says where to start.
+ */
+export function syncList(channel: string, agent?: string): void {
   if (channel !== state.channel) setChannel(channel);
+  if (agent === state.agentList?.agent) return;
+  const { done, cursor } = state.older;
+  set({ agentList: agent ? { agent, rows: [], loading: false, loaded: false, done, cursor } : undefined });
+  startAgentList();
+}
+
+function startAgentList(): void {
+  const list = state.agentList;
+  if (list && !list.loaded && list.cursor) void loadOlder();
+}
+
+/** The conversations an Agent is part of: the loaded ones of the channel, then its older ones. */
+export function agentThreads(agent: string, threads: ThreadMeta[], list: State["agentList"]): ThreadMeta[] {
+  const own = threads.filter((t) => threadAgents(t).includes(agent));
+  if (list?.agent !== agent) return own;
+  const seen = new Set(own.map((t) => t.threadId));
+  return [...own, ...list.rows.filter((t) => !seen.has(t.threadId))];
+}
+
+/** The copy this page has of a Thread, whichever list holds it. */
+function knownThread(threadId: string): ThreadMeta | undefined {
+  const is = (t: ThreadMeta) => t.threadId === threadId;
+  return state.threads.find(is) ?? state.agentList?.rows.find(is);
 }
 
 /**
@@ -354,7 +370,7 @@ export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: Thread
 function upsertThread(raw: ThreadMeta, source: MetaSource): void {
   set((s) => {
     // Live events from other channels must not leak into the visible Feed (v4-11).
-    const previous = s.threads.find((t) => t.threadId === raw.threadId) ?? (s.detail?.meta.threadId === raw.threadId ? s.detail.meta : undefined);
+    const previous = knownThread(raw.threadId) ?? (s.detail?.meta.threadId === raw.threadId ? s.detail.meta : undefined);
     const meta = mergeProjectedMeta(previous, raw, source);
     const detail = s.detail && s.detail.meta.threadId === meta.threadId ? { ...s.detail, meta } : s.detail;
     if ((meta.channel ?? "default") !== s.channel) return { detail };
@@ -365,7 +381,7 @@ function upsertThread(raw: ThreadMeta, source: MetaSource): void {
 }
 
 function scheduleTaskStatusRefresh(threadId: string): void {
-  if (!state.threads.some((meta) => meta.threadId === threadId) && state.detail?.meta.threadId !== threadId) return;
+  if (!knownThread(threadId) && state.detail?.meta.threadId !== threadId) return;
   taskStatusRefreshes.add(threadId);
   if (taskStatusRefreshTimer) return;
   taskStatusRefreshTimer = setTimeout(() => {
@@ -565,6 +581,7 @@ async function refresh(): Promise<void> {
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
     applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
+    startAgentList();
     set({ channels, teams: teamProbe.list });
     void refreshInbox();
     void refreshOwnerStatus();

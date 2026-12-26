@@ -143,7 +143,7 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
-import { CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHostId, resolveHostLabel } from "@cafe/protocol/names";
+import { agentKey, CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHostId, resolveHostLabel, workChannel } from "@cafe/protocol/names";
 import { editHostNames, normalizeHostDisplayName } from "./host-names.ts";
 import { rememberedMachines, savedMachines, type SavedMachine } from "./machine-list.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
@@ -4168,7 +4168,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const fresh = !p.escalate && !prior;
     const explicit = preRouted ?? (!replacing && order.to ? this.explicitDecision(order, !prior) : undefined);
     const target = explicit?.targets[0];
-    const targetChannel = fresh && target && !p.channel ? (this.local.get(target) ?? this.registry.get(target))?.teamChannel : undefined;
+    const targetRec = fresh && target && !p.channel ? this.local.get(target) ?? this.registry.get(target) : undefined;
+    // Round 198 (#569): a person finds the question where the Agent works. An Agent's own question, and
+    // linked work, stay with the asker unless the target is a team's member.
+    const personAsks = !peer?.meta.agentId && !effectiveParentThreadId;
+    const targetChannel = targetRec && (personAsks ? workChannel(targetRec) : targetRec.teamChannel);
     if (targetChannel) order.channel = targetChannel;
     // A replacement can still be refused after routing, so leave its uploads staged until commit.
     const attachments = requested && (replacing
@@ -5208,7 +5212,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
       return !!asker && isPerson && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host);
     };
-    const mine = this.store.threads.listByParticipant(order.from.id, 200).find(askedBy);
+    // The index knows the Agent by name; only what this very session answered or declined takes its report.
+    const senderTookPart = (meta: ThreadMeta): boolean => [...meta.replies, ...meta.declines].some((x) => x.agentId === order.from.id);
+    const mine = this.store.threads.list(200, { agent: agentKey(order.from.address) }).find((meta) => senderTookPart(meta) && askedBy(meta));
     if (mine) return { threadId: mine.threadId, orderId: mine.orderId, mine: true, open: this.tracking.get(mine.orderId)?.state.status === "open" };
     // Not one the sender took part in: say only that it is a person; never hand out another
     // person's Thread (a report there would fail `not_a_target` anyway).
@@ -9796,7 +9802,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       daemons: this.daemonsForPeople(),
       // The stored rows. `snapshotView()` projects them once; projecting here too was a second
       // clarification/mirror derivation per row that the projection immediately redid (#319 v9 B1).
-      threads: channel ? this.store.threads.listIn(channel, 200) : this.store.threads.list(200),
+      threads: this.store.threads.list(200, { channel }),
     };
     this.stats.snapshotMs = performance.now() - started;
     return result;

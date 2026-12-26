@@ -28,7 +28,7 @@ describe("activity-ordered channel threads", () => {
     expect(recent.map((m) => m.threadId)).toEqual(["old-but-active"]);
     expect(store.threads.channelStats()).toEqual([{ channel: "default", threads: 221, lastActivityAt: now + 1000, contentActivityAt: expect.any(Number) }]);
     // The creation-ordered window really does omit it; this is the bug the query replaces.
-    expect(store.threads.listIn("default", 200).some((m) => m.threadId === "old-but-active")).toBe(false);
+    expect(store.threads.list(200, { channel: "default" }).some((m) => m.threadId === "old-but-active")).toBe(false);
   });
 
   it("pages backwards by activity with the before cursor", () => {

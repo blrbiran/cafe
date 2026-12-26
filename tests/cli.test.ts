@@ -814,7 +814,7 @@ describe("thread child results", () => {
     const [a, b] = await Promise.all(["First question", "Second question"].map((body) =>
       d.daemon.createOrder({ kind: "order", body, channel: "history" }),
     ));
-    for (const row of d.daemon.store.threads.listIn("history")) d.daemon.store.putThread({ ...row, lastActivityAt: 100 });
+    for (const row of d.daemon.store.threads.list(200, { channel: "history" })) d.daemon.store.putThread({ ...row, lastActivityAt: 100 });
     const first = await cafeAsync(d.home, d.addr, "--json", "channel", "threads", "history", "--limit", "1");
     expect(first.status, first.stderr).toBe(0);
     const page = JSON.parse(first.stdout);

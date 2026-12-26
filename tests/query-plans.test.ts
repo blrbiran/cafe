@@ -210,9 +210,9 @@ describe("status filters read without a status index that moves on every transit
     const store = seeded(10);
     const db = (store as unknown as { db: DatabaseSync }).db;
     expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'threads_status_created_id'").get()).toBeUndefined();
-    expect(plans(store, "failed", (s) => s.threads.list(10, "failed"))[1]).toContain("threads_failed_created");
-    expect(plans(store, "cancelled", (s) => s.threads.list(10, "cancelled"))[1]).toContain("threads_cancelled_created");
-    expect(plans(store, "working", (s) => s.threads.list(10, "working"))[1]).toContain("threads_open_created");
+    expect(plans(store, "failed", (s) => s.threads.list(10, { status: "failed" }))[1]).toContain("threads_failed_created");
+    expect(plans(store, "cancelled", (s) => s.threads.list(10, { status: "cancelled" }))[1]).toContain("threads_cancelled_created");
+    expect(plans(store, "working", (s) => s.threads.list(10, { status: "working" }))[1]).toContain("threads_open_created");
   });
 
   // #319 v17 §3.C: `IN (subquery)` materialised and sorted every Thread the Agent joined (55.9 ms at
@@ -223,10 +223,10 @@ describe("status filters read without a status index that moves on every transit
     const sqls: string[] = [];
     const prepare = db.prepare;
     db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
-    try { store.threads.listByParticipant("a", 10); } finally { db.prepare = prepare; }
+    try { store.threads.list(10, { agent: "a@solo", channel: "c" }); } finally { db.prepare = prepare; }
     const sql = sqls.find((s) => /FROM threads WHERE/.test(s) && /thread_participants/.test(s))!;
-    const text = plan(store, sql, "a", 10);
-    expect(text).toContain("threads_created_id");
+    const text = plan(store, sql, 1, "c", "a@solo", 10);
+    expect(text).toContain("threads_channel_created_id");
     expect(text).not.toContain("TEMP B-TREE");
   });
 });

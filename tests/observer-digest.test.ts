@@ -394,7 +394,7 @@ describe("channel pull returns the full latest answer (#123)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     await c.ask({ body: "write it", to: "writer", channel: "ops" });
-    await waitFor(() => d.daemon.store.threads.listIn("ops", 5).some((t) => t.replies.length > 0), 6000);
+    await waitFor(() => d.daemon.store.threads.list(5, { channel: "ops" }).some((t) => t.replies.length > 0), 6000);
 
     const rows = d.daemon.channelThreads("ops", { limit: 5 }).threads;
     const [preview] = await d.daemon.projectTaskMetas(rows, "list");
@@ -416,7 +416,7 @@ describe("channel pull returns the full latest answer (#123)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     await c.ask({ body: "write a long one", to: "writer2", channel: "ops2" });
-    await waitFor(() => d.daemon.store.threads.listIn("ops2", 5).some((t) => t.replies.length > 0), 6000);
+    await waitFor(() => d.daemon.store.threads.list(5, { channel: "ops2" }).some((t) => t.replies.length > 0), 6000);
 
     const page = await (await fetch(`http://${d.addr}/api/channels/ops2/threads?full=1&limit=5`)).json() as { threads: Array<{ repliesFull?: boolean; repliesTruncated?: boolean; replies: Array<{ text: string }> }> };
     expect(page.threads[0]?.repliesFull).toBe(true);
