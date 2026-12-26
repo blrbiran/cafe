@@ -68,7 +68,7 @@ The architecture test gets three more allowed imports, all free of I/O: `@cafe/p
 
 - `createOrderInner` becomes the outline: resolve, the two daemon refusals, compose the Order, commit, deliver.
 - `commitCreation`: tracked first, then recorded, so that what the event replays finds the Order; a failed write untracks it and drops the carried route.
-- `commitReplacement`: route, check again, then record and track without an `await` between. Its checks after an `await`, in today's order: admission, stopped task, the requester's connection; the old Order still open and current; a target and time left; then after the assignments are prepared: admission, task and connection again; the old Order still current; not started; time left; targets and payloads unchanged; files unchanged; the parent still there.
+- `commitReplacement`: route, check again, then record and track without an `await` between. The route is its only `await`. Its checks after it, in today's order: admission, stopped task, the requester's connection; the old Order still open and current; a target and time left; then after the assignments are prepared: admission, task and connection again; the old Order still current; not started; time left; targets and payloads unchanged; files unchanged; the parent still there.
 - The rest is shared: wait for the router if the route is not known, record it, arm the deadline, dispatch.
 
 ## What stays the same

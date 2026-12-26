@@ -26,7 +26,6 @@ import {
   type OrderContext,
   type OrderEffect,
   type OrderInput,
-  type OrderState,
 } from "./domain/order-core.ts";
 import { ThreadViews, type TaskParent, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
 import { publishedJson } from "./wire.ts";
@@ -355,10 +354,6 @@ const actorOf = ({ principal }: OrderAuthor): EventActor | undefined => principa
 
 /** An Order that is recorded and tracked, not yet sent. */
 interface CommittedOrder { tracking: Tracking; route?: RoutingDecision }
-
-/** A state whose targets are the ones this route names, none of them reached yet. */
-const withRoute = (state: OrderState, decision: RoutingDecision): OrderState =>
-  ({ ...state, decision, candidates: [...decision.candidates], targets: new Map(decision.targets.map((id) => [id, "pending" as const])) });
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
 interface IdempotentOrder {
@@ -3943,7 +3938,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  /** Decide (`domain/order-intake.ts`), compose, commit, deliver. No rule about what an Order is or who may create it belongs here. */
+  /** Decide, compose, commit, deliver. What the request is, whether its caller may make it and what the Order inherits: `domain/order-intake.ts`. */
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
     this.assertOrderAdmission();
     const author: OrderAuthor = { peer, ownerKey, principal };
@@ -3974,13 +3969,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
     const routedNow = route ? undefined : this.carryRoute(order, decision, { assign: Date.now() < deadlineAt, deadlineAt });
     // The event on the wire carries only the public decision; the state keeps the private per-target
-    // variants. A route the creation carried was folded into the state when it was recorded, with
-    // anything replayed on it: its target phases stay.
-    t.state = { ...(route ? t.state : withRoute(t.state, decision)), decision, hardDeadlineAt, deadlineAt };
+    // variants. A route known at the commit is in the state already, with anything replayed on it: its
+    // target phases stay.
+    const routed = route ? {} : { candidates: [...decision.candidates], targets: new Map(decision.targets.map((id) => [id, "pending" as const])) };
+    t.state = { ...t.state, ...routed, decision, hardDeadlineAt, deadlineAt };
     t.armedDeadlineAt = undefined;
     if (routedNow) {
-      const routed = this.emitEvent(order, { type: "order.routed", ...routedNow.fields });
-      for (const assignment of routedNow.references) t.assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, t.creation, routed));
+      const event = this.emitEvent(order, { type: "order.routed", ...routedNow.fields });
+      for (const assignment of routedNow.references) t.assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, t.creation, event));
     }
     if (intake.toPerson) {
       this.orderInput(t, { kind: "command", command: "finish", status: "done" });
@@ -4147,7 +4143,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /**
    * An Order in the place of one that is still open. The old one stays untouched until the new one can
-   * be delivered, so everything intake decided is checked again after each wait.
+   * be delivered. The route is the only wait; what may have changed in it is checked again before the
+   * commit: admission, the task, the requester's connection, the old Order, the files, and that the
+   * parent is still there (a cancelled parent has cancelled the old Order).
    */
   private async commitReplacement(order: Order, intake: Intake, replaced: Tracking, p: CreateOrderParams, author: OrderAuthor): Promise<CommittedOrder> {
     const { threadId } = order;
@@ -4195,7 +4193,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (staged && canonicalJson(staged.map(attachmentMetadata)) !== canonicalJson(order.attachments)) {
       throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
     }
-    // The parent could be deleted while the route was awaited. Cached authority is not a commit fence.
+    // Cross-Home rev.2 §6: a deletion or withdrawal of the parent that arrived during the wait wins.
+    // Cached authority is not a commit fence.
     if (intake.parent && intake.parentThreadId) this.assertLinkedParentAvailable(intake.parent, intake.parentThreadId);
     const predecessors = this.replacementPredecessors(threadId, previousOrderId);
     // From here through append there is no await. The legacy staging writes are still not atomic.
@@ -4212,7 +4211,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(hasStarted(this.metaOf(threadId)!) ? {} : { unstarted: true as const }),
     }, { actor: actorOf(author) });
     const assignments = new Map(references.map((a) => [a.targetAgentId, { ...this.assignmentProof(a, replacement, replacement), predecessors }]));
-    return { tracking: this.trackOrder(order, replacement, assignments, peer, withRoute(initialOrderState(order, { deadlineAt }), route)), route };
+    return { tracking: this.trackOrder(order, replacement, assignments, peer, initialOrderState(order, { decision: route, targets: route.targets, ...this.routeDeadlines(order, route) })), route };
   }
 
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */

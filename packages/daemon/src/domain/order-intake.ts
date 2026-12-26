@@ -40,7 +40,7 @@ export interface IntakeFacts<O extends OpenOrder = OpenOrder> {
   creatorHost(threadId: string, orderId: string): string | undefined;
   /** Whether the calling Agent received this Order; `provenIdentity`: under an identity it can prove. */
   received(order: Order, provenIdentity?: boolean): boolean;
-  /** What the calling Agent was shown of an Order it received: never another recipient's half. */
+  /** v4-7: what the calling Agent was shown of an Order it received. The router may split a question; never another recipient's part. */
   shown(order: Order): string | undefined;
   /** Whether the caller is the person who owns this Order. */
   ownedByPerson(order: Order): boolean;
@@ -76,7 +76,7 @@ export interface Intake<O extends OpenOrder = OpenOrder> {
   chain: string[];
   parentContext?: string;
   rootContext?: string;
-  /** #410: the task this Order joins. */
+  /** #410: the task this Order joins. A parent that is only named gives none. */
   task?: TaskRef;
   /** The channel it is asked in, which scopes routing. Where it is filed: `filedIn`. */
   askedIn: string;
@@ -161,9 +161,9 @@ function linkOf(p: CreateOrderParams, prior: ThreadMeta | undefined, named: Orde
 
   if (!parent) throw facts.missingParent(parentOrderId!, parentThreadId);
   if (parent.threadId !== parentThreadId) throw notInThread(parentOrderId!, parentThreadId);
-  if (child && !p.parentThreadId) facts.assertAvailable(parent, parentThreadId);
+  if (!p.parentThreadId) facts.assertAvailable(parent, parentThreadId);
   // A cancelled parent cannot adopt new delegated work; the cascade already ran. A person's own
-  // follow-up in the child is exempt.
+  // follow-up in the child is exempt, and so is an escalation: it comes after its parent closed.
   if ((p.parentThreadId || caller.agentId) && facts.ended(parent.threadId, parent.orderId) === "cancelled") {
     throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
   }
