@@ -22,7 +22,8 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   const threads = useMemo(() => (agent ? agentThreads(agent, loaded, agentList) : loaded), [agent, loaded, agentList]);
   const composer = useStore((s) => s.composer);
   const channelOlder = useStore((s) => s.older);
-  const older = agentList ?? channelOlder;
+  // An Agent's list without a place to start waits for the channel's first page.
+  const older = agentList ? { ...agentList, loading: agentList.loading || (!agentList.done && !agentList.cursor) } : channelOlder;
   const search = useStore((s) => s.search);
   const searching = search.q.trim() !== "";
 

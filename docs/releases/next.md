@@ -40,7 +40,9 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **You can change a member between terminal and background, move it or remove it.** Cafe only asks you to close its terminal if that is still open, and names the process.
 - **Lists and conversations name who has each request**, such as "dev2 is working" or "Queued · dev starts it by itself". `cafe threads --status queued` lists the waiting ones, and `cafe thread` says it too.
 - **The conversation page is much shorter.** The status is in one place, Answers holds only answers, linked tasks are folded until one needs you, and a long request shows its first lines with **Show all**.
-- **Choosing an agent on the Web opens its team's channel with that agent's conversations**; choosing a team opens its channel. An empty filtered list says what is filtered.
+- **Choosing an agent on the Web shows all its conversations in the channel it works in**: also those from before its last restart, those it has not answered yet, and those someone else took over. Older ones load by themselves, and the list is still there after you close a conversation. Choosing a team opens its channel.
+- **A question to an agent goes to the channel that agent works in** unless you name one with `--channel`. "Ask it" on the Agents page put a team member's question in `#default`, and `cafe ask --to` did so for an agent without a team but with a channel of its own.
+- `GET /api/threads?agent=` takes the agent's name, such as `dev@mac`, not its ID. Links with an ID open the unfiltered list.
 
 ## Removed
 

@@ -41,10 +41,15 @@ export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody,
  * turn (Round 198, #569). The store's index and the Web's list both use it. A person is no Agent: a
  * question from a Codex shell is `codex@host`, like an Agent of that name.
  */
-export function threadAgents(meta: Pick<ThreadMeta, "from"> & Parameters<typeof recordedAddresses>[0]): string[] {
-  const keys = new Set([...recordedAddresses(meta).values()].map(agentKey));
-  if (meta.from?.address && !isPersonId(meta.from.id)) keys.add(agentKey(meta.from.address));
-  return [...keys];
+export function threadAgents(meta: Pick<ThreadMeta, "from" | "origin" | "via"> & Parameters<typeof recordedAddresses>[0]): string[] {
+  const asker = askingAgent(meta);
+  return [...new Set([...recordedAddresses(meta).values(), ...(asker ? [asker.address] : [])].map(agentKey))];
+}
+
+/** The Agent that asked: the sender, or the one whose shell ran `cafe ask` (`via`). Nothing when a person did. */
+export function askingAgent(o: { from: { id: string; address: string }; origin?: string | undefined; via?: { id?: string | undefined; address: string } | undefined }): { id: string; address: string } | undefined {
+  if (o.origin === "agent" && o.via?.id) return { id: o.via.id, address: o.via.address };
+  return o.from?.id && o.from.address && !isPersonId(o.from.id) ? o.from : undefined;
 }
 
 /** Whether an asker is a person's surface (CLI, Web) and not a registered Agent. */

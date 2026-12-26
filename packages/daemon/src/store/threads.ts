@@ -239,37 +239,15 @@ export class ThreadRows {
   }
 
 
+  /** Round 198: the Threads whose index rows an older release wrote: a key has an `@`, an Agent ID has not. */
+  withAgentIds(): string[] {
+    return (this.db.prepare("SELECT DISTINCT thread_id FROM thread_participants WHERE instr(agent_id, '@') = 0").all() as { thread_id: string }[]).map((r) => r.thread_id);
+  }
 
-  /**
-   * Round 198 (#569): the index held Agent IDs, which a new session changes. Give every Thread that still
-   * has one (a key has an `@`, an ID has not) its keys from `meta`. Runs at each daemon start and needs no
-   * mark: after a fallback, an older release writes whole sets of IDs again, always with the asker's.
-   */
-  convertParticipants(onUnreadable: (threadId: string, error: Error) => void, page = 500): number {
-    const ids = (this.db.prepare("SELECT DISTINCT thread_id FROM thread_participants WHERE instr(agent_id, '@') = 0").all() as { thread_id: string }[]).map((r) => r.thread_id);
-    let converted = 0;
-    for (let at = 0; at < ids.length; at += page) {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        for (const id of ids.slice(at, at + page)) {
-          let meta: ThreadMeta | undefined;
-          try {
-            meta = this.get(id);
-          } catch (error) {
-            if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
-            onUnreadable(id, error as Error);
-            continue;
-          }
-          this.writeParticipants(id, meta ? threadAgents(meta) : []);
-          converted++;
-        }
-        this.db.exec("COMMIT");
-      } catch (error) {
-        if (this.db.isTransaction) this.db.exec("ROLLBACK");
-        throw error;
-      }
-    }
-    return converted;
+  /** Write the index rows of one stored Thread again. */
+  reindexAgents(threadId: string): void {
+    const meta = this.get(threadId);
+    this.writeParticipants(threadId, meta ? threadAgents(meta) : []);
   }
 
   get(threadId: string): ThreadMeta | undefined {
@@ -577,14 +555,6 @@ export class ThreadRows {
       channels.add(row.channel);
     }
     for (const channel of channels) this.refreshChannelTimes(channel);
-  }
-
-  /** Every Thread in `(created_at, thread_id)` order, one keyset page at a time (participant backfill). */
-  page(after: { createdAt: number; threadId: string } | undefined, limit: number): ThreadMeta[] {
-    const rows = this.db.prepare(
-      `SELECT meta FROM threads ${after ? "WHERE (created_at, thread_id) > (?, ?)" : ""} ORDER BY created_at, thread_id LIMIT ?`,
-    ).all(...(after ? [after.createdAt, after.threadId] : []), limit) as { meta: string }[];
-    return rows.map((row) => threadMeta(row.meta));
   }
 }
 

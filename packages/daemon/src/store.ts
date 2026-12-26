@@ -2201,6 +2201,30 @@ export class Store {
    * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
    * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
    * refused instead of repairing the content back. */
+  /**
+   * Round 198 (#569): the index of who took part held Agent IDs, which a new session changes. Give every
+   * Thread that still has one its Agents' names. Runs at each start and needs no mark: after a fallback, an
+   * older release writes whole sets of IDs again, always with the asker's.
+   */
+  convertParticipants(onUnreadable: (threadId: string, error: Error) => void, page = 500): number {
+    const ids = this.threads.withAgentIds();
+    let converted = 0;
+    for (let at = 0; at < ids.length; at += page) {
+      this.transaction(() => {
+        for (const id of ids.slice(at, at + page)) {
+          try {
+            this.threads.reindexAgents(id);
+            converted++;
+          } catch (error) {
+            if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
+            onUnreadable(id, error as Error);
+          }
+        }
+      });
+    }
+    return converted;
+  }
+
   deleteThreads(selection: ThreadMeta[] | (() => ThreadMeta[]), reason: TombstoneReason = "retention", beforeDelete?: () => void): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");

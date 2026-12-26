@@ -223,13 +223,16 @@ describe("channel suggestions follow the caller's own team (#333)", () => {
     const to = { orch: orch.rec.address, solo: solo.rec.address, peer: peer.rec.address };
     expect(await channelOf(c.ask({ body: "q", to: to.orch }))).toBe("lab");
     expect(await channelOf(c.ask({ body: "q", to: to.solo }))).toBe("default");
-    const parent = c.ask({ body: "q", to: to.peer });
-    expect(await channelOf(parent)).toBe("peers");
+    expect(await channelOf(c.ask({ body: "q", to: to.peer }))).toBe("peers");
     expect(await channelOf(c.ask({ body: "q", to: to.peer, channel: "ops" }))).toBe("ops");
     // The asker's home channel is the first of `channels`; an outside agent does not move it.
     expect(await channelOf(orch.client.ask({ body: "q", to: to.solo }))).toBe("ops");
     expect(await channelOf(solo.client.ask({ body: "q", to: to.peer }))).toBe("default");
     expect(await channelOf(solo.client.ask({ body: "q", to: to.orch }))).toBe("lab");
+    // The same when it asks with `cafe ask` in its shell, and never for an ID nobody has.
+    const shell = (id: string) => d.daemon.createOrder({ body: "q", to: to.peer, origin: "agent", via: { id, address: "x@y" } } as never, undefined, "a".repeat(64));
+    expect(await channelOf(shell(orch.rec.agentId))).toBe("ops");
+    expect(await channelOf(shell("discord-user"))).toBe("peers");
   });
 
   it("stays neutral without roster context", async () => {

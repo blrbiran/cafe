@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { threadAgents, type ThreadMeta } from "@cafe/protocol";
+import { threadAgents, type Order, type ThreadMeta } from "@cafe/protocol";
 import { barista, customer, identity, startDaemon, tempDir, waitFor } from "./helpers.ts";
+import { applyThreadState, newThreadMeta } from "../packages/daemon/src/domain/thread-state.ts";
+import { envelope, order as anOrder } from "./fixtures/envelopes.ts";
 import { openStore } from "./harness/store.ts";
 
 // #255, #569: an Agent's conversations are found by its name, which outlives a session, and include
@@ -36,6 +38,22 @@ describe("an Agent's conversations (#569)", () => {
     expect(threadAgents(meta("t", { from: { id: "01AGENT", address: "orch#2@solo", host: "solo" } }))).toEqual(["orch@solo"]);
   });
 
+  it("lists what an Agent asked from its shell, and keeps it when a person asks the next turn", () => {
+    const shell = { origin: "agent", via: { id: "01ORCH", address: "orch#1@solo" } } as Partial<ThreadMeta>;
+    expect(threadAgents(meta("t", shell))).toEqual(["orch@solo"]);
+    // An address somebody merely wrote down (`--via`) names nobody.
+    expect(threadAgents(meta("t", { origin: "agent", via: { address: "orch@solo" } } as Partial<ThreadMeta>))).toEqual([]);
+    const created = (turn: number, more: Partial<Order> = {}) => envelope({ type: "order.created", order: anOrder({ orderId: `o${turn}`, threadId: "t", turn, ...more }) }, { eventId: `e${turn}`, threadId: "t", orderId: `o${turn}` });
+    const m = newThreadMeta(created(1, shell as Partial<Order>), "/t.jsonl", String);
+    const next = (env: ReturnType<typeof created>) => applyThreadState(m, env, () => undefined, String);
+    next(created(1, shell as Partial<Order>));
+    next(created(2));
+    expect(threadAgents(m)).toEqual(["orch@solo"]);
+    next(created(3, { origin: "agent", from: { id: "01DEV", address: "dev#1@solo", host: "solo" } }));
+    next(created(4));
+    expect(threadAgents(m).sort()).toEqual(["dev@solo", "orch@solo"]);
+  });
+
   it("finds it whatever session and instance number it had", () => {
     const store = fresh();
     store.putThread(meta("first", { replies: [{ agentId: "session-1", address: "dev#1@solo", text: "ok", at: 2 }] }));
@@ -60,10 +78,10 @@ describe("an Agent's conversations (#569)", () => {
     // What an older release writes, also after a fallback: the asker's ID and who answered.
     raw(store).exec("DELETE FROM thread_participants WHERE thread_id <> 'new'; INSERT INTO thread_participants VALUES ('old', 'cli:1'), ('old', 'id-dev'), ('bad', 'cli:1'); UPDATE threads SET meta = '{' WHERE thread_id = 'bad'");
     const skipped: string[] = [];
-    expect(store.threads.convertParticipants((id) => skipped.push(id), 1)).toBe(1);
+    expect(store.convertParticipants((id) => skipped.push(id), 1)).toBe(1);
     expect(skipped).toEqual(["bad"]);
     expect(raw(store).prepare("SELECT thread_id, agent_id FROM thread_participants ORDER BY thread_id").all().map((r) => Object.values(r))).toEqual([["bad", "cli:1"], ["new", "dev@solo"], ["old", "dev@solo"]]);
-    expect(store.threads.convertParticipants(() => {}, 1)).toBe(0);
+    expect(store.convertParticipants(() => {}, 1)).toBe(0);
   });
 
   it("answers a reopened Agent, one that has not answered yet, and an earlier turn's, over HTTP", async () => {
@@ -96,6 +114,7 @@ describe("an Agent's conversations (#569)", () => {
     expect((await get(`agent=${encodeURIComponent(again.rec.address)}`)).ids).toEqual([waiting.threadId, first.threadId]);
     expect((await get(`agent=dev2@${d.daemon.host}`)).ids).toEqual([first.threadId]);
     expect((await get(`agent=${key}&channel=lab`)).ids).toEqual([]);
+    expect((await get(`agent=${key}&status=done`)).ids).toEqual([first.threadId]);
     expect((await get(`agent=${dev.rec.agentId}`)).status).toBe(400);
   });
 });

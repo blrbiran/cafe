@@ -18,7 +18,7 @@ A person who picks an agent wants its conversations. On the maintainer's machine
 ## Rules
 
 1. **An agent is found by `name@host`**, its Address without the instance number: `agentKey(address)`. An agent ID means one session with its context; follow-ups need that, a person's list does not. The channel separates two teams' members of the same name.
-2. **A conversation belongs to every agent it was given to, and to the agents that asked in it**: queued, working, answered, declined, failed or silent, in any turn. One function, `threadAgents(meta)`, used by the index and by the page: `recordedAddresses(meta)`, which already covers earlier turns, plus the asker. A person is not an agent: an asker whose ID starts with `cli:` is left out, or every question from a Codex shell (`codex@host`) would show under an agent named `codex`.
+2. **A conversation belongs to every agent it was given to, and to the agents that asked in it**: queued, working, answered, declined, failed or silent, in any turn. One function, `threadAgents(meta)`, used by the index and by the page: `recordedAddresses(meta)`, which already covers earlier turns, plus the asker, also one that asked from its shell with `cafe ask` (`via`). A person is not an agent: an asker whose ID starts with `cli:` is left out, or every question from a Codex shell (`codex@host`) would show under an agent named `codex`.
 3. **A person's question to a named agent goes to the channel that agent works in** unless the caller names one. `workChannel(agent)` is the team's channel, else the first of `channels`, else `default`. The daemon, the sidebar link and the composer use this one function.
 
 ## Changes
@@ -55,7 +55,7 @@ Web
 
 ## Tests
 
-- Store: key rows for each target state; an earlier turn's agent stays; a restarted agent; conversion of ID rows and of a Thread with none; an unreadable row; the query plan with a channel.
+- Store: key rows for each target state; an earlier turn's agent stays; a restarted agent; conversion of ID rows; an unreadable row; the query plan with a channel.
 - Daemon: `?agent=` with and without `#n`, with channel and status; the channel of a person's and of an agent's question.
 - Web: the sidebar link of an agent without a team while a team channel is open; first page by itself; paging a filtered list leaves the full list's cursor alone; closing a conversation keeps the filter; the composer's channel; live updates in a filtered list.
 - By hand in a browser on a scratch Home: a busy agent, a reopened one, a hand-over, clearing the filter and paging on.

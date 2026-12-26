@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { clarificationProgress, threadAgents } from "@cafe/protocol/thread-facts";
+import { clarificationProgress, isPersonId, threadAgents } from "@cafe/protocol/thread-facts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
 import { hubLink, type HubLink, type RootRefusal } from "@cafe/protocol/hub-link";
@@ -170,8 +170,10 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
   const boundary = fresh.at(-1);
   const kept = state.threads.filter((t) => !ids.has(t.threadId) && (!boundary || t.createdAt < boundary.createdAt ||
     (t.createdAt === boundary.createdAt && t.threadId < boundary.threadId)) && (t.channel ?? "default") === state.channel);
-  const done = state.older.loaded ? state.older.done : fresh.length < SNAPSHOT_LIMIT;
-  const cursor = state.older.loaded ? state.older.cursor : boundary;
+  // Older pages hold as long as this one still meets them; after a long time offline there is a gap.
+  const joined = state.older.loaded && (fresh.length < SNAPSHOT_LIMIT || fresh.some((t) => previousById.has(t.threadId)));
+  const done = joined ? state.older.done : fresh.length < SNAPSHOT_LIMIT;
+  const cursor = joined ? state.older.cursor : boundary;
   set({
     loaded: true,
     error: undefined,
@@ -186,7 +188,7 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
     daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],
-    older: { ...state.older, cursor, done },
+    older: { ...state.older, loaded: joined, cursor, done },
     // The boundary may have moved, so an Agent's paging starts again there; the rows it has stay.
     agentList: state.agentList && { ...state.agentList, loading: false, loaded: false, cursor, done },
     webStale: s.webStale,
@@ -200,17 +202,21 @@ export async function loadOlder(): Promise<void> {
   const { agentList, channel, older } = state;
   const agent = agentList?.agent;
   const list = agentList ?? older;
-  if (list.loading || list.done) return;
+  if (list.loading || list.done || (agentList && !agentList.cursor)) return;
   // A generation that only changes with the list: a same-channel reconnect/refresh must not
   // strand `loading` forever (and hide pagination) (v4-11 review).
   const gen = channelGen;
   const current = () => gen === channelGen && (!agent || state.agentList?.agent === agent);
+  const atStart = new Set(state.threads);
   const update = (paging: Partial<Paging>, page: ThreadMeta[] = []) => set((s) => {
     const fresh = page.map((t) => mergeProjectedMeta(undefined, t, "projected"));
     if (agent && s.agentList) {
-      // Live updates go to `threads`, whose copy is shown first, so here the page is the newer one.
-      const ids = new Set(page.map((t) => t.threadId));
-      return { agentList: { ...s.agentList, ...paging, rows: [...s.agentList.rows.filter((t) => !ids.has(t.threadId)), ...fresh] } };
+      const byId = new Map(fresh.map((t) => [t.threadId, t]));
+      return {
+        agentList: { ...s.agentList, ...paging, rows: [...s.agentList.rows.filter((t) => !byId.has(t.threadId)), ...fresh] },
+        // The page is newer than a copy that no live update touched while it was on its way.
+        ...(byId.size ? { threads: s.threads.map((t) => (atStart.has(t) && byId.get(t.threadId)) || t) } : {}),
+      };
     }
     const ids = new Set(s.threads.map((t) => t.threadId));
     return { older: { ...s.older, ...paging }, threads: [...s.threads, ...fresh.filter((t) => !ids.has(t.threadId))] };
@@ -272,6 +278,9 @@ export function agentThreads(agent: string, threads: ThreadMeta[], list: State["
   const seen = new Set(own.map((t) => t.threadId));
   return [...own, ...list.rows.filter((t) => !seen.has(t.threadId))];
 }
+
+/** Whether a linked Thread of this one is in either list. */
+const hasChild = (threadId: string) => [...state.threads, ...(state.agentList?.rows ?? [])].some((t) => t.parentThreadId === threadId);
 
 /** The copy this page has of a Thread, whichever list holds it. */
 function knownThread(threadId: string): ThreadMeta | undefined {
@@ -533,15 +542,15 @@ function onNotification(method: string, params: any): void {
       // A follow-up changes the latest Order; re-project so delegated work that is still running
       // comes back instead of waiting for a reconnect (#219/#220).
       if ((env.event.type === "order.created" || env.event.type === "order.replaced") &&
-          (state.threads.some((thread) => thread.parentThreadId === env.threadId) || state.detail?.meta.threadId === env.threadId)) {
+          (hasChild(env.threadId) || state.detail?.meta.threadId === env.threadId)) {
         scheduleTaskStatusRefresh(env.threadId);
       }
-      if (meta?.parentThreadId && env.event.type !== "order.heartbeat") scheduleTaskStatusRefresh(meta.parentThreadId); else if (env.event.type === "order.reported" || (env.event.type === "order.closed" && state.threads.some((thread) => thread.parentThreadId === env.threadId))) {
+      if (meta?.parentThreadId && env.event.type !== "order.heartbeat") scheduleTaskStatusRefresh(meta.parentThreadId); else if (env.event.type === "order.reported" || (env.event.type === "order.closed" && hasChild(env.threadId))) {
         scheduleTaskStatusRefresh(env.threadId);
       }
       // A question appears, is answered or ends on a child Thread; a conversation of a person on this
       // Home starts or ends on a top-level one. Other channels' agent traffic does not re-read it.
-      const personal = !!meta && meta.from.host === state.host && meta.from.id.startsWith("cli:");
+      const personal = !!meta && meta.from.host === state.host && isPersonId(meta.from.id);
       if ((meta?.parentThreadId && env.event.type !== "order.heartbeat") || ((env.event.type === "order.created" || env.event.type === "order.closed") && personal)) scheduleInboxRefresh();
       if (state.search.q.trim() && (env.event.type === "order.reported" || (meta?.parentThreadId && env.event.type !== "order.heartbeat"))) setSearch(state.search.q);
       appendEvent(env);
@@ -840,7 +849,7 @@ export async function refreshStore(): Promise<void> {
 
 export async function openThread(threadId: string): Promise<void> {
   if (state.detail?.meta.threadId !== threadId) {
-    const meta = state.threads.find((t) => t.threadId === threadId);
+    const meta = knownThread(threadId);
     set({ detail: meta ? { meta, events: [], loading: true } : undefined });
   }
   try {
@@ -855,7 +864,7 @@ export async function openThread(threadId: string): Promise<void> {
         d.events,
         pending.filter((e) => !known.has(e.eventId)),
       );
-      const meta = s.threads.find((t) => t.threadId === threadId) ?? s.detail?.meta ?? norm(d.meta);
+      const meta = knownThread(threadId) ?? s.detail?.meta ?? norm(d.meta);
       return { detail: { meta, events, hasMore: d.hasMore, ...(d.viewer ? { viewer: d.viewer } : {}) }, live: liveFromEvents(events, s.live) };
     });
   } catch (err) {
@@ -909,7 +918,7 @@ const fetching = new Set<string>();
 export function ensureLive(threadId: string): void {
   if (state.live[threadId] || fetching.has(threadId)) return;
   // Newer daemons put the latest turn's timing and routing reason on the thread record itself.
-  const meta = state.threads.find((t) => t.threadId === threadId);
+  const meta = knownThread(threadId);
   if (meta?.turnStartedAt !== undefined && meta.reason !== undefined) {
     const turn: LiveTurn = { orderId: meta.orderId, startedAt: meta.turnStartedAt, reason: meta.reason, router: meta.router, mode: meta.mode, targets: meta.targets };
     set((s) => ({ live: { ...s.live, [threadId]: turn } }));

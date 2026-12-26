@@ -5,7 +5,7 @@ import type { ThreadMeta } from "@cafe/protocol";
 import { App } from "../packages/web/src/App.tsx";
 import { dictFor, setLang } from "../packages/web/src/i18n.ts";
 import { FeedPage } from "../packages/web/src/pages/Feed.tsx";
-import { getState, loadOlder, openComposer, closeComposer, refreshStore, setChannel, syncList } from "../packages/web/src/store.ts";
+import { agentThreads, closeThread, getState, loadOlder, openComposer, openThread, closeComposer, refreshStore, setChannel, syncList } from "../packages/web/src/store.ts";
 import { barista, snapshot, stubApi, thread } from "./web-dom.tsx";
 
 // Round 198 (#569): an Agent's list is a list of its own. What the channel list has not loaded comes by
@@ -83,6 +83,51 @@ describe("an Agent's list", () => {
     expect(pages()).toHaveLength(2);
     show("dev@solo");
     expect(screen.getAllByText("dev question 50")).toHaveLength(1);
+  });
+
+  it("pages on from its own last row", async () => {
+    act(() => syncList("ops", "rev@solo"));
+    await waitFor(() => expect(getState().agentList?.loaded).toBe(true));
+    expect(getState().agentList).toMatchObject({ done: false, cursor: { threadId: "rev-11" } });
+    await act(async () => loadOlder());
+    expect(pages().at(-1)).toMatchObject({ before: "11", beforeId: "rev-11", agent: "rev@solo" });
+  });
+
+  it("says it is loading, not that there is nothing, until the channel's first page is there", async () => {
+    act(() => syncList("ops", "dev@solo"));
+    show("dev@solo");
+    expect(screen.queryByText(t.emptyFilter)).toBeNull();
+    expect(screen.queryByRole("button", { name: t.loadOlder })).toBeNull();
+    await act(async () => loadOlder());
+    expect(pages().every((p) => p.before)).toBe(true);
+    await waitFor(() => expect(screen.getByText("dev question 50")).toBeTruthy());
+  });
+
+  it("replaces an outdated copy in the channel list after a reconnect", async () => {
+    act(() => syncList("ops", "dev@solo"));
+    await waitFor(() => expect(getState().agentList?.loaded).toBe(true));
+    // Opening an older conversation while it runs puts its copy in the channel list.
+    api = stubApi({
+      "/api/snapshot": (url: URL) => snapshot({ threads: url.searchParams.get("channel") === "ops" ? newest : [] }), "/api/threads/dev-50": { meta: by("dev", 50, { status: "working" }), events: [] },
+      "/api/threads": () => older.dev, "/api/channels": [], "/api/teams": [], "/api/inbox": { threads: [], questions: [] },
+    });
+    await act(async () => openThread("dev-50"));
+    const status = () => agentThreads("dev@solo", getState().threads, getState().agentList).find((x) => x.threadId === "dev-50")?.status;
+    expect(status()).toBe("working");
+    act(() => closeThread());
+    await act(async () => refreshStore());
+    await waitFor(() => expect(status()).toBe("done"));
+  });
+
+  it("starts at the new boundary when so much is new that the older pages no longer meet it", async () => {
+    setChannel("ops");
+    await act(async () => refreshStore());
+    await act(async () => loadOlder());
+    expect(getState().older).toMatchObject({ loaded: true, cursor: { threadId: "rev-11" } });
+    const later = Array.from({ length: 200 }, (_, i) => by("rev", 20_000 - i));
+    api = stubApi({ "/api/snapshot": (url: URL) => snapshot({ threads: url.searchParams.get("channel") === "ops" ? later : [] }), "/api/threads": () => [], "/api/channels": [], "/api/teams": [], "/api/inbox": { threads: [], questions: [] } });
+    await act(async () => refreshStore());
+    expect(getState().older).toMatchObject({ loaded: false, done: false, cursor: { threadId: "rev-19801" } });
   });
 
   it("asks nothing more of a channel that is loaded whole", async () => {

@@ -1,4 +1,4 @@
-import { isOpenStatus, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopReason, type TaskStopReport, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus, isPersonId, MAX_ORDER_DEPTH, ORDER_START_FEATURE, type AgentRecord, type Order, type TaskGrant, type TaskRef, type TaskStopReason, type TaskStopReport, type TaskStopView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import type { TaskStopRecord } from "./store.ts";
 
@@ -156,7 +156,7 @@ export class TaskStopControl {
     const key = recordKey(record, host);
     const state: StopState = { open: new Set(), remote: new Map(), involved: new Map(), partial: false, reports: this.states.get(key)?.reports ?? new Map() };
     const note = (agentId: string) => {
-      if (state.involved.has(agentId) || agentId.startsWith("cli:")) return;
+      if (state.involved.has(agentId) || isPersonId(agentId)) return;
       const rec = this.deps.agent(agentId);
       if (rec) state.involved.set(agentId, { address: rec.address, managed: !!rec.toolFeatures?.includes(ORDER_START_FEATURE), host: rec.host });
     };

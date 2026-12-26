@@ -88,6 +88,7 @@ import {
   RegistryDelta,
   channelsOf,
   clarificationProgress,
+  isPersonId,
   compactHistoryText,
   formatAddress,
   isOrchestratorDuty,
@@ -3954,7 +3955,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     const needsHuman = Boolean(p.escalate && !p.to && !p.broadcast && parent?.humanClarifications &&
-      parent.from.id.startsWith("cli:") && peer && this.agents.get(from.id) === peer &&
+      isPersonId(parent.from.id) && peer && this.agents.get(from.id) === peer &&
       this.wasDelivered(parent, from.id, this.host, true));
     if (needsHuman && parent!.from.host !== this.host && !this.canPublishClarificationTo(parent!.from.host)) {
       throw new RpcError("parent_unavailable", "the original requester’s Host is offline or does not support human clarifications");
@@ -4082,6 +4083,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
     // Channel (v4-11). A follow-up and a sub-Thread inherit; an explicit channel on a fresh Order
     // wins; a registered Agent defaults to its home channel (the first one it listed).
+    // The Agent that asks, also from its shell (`via`), where only its ID is taken from the claim.
+    const askerId = peer?.meta.agentId ?? (p.origin === "agent" ? p.via?.id : undefined);
+    const askerRec = askerId ? this.local.get(askerId) ?? this.registry.get(askerId) : undefined;
     const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.threads.get(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
     let channel: string;
     if (p.escalate) {
@@ -4094,8 +4098,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else if (p.channel) {
       channel = p.channel;
     } else {
-      const rec = peer?.meta.agentId ? (this.local.get(peer.meta.agentId) ?? this.registry.get(peer.meta.agentId)) : undefined;
-      channel = rec ? channelsOf(rec)[0]! : DEFAULT_CHANNEL;
+      channel = askerRec ? channelsOf(askerRec)[0]! : DEFAULT_CHANNEL;
     }
     // v4-23 (#278): an Order that can reach no one never creates a channel. Checked before the
     // attachments move into the Thread and before anything is written, so a refused typo leaves no
@@ -4171,7 +4174,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const targetRec = fresh && target && !p.channel ? this.local.get(target) ?? this.registry.get(target) : undefined;
     // Round 198 (#569): a person finds the question where the Agent works. An Agent's own question, and
     // linked work, stay with the asker unless the target is a team's member.
-    const personAsks = !peer?.meta.agentId && !effectiveParentThreadId;
+    const personAsks = !peer?.meta.agentId && !askerRec && !effectiveParentThreadId;
     const targetChannel = targetRec && (personAsks ? workChannel(targetRec) : targetRec.teamChannel);
     if (targetChannel) order.channel = targetChannel;
     // A replacement can still be refused after routing, so leave its uploads staged until commit.
@@ -5209,7 +5212,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const askedBy = (meta: ThreadMeta): boolean => {
       const asker = parseAddress(meta.from.address);
       const rec = this.registry.get(meta.from.id);
-      const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
+      const isPerson = rec ? rec.role === "customer" : isPersonId(meta.from.id);
       return !!asker && isPerson && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host);
     };
     // The index knows the Agent by name; only what this very session answered or declined takes its report.
@@ -5231,7 +5234,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!parent || parent.threadId !== threadId) break;
       const asker = parseAddress(parent.from.address);
       const rec = this.registry.get(parent.from.id);
-      const isPerson = rec ? rec.role === "customer" : parent.from.id.startsWith("cli:");
+      const isPerson = rec ? rec.role === "customer" : isPersonId(parent.from.id);
       if (isPerson && asker && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host)) return true;
       threadId = parent.parentThreadId;
       parentId = parent.parentOrderId;
@@ -8129,7 +8132,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** `human-owner` is written only for an Order sent with that owner key, also when an agent's shell sent it. */
   private ownsHumanOrder(order: Order, ownerKey?: string): boolean {
-    if (!order.from.id.startsWith("cli:")) return false;
+    if (!isPersonId(order.from.id)) return false;
     return this.ownerMatches(this.store.getKv<string>(`human-owner:${order.orderId}`), ownerKey);
   }
 
@@ -8177,7 +8180,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // The link holds when the first author or, after a later round, its author was allowed to make it.
     const round = meta.turns > 1 ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
     const linkedBy = (by: { from: Party; origin?: "human" | "agent"; parentOwnerVerified?: boolean }) =>
-      (by.parentOwnerVerified === true && by.origin === "human" && by.from.id.startsWith("cli:") && parent.from.id.startsWith("cli:")) || this.wasDelivered(parent, by.from.id, by.from.host);
+      (by.parentOwnerVerified === true && by.origin === "human" && isPersonId(by.from.id) && isPersonId(parent.from.id)) || this.wasDelivered(parent, by.from.id, by.from.host);
     if (!linkedBy(meta) && !(round && linkedBy(round))) return undefined;
     if (this.parentLinks.size >= 2048) this.parentLinks.delete(this.parentLinks.keys().next().value!);
     this.parentLinks.set(meta.threadId, parent);
@@ -9213,7 +9216,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof text !== "string" || !text.trim() || text.length > 12_000) throw new RpcError("bad_request", "report text (up to 12000 characters) is required");
     const order = this.findParentOrder(orderId, threadId);
     if (!order || order.threadId !== threadId) throw new RpcError("not_found", `no Order ${orderId} in thread ${threadId}`);
-    if (!order.from.id.startsWith("cli:")) throw new RpcError("not_owner", "only a human Order can receive a result report");
+    if (!isPersonId(order.from.id)) throw new RpcError("not_owner", "only a human Order can receive a result report");
     const humanOwner = auth.ownerKey !== undefined && this.ownsHumanOrder(order, auth.ownerKey);
     if (!humanOwner && (!auth.operator || order.from.host !== this.host)) throw new RpcError("not_owner", "this question was asked from another Cafe home or browser\nnext: report from there, or on the Order's Host with `cafe report --as <member>`");
     if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
@@ -9612,7 +9615,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const authorizedFile = authorized?.file;
     let meta = this.taskOrderMeta(threadId, orderId);
     if (!meta || (authorizedFile !== undefined && meta.file !== authorizedFile)) return undefined;
-    if (!this.isRoot && this.rootOnline && meta.from.host === this.host && meta.from.id.startsWith("cli:")) {
+    if (!this.isRoot && this.rootOnline && meta.from.host === this.host && isPersonId(meta.from.id)) {
       await this.catchUpReports(meta, orderId);
       meta = this.taskOrderMeta(threadId, orderId) ?? meta;
       if (authorizedFile !== undefined && meta.file !== authorizedFile) return undefined;
@@ -9845,7 +9848,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (local?.cursorStatus === "found") return local;
       return remote.cursorStatus === "missing" ? remote : { ...remote, cursorStatus: "unverified" as const };
     }
-    if (local.meta.from.host === this.host && local.meta.from.id?.startsWith("cli:")) {
+    if (local.meta.from.host === this.host && local.meta.from.id && isPersonId(local.meta.from.id)) {
       await this.catchUpReports(local.meta);
       return this.thread(threadId, opts);
     }

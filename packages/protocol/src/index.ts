@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { isOrchestratorDuty, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
+import { isOrchestratorDuty, isPersonId, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
 import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export * from "./thread-facts.ts";
@@ -1618,7 +1618,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3 (r49): any asker waits for the report, a person or an Agent. Human-only made sense
   // while a report could only reach a person; since v4-22 it reaches an Agent too.
-  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
+  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !isPersonId(child.from.id));
   return agentCreatedWork ? "awaiting_report" : "done";
 }
 
@@ -1643,7 +1643,7 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   // Round 120 (#304): the producer declared that this run has no result yet.
   if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3: the same for any asker (see projectTaskStatus).
-  const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !child.from.id.startsWith("cli:");
+  const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !isPersonId(child.from.id);
   const latestAgentCreatedWork = latestTurn.some(isAgentCreatedWork);
   const earlierUnreportedWork = parent.finalReplyAt === undefined && linked.some((child) => child.parentOrderId !== parent.orderId && isAgentCreatedWork(child));
   return latestAgentCreatedWork || earlierUnreportedWork ? "awaiting_report" : "done";
