@@ -2197,10 +2197,6 @@ export class Store {
     this.transaction(() => this.threads.rebuildChannelStats());
   }
 
-  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed.
-   * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
-   * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
-   * refused instead of repairing the content back. */
   /**
    * Round 198 (#569): the index of who took part held Agent IDs, which a new session changes. Give every
    * Thread that still has one its Agents' names. Runs at each start and needs no mark: after a fallback, an
@@ -2225,6 +2221,10 @@ export class Store {
     return converted;
   }
 
+  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed.
+   * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
+   * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
+   * refused instead of repairing the content back. */
   deleteThreads(selection: ThreadMeta[] | (() => ThreadMeta[]), reason: TombstoneReason = "retention", beforeDelete?: () => void): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");

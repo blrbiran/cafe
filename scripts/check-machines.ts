@@ -32,7 +32,8 @@ const address = remote ? flag("--address") ?? lan : "127.0.0.1";
 if (!address) throw new Error("no LAN address found; pass --address");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
-const port = () => 47_900 + Math.floor(Math.random() * 1_000) * 2;
+// Below 49152, where the ports begin that a system hands out (macOS itself listens on that one).
+const port = () => 47_900 + Math.floor(Math.random() * 600) * 2;
 
 /** `out` is everything it printed, for messages; only `stdout` is parsed (ssh may add a warning of its own). */
 interface Result { ok: boolean; out: string; stdout: string }
