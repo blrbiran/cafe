@@ -12,6 +12,7 @@ import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation } from "./domain/assignment-evidence.ts";
 import { StorageConflict } from "./store/errors.ts";
+import { assertReplaceable, filedIn, resolveIntake, taskOf, type Intake, type IntakeCaller, type IntakeFacts } from "./domain/order-intake.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
 import type { InboxView, SnapshotView, ViewerFacts } from "@cafe/protocol/views";
@@ -144,7 +145,7 @@ import {
   type TaskStopView,
 } from "@cafe/protocol";
 import { hubRefusalNext } from "@cafe/protocol/protocol-advice";
-import { agentKey, CUSTOMER_NAME_RULE, hostUsesLabel, isAddressLabel, isCustomerName, isHostId, resolveHostLabel, workChannel } from "@cafe/protocol/names";
+import { agentKey, hostUsesLabel, isAddressLabel, isHostId, resolveHostLabel } from "@cafe/protocol/names";
 import { editHostNames, normalizeHostDisplayName } from "./host-names.ts";
 import { rememberedMachines, savedMachines, type SavedMachine } from "./machine-list.ts";
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
@@ -345,6 +346,14 @@ const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
 type CreatedOrder = { orderId: string; threadId: string; /** The linked parent this Order belongs to. */ parentThreadId?: string; parentOrderId?: string; decision: RoutingDecision };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
+
+/** The credentials an Order is created with. */
+interface OrderAuthor { peer?: Peer; ownerKey?: string; principal?: CallerPrincipal }
+
+const actorOf = ({ principal }: OrderAuthor): EventActor | undefined => principal && { kind: principal.kind, principalId: principal.principalId };
+
+/** An Order that is recorded and tracked, not yet sent. */
+interface CommittedOrder { tracking: Tracking; route?: RoutingDecision }
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
 interface IdempotentOrder {
@@ -3929,406 +3938,47 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /** Decide, compose, commit, deliver. What the request is, whether its caller may make it and what the Order inherits: `domain/order-intake.ts`. */
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
     this.assertOrderAdmission();
-    if (!p.body.trim()) throw new RpcError("empty_body", "the message is empty\nnext: write the question or the notice, then send it again");
-    // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
-    // (`name#n@host`), so a label can never be shaped like one.
-    if (!peer && p.as !== undefined && !isCustomerName(p.as)) throw new RpcError("bad_request", `as: ${CUSTOMER_NAME_RULE}`);
-    const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${p.as ?? "cli"}@${this.host}`, host: this.host };
-    const agentId = peer?.meta.agentId as string | undefined;
-    if (p.escalate && !p.parentOrderId) throw new RpcError("unknown_parent", "escalate: true requires parentOrderId");
-    if (p.parentThreadId && !p.parentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
-    const parent = p.parentOrderId ? this.findParentOrder(p.parentOrderId, p.parentThreadId) : undefined;
-    // Provenance-only parentOrderId keeps its legacy meaning: it may be an ID this Host no longer
-    // indexes. A linked child or an escalation must resolve to a real parent.
-    if ((p.escalate || p.parentThreadId) && p.parentOrderId && !parent) {
-      throw this.missingLinkedParent(p.parentOrderId, p.parentThreadId);
-    }
-    if (p.parentThreadId && parent!.threadId !== p.parentThreadId) {
-      throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
-    }
-    if (parent && (p.parentThreadId || p.escalate)) this.assertLinkedParentAvailable(parent, p.parentThreadId);
-    if (p.escalate) {
-      if (!agentId || this.agents.get(agentId) !== peer || !this.wasDelivered(parent!, agentId, this.host)) {
-        throw new RpcError("not_a_target", "escalate: only a registered Barista that received the parent Order may create a sub-Thread");
-      }
-    }
-    const needsHuman = Boolean(p.escalate && !p.to && !p.broadcast && parent?.humanClarifications &&
-      isPersonId(parent.from.id) && peer && this.agents.get(from.id) === peer &&
-      this.wasDelivered(parent, from.id, this.host, true));
-    if (needsHuman && parent!.from.host !== this.host && !this.canPublishClarificationTo(parent!.from.host)) {
-      throw new RpcError("parent_unavailable", "the original requester’s Host is offline or does not support human clarifications");
-    }
-    // Follow-up: continue an existing Thread. An escalation is always a NEW sub-Thread: one open
-    // Order per Thread is the invariant that keeps replies/history/cancel unambiguous (v4-11).
-    let prior: ThreadMeta | undefined;
-    if (!p.escalate && p.threadId) {
-      prior = this.metaOf(p.threadId);
-      if (!prior) throw this.unknownThread(p.threadId);
-      if (prior.clarification) throw new RpcError("clarification_required", "answer the clarification from the original conversation");
-      const tc = prior.channel ?? DEFAULT_CHANNEL;
-      if (p.channel && p.channel !== tc) throw new RpcError("channel_mismatch", `thread ${prior.threadId} is in channel ${tc}`);
-    }
-    let effectiveParentOrderId = p.parentOrderId ?? prior?.parentOrderId;
-    let effectiveParentThreadId = p.parentThreadId ?? prior?.parentThreadId;
-    if (prior?.parentThreadId && prior.parentOrderId) {
-      // One child Thread is one piece of work of its parent Thread. A later round of it may be handed
-      // out for a later Order there ("try again"); it never moves back or to another Thread.
-      const working = !p.parentOrderId && p.taskProvenance?.threadId === prior.parentThreadId && agentId && this.agents.get(agentId) === peer
-        ? this.findParentOrder(p.taskProvenance.orderId, p.taskProvenance.threadId) : undefined;
-      const named = p.parentOrderId ? parent ?? this.findParentOrder(p.parentOrderId, prior.parentThreadId) : working;
-      const current = this.findParentOrder(prior.parentOrderId, prior.parentThreadId);
-      const later = named && named.threadId === prior.parentThreadId && (!current || named.turn > current.turn) ? named : undefined;
-      if ((p.parentThreadId && p.parentThreadId !== prior.parentThreadId) || (p.parentOrderId && p.parentOrderId !== prior.parentOrderId && !later)) {
-        throw new RpcError("conflict", `Thread ${prior.threadId} belongs to Thread ${prior.parentThreadId}, Order ${prior.parentOrderId}; it can only continue there or for a later Order of that Thread\nnext: leave the parent out to continue it, or start a new linked Thread for the other task`);
-      }
-      effectiveParentOrderId = later && (p.parentOrderId || this.wasDelivered(later, agentId!, this.host)) ? later.orderId : prior.parentOrderId;
-      effectiveParentThreadId = prior.parentThreadId;
-    } else if (prior && p.parentThreadId) {
-      throw new RpcError("conflict", "an existing Thread cannot be linked to a parent retroactively");
-    }
-    const linkedParent = effectiveParentOrderId
-      ? parent?.orderId === effectiveParentOrderId ? parent : this.findParentOrder(effectiveParentOrderId, effectiveParentThreadId)
-      : undefined;
-    const linkedFollowup = !!(prior?.parentOrderId && prior.parentThreadId);
-    const needsResolvedParent = !!effectiveParentThreadId || !!p.escalate || linkedFollowup;
-    if (needsResolvedParent && effectiveParentOrderId && !linkedParent) {
-      throw this.missingLinkedParent(effectiveParentOrderId, effectiveParentThreadId);
-    }
-    if (effectiveParentThreadId && !effectiveParentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
-    if (effectiveParentThreadId && linkedParent?.threadId !== effectiveParentThreadId) {
-      throw new RpcError("unknown_parent", `parent order ${effectiveParentOrderId} is not in thread ${effectiveParentThreadId}`);
-    }
-    if (linkedFollowup && linkedParent && !p.parentThreadId) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
-    const linkedTask = !!effectiveParentThreadId && !p.escalate;
-    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
-    // escalation/clarification is created after its parent Order closes by design, so it is exempt, and
-    // so is a person's own follow-up in the child.
-    if (linkedTask && linkedParent && (p.parentThreadId || agentId)) {
-      const closed = this.closingEvent(linkedParent.threadId, linkedParent.orderId);
-      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
-        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
-      }
-    }
-    const parentAgentDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
-    // Whoever worked on the child may continue it, for the Order it already belongs to.
-    const priorChildOrder = linkedFollowup && effectiveParentOrderId === prior!.parentOrderId ? this.findParentOrder(prior!.orderId, prior!.threadId) : undefined;
-    const priorChildDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && priorChildOrder && this.wasDelivered(priorChildOrder, agentId, this.host));
-    const ownerLinkedParent = !!linkedParent && this.canLinkAsHuman(linkedParent, peer, principal, ownerKey);
-    if (linkedTask && !parentAgentDelivery && !priorChildDelivery && !ownerLinkedParent) {
-      throw new RpcError(principal?.kind === "agent" || peer ? "not_a_target" : "not_owner", "linked work requires the parent recipient or its human owner");
-    }
-    let replacing: Tracking | undefined;
-    if (p.replaceQueuedOnly && !p.replaceOrderId) throw new RpcError("bad_request", "replaceQueuedOnly needs replaceOrderId");
-    const assertNotStarted = () => {
-      if (!p.replaceQueuedOnly || !prior || !hasStarted(this.metaOf(prior.threadId) ?? prior)) return;
-      throw new RpcError("order_started", `the request has already started, so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
-    };
-    if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", `the Order selected for replacement is no longer current\nnext: cafe thread ${p.threadId ?? "<threadId>"}`);
-    if (prior) {
-      const tracked = this.tracking.get(prior.orderId);
-      const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
-      if (p.replaceOrderId && !open) throw new RpcError("stale_order", `the Order selected for replacement is no longer open, so there is nothing to replace\nnext: ask it as a follow-up: cafe ask --thread ${prior.threadId} "<question>"`);
-      const openElsewhere = !open && isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId);
-      if (p.kind === "notice" && !p.replaceOrderId && (open || openElsewhere)) {
-        const state = open ? "is still open" : "may still be open on its originating Host";
-        const retry = open && !p.to && !p.broadcast && !p.parentOrderId && !p.attachments?.length && this.canLinkAsHuman(open.order, peer, principal, ownerKey)
-          ? this.linkedNoticeRetry(open, from)
-          : undefined;
-        const next = retry ? `send a separate linked Notice from the same Home with the original requester credential: \`${retry}\`; if you are using another client, send it from a client of the same person (run \`cafe web\` to link a browser) or from the original one`
-          : `check \`cafe thread ${prior.threadId} --order ${prior.orderId}\` and retry after it closes`;
-        throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; ${next}`);
-      }
-      if (open && !p.replaceOrderId) {
-        throw new RpcError("thread_busy", `the previous question in this thread is still open; wait, run \`cafe cancel ${prior.threadId}\`, or put a new question in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
-      }
-      if (open) {
-        const ownsOpen = peer
-          ? open.customerPeer === peer || (!!agentId && this.agents.get(agentId) === peer && open.order.from.id === agentId)
-          : principal?.kind === "connector"
-            ? this.store.getKv<string>(`connector-owner:${open.order.orderId}`) === principal.principalId
-            : this.ownsCancellation(open.order, ownerKey);
-        if (!ownsOpen || open.order.from.host !== this.host) throw new RpcError("not_order_owner", "only the requester can replace this Order");
-        assertNotStarted();
-        replacing = open;
-      } else if (openElsewhere) {
-        throw new RpcError("thread_busy", `the previous Order may still be open on its originating Host; verify or cancel it there before following up`);
-      }
-    }
-    const parentOwnerVerified = ownerLinkedParent || prior?.parentOwnerVerified === true;
-    const effectiveParent = linkedParent ?? parent;
-    const contextParentThreadId = effectiveParentThreadId ?? (p.escalate ? parent?.threadId : undefined);
-    const depth = effectiveParent ? effectiveParent.depth + 1 : 0;
-    // #187: the delivery cache is in-process (lost on restart, bounded at 2048). A delivery the
-    // journal proves is the same evidence; the fallback text is what that target was shown (its
-    // per-target variant when the router split the question, v4-7), never another target's half.
-    const parentContext = effectiveParent && effectiveParent.threadId === contextParentThreadId
-      ? effectiveParent.from.id === from.id
-        ? summarize(effectiveParent.body, 639)
-        : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`) ??
-          (agentId === from.id && this.wasDelivered(effectiveParent, from.id, this.host) ? summarize(this.textShownTo(effectiveParent, from.id), 639) : undefined)
-      : undefined;
-    // #187: keep the top task of an authorized chain visible at the second hop. Only text the
-    // escalating Agent was itself shown travels forward: the parent's rootContext/parentContext, or
-    // the parent's own body when this caller *created* that parent Order. The base body is never
-    // used for a delegated (non-creator) escalator, because a per-target variant may have been the
-    // only text it actually received.
-    const rootContext = effectiveParent && p.escalate
-      ? effectiveParent.rootContext ?? effectiveParent.parentContext ??
-        (effectiveParent.from.id === from.id ? summarize(effectiveParent.body, 639) : parentContext)
-      : undefined;
-    if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
-
-    const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
-    // Channel (v4-11). A follow-up and a sub-Thread inherit; an explicit channel on a fresh Order
-    // wins; a registered Agent defaults to its home channel (the first one it listed).
-    // The Agent that asks, also from its shell (`via`), where only its ID is taken from the claim.
-    const askerId = peer?.meta.agentId ?? (p.origin === "agent" ? p.via?.id : undefined);
-    const askerRec = askerId ? this.local.get(askerId) ?? this.registry.get(askerId) : undefined;
-    const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.threads.get(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
-    let channel: string;
-    if (p.escalate) {
-      channel = parentChannel ?? DEFAULT_CHANNEL;
-      if (p.channel && p.channel !== channel) throw new RpcError("channel_mismatch", `an escalation stays in its parent thread's channel (${channel})`);
-    } else if (prior) {
-      const tc = prior.channel ?? DEFAULT_CHANNEL;
-      if (p.channel && p.channel !== tc) throw new RpcError("channel_mismatch", `thread ${prior.threadId} is in channel ${tc}`);
-      channel = tc;
-    } else if (p.channel) {
-      channel = p.channel;
-    } else {
-      channel = askerRec ? channelsOf(askerRec)[0]! : DEFAULT_CHANNEL;
-    }
-    // v4-23 (#278): an Order that can reach no one never creates a channel. Checked before the
-    // attachments move into the Thread and before anything is written, so a refused typo leaves no
-    // channel, Thread or blob behind and the corrected retry still has its upload. A new channel has
-    // no member by definition (no registered Agent lists it), so without `to:` nobody can receive it;
-    // with `to:` the explicit decision is computed once here and reused below (no second routing).
-    let preRouted: RoutingDecision | undefined;
-    if (!p.escalate && !prior && !effectiveParentThreadId && p.channel && !this.channelExists(p.channel)) {
-      const refuse = (decision: { failure?: string; reason: string }) => {
-        const known = new Set(this.channels({ all: true }).map((c) => c.name));
-        const close = closeNames(p.channel!, known);
-        throw new RpcError(decision.failure ?? "no_channel_members",
-          `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
-      };
-      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone by name" });
-      const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, via: p.via, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
-      preRouted = this.explicitDecision(probe);
-      if (!preRouted.targets.length) refuse(preRouted);
-    }
-    // A replacement changes the words; the files (and the deadline) stay unless it names its own.
-    const named = p.attachments ?? replacing?.order.attachments;
-    const requested = named?.length ? named : undefined;
-    // #397: linked work names its parent's Home when the parent is new to it, so a Root that cannot
-    // derive the parent still routes it there. Other follow-ups and ordinary Orders carry nothing.
-    const linkParentThreadId = p.escalate ? effectiveParentThreadId ?? parent?.threadId : effectiveParentThreadId;
-    const parentHost = prior?.parentOrderId !== effectiveParentOrderId && linkParentThreadId && effectiveParentOrderId ? this.orderCreatorHost(linkParentThreadId, effectiveParentOrderId) : undefined;
-    const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
-    // #410: the task this Order joins, only through an authenticated link: the linked parent this
-    // caller was allowed to delegate from, the parent it escalates from, or (for an independent ask)
-    // the Order this registered Agent is working on. A provenance-only parentOrderId never joins.
-    const provenance = !effectiveParentThreadId && !p.escalate && p.taskProvenance && agentId && this.agents.get(agentId) === peer
-      ? this.findParentOrder(p.taskProvenance.orderId, p.taskProvenance.threadId) : undefined;
-    const task = this.affiliate(p.escalate ? parent : effectiveParentThreadId ? linkedParent
-      : provenance && provenance.threadId === p.taskProvenance!.threadId &&
-        (this.wasDelivered(provenance, agentId!, this.host) || (provenance.from.id === agentId && provenance.from.host === this.host)) ? provenance : undefined);
-    this.assertTaskAdmits(task);
-    const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
-    const order: Order = {
-      orderId: ulid(),
-      threadId,
-      kind: p.kind,
-      channel,
-      ...(p.collect ? { collect: p.collect } : {}),
-      from,
-      ...(owner?.success ? { humanClarifications: true as const } : {}),
-      ...(owner?.success && this.isHomePerson(this.ownerPerson(ownerKey)) ? { personSent: true as const } : {}),
-      ...(needsHuman ? { needsHuman: true as const } : {}),
-      // Agent RPC identity is authoritative; HTTP owner-linked children are attributed to their human owner.
-      origin: authenticatedAgent ? "agent" : ownerLinkedParent ? "human" : p.origin ?? "human",
-      provenanceVerified: authenticatedAgent,
-      via: authenticatedAgent ? { id: peer!.meta.party!.id, address: peer!.meta.party!.address } : p.via,
-      to: p.to,
-      body: p.body,
-      parentOrderId: effectiveParentOrderId,
-      ...(parentContext ? { parentContext } : {}),
-      ...(rootContext ? { rootContext } : {}),
-      ...(parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
-      ...(p.escalate ? { parentThreadId: effectiveParentThreadId ?? parent?.threadId, escalate: true } : effectiveParentThreadId ? { parentThreadId: effectiveParentThreadId } : {}),
-      ...(parentHost ? { parentHost } : {}),
-      ...(task ? { task } : {}),
-      chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],
-      depth,
-      deadlineMs: p.deadlineMs ?? replacing?.order.deadlineMs,
-      createdAt: Date.now(),
-      turn: prior ? prior.turns + 1 : 1,
-      history: prior ? this.history(prior, replacing?.order.orderId) : [],
-    };
+    const author: OrderAuthor = { peer, ownerKey, principal };
+    const caller = this.intakeCaller(p, author);
+    const intake = resolveIntake(p, caller, this.intakeFacts(caller, author));
+    const threadId = intake.prior?.threadId ?? ulid();
+    const preRouted = this.routeInNewChannel(p, intake, caller.from, threadId);
+    this.assertTaskAdmits(intake.task);
+    const order = this.composeOrder(p, intake, caller, author, threadId);
     // Check an explicit destination before consuming uploads or staging this Order. A refusal on
     // a new Thread leaves nothing the caller would need to clean up.
-    const fresh = !p.escalate && !prior;
-    const explicit = preRouted ?? (!replacing && order.to ? this.explicitDecision(order, !prior) : undefined);
+    const explicit = preRouted ?? (!intake.replaces && order.to ? this.explicitDecision(order, !intake.prior) : undefined);
     const target = explicit?.targets[0];
-    const targetRec = fresh && target && !p.channel ? this.local.get(target) ?? this.registry.get(target) : undefined;
-    // Round 198 (#569): a person finds the question where the Agent works. An Agent's own question, and
-    // linked work, stay with the asker unless the target is a team's member.
-    const personAsks = !peer?.meta.agentId && !askerRec && !effectiveParentThreadId;
-    const targetChannel = targetRec && (personAsks ? workChannel(targetRec) : targetRec.teamChannel);
-    if (targetChannel) order.channel = targetChannel;
-    // A replacement can still be refused after routing, so leave its uploads staged until commit.
-    const attachments = requested && (replacing
-      ? this.artifacts.inspect(requested, threadId).map(attachmentMetadata)
-      : this.artifacts.commit(requested, threadId));
-    if (attachments?.length) order.attachments = attachments;
-    const stageOwner = () => {
-      if (owner?.success) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(owner.data));
-      const cancellationOwner = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;
-      if (cancellationOwner?.success) this.store.setKv(`cancel-owner:${order.orderId}`, ownershipDigest(cancellationOwner.data));
-      if (principal?.kind === "connector") this.store.setKv(`connector-owner:${order.orderId}`, principal.principalId);
-      this.knownOrders.set(order.orderId, order);
-    };
-    if (!replacing) stageOwner();
-    const routeNew = () => this.route(order, prior, p.broadcast ?? false);
-    const recheckParent = () => {
-      if (linkedParent && (linkedTask || linkedFollowup)) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
-      if (p.escalate && parent) this.assertLinkedParentAvailable(parent, p.parentThreadId);
-    };
-    let acceptedReplacement: RoutingDecision | undefined;
-    let replacementDeadlineAt: number | undefined;
-    const assertReplacementCaller = () => {
-      this.assertOrderAdmission();
-      // #410: a stop that committed during the routing await wins.
-      this.assertTaskAdmits(task);
-      if (peer?.isClosed || (agentId && this.agents.get(agentId) !== peer)) {
-        throw new RpcError("not_order_owner", "the original requester connection is no longer active");
-      }
-    };
-    if (replacing) {
-      acceptedReplacement = await routeNew();
-      assertReplacementCaller();
-      if (replacing.state.status !== "open" || (this.metaOf(threadId))?.orderId !== replacing.order.orderId) {
-        throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
-      }
-      replacementDeadlineAt = this.routeDeadlines(order, acceptedReplacement).deadlineAt;
-      if (!acceptedReplacement.targets.length || Date.now() >= replacementDeadlineAt) {
-        throw new RpcError("replacement_unroutable", acceptedReplacement.reason || "no eligible target for the replacement");
-      }
-    }
-    const customerPeer = peer && !peer.meta.party ? peer : undefined;
-    const actor: EventActor | undefined = principal ? { kind: principal.kind, principalId: principal.principalId } : undefined;
-    let created: OrderAssignmentDelivery["creation"];
-    let known: RoutingDecision | undefined;
-    let carried: ReturnType<Daemon["carryRoute"]> | undefined;
-    const assignments = new Map<string, OrderAssignmentDelivery>();
-    if (replacing && acceptedReplacement) {
-      const { variants, ...decision } = acceptedReplacement;
-      const prepared = decision.targets.map((agentId) => this.prepareAssignment(order, agentId, variants, replacementDeadlineAt!));
-      assertReplacementCaller();
-      const current = this.tracking.get(replacing.order.orderId);
-      const liveTurn = this.metas.get(threadId)?.orderId;
-      if (current !== replacing || replacing.state.status !== "open" || (liveTurn && liveTurn !== replacing.order.orderId) ||
-          !this.store.threads.isCurrentOrder(threadId, replacing.order.orderId)) {
-        throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
-      }
-      assertNotStarted();
-      if (Date.now() >= replacementDeadlineAt!) throw new RpcError("replacement_unroutable", "the replacement expired during preflight");
-      for (const { assignment } of prepared) {
-        const { targetAgentId, targetHostId, bodyHash } = assignment;
-        const recipient = this.registry.get(targetAgentId);
-        if (!recipient || this.assignmentTargetHostId(recipient.host) !== targetHostId ||
-            assignmentHash(this.forTarget(order, targetAgentId, variants ?? order.variants), targetAgentId, targetHostId) !== bodyHash) {
-          throw new RpcError("assignment_unavailable", "replacement assignment target or payload changed during preflight");
-        }
-      }
-      const staged = requested && this.artifacts.inspect(requested, threadId);
-      if (staged && canonicalJson(staged.map(attachmentMetadata)) !== canonicalJson(attachments)) {
-        throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
-      }
-      // The parent could be deleted while routeNew awaited. Cached authority is not a commit fence.
-      recheckParent();
-      const predecessors = this.replacementPredecessors(order.threadId, replacing.order.orderId);
-      // From here through append there is no await. The legacy staging writes are still not atomic.
-      if (staged) this.artifacts.move(staged, threadId);
-      stageOwner();
-      if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
-      for (const { assignment, order: payload } of prepared) {
-        if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
-      }
-      if (peer) this.subscribe(order.threadId, peer);
-      const references = prepared.map(({ assignment }) => assignment);
-      const replacement = this.emitEvent(order, {
-        type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
-        ...(hasStarted(this.metaOf(threadId)!) ? {} : { unstarted: true as const }),
-      }, { actor });
-      created = replacement;
-      for (const assignment of references) {
-        assignments.set(assignment.targetAgentId, { ...this.assignmentProof(assignment, replacement, replacement), predecessors });
-      }
-    } else {
-      // Cross-Home rev.2 §6: a withdrawal that arrived during an earlier await wins, for every linked kind.
-      recheckParent();
-      if (peer) this.subscribe(order.threadId, peer);
-      // v14 L9: a route that needs no router is known now; the creation carries it and the initial
-      // assignments (one event instead of created + routed + one assigned per target). Otherwise the
-      // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
-      known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, prior, p.broadcast ?? false);
-      carried = known ? this.carryRoute(order, known) : undefined;
-      created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
-      for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
-    }
-    const t: Tracking = {
-      order,
-      creation: created,
-      assignments,
-      customerPeer,
-      state: initialOrderState(order, replacementDeadlineAt !== undefined ? { deadlineAt: replacementDeadlineAt } : {}),
-      timers: new Map(),
-    };
-    this.tracking.set(order.orderId, t);
-    if (!replacing) {
-      // v14 L9 (review #13): tracking exists before the creation is written, so the route it carries
-      // and anything a pending event replays on it (an early rejection) reach the Order's state.
-      try {
-        this.recordEvent(created, {});
-      } catch (error) {
-        if (this.tracking.get(order.orderId) === t) this.tracking.delete(order.orderId);
-        if (!this.recorded(order.threadId, created.eventId)) carried?.discard();
-        throw error;
-      }
-    }
+    order.channel = filedIn(p, intake, caller, target ? this.local.get(target) ?? this.registry.get(target) : undefined);
 
-    const decision: RoutingDecision = acceptedReplacement ?? known ?? await this.routeByRouter(order, p.broadcast ?? false);
+    const { tracking: t, route } = intake.replaces
+      ? await this.commitReplacement(order, intake, intake.replaces, p, author)
+      : this.commitCreation(order, intake, explicit, p, author);
+
+    const decision = route ?? await this.routeByRouter(order, p.broadcast ?? false);
     const { variants: _variants, ...publicDecision } = decision;
     const decisionForCaller = localRosterHint && principal?.kind === "human" && publicDecision.alternatives?.length
       ? this.preferLocalAlternative(order, publicDecision, !!p.broadcast, localRosterHint)
       : publicDecision;
-    const result = { orderId: order.orderId, threadId: order.threadId, ...(linkedTask ? { parentThreadId: effectiveParentThreadId, parentOrderId: effectiveParentOrderId } : {}), decision: decisionForCaller };
+    const linkedWork = intake.kind !== "escalation" && intake.parentThreadId;
+    const result = { orderId: order.orderId, threadId: order.threadId, ...(linkedWork ? { parentThreadId: intake.parentThreadId, parentOrderId: intake.parentOrderId } : {}), decision: decisionForCaller };
     if (t.state.status !== "open") return result;
     const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
-    const delayedRoute = !acceptedReplacement && !known
-      ? this.carryRoute(order, decision, { assign: Date.now() < deadlineAt, deadlineAt })
-      : undefined;
-    // The route (with its private per-target variants) is seeded here; the event that goes on the
-    // wire carries only the public decision. A replacement, or a creation whose route was known,
-    // carries its route itself; only a route the router decided is a separate `order.routed`.
-    t.state = {
-      ...t.state,
-      decision,
-      candidates: known ? t.state.candidates : [...decision.candidates],
-      // A route the creation carried was folded into the state when it was recorded (with anything
-      // replayed on it); keep those target phases.
-      targets: known ? t.state.targets : new Map([...decision.targets].map((id) => [id, "pending" as const])),
-      hardDeadlineAt,
-      deadlineAt,
-    };
+    const routedNow = route ? undefined : this.carryRoute(order, decision, { assign: Date.now() < deadlineAt, deadlineAt });
+    // The event on the wire carries only the public decision; the state keeps the private per-target
+    // variants. A route known at the commit is in the state already, with anything replayed on it: its
+    // target phases stay.
+    const routed = route ? {} : { candidates: [...decision.candidates], targets: new Map(decision.targets.map((id) => [id, "pending" as const])) };
+    t.state = { ...t.state, ...routed, decision, hardDeadlineAt, deadlineAt };
     t.armedDeadlineAt = undefined;
-    if (delayedRoute) {
-      const routed = this.emitEvent(order, { type: "order.routed", ...delayedRoute.fields });
-      for (const assignment of delayedRoute.references) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, routed));
+    if (routedNow) {
+      const event = this.emitEvent(order, { type: "order.routed", ...routedNow.fields });
+      for (const assignment of routedNow.references) t.assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, t.creation, event));
     }
-    if (needsHuman) {
+    if (intake.toPerson) {
       this.orderInput(t, { kind: "command", command: "finish", status: "done" });
       return result;
     }
@@ -4345,6 +3995,223 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.armDeadline(t);
     for (const id of decision.targets) this.dispatch(t, id);
     return result;
+  }
+
+  private intakeCaller(p: CreateOrderParams, { peer }: OrderAuthor): IntakeCaller {
+    const agentId = peer?.meta.agentId;
+    // The Agent that asks, also from its shell (`via`), where only its ID is taken from the claim.
+    const askerId = agentId ?? (p.origin === "agent" ? p.via?.id : undefined);
+    return {
+      from: peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${p.as ?? "cli"}@${this.host}`, host: this.host },
+      connected: !!peer, agentId, live: !!agentId && this.agents.get(agentId) === peer,
+      asker: askerId ? this.local.get(askerId) ?? this.registry.get(askerId) : undefined,
+    };
+  }
+
+  private intakeFacts({ from, agentId }: IntakeCaller, { peer, ownerKey, principal }: OrderAuthor): IntakeFacts<Tracking> {
+    const received = (order: Order, proven?: boolean) => !!agentId && this.wasDelivered(order, agentId, this.host, proven);
+    return {
+      host: this.host, received,
+      order: (orderId, threadId) => this.findParentOrder(orderId, threadId),
+      thread: (threadId) => this.metaOf(threadId),
+      open: ({ orderId, threadId }) => {
+        const tracked = this.tracking.get(orderId);
+        return tracked?.state.status === "open" && tracked.order.threadId === threadId ? tracked : undefined;
+      },
+      ended: (threadId, orderId) => {
+        const close = this.closingEvent(threadId, orderId)?.event;
+        return close && (close.type === "order.closed" ? close.status : close.type);
+      },
+      creatorHost: (threadId, orderId) => this.orderCreatorHost(threadId, orderId),
+      // #187: the delivery cache is in-process (lost on restart, bounded at 2048). A delivery the
+      // journal proves is the same evidence.
+      shown: (order) => this.deliveredParentBodies.get(`${order.orderId}:${from.id}`) ??
+        (agentId === from.id && received(order) ? summarize(this.textShownTo(order, from.id), 639) : undefined),
+      ownedByPerson: (order) => this.canLinkAsHuman(order, peer, principal, ownerKey),
+      mayReplace: (open) => peer
+        ? open.customerPeer === peer || (!!agentId && this.agents.get(agentId) === peer && open.order.from.id === agentId)
+        : principal?.kind === "connector"
+          ? this.store.getKv<string>(`connector-owner:${open.order.orderId}`) === principal.principalId
+          : this.ownsCancellation(open.order, ownerKey),
+      reachesPerson: (host) => this.canPublishClarificationTo(host),
+      noticeRetry: (open) => this.linkedNoticeRetry(open, from),
+      assertAvailable: (parent, named) => this.assertLinkedParentAvailable(parent, named),
+      missingParent: (orderId, threadId) => this.missingLinkedParent(orderId, threadId),
+      unknownThread: (threadId) => this.unknownThread(threadId),
+    };
+  }
+
+  /**
+   * v4-23 (#278): an Order that can reach no one never creates a channel. Checked before the
+   * attachments move into the Thread and before anything is written, so a refused typo leaves no
+   * channel, Thread or blob behind and the corrected retry still has its upload. A new channel has
+   * no member by definition (no registered Agent lists it), so without `to:` nobody can receive it;
+   * with `to:` the decision is made here and returned, never made twice.
+   */
+  private routeInNewChannel(p: CreateOrderParams, intake: Intake, from: Party, threadId: string): RoutingDecision | undefined {
+    if (intake.kind !== "question" || !p.channel || this.channelExists(p.channel)) return undefined;
+    const refuse = (decision: { failure?: string; reason: string }) => {
+      const known = new Set(this.channels({ all: true }).map((c) => c.name));
+      const close = closeNames(p.channel!, known);
+      throw new RpcError(decision.failure ?? "no_channel_members",
+        `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
+    };
+    if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone by name" });
+    const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, via: p.via, to: p.to, body: p.body, chain: [], depth: intake.depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
+    const decision = this.explicitDecision(probe);
+    if (!decision.targets.length) refuse(decision);
+    return decision;
+  }
+
+  private composeOrder(p: CreateOrderParams, intake: Intake, { from }: IntakeCaller, { peer, ownerKey, principal }: OrderAuthor, threadId: string): Order {
+    const { prior, replaces, parentContext, rootContext, parentThreadId, parentHost, task } = intake;
+    const authenticatedAgent = principal?.kind === "agent" ? peer?.meta.party : undefined;
+    const ownedByPerson = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" && OwnershipKey.safeParse(ownerKey).success;
+    return {
+      orderId: ulid(),
+      threadId,
+      kind: p.kind,
+      channel: intake.askedIn,
+      ...(p.collect ? { collect: p.collect } : {}),
+      from,
+      ...(ownedByPerson ? { humanClarifications: true as const } : {}),
+      ...(ownedByPerson && this.isHomePerson(this.ownerPerson(ownerKey)) ? { personSent: true as const } : {}),
+      ...(intake.toPerson ? { needsHuman: true as const } : {}),
+      // Agent RPC identity is authoritative; HTTP owner-linked children are attributed to their human owner.
+      origin: authenticatedAgent ? "agent" : intake.askedByOwner ? "human" : p.origin ?? "human",
+      provenanceVerified: !!authenticatedAgent,
+      via: authenticatedAgent ? { id: authenticatedAgent.id, address: authenticatedAgent.address } : p.via,
+      to: p.to,
+      body: p.body,
+      parentOrderId: intake.parentOrderId,
+      ...(parentContext ? { parentContext } : {}),
+      ...(rootContext ? { rootContext } : {}),
+      ...(intake.askedByOwner || prior?.parentOwnerVerified === true ? { parentOwnerVerified: true as const } : {}),
+      ...(parentThreadId ? { parentThreadId } : {}),
+      ...(p.escalate ? { escalate: true as const } : {}),
+      ...(parentHost ? { parentHost } : {}),
+      ...(task ? { task } : {}),
+      chain: intake.chain,
+      depth: intake.depth,
+      // A replacement changes the words; the deadline (and the files) stay unless it names its own.
+      deadlineMs: p.deadlineMs ?? replaces?.order.deadlineMs,
+      createdAt: Date.now(),
+      turn: prior ? prior.turns + 1 : 1,
+      history: prior ? this.history(prior, replaces?.order.orderId) : [],
+    };
+  }
+
+  /** Who may cancel, replace and answer for this Order from now on. */
+  private stageOwner(order: Order, { peer, ownerKey, principal }: OrderAuthor): void {
+    if (order.humanClarifications) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(ownerKey!));
+    const canceller = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;
+    if (canceller?.success) this.store.setKv(`cancel-owner:${order.orderId}`, ownershipDigest(canceller.data));
+    if (principal?.kind === "connector") this.store.setKv(`connector-owner:${order.orderId}`, principal.principalId);
+    this.knownOrders.set(order.orderId, order);
+  }
+
+  private trackOrder(order: Order, creation: Tracking["creation"], assignments: Tracking["assignments"], peer: Peer | undefined, state = initialOrderState(order)): Tracking {
+    const t: Tracking = { order, creation, assignments, customerPeer: peer && !peer.meta.party ? peer : undefined, state, timers: new Map() };
+    this.tracking.set(order.orderId, t);
+    return t;
+  }
+
+  /** A new Order. Its `route` is missing while only the router can tell. */
+  private commitCreation(order: Order, intake: Intake, explicit: RoutingDecision | undefined, p: CreateOrderParams, author: OrderAuthor): CommittedOrder {
+    if (p.attachments?.length) order.attachments = this.artifacts.commit(p.attachments, order.threadId);
+    this.stageOwner(order, author);
+    if (author.peer) this.subscribe(order.threadId, author.peer);
+    // v14 L9: a route that needs no router is known now; the creation carries it and the initial
+    // assignments (one event instead of created + routed + one assigned per target). Otherwise the
+    // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
+    const route = intake.toPerson ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, intake.prior, p.broadcast ?? false);
+    const carried = route && this.carryRoute(order, route);
+    const created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actorOf(author));
+    const assignments = new Map(carried?.references.map((a) => [a.targetAgentId, this.assignmentProof(a, created, created)]));
+    // v14 L9 (review #13): tracking exists before the creation is written, so the route it carries
+    // and anything a pending event replays on it (an early rejection) reach the Order's state.
+    const tracking = this.trackOrder(order, created, assignments, author.peer);
+    try {
+      this.recordEvent(created, {});
+    } catch (error) {
+      if (this.tracking.get(order.orderId) === tracking) this.tracking.delete(order.orderId);
+      if (!this.recorded(order.threadId, created.eventId)) carried?.discard();
+      throw error;
+    }
+    return { tracking, route };
+  }
+
+  /**
+   * An Order in the place of one that is still open. The old one stays untouched until the new one can
+   * be delivered. The route is the only wait; what may have changed in it is checked again before the
+   * commit: admission, the task, the requester's connection, the old Order, the files, and that the
+   * parent is still there (a cancelled parent has cancelled the old Order).
+   */
+  private async commitReplacement(order: Order, intake: Intake, replaced: Tracking, p: CreateOrderParams, author: OrderAuthor): Promise<CommittedOrder> {
+    const { threadId } = order;
+    const { peer } = author;
+    const previousOrderId = replaced.order.orderId;
+    const agentId = peer?.meta.agentId;
+    // A replacement can still be refused after routing, so its uploads stay staged until the commit.
+    const requested = p.attachments ?? replaced.order.attachments;
+    if (requested?.length) order.attachments = this.artifacts.inspect(requested, threadId).map(attachmentMetadata);
+    const assertCaller = () => {
+      this.assertOrderAdmission();
+      // #410: a stop that committed during the routing await wins.
+      this.assertTaskAdmits(intake.task);
+      if (peer?.isClosed || (agentId && this.agents.get(agentId) !== peer)) {
+        throw new RpcError("not_order_owner", "the original requester connection is no longer active");
+      }
+    };
+    const route = await this.route(order, intake.prior, p.broadcast ?? false);
+    assertCaller();
+    if (replaced.state.status !== "open" || this.metaOf(threadId)?.orderId !== previousOrderId) {
+      throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
+    }
+    const { deadlineAt } = this.routeDeadlines(order, route);
+    if (!route.targets.length || Date.now() >= deadlineAt) {
+      throw new RpcError("replacement_unroutable", route.reason || "no eligible target for the replacement");
+    }
+    const { variants, ...decision } = route;
+    const prepared = decision.targets.map((id) => this.prepareAssignment(order, id, variants, deadlineAt));
+    assertCaller();
+    const liveTurn = this.metas.get(threadId)?.orderId;
+    if (this.tracking.get(previousOrderId) !== replaced || replaced.state.status !== "open" || (liveTurn && liveTurn !== previousOrderId) ||
+        !this.store.threads.isCurrentOrder(threadId, previousOrderId)) {
+      throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
+    }
+    assertReplaceable(p, this.metaOf(threadId)!);
+    if (Date.now() >= deadlineAt) throw new RpcError("replacement_unroutable", "the replacement expired during preflight");
+    for (const { assignment: { targetAgentId, targetHostId, bodyHash } } of prepared) {
+      const recipient = this.registry.get(targetAgentId);
+      if (!recipient || this.assignmentTargetHostId(recipient.host) !== targetHostId ||
+          assignmentHash(this.forTarget(order, targetAgentId, variants ?? order.variants), targetAgentId, targetHostId) !== bodyHash) {
+        throw new RpcError("assignment_unavailable", "replacement assignment target or payload changed during preflight");
+      }
+    }
+    const staged = requested?.length ? this.artifacts.inspect(requested, threadId) : undefined;
+    if (staged && canonicalJson(staged.map(attachmentMetadata)) !== canonicalJson(order.attachments)) {
+      throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
+    }
+    // Cross-Home rev.2 §6: a deletion or withdrawal of the parent that arrived during the wait wins.
+    // Cached authority is not a commit fence.
+    if (intake.parent && intake.parentThreadId) this.assertLinkedParentAvailable(intake.parent, intake.parentThreadId);
+    const predecessors = this.replacementPredecessors(threadId, previousOrderId);
+    // From here through append there is no await. The legacy staging writes are still not atomic.
+    if (staged) this.artifacts.move(staged, threadId);
+    this.stageOwner(order, author);
+    if (variants) this.store.ownerDelivery.put("variants", order.orderId, threadId, variants);
+    for (const { assignment, order: payload } of prepared) {
+      if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, threadId, payload);
+    }
+    if (peer) this.subscribe(threadId, peer);
+    const references = prepared.map(({ assignment }) => assignment);
+    const replacement = this.emitEvent(order, {
+      type: "order.replaced", previousOrderId, order, decision, assignments: references, deadlineAt,
+      ...(hasStarted(this.metaOf(threadId)!) ? {} : { unstarted: true as const }),
+    }, { actor: actorOf(author) });
+    const assignments = new Map(references.map((a) => [a.targetAgentId, { ...this.assignmentProof(a, replacement, replacement), predecessors }]));
+    return { tracking: this.trackOrder(order, replacement, assignments, peer, initialOrderState(order, { decision: route, targets: route.targets, ...this.routeDeadlines(order, route) })), route };
   }
 
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */
@@ -4525,7 +4392,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!owner || !(this.ownerMatches(owner.digest, ownerKey) || this.isHomePerson(this.ownerPerson(ownerKey)))) throw notOwner();
     const { parent } = owner;
     // #410: a question of a stopped task is answered with that, not with "cancelled".
-    this.assertTaskAdmits(this.affiliate(parent));
+    this.assertTaskAdmits(taskOf(parent));
     if (this.parentCancelled(parent)) {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
@@ -4582,7 +4449,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
       }
     }
-    const task = this.affiliate(parent);
+    const task = taskOf(parent);
     this.assertTaskAdmits(task);
     const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: owner.digest, principalId: ulid() }) };
     const order: Order = {
@@ -4620,20 +4487,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.armAck(tracking, requesterId);
     this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
-  }
-
-  /**
-   * #410: the task a new linked Order joins from its authenticated parent, wherever the parent was
-   * created (cross-Home design §2): its `task`, or the parent itself when it is an unlinked root on its
-   * creator Home. A replicated `task` can only tie work under its creator's own Orders to a task, and
-   * only that task's Home can stop it (stop keys carry the Home). A parent that is itself linked but
-   * carries no task (an older release) gives none, so a legacy middle never becomes a root.
-   */
-  private affiliate(parent: Order | undefined): TaskRef | undefined {
-    if (!parent) return undefined;
-    if (parent.task) return parent.task;
-    if (parent.parentThreadId || parent.escalate || parent.needsHuman || parent.clarificationRecipient) return undefined;
-    return { threadId: parent.threadId, orderId: parent.orderId, host: parent.from.host };
   }
 
   /** #410: the one admission rule. New work of a stopped task is refused wherever it would start. */
@@ -8166,7 +8019,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private answerableQuestion(meta: ThreadMeta, person?: string): boolean {
     const owner = this.clarificationOwner(meta, person);
     if (!owner) return false;
-    const task = this.affiliate(owner.parent);
+    const task = taskOf(owner.parent);
     if (task && this.taskStops.size && this.taskStops.has(stopKey(task, task.host, this.host))) return false;
     return this.clarificationState(meta).state === "awaiting";
   }

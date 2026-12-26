@@ -4,6 +4,54 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 198 — 点一个 agent 就看到它的全部会话
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 没有遗留的开发项。先看维护者对下面“请维护者审核”几条的意见，再处理测试者复验后的新问题。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
+
+npm 上是 0.3.0（协议 11、schema 15），Round 187 到本轮的改动都不在其中。源码是协议 14、schema 15，本轮都没变。未修改外部台账。
+
+**本轮改了什么。** 起因是 #569，查下来是同一处设计的八个问题。规格：[`agent-conversations`](../superpowers/specs/2026-12-26-cafe-agent-conversations-design.md)。
+
+- **按名字找 agent，不按会话编号。** 以前 agent 重开一次就换编号，列表随之变空。旧索引在启动时自动换成名字，不升 schema，所以更新失败仍能自动退回 0.3.0。
+- **交给它的都算它的会话**：还没回答的、别人后来接手的也在。
+- **网页的 agent 列表有自己的翻页位置**，较早的会话自动加载；清掉过滤后，频道列表不会漏会话；打开再关上会话，过滤还在。
+- **人问一个指定的 agent，问题进它工作的频道。** 以前从 Agents 页提问，团队成员的问题会落到 `#default`。agent 自己发出的问题仍在它自己的频道，从它的 shell 里用 `cafe ask` 发的现在也一样（以前进 `#default`）。
+
+规则在 [`rules/clients.md`](rules/clients.md) 和 [`rules/teams.md`](rules/teams.md)。
+
+**请维护者审核（已按我的建议做完）。**
+
+- Q179：地址从 `?agent=<编号>` 改成 `?agent=dev@mac`；旧链接打开的是不过滤的列表。
+- Q180：没人回答就结束的会话，也列在被问的 agent 名下。
+- Q181：没有团队、但加入了自定义频道的 agent，`cafe ask --to` 不写频道时，问题从 `#default` 改到它的第一个频道。
+
+**验证。**
+
+- 规格和代码各有一次独立评审。代码评审没有高危问题，2 个中等和 5 个低危问题全部修了：重连后旧状态盖住新状态、agent 在 shell 里用 `cafe ask` 提的问题被当成人问的、长时间断线后列表中间缺一段等。
+- 无头 Chromium 在临时 Home 里走过一遍（代码评审修正之前）：不同频道点 agent、重开后的 agent、正在处理的会话、接手、关闭会话后过滤还在、清掉过滤再翻页（214 条一条不漏）、从 Agents 页提问。修正部分由新增的网页测试覆盖。
+- 全量 3437 通过、4 跳过、3 失败。两条是帮助文本快照和注释位置，已修，相关测试重跑通过；另一条 `clarification-direct` 单独重跑通过，以前也间歇失败过。修完后没有在本机再跑一次全量，由 CI 跑。
+- 类型检查、路由 74/74、Web 检查和构建、发布冒烟（含 pi 1.12.0、oh-my-pi 19.4.1）、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。本机那次第一回撞上 macOS 占用的 49152 端口，已把脚本的随机端口范围收小。
+- 没有跑付费真跑：本轮不涉及模型行为。没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
+
+**已知限度。** 一个会话最多记住 32 个较早轮次的参与者。本轮之前就被别人接手的会话，前一位成员只在记录里还留着他的地址时才会列出。
+
+**需要人处理。**
+
+- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
+- 真实 Discord 测试需要维护者的 bot token。
+- 实体机上的三项检查（§6）。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#569｜改判据后复验关闭。原判据里的地址 #/?agent=<agentId> 改为 #/?agent=<名字@主机>。新判据：在 #teamlab 页面点左侧没有团队的 agent，进入 #default 并只显示它的会话；它重开之后，以前的会话还在；它正在处理、还没回答的会话也在；别人接手的会话，两个人的列表里都有；打开一个会话再关上，过滤还在；清掉过滤再翻页，不漏会话；从 Agents 页向团队成员提问，问题进入它的团队频道。
+#554–#568｜台账里已关闭，没有新的建议。
+```
+
 ### Round 197 — 一件工作只有一个子会话，两个需求可以同时做
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
