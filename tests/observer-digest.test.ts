@@ -128,7 +128,7 @@ describe("observer digests and channel history (v4-11)", () => {
       const then = Date.now();
       await waitFor(() => Date.now() > then);
       releases.get(name)!();
-      await waitFor(() => d.daemon.store.threads.get(parent.threadId)?.closedChildren?.includes(child.threadId) === true);
+      await waitFor(() => d.daemon.store.threads.get(parent.threadId)?.closedChildren?.includes(child.orderId) === true);
       const card = await cardOnNextTick();
       expect(card).toMatchObject({ lastReplyEventId: initial.eventId, lastReplyIsContext: true, lastChildClosed: { childThreadId: child.threadId, childOrderId: child.orderId, status: "done" } });
       const line = digestThreadLine(card, "read parent");

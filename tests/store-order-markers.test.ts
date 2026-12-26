@@ -41,9 +41,9 @@ afterEach(() => {
 const written = new Map<string, ThreadEnvelope[]>();
 function oracle(file: string) {
   const envelopes = written.get(file)!;
-  const reported = envelopes.some((e) => e.orderId === orderId && e.event.type === "order.reported");
+  const report = envelopes.findLast((e) => e.orderId === orderId && e.event.type === "order.reported");
   const finalReplyAt = envelopes.findLast((e) => e.orderId === orderId && orderReplyView(e.event)?.final === true)?.at;
-  return { reported, finalReplyAt };
+  return { reported: !!report, ...(report ? { reportedAt: report.at } : {}), finalReplyAt };
 }
 
 // The file must be named after its Thread: the Store resolves a journal path to a thread id, and two
@@ -63,13 +63,13 @@ describe("readOrderResultMarkers", () => {
   it("matches the oracle when the report is newer than the final", () => {
     const file = journal([interimReply(at + 1), finalReply(at + 2), report(at + 3)]);
     expect(store.readOrderResultMarkers(file, orderId)).toEqual(oracle(file));
-    expect(store.readOrderResultMarkers(file, orderId)).toEqual({ reported: true, finalReplyAt: at + 2 });
+    expect(store.readOrderResultMarkers(file, orderId)).toEqual({ reported: true, reportedAt: at + 3, finalReplyAt: at + 2 });
   });
 
   it("matches the oracle when the final is newer than the report", () => {
     const file = journal([report(at + 1), finalReply(at + 2), interimReply(at + 3)]);
     expect(store.readOrderResultMarkers(file, orderId)).toEqual(oracle(file));
-    expect(store.readOrderResultMarkers(file, orderId)).toEqual({ reported: true, finalReplyAt: at + 2 });
+    expect(store.readOrderResultMarkers(file, orderId)).toEqual({ reported: true, reportedAt: at + 1, finalReplyAt: at + 2 });
   });
 
   it("matches the oracle when neither marker exists", () => {

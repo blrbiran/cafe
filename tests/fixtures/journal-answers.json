@@ -127,6 +127,7 @@
         "event": {
           "type": "subthread.closed",
           "childThreadId": "child-t1",
+          "childOrderId": "child-t1-o1",
           "status": "done",
           "summary": "done"
         }
@@ -270,6 +271,7 @@
         "event": {
           "type": "subthread.closed",
           "childThreadId": "child-t1",
+          "childOrderId": "child-t1-o1",
           "status": "done",
           "summary": "done"
         }
@@ -300,9 +302,10 @@
     },
     "readOrderResultMarkersO1": {
       "reported": true,
+      "reportedAt": 1735689600007,
       "finalReplyAt": 1735689600008,
       "closedChildren": [
-        "child-t1"
+        "child-t1-o1"
       ],
       "finalReplyChildren": []
     },
@@ -330,6 +333,7 @@
           "event": {
             "type": "subthread.closed",
             "childThreadId": "child-t1",
+            "childOrderId": "child-t1-o1",
             "status": "done",
             "summary": "done"
           }
@@ -416,6 +420,7 @@
           "event": {
             "type": "subthread.closed",
             "childThreadId": "child-t1",
+            "childOrderId": "child-t1-o1",
             "status": "done",
             "summary": "done"
           }
@@ -483,6 +488,7 @@
         "event": {
           "type": "subthread.closed",
           "childThreadId": "child-t1",
+          "childOrderId": "child-t1-o1",
           "status": "done",
           "summary": "done"
         }
@@ -611,9 +617,10 @@
     },
     "factsResultMarkers": {
       "reported": true,
+      "reportedAt": 1735689600007,
       "finalReplyAt": 1735689600008,
       "closedChildren": [
-        "child-t1"
+        "child-t1-o1"
       ],
       "finalReplyChildren": []
     },
@@ -686,6 +693,7 @@
       "event": {
         "type": "subthread.closed",
         "childThreadId": "child-t1",
+        "childOrderId": "child-t1-o1",
         "status": "done",
         "summary": "done"
       }

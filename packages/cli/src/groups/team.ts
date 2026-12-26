@@ -7,7 +7,6 @@ import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { existingDirectory } from "../../../daemon/src/path-errors.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
 import { CafeFileError, readTeamRoster, tuiAccessNotice } from "@cafe/protocol/cafe-file";
-import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
@@ -276,7 +275,7 @@ team
     const all = await api<any[]>("/api/teams");
     const published = all.filter((t) => t.authoritative);
     const heading = (t: typeof all[number]) =>
-      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${threadOutcome(t)}${t.partial ? " (partial: this Host's view)" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
+      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${t.partial ? " (partial: this Host's view)" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
     if (o.all) return out(published.map(heading).join("\n") || "(no published teams)", published);
 
     let t: typeof all[number];

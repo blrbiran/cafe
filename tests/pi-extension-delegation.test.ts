@@ -146,16 +146,16 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("SLOW-CLOSE-RESULT"))).toBe(true);
   }, 30_000);
 
-  // r57 (review): after a delegated child closed, a plain follow-up on its Thread must wake as an
-  // ordinary ask (its reply), not be treated as the old child finishing again.
-  it("a follow-up on a closed delegated child's Thread wakes with its reply", async () => {
+  // Round 197 (Q177): a follow-up in a child this session handed out is the next round of that piece.
+  // It wakes once, with its own answer and the parent IDs, however it was asked.
+  it("a follow-up on a closed delegated child's Thread is its next round and wakes once with its own answer", async () => {
     const { pi, c, root } = await setup();
     const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
       await h.ack();
       await h.reply(h.order.body.includes("again") ? "FOLLOW-UP-ANSWER" : "FIRST-ANSWER");
     });
     cleanup.push(() => worker.client.close());
-    await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
     await waitFor(() => orders(pi).length === 1);
     const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
     const child = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
@@ -168,7 +168,10 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     await new Promise((r) => setTimeout(r, 600));
     const later = pi.sent.slice(before).filter((s) => s.message.customType === "cafe-reply");
     expect(later.filter((s) => s.options?.triggerTurn === true)).toHaveLength(1);
-    expect(later.some((s) => String(s.message.content).includes("Delegated child"))).toBe(false);
+    const wake = String(later.find((s) => s.options?.triggerTurn === true)!.message.content);
+    expect(wake).toContain(`Delegated child ${child} finished (done)`);
+    expect(wake).not.toContain("FIRST-ANSWER");
+    expect(await (await fetch(`http://${root.addr}/api/threads?parent=${parent.threadId}`)).json()).toHaveLength(1);
   }, 30_000);
 
   // #286: the delegation branch used to consume the child's close before the waiter saw it, so

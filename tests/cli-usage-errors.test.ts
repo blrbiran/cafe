@@ -19,9 +19,10 @@ function runner(port = 1) {
 
 it.each([
   ["conflicting_options", ["ask", "--broadcast", "--to", "x", "hi"]],
-  ["conflicting_options", ["ask", "--delegate", "--to", "x", "--parent-thread", "T", "--thread", "U", "hi"]],
+  ["conflicting_options", ["ask", "--delegate", "--broadcast", "--parent-thread", "T", "hi"]],
   ["conflicting_options", ["ask", "--timeout", "5", "--wait-timeout", "5", "hi"]],
   ["missing_option", ["ask", "--delegate", "--to", "x", "hi"]],
+  ["missing_option", ["ask", "--delegate", "--parent-thread", "T", "hi"]],
   ["missing_option", ["ask", "--replace", "hi"]],
   ["bad_request", ["ask", "--origin", "robot", "hi"]],
   ["conflicting_options", ["thread", "T", "--order", "O", "--children"]],

@@ -166,6 +166,8 @@ export class TaskStopControl {
     for (const meta of this.deps.openThreads()) {
       if (meta.task && stopKey(meta.task, meta.task.host, host) === key && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
     }
+    const inTask = (task: NonNullable<ThreadMeta["task"]>) => stopKey(task, task.host, host) === key;
+    const hadRound = (child: ThreadMeta) => this.deps.readEvents(child.file).some(({ event }) => (event.type === "order.created" || event.type === "order.replaced") && !!event.order.task && inTask(event.order.task));
     let level = [record.threadId];
     const seen = new Set(level);
     for (let depth = 0; level.length && depth <= MAX_ORDER_DEPTH; depth++) {
@@ -173,21 +175,24 @@ export class TaskStopControl {
       for (const threadId of level) {
         const meta = this.deps.thread(threadId);
         if (meta) {
+          // The root Thread's later turns are other tasks, and so can be the rounds of a linked child.
+          const other = new Set<string>();
           for (const env of this.deps.readEvents(meta.file)) {
-            // The root Thread's later turns are other tasks.
-            if (depth === 0 && env.orderId !== record.orderId) continue;
             const ev = env.event;
+            if ((ev.type === "order.created" || ev.type === "order.replaced") && ev.order.task && !inTask(ev.order.task)) other.add(env.orderId);
+            if (depth === 0 ? env.orderId !== record.orderId : other.has(env.orderId)) continue;
             if (ev.type === "order.delivered") note(ev.agentId);
             if ((ev.type === "order.created" || ev.type === "order.replaced") && ev.order.from.id) note(ev.order.from.id);
           }
-          if (depth > 0 && isOpenStatus(meta.status) && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
+          if (depth > 0 && !other.has(meta.orderId) && isOpenStatus(meta.status) && meta.orderHost && meta.orderHost !== host) state.remote.set(taskKey(meta), meta.orderHost);
         }
         const children = this.deps.listByParent(threadId, MAX_CHILDREN);
         if (children.length >= MAX_CHILDREN) state.partial = true;
         for (const child of children) {
           // #421: one rule for membership, the one open Orders use: the child's immutable task. A
           // child without one (older) belongs when its parent does: below the root, or by the root Order.
-          const member = child.task ? stopKey(child.task, child.task.host, host) === key : depth > 0 || child.parentOrderId === record.orderId;
+          // An earlier round of a child that has moved on to a later task is looked up in its events.
+          const member = (child.task ? inTask(child.task) : depth > 0 || child.parentOrderId === record.orderId) || (child.turns > 1 && hadRound(child));
           if (member && !seen.has(child.threadId)) { seen.add(child.threadId); next.push(child.threadId); }
         }
       }

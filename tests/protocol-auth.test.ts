@@ -19,8 +19,8 @@ describe("Host and caller authorization protocol", () => {
     });
   });
 
-  it("speaks protocol 13 and negotiates no features (Round 169, 170, 171, 186, 194)", () => {
-    expect(protocol.PROTOCOL_VERSION).toBe(13);
+  it("speaks protocol 14 and negotiates no features (Round 169, 170, 171, 186, 194, 197)", () => {
+    expect(protocol.PROTOCOL_VERSION).toBe(14);
     expect(protocol).not.toHaveProperty("FEATURES");
     expect(protocol).not.toHaveProperty("CURRENT_FEATURES");
   });

@@ -1,4 +1,4 @@
-import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, isOpenStatus, projectTaskStatus, projectThreadTaskStatus, reportCovers, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 import type { ThreadDetailView } from "@cafe/protocol/views";
 import { clipThreadSummary, currentFinalReport } from "../domain/thread-view.ts";
 import type { ThreadRows } from "../store/threads.ts";
@@ -164,10 +164,13 @@ export class ThreadViews {
         // called incomplete.
         let taskStatus = projected.taskStatus;
         if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
-        const reported = meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId;
+        const rootKnows = projected.reportedOrderId === meta.orderId;
+        // This Home may hold a report the Root has not received; one the Root knows is in its status already.
+        const reportedHere = !rootKnows && reportCovers(meta, children);
+        const reported = rootKnows || meta.reportedOrderId === meta.orderId;
         // A predecessor Root sees the children but may not recognize the producer's declaration.
         if (meta.status === "done" && meta.resultPending && !reported && taskStatus === "done") taskStatus = "awaiting_report";
-        if (reported && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
+        if (reportedHere && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
         const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
         const { questionIds: _ids, ...row } = projected;
         return { ...view, ...row, ...(reported && view.resultPending ? { resultPending: undefined } : {}), ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}), ...attention };

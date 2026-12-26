@@ -858,9 +858,9 @@ export class CafeClient {
   }
 
   /** Create an Order as a Customer; Thread events arrive via onThreadEvent. */
-  async ask(params: Partial<CreateOrderParams> & { body: string }): Promise<{ orderId: string; threadId: string; decision: RoutingDecision }> {
+  async ask(params: Partial<CreateOrderParams> & { body: string }): Promise<{ orderId: string; threadId: string; parentThreadId?: string; parentOrderId?: string; decision: RoutingDecision }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    const res = await this.peer.request<{ orderId: string; threadId: string; decision: RoutingDecision }>(Methods.orderCreate, { kind: "order", ...params }, 120_000);
+    const res = await this.peer.request<{ orderId: string; threadId: string; parentThreadId?: string; parentOrderId?: string; decision: RoutingDecision }>(Methods.orderCreate, { kind: "order", ...params }, 120_000);
     this.askedOrders.delete(res.threadId);
     this.askedOrders.set(res.threadId, res.orderId);
     if (this.askedOrders.size > 1024) this.askedOrders.delete(this.askedOrders.keys().next().value!);

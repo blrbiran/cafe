@@ -93,7 +93,7 @@ describe("editing a queued request (#552)", () => {
     expect((await next(4)).attachments ?? []).toEqual([]);
   }, 20_000);
 
-  it("says that a cancelled question was cancelled, and leaves a failed one as it was", async () => {
+  it("says that a cancelled question was cancelled, and why another one failed", async () => {
     const { got, c, d, post, next, meta } = await setup();
     const asked = await post({ to: "dev", body: "delete the logs" });
     await waitFor(() => got.length === 1);
@@ -105,7 +105,7 @@ describe("editing a queued request (#552)", () => {
     await got[1]!.decline("crashed", { unavailable: true });
     await waitFor(() => meta(asked.threadId).status === "failed");
     await post({ threadId: asked.threadId, body: "go on" });
-    expect(texts(await next(3))).toEqual([text, "which logs are there?"]);
+    expect(texts(await next(3))).toEqual([text, expect.stringMatching(/^\[Ended without an answer\. dev\S*: crashed\]\nwhich logs are there\?$/)]);
     void c;
   }, 20_000);
 
