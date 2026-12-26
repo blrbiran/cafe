@@ -41,8 +41,8 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
   follow-up in the same Thread brings it.
 - A sub-Thread (`escalate`) is linked by `parentThreadId`; it never falls back
   to routing or an implicit broadcast. Use `to:` to delegate, `broadcast: true`
-  to address the whole channel. The Web shows the parent/child links and the
-  latest turn's target states.
+  to address the whole channel. A piece of work keeps one child Thread: continue
+  it with `threadId`. The Web shows the links and who has each task.
 - `collect: all` reports deadline silences as skipped (auditable), not declines;
   `ThreadMeta.targetStates` names who is still silent. `collect` belongs to the
   asker (`cafe ask --collect all`), never to a roster member; a `.cafe` member

@@ -134,10 +134,10 @@ describe("what the conversation page shows first (#568)", () => {
     expect(screen.getAllByText((text) => text.startsWith(t.answeredBy("orch")))).toHaveLength(1);
     expect(screen.getByText("Handed out.")).toBeTruthy();
     expect(screen.queryByText(/packed/)).toBeNull();
-    expect(screen.queryByText(new RegExp(t.subthreadClosed))).toBeNull();
+    expect(screen.queryByText(new RegExp(t.linkedEnded("done")))).toBeNull();
     // The process log still has the event.
     fireEvent.click(screen.getByRole("button", { name: t.processShow }));
-    expect(screen.getByText(`${t.subthreadClosed} · build the package`)).toBeTruthy();
+    expect(screen.getByText(`${t.linkedEnded("done")} · build the package`)).toBeTruthy();
   });
 
   it("opens the tasks by itself when one ended without an answer", async () => {
@@ -146,6 +146,29 @@ describe("what the conversation page shows first (#568)", () => {
     expect(screen.getByText("run the smoke test")).toBeTruthy();
     fireEvent.click(button);
     expect(screen.queryByText("run the smoke test")).toBeNull();
+  });
+
+  it("keeps how a piece ended in the request that a later one continued", async () => {
+    setLang("en");
+    const t = dictFor("en");
+    const failed = { ...events[3]!, event: { ...events[3]!.event, status: "failed" } };
+    const next = { eventId: "n1", threadId: "parent", orderId: "o2", host: "solo", at: 9, event: { type: "order.created", order: order({ orderId: "o2", threadId: "parent", body: "try again", turn: 2 }), decision: { targets: ["orch"], mode: "unicast", reason: "r", router: "followup", candidates: [] } } };
+    stubApi({ "/api/threads/parent": { meta: { ...meta, orderId: "o2", turns: 2, status: "working", replies: [], targetStates: [{ agentId: "orch", state: "acked", startedAt: 9 }] }, events: [...events.slice(0, 3), failed, next] },
+      "/api/threads": { children: [{ ...child("c1", "build the package"), parentOrderId: "o2", status: "working", turns: 2 }], partial: false, answerable: [] } });
+    await act(async () => openThread("parent"));
+    render(<ConversationPage threadId="parent" />);
+    fireEvent.click(await screen.findByRole("button", { name: `${t.linkedTasks(1)} · ${t.linkedUnanswered(1)}` }));
+    expect(screen.getByText(t.linkedEnded("failed"))).toBeTruthy();
+    expect(await screen.findByRole("button", { name: `${t.linkedTasks(1)} · ${t.linkedRunning(1)}` })).toBeTruthy();
+  });
+
+  it("names whoever did not answer when several were asked", async () => {
+    setLang("en");
+    const t = dictFor("en");
+    stubApi({ "/api/threads/parent": { meta: { ...meta, targets: ["orch", "b", "c"], targetStates: [...meta.targetStates!, { agentId: "b", state: "failed", address: "b#1@solo" }, { agentId: "c", state: "unanswered", address: "c#1@solo" }] }, events }, "/api/threads": { children: [], partial: false } });
+    await act(async () => openThread("parent"));
+    render(<ConversationPage threadId="parent" />);
+    expect(await screen.findByText(t.noAnswerFrom("b, c"))).toBeTruthy();
   });
 
   it("folds a settled question to one line", async () => {

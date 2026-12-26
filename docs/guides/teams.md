@@ -113,7 +113,9 @@ also asks for a recipient. A follow-up with no online prior recipient fails
 as `responders_offline`.
 
 In pi/omp, use `cafe_ask` with `delegate: true` and `to` while handling an Order
-to create a child Thread. Use `cafe thread <threadId> --children` to see the
+to create a child Thread. A retry, a fix or a hand-over continues that Thread:
+`cafe_ask` with `delegate: true` and its `threadId`, and `to` when somebody else
+takes over. Use `cafe thread <threadId> --children` to see the
 linked tasks and their latest results.
 
 A registering member receives a **team playbook** (its duty, the roster, how

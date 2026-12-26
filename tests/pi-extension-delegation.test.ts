@@ -174,6 +174,22 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(await (await fetch(`http://${root.addr}/api/threads?parent=${parent.threadId}`)).json()).toHaveLength(1);
   }, 30_000);
 
+  it("answers a next round that reaches nobody with the tool error alone", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => { await h.ack(); await h.reply("FIRST-ANSWER"); });
+    cleanup.push(() => worker.client.close());
+    await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const child = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    await runTurn(pi, "delegated, waiting");
+    const wakes = () => pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true).length;
+    await waitFor(() => wakes() === 1, 5000);
+    await expect(pi.tools.get("cafe_ask").execute("d2", { body: "again", threadId: child, to: "nobody-here", delegate: true })).rejects.toThrow(/Not delivered/);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(wakes()).toBe(1);
+  }, 30_000);
+
   // #286: the delegation branch used to consume the child's close before the waiter saw it, so
   // `delegate + wait` never returned although the child was done.
   it("returns a delegated wait with the child's answer and the parent IDs, without a second wake", async () => {

@@ -709,6 +709,9 @@ export default function cafe(pi: ExtensionAPI) {
     if (verdict) q.begun = true;
     return verdict;
   }
+  /** What the front door does after a round of a child ended. */
+  const nextRound = (d: { childThreadId: string; parentThreadId: string; parentOrderId: string }) =>
+    `When the whole request is complete, report it with cafe_reply({ finalResult: true, text }). If this piece needs another round (a retry, a fix, someone else), continue it: cafe_ask({ delegate: true, threadId: "${d.childThreadId}", body }), with \`to\` to hand it to another member. For a different piece, call cafe_ask({ delegate: true, to, body, parentThreadId: "${d.parentThreadId}", parentOrderId: "${d.parentOrderId}" }).`;
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
   const delegationFor = (child: string) => delegations.get(child);
   /** v4-22: once a parent has been reported, its children's wakes no longer make finalResult ambiguous. */
@@ -918,7 +921,22 @@ export default function cafe(pi: ExtensionAPI) {
     return true;
   }
 
+  /** Children this session is asking a next round of, while the daemon has not answered. */
+  const asking = new Set<string>();
+  /** Keep an event for `track()`, which replays it once the Order it belongs to is known here. */
+  function keepEarly(env: ThreadEnvelope): void {
+    const buf = early.get(env.threadId) ?? [];
+    buf.push(env);
+    early.set(env.threadId, buf.slice(-50));
+    if (early.size > 100) early.delete(early.keys().next().value!);
+  }
+
   function onThreadEvent(env: ThreadEnvelope): void {
+    // Whose round this is shows when the ask returns; a refused one is its tool error, not a wake too.
+    if (asking.has(env.threadId) && asked.get(env.threadId)?.orderId !== env.orderId && !roundOf(env.threadId, env.orderId) && !awaitingReports.has(env.orderId)) {
+      keepEarly(env);
+      return;
+    }
     // Another agent gave a child of this session its next round: this session still answers for the
     // piece, so it hears of that round's end too. A person's own round is theirs to read.
     if ((env.event.type === "order.created" || env.event.type === "order.replaced") && env.event.order.origin === "agent" && delegations.has(env.threadId)) {
@@ -980,7 +998,8 @@ export default function cafe(pi: ExtensionAPI) {
           `☕ Delegated child ${env.threadId} finished (${env.event.status}).`,
           ...(body ? [body] : []),
           `Parent Thread ${del.parentThreadId} · parent Order ${del.parentOrderId}.`,
-          `${env.event.status === "failed" ? "The step did not finish, and nobody else sends it again: if it is still needed, look at what it already did and hand out the rest. " : ""}When the whole request is complete, report it with cafe_reply({ finalResult: true, text }). If this piece needs another round (a retry, a fix, someone else), continue it: cafe_ask({ delegate: true, threadId: "${env.threadId}", body }), with \`to\` to hand it to another member. For a different piece, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
+          cancelledSeen.has(del.parentOrderId) ? "The parent request was cancelled: hand out nothing more for it."
+            : `${env.event.status === "failed" ? "The step did not finish, and nobody else sends it again: if it is still needed, look at what it already did and hand out the rest. " : ""}${nextRound(del)}`,
         ];
         const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
         const content = lines.join("\n\n");
@@ -1000,10 +1019,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     const entry = asked.get(env.threadId);
     if (!entry) {
-      const buf = early.get(env.threadId) ?? [];
-      buf.push(env);
-      early.set(env.threadId, buf.slice(-50));
-      if (early.size > 100) early.delete(early.keys().next().value!);
+      keepEarly(env);
       return;
     }
     if (env.orderId !== entry.orderId) return;
@@ -1096,25 +1112,26 @@ export default function cafe(pi: ExtensionAPI) {
     for (const env of buf ?? []) onThreadEvent(env);
   }
 
-  /** Subscribe again to an Order this session asked. Until that works its close cannot arrive, and Orders put off behind it wait (#552). */
+  /** Subscribe again to an Order this session asked, or to a round of its child that another member started. Until that works its close cannot arrive, and Orders put off behind it wait (#552). */
   function catchUp(c: CafeClient, threadId: string, orderId: string, retryMs = 1_000): void {
+    const awaited = () => asked.get(threadId)?.orderId === orderId || roundOf(threadId, orderId)?.closed === undefined && !!roundOf(threadId, orderId);
     void c.resumeOrderResults(threadId, orderId).then((events) => {
       for (const event of events) onThreadEvent(event);
       work.changed();
       void drain();
     }).catch((error: { code?: string }) => {
-      if (shuttingDown || asked.get(threadId)?.orderId !== orderId) return;
+      if (shuttingDown || !awaited()) return;
       if (retryMs === 1_000) ctxRef?.ui.notify(`cafe: could not resume results for ${threadId}; use /cafe thread ${threadId} to check`, "warning");
       if (error.code === "not_found") {
         // Not this Agent's Order any more: nothing about it will ever arrive.
-        asked.delete(threadId);
+        if (asked.get(threadId)?.orderId === orderId) asked.delete(threadId);
         const del = roundOf(threadId, orderId);
         if (del) del.closed = true;
         void drain();
         return;
       }
       // A lost connection catches up on its own reconnect.
-      setTimeout(() => { if (client === c && c.connected && !shuttingDown && asked.get(threadId)?.orderId === orderId) catchUp(c, threadId, orderId, Math.min(retryMs * 2, 60_000)); }, retryMs).unref?.();
+      setTimeout(() => { if (client === c && c.connected && !shuttingDown && awaited()) catchUp(c, threadId, orderId, Math.min(retryMs * 2, 60_000)); }, retryMs).unref?.();
     });
   }
 
@@ -1781,6 +1798,7 @@ export default function cafe(pi: ExtensionAPI) {
         // Round 97 (v13 D6): every Order still awaited — a plain or `wait: true` ask too, not only
         // collect-all — is re-subscribed and caught up; `seenIds` drops what was already handled.
         for (const [threadId, entry] of asked) catchUp(c, threadId, entry.orderId);
+        for (const [threadId, del] of delegations) if (!del.closed && del.childOrderId && asked.get(threadId)?.orderId !== del.childOrderId) catchUp(c, threadId, del.childOrderId);
       });
       try {
         await c.connect({
@@ -2377,7 +2395,16 @@ export default function cafe(pi: ExtensionAPI) {
         }
       };
       await refreshRegistry(c);
-      const res = await ask();
+      if (followUp) asking.add(followUp);
+      const res = await ask().catch((err: { orderId?: string }) => {
+        // Another member's round that began meanwhile is still this session's to hear of.
+        asking.delete(followUp!);
+        const kept = followUp ? early.get(followUp) ?? [] : [];
+        if (followUp) early.delete(followUp);
+        for (const env of kept) if (env.orderId !== err.orderId) onThreadEvent(env);
+        throw err;
+      });
+      if (followUp) asking.delete(followUp);
       // v4-28: a reply to an ask this run made for its own Order is about that Order; its wake keeps
       // the run's later text in the reply. Not a person's /cafe ask, not a step of another Order.
       const active = current;
@@ -2494,7 +2521,7 @@ export default function cafe(pi: ExtensionAPI) {
         [
           ...warnings,
           `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\n${delegated
-            ? `Parent Thread ${delegated.parentThreadId} · parent Order ${delegated.parentOrderId}. When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${delegated.parentThreadId}", parentOrderId: "${delegated.parentOrderId}" }).`
+            ? `Parent Thread ${delegated.parentThreadId} · parent Order ${delegated.parentOrderId}. ${nextRound({ childThreadId: threadId, ...delegated })}`
             : `To follow up with whoever answered, call cafe_ask with threadId "${threadId}".`}`,
         ].join("\n\n"),
       );

@@ -260,7 +260,7 @@ type TerminalSession = { pid: number; startedAt?: string };
  * A directory that a committed roster gives to a terminal member or to a member that can write. Once the
  * roster no longer does, the entry stays (`stale`) while a terminal that worked there still runs (#558).
  */
-type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: true; stale?: true; terminals?: TerminalSession[] };
+type RosterWriteScope = { rosterDir: string; team?: string; member: string; scope: WriteScope; tui?: true; stale?: true; terminals?: TerminalSession[] };
 
 function terminalRuns({ pid, startedAt }: TerminalSession): boolean {
   if (!processExists(pid)) return false;
@@ -792,11 +792,12 @@ export class Supervisor {
       }
       const tui = member.mode === "tui";
       // The same member in the same place goes on; with it the terminals that are open there.
-      const same = (entry: RosterWriteScope) => entry.member === member.name && !!entry.tui === tui && sameWriteDirectory(entry.scope, scope);
+      // A terminal that another team left open here is not this member's.
+      const same = (entry: RosterWriteScope) => entry.member === member.name && (!entry.stale || entry.team === team.name) && !!entry.tui === tui && sameWriteDirectory(entry.scope, scope);
       const terminals = left.filter(same).flatMap((entry) => entry.terminals!).filter(({ pid }) => processExists(pid));
       left = left.filter((entry) => !same(entry));
       if (own.some(same)) kept.add(member.name);
-      const candidate: RosterWriteScope = { rosterDir: root, member: member.name, scope, ...(tui ? { tui } : {}), ...(terminals.length ? { terminals } : {}) };
+      const candidate: RosterWriteScope = { rosterDir: root, team: team.name, member: member.name, scope, ...(tui ? { tui } : {}), ...(terminals.length ? { terminals } : {}) };
       const conflict = others.find((entry) => writeScopesOverlap(entry.scope, scope)) ??
         scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
       if (conflict?.stale) throw terminalOpenError(member.name, conflict);

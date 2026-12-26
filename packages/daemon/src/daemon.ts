@@ -2154,10 +2154,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.agents.setSession(k.kind, k.cwd, k.threadId, p.sessionId);
       return {};
     });
+    // The asker of an Order, and the member whose piece of work it is a round of: that one answers for
+    // the piece, also when another member of it started the round.
+    const followsResult = (order: Order): boolean => {
+      const agentId = peer.meta.agentId as string | undefined;
+      if (!agentId) return false;
+      if (order.from.id === agentId) return true;
+      const parent = order.parentOrderId && order.parentThreadId ? this.findParentOrder(order.parentOrderId, order.parentThreadId) : undefined;
+      return !!parent && this.wasDelivered(parent, agentId, this.host);
+    };
     peer.on(Methods.orderResumeResults, (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta ? this.findParentOrder(p.orderId, p.threadId) : undefined;
-      if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+      if (!meta || !order || order.threadId !== p.threadId || !followsResult(order)) {
         throw new RpcError("not_found", "no matching Order for this agent");
       }
       this.subscribe(p.threadId, peer);
@@ -2173,11 +2182,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
     // clipped copy (read-only members have no shell to run `cafe thread`). Same authorization as
-    // resume-results: only the asker.
+    // resume-results.
     peer.on(Methods.orderResult, async (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
-      if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+      if (!meta || !order || order.threadId !== p.threadId || !followsResult(order)) {
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
       const evidence = await this.readOrderResult(p.threadId, p.orderId, meta,
@@ -3939,14 +3948,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
     }
     if (parent && (p.parentThreadId || p.escalate)) this.assertLinkedParentAvailable(parent, p.parentThreadId);
-    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
-    // escalation/clarification is created after its parent Order closes by design, so it is exempt.
-    if (parent && p.parentThreadId && !p.escalate) {
-      const closed = this.closingEvent(parent.threadId, parent.orderId);
-      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
-        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
-      }
-    }
     if (p.escalate) {
       if (!agentId || this.agents.get(agentId) !== peer || !this.wasDelivered(parent!, agentId, this.host)) {
         throw new RpcError("not_a_target", "escalate: only a registered Barista that received the parent Order may create a sub-Thread");
@@ -4000,6 +4001,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (linkedFollowup && linkedParent && !p.parentThreadId) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
     const linkedTask = !!effectiveParentThreadId && !p.escalate;
+    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
+    // escalation/clarification is created after its parent Order closes by design, so it is exempt, and
+    // so is a person's own follow-up in the child.
+    if (linkedTask && linkedParent && (p.parentThreadId || agentId)) {
+      const closed = this.closingEvent(linkedParent.threadId, linkedParent.orderId);
+      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
+        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
+      }
+    }
     const parentAgentDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
     // Whoever worked on the child may continue it, for the Order it already belongs to.
     const priorChildOrder = linkedFollowup && effectiveParentOrderId === prior!.parentOrderId ? this.findParentOrder(prior!.orderId, prior!.threadId) : undefined;

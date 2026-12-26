@@ -182,3 +182,24 @@ it("reads the same on both machines when the rounds cross them", async () => {
   await both(first.threadId, follow.orderId, "awaiting_report");
   await waitFor(() => [home, root].every((d) => d.daemon.thread(child.threadId)?.meta.parentOrderId === follow.orderId));
 }, 30_000);
+
+it("refuses an agent's next round for a cancelled parent, and lets the person go on", async () => {
+  const { d, front, work, post, meta, nth, first, child } = await setup("rounds-cancelled");
+  await nth(work, 1);
+  const cancelled = await fetch(`http://${d.addr}/api/threads/${first.threadId}/cancel`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": OWNER }, body: JSON.stringify({ orderId: first.orderId }) });
+  expect(cancelled.status).toBe(200);
+  await waitFor(async () => (await meta(child.threadId)).status === "cancelled");
+  await expect(front.client.ask({ body: "again", threadId: child.threadId })).rejects.toThrow(/the parent task is cancelled/);
+  await post("/api/orders", { body: "what did you find?", threadId: child.threadId, to: "dev" });
+}, 20_000);
+
+it("gives the member whose piece it is the result of a round that another member started", async () => {
+  const { front, dev, asked, work, nth, child } = await setup("rounds-foreign");
+  await asked[0]!.reply("handed to dev");
+  await (await nth(work, 1)).reply("half of it");
+  await waitFor(async () => (await front.client.resumeOrderResults(child.threadId, child.orderId)).some((e) => e.event.type === "order.closed"));
+  const round = await dev.client.ask({ body: "the other half", threadId: child.threadId, to: "other" });
+  await (await nth(work, 2)).reply("all of it");
+  await waitFor(async () => (await front.client.resumeOrderResults(child.threadId, round.orderId)).some((e) => e.event.type === "order.closed"));
+  expect((await front.client.orderResult(child.threadId, round.orderId)).replies.map((r) => r.text)).toEqual(["all of it"]);
+}, 20_000);

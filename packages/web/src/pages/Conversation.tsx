@@ -22,9 +22,8 @@ interface Turn {
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
-  /** #194: a linked child Thread finished during this turn. The linked tasks and the log show it, not the answers. */
-  linked?: true;
-  failures: { agentId?: string; reason: string; at: number }[];
+  /** #194: how each linked child ended during this turn, by child Thread. The tasks show it, not the answers. */
+  linked: Map<string, { status: string; summary: string }>;
   acked: Set<string>;
   /** Round 193: the turn whose request took the place of this one. */
   replacedBy?: Turn;
@@ -45,7 +44,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
   for (const env of events) {
     let turn = byId.get(env.orderId);
     if (!turn) {
-      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], acked: new Set() };
+      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], linked: new Map(), acked: new Set() };
       byId.set(env.orderId, turn);
       turns.push(turn);
     }
@@ -79,7 +78,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
         break;
       case "subthread.closed":
-        turn.linked = true;
+        turn.linked.set(ev.childThreadId, { status: ev.status, summary: ev.summary });
         break;
       case "order.replied":
       case "order.final-accepted":
@@ -93,9 +92,6 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
       case "order.declined":
         if (ev.skipped) turn.skips.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
         else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) });
-        break;
-      case "order.failed":
-        turn.failures.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
         break;
       case "order.closed":
         turn.closed = { status: ev.status, at: env.at };
@@ -246,7 +242,7 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
   // Round 193: a request that was edited before it started is shown under the one that took its place.
   // One that had started stays a card of its own: its notes, reports and linked tasks are real. So does one
   // whose start or answer was on its way here when the edit was made.
-  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
+  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked.size && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
   const cards = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
   // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
@@ -441,7 +437,7 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
               )}
             </div>
             <Replies turn={turn} active={active} meta={meta} />
-            <LinkedTasks children={linkedTasks.filter((child) => child.parentOrderId === turn.orderId)} meta={meta} agents={agents} />
+            <LinkedTasks children={linkedTasks.filter((child) => child.parentOrderId === turn.orderId)} ended={turn.linked} meta={meta} agents={agents} />
           </div>
         );
       })}
@@ -577,12 +573,15 @@ function RoutedTo({ targets, why, router, agents, meta }: { targets: string[]; w
 }
 
 /** The tasks handed out for one request, once and folded; open by itself when one needs attention. */
-function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta: ThreadMeta; agents: Record<string, AgentRecord> }) {
+function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]; ended?: Turn["linked"]; meta: ThreadMeta; agents: Record<string, AgentRecord> }) {
   const t = useT();
   const now = useNow(30_000);
   // What the person chose stays; until then it follows the tasks.
   const [chosen, setChosen] = useState<boolean>();
-  if (!children.length) return null;
+  // Work of this turn that is listed elsewhere now: a later request continued it, or it is not in this page's list.
+  const moved = [...ended ?? []].filter(([id]) => !children.some((child) => child.threadId === id));
+  const total = children.length + moved.length;
+  if (!total) return null;
   const rows = children.map((child) => {
     const end = linkedChildOutcome(child);
     const state = outcome(t, child, agents, undefined, now);
@@ -590,14 +589,14 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
     return { child, unanswered, running: end === "open", state, attention: unanswered || !!child.openQuestions || (end === "open" && state.tone === "warn") };
   }).sort((a, b) => Number(b.attention) - Number(a.attention));
   const running = rows.filter((row) => row.running).length;
-  const unanswered = rows.filter((row) => row.unanswered).length;
+  const unanswered = rows.filter((row) => row.unanswered).length + moved.filter(([, end]) => end.status === "failed").length;
   const attention = rows.some((row) => row.attention);
   const open = chosen ?? attention;
   return (
     <section className="well flex flex-col gap-2 px-4 py-2.5 text-sm">
       <h2 className="m-0 text-sm font-normal">
         <button type="button" className="foldbtn" aria-expanded={open} onClick={() => setChosen(!open)}>
-          {t.linkedTasks(children.length)}
+          {t.linkedTasks(total)}
           {running > 0 && <span className="text-muted"> · {t.linkedRunning(running)}</span>}
           {unanswered > 0 && <span className="text-warn"> · {t.linkedUnanswered(unanswered)}</span>}
         </button>
@@ -616,6 +615,12 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
           </div>
         );
       })}
+      {open && moved.map(([threadId, end]) => (
+        <div key={threadId} className="flex flex-col gap-0.5 border-t border-line pt-2">
+          <a className="linkbtn clamp2" href={hashFor({ page: "thread", threadId, channel: meta.channel ?? "default" })}>{end.summary}</a>
+          <div className={`text-xs ${end.status === "failed" ? "text-warn" : "text-muted"}`}>{t.linkedEnded(end.status)}</div>
+        </div>
+      ))}
     </section>
   );
 }
@@ -682,6 +687,9 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
+  // Asked several: whoever could not be reached or never answered is not in the list above.
+  const states = turn.orderId === meta.orderId && (meta.targetStates?.length ?? 0) > 1 ? meta.targetStates! : [];
+  const silent = states.filter((s) => s.state === "failed" || s.state === "unanswered").map((s) => whoName(s.agentId, agents, meta));
   return (
     <section className="flex flex-col gap-2.5">
       <h2 className="section-cap">{t.replies}</h2>
@@ -705,6 +713,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
+      {silent.length > 0 && <div className="hint">{t.noAnswerFrom(t.list(silent))}</div>}
       {turn.closed?.status === "cancelled" ? <div className="hint">{t.turnCancelled}</div>
         : items.length === 0 && <div className="hint">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : isQueued(meta) ? t.noRepliesQueued : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
@@ -894,7 +903,7 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
         text = t.stepCancelled;
         break;
       case "subthread.closed":
-        text = `${t.subthreadClosed} · ${ev.summary}`;
+        text = `${t.linkedEnded(ev.status)} · ${ev.summary}`;
         break;
       case "order.closed":
         text = t.stepClosed[ev.status] ?? ev.status;

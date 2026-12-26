@@ -349,7 +349,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   if (isOrchestratorDuty(self.duty) || self.name === orchestrator) {
     lines.push(
       "Your job as orchestrator:",
-      "- Split the task into pieces. Each piece goes to one member with to: \"<member>\" and has one child Thread; a retry, a fix after review or a hand-over is the next round in that same Thread.",
+      "- Split the task into pieces. Each piece goes to one member with to: \"<member>\" and has one child Thread; a retry, a fix after review or a hand-over is the next round in that same Thread. A second review or test of the same change continues the Thread of the first one.",
       "- A developer has one piece at a time. Pieces run side by side when their members are free. You may ask a tester or a reviewer for several; Cafe queues them.",
       "- Say which commit a piece starts from. Unless the request names another base, that is the current main branch: ask the member to start there, not from whatever its directory holds, and to report the commit it started from.",
       "- When you merge pieces that ran side by side, have the merged result tested: each was tested alone.",
@@ -1601,8 +1601,9 @@ function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean
     if (c.closedAt === undefined) return false;
     if (parent.finalReplyChildren?.includes(c.orderId)) return true;
     if (parent.closedChildren?.includes(c.orderId)) return false;
-    // A person's round in the child is not recorded here: what counts is the work before it.
-    if (askedInChild(c)) return (parent.closedChildren ?? []).every((id) => parent.finalReplyChildren?.includes(id));
+    // A person's round in the child is not recorded here: what counts is the work before it. With no
+    // record of that work (a child on another Host) nobody knows that it was reported.
+    if (askedInChild(c)) return !!parent.closedChildren?.length && parent.closedChildren.every((id) => parent.finalReplyChildren?.includes(id));
     return c.closedAt <= parent.finalReplyAt!;
   });
 }

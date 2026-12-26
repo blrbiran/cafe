@@ -54,7 +54,7 @@ function eventText(t: Dict, agents: Record<string, { address: string }>, env: Th
     case "order.overridden":
       return t.operatorOverride(name(ev.targetAgentId));
     case "subthread.closed":
-      return t.subthreadClosed;
+      return t.linkedEnded(ev.status);
   }
 }
 
