@@ -25,7 +25,7 @@ Commands:
   agents                                               list registered agents
   channel                                              channel-scoped views
   stats                                                how each barista did in the last 7 days (used as a weak routing hint)
-  search [options] <text...>                           find past questions and answers containing some text
+  search [options] <query...>                          find past questions and answers containing some text
   prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
   threads [options]                                    list recent threads
   inbox [options]                                      questions waiting for your answer, then the conversations this client started
@@ -316,9 +316,9 @@ Options:
                               used with --parent-thread)
   --parent-thread <threadId>  link to the Thread holding your original --parent
                               Order
-  --delegate                  assign linked work: auto-fill
-                              --parent/--parent-thread from --parent-thread's
-                              current Order (needs --to and --parent-thread)
+  --delegate                  assign linked work under --parent-thread's current
+                              Order: a new piece for --to, or with --thread the
+                              next round of the piece in that linked Thread
   --channel <name>            message scope (default: this agent's home channel,
                               else default)
   --collect <mode>            any (first answer wins) or all (wait for every
@@ -541,9 +541,12 @@ Options:
   -h, --help  display help for command
 
 === cafe search
-Usage: cafe search [options] <text...>
+Usage: cafe search [options] <query...>
 
 find past questions and answers containing some text
+
+Arguments:
+  query             words, or a whole Thread or Order ID
 
 Options:
   --limit <n>       max threads (default: 20)
@@ -567,7 +570,9 @@ Usage: cafe threads [options]
 list recent threads
 
 Options:
-  --status <status>
+  --status <status>  only threads in this state (choices: "routing",
+                     "delivering", "working", "done", "failed", "cancelled",
+                     "queued")
   --channel <name>   only this channel
   --limit <n>        (default: 30)
   -h, --help         display help for command
@@ -1047,8 +1052,7 @@ Options:
 Commands:
   trust-path <rosterDir> <member> <path>            allow this team's member to use its declared external directory on this Host
   revoke-path <grantId>                             revoke a local team directory grant and stop its managed member
-  release-tui [options] <reservationId>             release a stale directory reservation after closing its terminal
-  paths [options] [rosterDir]                       list this Host's external team directory grants
+  paths [rosterDir]                                 list this Host's external team directory grants
   start [options] [members...]
   status [options] [team]                           show team status by published name or local roster
   stop [options] [members...]                       stop a team's background members until you start them again; the roster and terminal sessions stay
@@ -1075,22 +1079,12 @@ revoke a local team directory grant and stop its managed member
 Options:
   -h, --help  display help for command
 
-=== cafe team release-tui
-Usage: cafe team release-tui [options] <reservationId>
-
-release a stale directory reservation after closing its terminal
-
-Options:
-  --closed    confirm the old terminal is closed
-  -h, --help  display help for command
-
 === cafe team paths
 Usage: cafe team paths [options] [rosterDir]
 
 list this Host's external team directory grants
 
 Options:
-  --stale     list stale terminal directory reservations
   -h, --help  display help for command
 
 === cafe team start

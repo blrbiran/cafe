@@ -46,17 +46,17 @@ export class PendingRelays {
     if (!existing && count >= PENDING_RELAYS_MAX) return false;
     this.db.prepare(`INSERT INTO pending_relays(
         assignment_id, thread_id, order_id, agent_id, target_host_id, owner_host_id,
-        order_created_event_id, assignment_event_id, deadline_at, body, history, staged_at, sender_host_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        order_created_event_id, assignment_event_id, deadline_at, body, staged_at, sender_host_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(assignment_id) DO UPDATE SET
         thread_id = excluded.thread_id, order_id = excluded.order_id, agent_id = excluded.agent_id,
         target_host_id = excluded.target_host_id, owner_host_id = excluded.owner_host_id,
         order_created_event_id = excluded.order_created_event_id, assignment_event_id = excluded.assignment_event_id,
-        deadline_at = excluded.deadline_at, body = excluded.body, history = excluded.history,
+        deadline_at = excluded.deadline_at, body = excluded.body,
         staged_at = excluded.staged_at, sender_host_id = excluded.sender_host_id`).run(
       item.assignmentId, item.threadId, item.orderId, item.agentId, item.targetHostId, item.ownerHostId,
       item.orderCreatedEventId, item.assignmentEventId, item.deadlineAt ?? null, item.body ?? null,
-      item.history ? JSON.stringify(item.history) : null, now, senderHostId ?? null,
+      now, senderHostId ?? null,
     );
     return true;
   }
@@ -72,7 +72,6 @@ export class PendingRelays {
       orderCreatedEventId: String(row.order_created_event_id), assignmentEventId: String(row.assignment_event_id),
       ...(row.deadline_at !== null ? { deadlineAt: Number(row.deadline_at) } : {}),
       ...(row.body !== null ? { body: String(row.body) } : {}),
-      ...(row.history !== null ? { history: JSON.parse(String(row.history)) } : {}),
       stagedAt: Number(row.staged_at),
       ...(row.sender_host_id !== null ? { senderHostId: String(row.sender_host_id) } : {}),
     }));

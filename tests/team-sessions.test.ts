@@ -866,7 +866,7 @@ describe("team sessions (v4-13)", () => {
     await waitFor(() => excerpt === "verify the release", 10_000);
   });
 
-  it("delivers a team follow-up without other members' answers in its prompt history", async () => {
+  it("delivers a team follow-up with the whole conversation, whoever answered (Q174)", async () => {
     const d = await startDaemon("ts-history", { mode: "root" });
     cleanup.push(d.stop);
     d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "dev", duty: "developer" }]));
@@ -883,7 +883,7 @@ describe("team sessions (v4-13)", () => {
     await untilClosed(c, first.threadId);
     const follow = await c.ask({ body: "please clarify", threadId: first.threadId, to: "orch" });
     await untilClosed(c, follow.threadId, follow.orderId);
-    expect(history).toEqual(["initial question", "orchestrator answer"]);
+    expect([...history!].sort()).toEqual(["dev says: initial question", "initial question", "orchestrator answer"]);
   });
 
   it("lets an explicit broadcast override a follow-up's responder set", async () => {

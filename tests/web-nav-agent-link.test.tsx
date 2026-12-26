@@ -20,10 +20,10 @@ afterEach(() => {
   location.hash = "";
 });
 
-async function renderRail() {
+async function renderRail(agent = dev) {
   setLang("en");
   location.hash = hashFor({ page: "feed", filter: "all", channel: "teamlab" });
-  stubApi({ "/api/snapshot": snapshot({ agents: [dev] }), "/api/channels": [], "/api/teams": [] });
+  stubApi({ "/api/snapshot": snapshot({ agents: [agent] }), "/api/channels": [], "/api/teams": [] });
   await act(async () => refreshStore());
   const noop = () => {};
   render(
@@ -31,7 +31,7 @@ async function renderRail() {
       <div />
     </Shell>,
   );
-  return screen.getByRole("link", { name: t.navAgentConversations(agentLabel(dev, [])) });
+  return screen.getByRole("link", { name: t.navAgentConversations(agentLabel(agent, [])) });
 }
 
 describe("sidebar Agent row navigates to its conversations (#259)", () => {
@@ -45,6 +45,11 @@ describe("sidebar Agent row navigates to its conversations (#259)", () => {
     expect(row.tagName).toBe("A");
     expect(row.getAttribute("href")).toBe("#/?channel=teamlab&agent=A1");
     expect(parseRoute(row.getAttribute("href")!)).toMatchObject({ page: "feed", channel: "teamlab", agent: "A1" });
+  });
+
+  it("#564 opens the channel the agent works in, whatever channel is open", async () => {
+    const row = await renderRail(barista({ name: "dev", agentId: "A1", channels: ["ops", "default"] }));
+    expect(row.getAttribute("href")).toBe("#/?channel=ops&agent=A1");
   });
 
   it("opens the row's menu from its ⋯ button without the row's click closing it", async () => {

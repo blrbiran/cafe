@@ -76,7 +76,7 @@ it("reports a daemon upload rejection with its own error code, not a local read 
   const file = join(cli.home, "empty.txt");
   writeFileSync(file, "");
   expect(await cli.runJson("ask", "test", "--async", "--attach", file)).toEqual({ code: 1, value: {
-    error: "bad_request", message: `cannot upload --attach ${JSON.stringify(file)}: empty files are not accepted`,
+    error: "bad_request", message: `cannot upload --attach ${JSON.stringify(file)}: empty files are not accepted`, next: "cafe ask --help",
   } });
   expect(cli.requests).toContain("POST /api/artifacts?name=empty.txt&mime=text%2Fplain");
   expect(cli.requests).not.toContain("POST /api/orders");
@@ -96,7 +96,7 @@ it.skipIf(process.platform === "win32")("lets the upload endpoint validate reada
 it("keeps the daemon's download error code out of the message (#481)", async () => {
   const cli = await fixture({ "GET /api/artifacts/A1": json({ error: "not_found", message: "not_found: unknown attachment A1" }, 404) });
   expect(await cli.runJson("thread", "T1", "--download", "A1")).toEqual({ code: 1, value: {
-    error: "not_found", message: "download failed: unknown attachment A1",
+    error: "not_found", message: "download failed: unknown attachment A1", next: "cafe thread --help",
   } });
 });
 

@@ -78,14 +78,16 @@ export interface OrderFacts {
   reportExists(file: string, orderId: string, text: string, opts?: { agentId?: string; source?: "operator" }): ThreadEnvelope | undefined;
   /** The first committed report of an exact Order, irrespective of its author. */
   firstReport(file: string, orderId: string): ThreadEnvelope | undefined;
+  /** The latest committed report of an exact Order. */
+  lastReport(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last human-clarification question Order (`order.created` with `needsHuman`). */
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last `order.overridden` that marks `final` for this agent. */
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The owner's acceptance of this agent's final for the Order (`order.final-accepted`), if any. */
   accepted(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
-  /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
-  childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined;
+  /** The parent-side close recorded for one Order of a child Thread (`subthread.closed`). */
+  childClosed(file: string, childThreadId: string, childOrderId: string): ThreadEnvelope | undefined;
   /** The latest appended child closure for this exact parent Order. */
   latestChildClose(file: string, orderId: string, throughAt: number): ThreadEnvelope | undefined;
 }
@@ -199,6 +201,10 @@ export class SqlOrderFacts implements OrderFacts {
     return this.newest(file, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq LIMIT 1", orderId);
   }
 
+  lastReport(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.newest(file, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq DESC LIMIT 1", orderId);
+  }
+
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
     return this.newest(file,
       "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.created' AND needs_human = 1 ORDER BY seq DESC LIMIT 1", orderId);
@@ -216,9 +222,9 @@ export class SqlOrderFacts implements OrderFacts {
       orderId, agentId);
   }
 
-  childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
+  childClosed(file: string, childThreadId: string, childOrderId: string): ThreadEnvelope | undefined {
     return this.newest(file,
-      "SELECT json FROM events WHERE thread_id = ? AND type = 'subthread.closed' AND child_thread_id = ? ORDER BY seq DESC LIMIT 1", childThreadId);
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'subthread.closed' AND child_thread_id = ? AND json_extract(json, '$.event.childOrderId') = ? ORDER BY seq DESC LIMIT 1", childThreadId, childOrderId);
   }
 
   latestChildClose(file: string, orderId: string, throughAt: number): ThreadEnvelope | undefined {

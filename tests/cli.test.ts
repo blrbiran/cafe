@@ -1971,8 +1971,14 @@ describe("cafe ask --delegate and cafe report (#199/#197)", () => {
     const child = await cafeAsync(h, d.addr, "ask", "--to", "dev", "--delegate", "--parent-thread", parentThread, "--async", "sub task");
     expect(child.stderr).not.toMatch(/not_owner|not_a_target/);
     expect(child.status).toBe(0);
-    const children = await (await fetch(`http://${d.addr}/api/threads?parent=${parentThread}`)).json() as Array<{ parentThreadId?: string }>;
-    expect(children.some((c) => c.parentThreadId === parentThread)).toBe(true);
+    const children = async () => await (await fetch(`http://${d.addr}/api/threads?parent=${parentThread}`)).json() as Array<{ threadId: string; parentThreadId?: string; turns: number }>;
+    const [piece] = await children();
+    expect(piece).toMatchObject({ parentThreadId: parentThread, turns: 1 });
+
+    // With --thread it is the next round of that piece, for whoever had it.
+    const round = await cafeAsync(h, d.addr, "ask", "--delegate", "--thread", piece!.threadId, "--parent-thread", parentThread, "--async", "once more");
+    expect(round.status, round.stderr).toBe(0);
+    expect(await children()).toMatchObject([{ threadId: piece!.threadId, turns: 2 }]);
 
     // The CLI's owner key can report the result; a --parent without --parent-thread warns instead of silence.
     const warn = await cafeAsync(h, d.addr, "ask", "--to", "dev", "--parent", "whatever", "--async", "orphan");

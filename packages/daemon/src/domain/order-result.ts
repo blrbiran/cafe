@@ -92,7 +92,8 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   const resultPending = meta.status === "done" && reports.length === 0 && replies[0]?.resultPending === true;
   // The adapter's child read may have a side effect, so take it exactly once for both projections.
   const children = args.children();
-  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reports.length ? { reportedOrderId: orderId } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, children, false);
+  const reportedAt = events.findLast(({ event }) => event.type === "order.reported")?.at;
+  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reportedAt !== undefined ? { reportedOrderId: orderId, reportedAt } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, children, false);
   // E4 (#350): the linked children this caller may see, named only when the outcome needs attention.
   // The aggregate `taskStatus` above still uses the full list, so visibility never changes it.
   const facts = childFacts(children, threadId, orderId, args.childVisible);
@@ -121,7 +122,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
 }
 
 /**
- * Round 97: the children whose `subthread.closed` this Order's window recorded, and those recorded
+ * Round 97: the child Orders whose `subthread.closed` this Order's window recorded, and those recorded
  * before its last final reply, by event order (see `taskReported`). A window without a final keeps
  * the metadata's own markers.
  */
@@ -129,7 +130,7 @@ function childClosesByOrder(events: ThreadEnvelope[], meta: ThreadMeta): Pick<Th
   const closed: string[] = [];
   let beforeFinal: string[] | undefined;
   for (const { event } of events) {
-    if (event.type === "subthread.closed") { if (!closed.includes(event.childThreadId)) closed.push(event.childThreadId); }
+    if (event.type === "subthread.closed") { const child = event.childOrderId ?? event.childThreadId; if (!closed.includes(child)) closed.push(child); }
     else if (orderReplyView(event)?.final) beforeFinal = [...closed];
   }
   return beforeFinal ? { closedChildren: closed, finalReplyChildren: beforeFinal } : { closedChildren: meta.closedChildren, finalReplyChildren: meta.finalReplyChildren };

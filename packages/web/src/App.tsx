@@ -139,7 +139,7 @@ export function App() {
             className={`thread-drawer fixed inset-y-0 right-0 z-40 flex w-[min(780px,calc(100vw-180px))] flex-col border-l border-line bg-page shadow-float max-md:w-full ${detail.closing ? "is-closing" : ""}`}
             aria-label={t.navFeed}
           >
-            <ConversationPage threadId={shownThreadId} drawer onClose={closeDetail} />
+            <ConversationPage threadId={shownThreadId} onClose={closeDetail} />
           </aside>
         ) : undefined
       }

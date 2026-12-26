@@ -4,10 +4,13 @@ import type { SearchIndex } from "../store/search.ts";
 /** The Store reads and index writes retention needs (a narrow view; services never import `store.ts`). */
 export interface RetentionStore {
   search: Pick<SearchIndex, "searchIndex" | "threadsNeedingIndex" | "indexEvent" | "markSearchBackfilled">;
-  threads: { all(): ThreadMeta[] };
+  threads: { all(): ThreadMeta[]; exists(threadId: string): boolean };
+  threadIdOfOrder(orderId: string): string | undefined;
   readEvents(file: string): ThreadEnvelope[];
   backfillParticipants(readEvents: (file: string) => { event: unknown }[]): { completed: boolean; scanned: number };
 }
+
+export type SearchResult = { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] };
 
 /** What retention reads from the Daemon, each evaluated when used (#319 v9 rule 6). */
 export interface RetentionDeps {
@@ -96,7 +99,7 @@ export class Retention {
     q: string,
     limit = 20,
     opts: { budgetMs?: number; stats?: { scanned: number; elapsedMs: number; truncated: boolean }; channel?: string } = {},
-  ): { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }[] {
+  ): SearchResult[] {
     const started = performance.now();
     const channel = opts.channel;
     const fill = (scanned: number, truncated: boolean) => {
@@ -108,8 +111,28 @@ export class Retention {
       fill(0, false);
       return [];
     }
+    // #567: an ID names one Thread, whether or not a message mentions it. It comes before those that do.
+    const named = this.namedThread(q.trim(), channel);
+    if (named) {
+      const mentions = this.searchText(q, limit, channel, opts.budgetMs, fill).filter((found) => found.meta.threadId !== named.threadId);
+      return [{ meta: named, hits: [] }, ...mentions].slice(0, limit);
+    }
+    return this.searchText(q, limit, channel, opts.budgetMs, fill);
+  }
+
+  /** The Thread that a whole Thread or Order ID names here. */
+  private namedThread(id: string, channel?: string): ThreadMeta | undefined {
+    if (!/^[0-9A-HJKMNP-TV-Z]{26}$/i.test(id)) return undefined;
+    const key = id.toUpperCase();
+    const threadId = this.deps.store.threads.exists(key) ? key : this.deps.store.threadIdOfOrder(key);
+    const meta = threadId ? this.deps.meta(threadId) : undefined;
+    return meta && (!channel || (meta.channel ?? DEFAULT_CHANNEL) === channel) ? meta : undefined;
+  }
+
+  private searchText(q: string, limit: number, channel: string | undefined, budgetMs: number | undefined, fill: (scanned: number, truncated: boolean) => void): SearchResult[] {
+    const started = performance.now();
     const needle = q.toLowerCase();
-    const budget = opts.budgetMs ?? 1_000;
+    const budget = budgetMs ?? 1_000;
     // Fast path: the FTS trigram index answers substring queries without touching the JSONL (#34).
     // Very short queries (below the trigram minimum) and any index failure fall back to the scan.
     if (needle.length >= 3) {

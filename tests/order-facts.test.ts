@@ -45,7 +45,7 @@ const reported = (orderId: string, text: string, extra: Record<string, unknown> 
 const overridden = (orderId: string, agentId: string, final: boolean, text = "operator") =>
   env(orderId, { type: "order.overridden", targetAgentId: agentId, text, final });
 const childClosed = (parentOrderId: string, childThreadId: string, parentThreadId = threadId) =>
-  env(parentOrderId, { type: "subthread.closed", childThreadId, status: "done", summary: "done" }, at + ++seq, { threadId: parentThreadId });
+  env(parentOrderId, { type: "subthread.closed", childThreadId, childOrderId: `${childThreadId}-order`, status: "done", summary: "done" }, at + ++seq, { threadId: parentThreadId });
 
 /**
  * Round 85: there is one implementation now. The table still runs — it is the behaviour spec for
@@ -123,7 +123,7 @@ describe("OrderFacts behaviour (sql)", () => {
         childClosed("o1", "c2"),
       ]);
       try {
-        expect(facts.resultMarkers(file, "o1")).toMatchObject({ closedChildren: ["c1", "c2"], finalReplyChildren: ["c1"] });
+        expect(facts.resultMarkers(file, "o1")).toMatchObject({ closedChildren: ["c1-order", "c2-order"], finalReplyChildren: ["c1-order"] });
         expect(facts.resultMarkers(file, "o2")).toMatchObject({ closedChildren: undefined, finalReplyChildren: undefined });
       } finally { close(); }
     });
@@ -260,11 +260,12 @@ describe("OrderFacts behaviour (sql)", () => {
   });
 
   describe("childClosed", () => {
-    it("finds the parent-side close of a child Thread", () => {
+    it("finds the parent-side close of one Order of a child Thread", () => {
       const { file, facts, close } = setup([childClosed("p1", "child-1")]);
       try {
-        expect(facts.childClosed(file, "child-1")?.event).toMatchObject({ childThreadId: "child-1" });
-        expect(facts.childClosed(file, "child-2")).toBeUndefined();
+        expect(facts.childClosed(file, "child-1", "child-1-order")?.event).toMatchObject({ childThreadId: "child-1" });
+        expect(facts.childClosed(file, "child-1", "a later round")).toBeUndefined();
+        expect(facts.childClosed(file, "child-2", "child-1-order")).toBeUndefined();
       } finally { close(); }
     });
   });

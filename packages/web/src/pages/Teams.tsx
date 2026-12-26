@@ -232,7 +232,7 @@ export function TeamsPage() {
                       <td className="mono py-1.5 pr-3">
                         {m.name}
                         {m.observer && <ObserverBadge />}
-                        {m.currentThread && <div className="text-[11px] text-muted">{t.currentThread}: {m.currentThread}</div>}
+                        {m.currentThread && <div className="text-[11px] text-muted"><a href={withChannel({ page: "thread", threadId: m.currentThread }, team.channel)}>{t.currentThread}: {m.currentThread}</a></div>}
                       </td>
                       <td className="py-1.5 pr-3">{m.duty ?? "-"}</td>
                       <td className="py-1.5 pr-3">{m.mode === "tui" || m.run === "terminal" ? t.teamTerminal : t.teamBackground}</td>

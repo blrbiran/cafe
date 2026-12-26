@@ -133,6 +133,9 @@ import {
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
   hasStarted,
+  askedInChild,
+  declineStartedNote,
+  handedOutAfter,
   isOpenStatus,
   TaskGrant,
   TaskRef,
@@ -339,7 +342,7 @@ const KNOWN_ORDERS_MAX = () => cacheLimit("CAFE_KNOWN_ORDERS_MAX", 10_000);
 const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
-type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
+type CreatedOrder = { orderId: string; threadId: string; /** The linked parent this Order belongs to. */ parentThreadId?: string; parentOrderId?: string; decision: RoutingDecision };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
@@ -1971,6 +1974,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           claim.agentId = record.agentId;
           peer.meta.terminalClaim = key;
         }
+        const terminalOf = local && teamKey && record.mode === "tui" && record.pid ? this.rosterOwnerOf(teamKey) : undefined;
+        if (terminalOf) this.supervisor?.terminalOpened(terminalOf, record.member ?? record.name, record.pid!);
         this.publishAgents([record]);
         this.learnTeam(record);
         this.log(`registered ${record.address} (${identity.mode}, ${identity.role})`);
@@ -2149,10 +2154,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.agents.setSession(k.kind, k.cwd, k.threadId, p.sessionId);
       return {};
     });
+    // The asker of an Order, and the member whose piece of work it is a round of: that one answers for
+    // the piece, also when another member of it started the round.
+    const followsResult = (order: Order): boolean => {
+      const agentId = peer.meta.agentId as string | undefined;
+      if (!agentId) return false;
+      if (order.from.id === agentId) return true;
+      const parent = order.parentOrderId && order.parentThreadId ? this.findParentOrder(order.parentOrderId, order.parentThreadId) : undefined;
+      return !!parent && this.wasDelivered(parent, agentId, this.host);
+    };
     peer.on(Methods.orderResumeResults, (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta ? this.findParentOrder(p.orderId, p.threadId) : undefined;
-      if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+      if (!meta || !order || order.threadId !== p.threadId || !followsResult(order)) {
         throw new RpcError("not_found", "no matching Order for this agent");
       }
       this.subscribe(p.threadId, peer);
@@ -2168,11 +2182,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
     // clipped copy (read-only members have no shell to run `cafe thread`). Same authorization as
-    // resume-results: only the asker.
+    // resume-results.
     peer.on(Methods.orderResult, async (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
-      if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+      if (!meta || !order || order.threadId !== p.threadId || !followsResult(order)) {
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
       const evidence = await this.readOrderResult(p.threadId, p.orderId, meta,
@@ -2697,7 +2711,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const closed = this.facts.latestChildClose(meta.file, meta.orderId, meta.contentActivityAt ?? meta.lastActivityAt ?? 0);
     if (!closed || closed.threadId !== meta.threadId || closed.orderId !== meta.orderId || closed.event.type !== "subthread.closed") return;
     const { childThreadId, childOrderId, status } = closed.event;
-    if (!meta.closedChildren.includes(childThreadId)) return;
+    if (!meta.closedChildren.includes(childOrderId ?? childThreadId)) return;
     const activity = { at: closed.at };
     const child = childOrderId ? this.store.threads.get(childThreadId) : undefined;
     if (!child || !childOrderId) return activity;
@@ -2777,7 +2791,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) for (const child of this.children.values()) if (child !== from) child.notify(Methods.teamUpsert, { team: next });
   }
 
-  quarantineTeamRoster(rosterDir: string): string[] {
+  quarantineTeamRoster(rosterDir: string): void {
     const canonical = canonicalPathOrMissing(rosterDir);
     const owners = this.rosterOwners();
     const affected = new Set<string>();
@@ -2794,7 +2808,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     for (const key of affected) this.store.setKv(`team-tui-launches:${key}`, []);
-    return this.supervisor?.markRosterTuiReservationsStale(canonical) ?? [];
   }
 
   quarantineTeamMember(rosterDir: string, memberName: string): void {
@@ -2858,6 +2871,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const memberName = identity.member ?? identity.name;
     const member = roster?.members.find((entry) => entry.name === memberName);
     if (identity.mode !== "tui" && member?.mode !== "tui") return;
+    // #558: whether its directory is free again is read from the process.
+    if (identity.mode === "tui" && member && !identity.pid) throw new RpcError("bad_request", "a team member's terminal must send its process ID; restart the session to load the current Cafe extension");
     if (!roster?.authoritative || roster.removed) {
       throw new RpcError("team_not_published", "publish this team with cafe team sync before opening its terminal session");
     }
@@ -3244,6 +3259,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A member a person connected by hand has no worker to stop.
       for (const record of live) this.dropAgent(record.agentId);
       sup?.dropTeamRecords(teamName, channel);
+      // A team that was only published has no sync record. Another team may live in the directory by now.
+      const inUse = new Set(Object.values(this.rosterOwners()).map(canonicalPathOrMissing));
+      sup?.releaseRosterScopes([...dirs].filter((dir) => !inUse.has(dir)));
       this.removingTeams.delete(key);
       return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0), rosterDirs: [...dirs] };
     };
@@ -3917,6 +3935,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // (`name#n@host`), so a label can never be shaped like one.
     if (!peer && p.as !== undefined && !isCustomerName(p.as)) throw new RpcError("bad_request", `as: ${CUSTOMER_NAME_RULE}`);
     const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${p.as ?? "cli"}@${this.host}`, host: this.host };
+    const agentId = peer?.meta.agentId as string | undefined;
     if (p.escalate && !p.parentOrderId) throw new RpcError("unknown_parent", "escalate: true requires parentOrderId");
     if (p.parentThreadId && !p.parentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
     const parent = p.parentOrderId ? this.findParentOrder(p.parentOrderId, p.parentThreadId) : undefined;
@@ -3929,16 +3948,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
     }
     if (parent && (p.parentThreadId || p.escalate)) this.assertLinkedParentAvailable(parent, p.parentThreadId);
-    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
-    // escalation/clarification is created after its parent Order closes by design, so it is exempt.
-    if (parent && p.parentThreadId && !p.escalate) {
-      const closed = this.closingEvent(parent.threadId, parent.orderId);
-      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
-        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
-      }
-    }
     if (p.escalate) {
-      const agentId = peer?.meta.agentId as string | undefined;
       if (!agentId || this.agents.get(agentId) !== peer || !this.wasDelivered(parent!, agentId, this.host)) {
         throw new RpcError("not_a_target", "escalate: only a registered Barista that received the parent Order may create a sub-Thread");
       }
@@ -3962,10 +3972,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let effectiveParentOrderId = p.parentOrderId ?? prior?.parentOrderId;
     let effectiveParentThreadId = p.parentThreadId ?? prior?.parentThreadId;
     if (prior?.parentThreadId && prior.parentOrderId) {
-      if ((p.parentOrderId && p.parentOrderId !== prior.parentOrderId) || (p.parentThreadId && p.parentThreadId !== prior.parentThreadId)) {
-        throw new RpcError("conflict", "a linked Thread cannot change its parent Order");
+      // One child Thread is one piece of work of its parent Thread. A later round of it may be handed
+      // out for a later Order there ("try again"); it never moves back or to another Thread.
+      const working = !p.parentOrderId && p.taskProvenance?.threadId === prior.parentThreadId && agentId && this.agents.get(agentId) === peer
+        ? this.findParentOrder(p.taskProvenance.orderId, p.taskProvenance.threadId) : undefined;
+      const named = p.parentOrderId ? parent ?? this.findParentOrder(p.parentOrderId, prior.parentThreadId) : working;
+      const current = this.findParentOrder(prior.parentOrderId, prior.parentThreadId);
+      const later = named && named.threadId === prior.parentThreadId && (!current || named.turn > current.turn) ? named : undefined;
+      if ((p.parentThreadId && p.parentThreadId !== prior.parentThreadId) || (p.parentOrderId && p.parentOrderId !== prior.parentOrderId && !later)) {
+        throw new RpcError("conflict", `Thread ${prior.threadId} belongs to Thread ${prior.parentThreadId}, Order ${prior.parentOrderId}; it can only continue there or for a later Order of that Thread\nnext: leave the parent out to continue it, or start a new linked Thread for the other task`);
       }
-      effectiveParentOrderId = prior.parentOrderId;
+      effectiveParentOrderId = later && (p.parentOrderId || this.wasDelivered(later, agentId!, this.host)) ? later.orderId : prior.parentOrderId;
       effectiveParentThreadId = prior.parentThreadId;
     } else if (prior && p.parentThreadId) {
       throw new RpcError("conflict", "an existing Thread cannot be linked to a parent retroactively");
@@ -3984,13 +4001,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (linkedFollowup && linkedParent && !p.parentThreadId) this.assertLinkedParentAvailable(linkedParent, effectiveParentThreadId);
     const linkedTask = !!effectiveParentThreadId && !p.escalate;
-    const agentId = peer?.meta.agentId as string | undefined;
-    const parentAgentDelivery = !!(!linkedFollowup && peer && agentId && this.agents.get(agentId) === peer && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
-    const parentCreator = !!(linkedFollowup && peer && agentId === prior!.from.id && prior!.from.host === this.host && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
-    const priorChildOrder = linkedFollowup ? this.findParentOrder(prior!.orderId, prior!.threadId) : undefined;
+    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
+    // escalation/clarification is created after its parent Order closes by design, so it is exempt, and
+    // so is a person's own follow-up in the child.
+    if (linkedTask && linkedParent && (p.parentThreadId || agentId)) {
+      const closed = this.closingEvent(linkedParent.threadId, linkedParent.orderId);
+      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
+        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
+      }
+    }
+    const parentAgentDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && linkedParent && this.wasDelivered(linkedParent, agentId, this.host));
+    // Whoever worked on the child may continue it, for the Order it already belongs to.
+    const priorChildOrder = linkedFollowup && effectiveParentOrderId === prior!.parentOrderId ? this.findParentOrder(prior!.orderId, prior!.threadId) : undefined;
     const priorChildDelivery = !!(peer && agentId && this.agents.get(agentId) === peer && priorChildOrder && this.wasDelivered(priorChildOrder, agentId, this.host));
     const ownerLinkedParent = !!linkedParent && this.canLinkAsHuman(linkedParent, peer, principal, ownerKey);
-    if (linkedTask && !parentAgentDelivery && !parentCreator && !priorChildDelivery && !ownerLinkedParent) {
+    if (linkedTask && !parentAgentDelivery && !priorChildDelivery && !ownerLinkedParent) {
       throw new RpcError(principal?.kind === "agent" || peer ? "not_a_target" : "not_owner", "linked work requires the parent recipient or its human owner");
     }
     let replacing: Tracking | undefined;
@@ -3999,11 +4024,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!p.replaceQueuedOnly || !prior || !hasStarted(this.metaOf(prior.threadId) ?? prior)) return;
       throw new RpcError("order_started", `the request has already started, so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
     };
-    if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", "the Order selected for replacement is no longer current");
+    if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", `the Order selected for replacement is no longer current\nnext: cafe thread ${p.threadId ?? "<threadId>"}`);
     if (prior) {
       const tracked = this.tracking.get(prior.orderId);
       const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
-      if (p.replaceOrderId && !open) throw new RpcError("stale_order", "the Order selected for replacement is no longer open");
+      if (p.replaceOrderId && !open) throw new RpcError("stale_order", `the Order selected for replacement is no longer open, so there is nothing to replace\nnext: ask it as a follow-up: cafe ask --thread ${prior.threadId} "<question>"`);
       const openElsewhere = !open && isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId);
       if (p.kind === "notice" && !p.replaceOrderId && (open || openElsewhere)) {
         const state = open ? "is still open" : "may still be open on its originating Host";
@@ -4093,10 +4118,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A replacement changes the words; the files (and the deadline) stay unless it names its own.
     const named = p.attachments ?? replacing?.order.attachments;
     const requested = named?.length ? named : undefined;
-    // #397: a new linked Thread names its parent's Home, so a Root that cannot derive the parent still
-    // routes it there. Follow-ups and ordinary Orders carry nothing.
+    // #397: linked work names its parent's Home when the parent is new to it, so a Root that cannot
+    // derive the parent still routes it there. Other follow-ups and ordinary Orders carry nothing.
     const linkParentThreadId = p.escalate ? effectiveParentThreadId ?? parent?.threadId : effectiveParentThreadId;
-    const parentHost = !prior && linkParentThreadId && effectiveParentOrderId ? this.orderCreatorHost(linkParentThreadId, effectiveParentOrderId) : undefined;
+    const parentHost = prior?.parentOrderId !== effectiveParentOrderId && linkParentThreadId && effectiveParentOrderId ? this.orderCreatorHost(linkParentThreadId, effectiveParentOrderId) : undefined;
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     // #410: the task this Order joins, only through an authenticated link: the linked parent this
     // caller was allowed to delegate from, the parent it escalates from, or (for an independent ask)
@@ -4272,7 +4297,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const decisionForCaller = localRosterHint && principal?.kind === "human" && publicDecision.alternatives?.length
       ? this.preferLocalAlternative(order, publicDecision, !!p.broadcast, localRosterHint)
       : publicDecision;
-    const result = { orderId: order.orderId, threadId: order.threadId, decision: decisionForCaller };
+    const result = { orderId: order.orderId, threadId: order.threadId, ...(linkedTask ? { parentThreadId: effectiveParentThreadId, parentOrderId: effectiveParentOrderId } : {}), decision: decisionForCaller };
     if (t.state.status !== "open") return result;
     const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
     const delayedRoute = !acceptedReplacement && !known
@@ -4736,11 +4761,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const events = this.store.readHistoryEvents(meta.file, 12, replacing);
     const asked: { entry: Order["history"][number]; orderId: string }[] = [];
     const answered = new Set<string>();
+    /** The last entry of each Order: what became of it goes right after. */
+    const lastOf = new Map<string, Order["history"][number]>();
     for (const env of events) {
       const ev = env.event;
       if (ev.type === "order.created" || ev.type === "order.replaced") {
         out.push({ from: ev.order.from.address, role: "customer", text: compactHistoryText(ev.order.body) });
         asked.push({ entry: out.at(-1)!, orderId: env.orderId });
+        lastOf.set(env.orderId, out.at(-1)!);
       } else {
         const reply = orderReplyView(ev);
         if (!reply?.final) continue;
@@ -4748,15 +4776,33 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const speaker = this.registry.get(reply.agentId)?.address ?? reply.agentId;
         const text = reply.source === "operator" ? `[operator override for ${speaker} — not the Barista's own words] ${reply.text}` : reply.text;
         out.push({ agentId: reply.agentId, from: speaker, role: "barista", text: compactHistoryText(text) });
+        lastOf.set(env.orderId, out.at(-1)!);
       }
     }
-    // Without this a cancelled request reads like one that still waits for its answer.
+    const endings = this.store.readOrderEndings(meta.file, asked.map(({ orderId }) => orderId));
+    // A result given as a report is the answer: the reply before it only said that work was handed out.
+    for (const { orderId, event } of endings) {
+      if (event.type !== "order.reported") continue;
+      const entry: Order["history"][number] = event.source === "operator"
+        ? { from: "operator", role: "barista", text: compactHistoryText(`[result written by a person] ${event.text}`) }
+        : { agentId: event.agentId, from: this.registry.get(event.agentId)?.address ?? event.agentId, role: "barista", text: compactHistoryText(`[result] ${event.text}`) };
+      out.splice(out.indexOf(lastOf.get(orderId)!) + 1, 0, entry);
+      lastOf.set(orderId, entry);
+      answered.add(orderId);
+    }
+    // Without this a cancelled or failed request reads like one that still waits for its answer.
     for (const { entry, orderId } of asked) {
       if (answered.has(orderId)) continue;
       const close = this.closingEvent(meta.threadId, orderId)?.event;
-      if (close?.type === "order.closed" && close.status === "cancelled") entry.text = `[Cancelled before it was answered. Do not do it unless the new message asks for it.]\n${entry.text}`;
+      if (close?.type !== "order.closed") continue;
+      if (close.status === "cancelled") entry.text = `[Cancelled before it was answered. Do not do it unless the new message asks for it.]\n${entry.text}`;
+      else if (close.status === "failed") {
+        const why = endings.flatMap(({ orderId: id, event }) => id === orderId && ((event.type === "order.declined" && !event.skipped) || event.type === "order.failed")
+          ? [`${event.agentId ? `${this.registry.get(event.agentId)?.address ?? event.agentId}: ` : ""}${summarize(event.reason, 300)}${event.type === "order.declined" ? declineStartedNote(event) : ""}`] : []);
+        entry.text = `[Ended without an answer${why.length ? `. ${[...new Set(why)].join("; ")}` : ""}]\n${entry.text}`;
+      }
     }
-    return out;
+    return out.slice(-12);
   }
 
   /**
@@ -5407,13 +5453,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * a Barista's prompt cannot leak another target's question. The recorded Order keeps `body`.
    */
   private forTarget(order: Order, agentId: string, variants: Record<string, string> | undefined): Order {
-    const rec = this.registry.get(agentId);
-    const history = order.turn > 1 && rec?.teamChannel && rec.teamChannel === order.channel
-      ? order.history.filter((entry) => entry.role === "customer" || entry.agentId === agentId)
-      : order.history;
-    if (!variants && history === order.history) return order;
+    if (!variants) return order;
     const { variants: _drop, ...rest } = order;
-    return { ...rest, history, body: variants?.[agentId] ?? order.body };
+    return { ...rest, body: variants[agentId] ?? order.body };
   }
 
   /** Send an Order towards an Agent: via the Root when it is online (ADR-0001), else locally or directly (ADR-0004). */
@@ -5548,9 +5590,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /**
    * #319 v18 §3.F (protocol 7): one target per entry, naming the creation/assignment rows instead of
-   * copying them. The per-target `body`/`history` are carried only when `forTarget` changed them —
-   * the one part of the delivery the log cannot reconstruct (a multicast variant, a team-channel
-   * history filter).
+   * copying them. The per-target `body` is carried only when `forTarget` changed it (a multicast
+   * variant): the one part of the delivery the log cannot reconstruct.
    */
   private relayRefItem(order: Order, agentId: string, proof: OrderAssignmentDelivery): RelayRefItem {
     // Compare against what the receiver will rebuild: the creation's own Order. `forTarget` returns a
@@ -5558,7 +5599,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const created = proof.creation.event;
     const canonical = created.type === "order.created" || created.type === "order.replaced" ? created.order : undefined;
     const bodyChanged = !canonical || order.body !== canonical.body;
-    const historyChanged = !canonical || JSON.stringify(order.history) !== JSON.stringify(canonical.history);
     return {
       threadId: order.threadId,
       orderId: order.orderId,
@@ -5570,7 +5610,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       assignmentEventId: proof.assignmentEventId,
       ownerHostId: proof.ownerHostId,
       ...(bodyChanged ? { body: order.body } : {}),
-      ...(historyChanged ? { history: order.history } : {}),
     };
   }
 
@@ -5660,7 +5699,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const order: Order = {
       ...canonical,
       ...(item.body !== undefined ? { body: item.body } : {}),
-      ...(item.history !== undefined ? { history: item.history } : {}),
     };
     let predecessors: OrderAssignmentDelivery["predecessors"];
     if (ce.type === "order.replaced") {
@@ -6270,14 +6308,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A clarification closes itself `done` the moment it is asked (it becomes a turn once the
     // person answers). That is not a finished child; the answer turn carries the real outcome.
     if (t.order.needsHuman) return;
+    const own = this.metas.get(t.order.threadId);
+    // A person who continued the child reads its answer there; the parent's report is not about it.
+    if (own && askedInChild(own)) return;
     const parent = this.metaOf(parentThreadId);
     if (!parent || parent.from.host !== this.host) return;
     const parentOrder = this.findParentOrder(parentOrderId, parentThreadId);
     if (parentOrder?.orderId !== parentOrderId || parentOrder.threadId !== parentThreadId || parentOrder.from.host !== this.host) return;
     // Deduplicate: a replay or a recovery must not append the event twice.
-    const seen = this.facts.childClosed(parent.file, t.order.threadId);
-    if (seen) return;
-    const own = this.metas.get(t.order.threadId);
+    if (this.facts.childClosed(parent.file, t.order.threadId, t.order.orderId)) return;
     // #274: the meta copy is already clipped to 600, so "was it truncated" can only be told from the
     // journal's whole reply (the same source as #123's full answers).
     const lastReply = own ? this.fullLatestReply(own)?.reply : undefined;
@@ -6868,7 +6907,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const children = this.store.threads.listByParent(item.threadId, 10_000);
       if (children.length >= 10_000) partial = true;
       for (const child of children) {
-        if (child.parentOrderId !== item.orderId) continue;
+        // Below the cancelled Order a child Thread is one piece of work: a grandchild that an earlier
+        // round of it left running belongs to the same task.
+        if (item.depth === 0 && child.parentOrderId !== item.orderId) continue;
         const open = [...this.tracking.values()].find((candidate) => candidate.state.status === "open" && candidate.order.threadId === child.threadId);
         if (open && open.state.status === "open") {
           if (open.order.from.host === this.host) {
@@ -8126,8 +8167,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cached = this.parentLinks.get(meta.threadId);
     if (cached?.threadId === meta.parentThreadId && cached.orderId === meta.parentOrderId) return cached;
     const parent = this.findParentOrder(meta.parentOrderId, meta.parentThreadId);
-    const humanOwnerLink = meta.parentOwnerVerified === true && meta.origin === "human" && meta.from.id.startsWith("cli:") && parent?.from.id.startsWith("cli:");
-    if (parent?.threadId !== meta.parentThreadId || (!humanOwnerLink && !this.wasDelivered(parent, meta.from.id, meta.from.host))) return undefined;
+    if (parent?.threadId !== meta.parentThreadId) return undefined;
+    // The link holds when the first author or, after a later round, its author was allowed to make it.
+    const round = meta.turns > 1 ? this.findParentOrder(meta.orderId, meta.threadId) : undefined;
+    const linkedBy = (by: { from: Party; origin?: "human" | "agent"; parentOwnerVerified?: boolean }) =>
+      (by.parentOwnerVerified === true && by.origin === "human" && by.from.id.startsWith("cli:") && parent.from.id.startsWith("cli:")) || this.wasDelivered(parent, by.from.id, by.from.host);
+    if (!linkedBy(meta) && !(round && linkedBy(round))) return undefined;
     if (this.parentLinks.size >= 2048) this.parentLinks.delete(this.parentLinks.keys().next().value!);
     this.parentLinks.set(meta.threadId, parent);
     return parent;
@@ -8154,13 +8199,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * undefined for a top-level Thread. Remembered once found; a parent not held yet is asked again.
    */
   private parentOrderHost(threadId: string, env?: ThreadEnvelope): string | undefined {
-    const known = this.parentHosts.get(threadId);
+    // A creation names its own parent: this runs before the row has it, and a later round can have another.
+    const created = env?.event.type === "order.created" || env?.event.type === "order.replaced" ? env.event.order : undefined;
+    const link = created?.parentThreadId ? created : this.metaOf(threadId);
+    if (!link?.parentThreadId || !link.parentOrderId) return this.declaredParentHost(env);
+    const known = this.parentHosts.get(link.parentOrderId);
     if (known) return known;
-    const meta = this.metaOf(threadId);
-    const host = meta?.parentThreadId && meta.parentOrderId ? this.orderCreatorHost(meta.parentThreadId, meta.parentOrderId) : undefined;
+    const host = this.orderCreatorHost(link.parentThreadId, link.parentOrderId);
     if (!host) return this.declaredParentHost(env);
     if (this.parentHosts.size >= 4096) this.parentHosts.delete(this.parentHosts.keys().next().value!);
-    this.parentHosts.set(threadId, host);
+    this.parentHosts.set(link.parentOrderId, host);
     return host;
   }
 
@@ -8176,7 +8224,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * it (the parent has not arrived yet, or was pruned here) and only for a Host this Root knows.
    */
   private declaredParentHost(env: ThreadEnvelope | undefined): string | undefined {
-    const declared = env?.event.type === "order.created" ? env.event.order.parentHost : undefined;
+    const declared = env?.event.type === "order.created" || env?.event.type === "order.replaced" ? env.event.order.parentHost : undefined;
     if (!declared) return undefined;
     return this.daemonRecords.has(declared) || this.store.hosts.getHostIdentity(declared)?.state === "enrolled" ? declared : undefined;
   }
@@ -9130,6 +9178,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Both report writers consult the same committed facts before appending. No await in between. */
   private existingResultReport(order: Order, file: string, text: string, author: { agentId: string } | { source: "operator" }): ThreadEnvelope | undefined {
+    // Work handed out after the last report needs its own, also in the same words.
+    const last = this.facts.lastReport(file, order.orderId);
+    if (last && this.views.localTaskChildren(order.threadId, order.orderId).some((child) => handedOutAfter(child, last.at))) return undefined;
     if (!this.store.orderWasDeferred(file, order.orderId)) return this.facts.reportExists(file, order.orderId, text, author);
     if (order.from.host !== this.host) throw new RpcError("not_owner", "report the deferred result on the Order's Host");
     const first = this.facts.firstReport(file, order.orderId);
@@ -9532,6 +9583,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       origin: order.origin,
       status: closed.status,
       reportedOrderId: markers.reported ? orderId : undefined,
+      reportedAt: markers.reportedAt,
       ...(markers.finalReplyAt !== undefined ? { finalReplyAt: markers.finalReplyAt } : { finalReplyAt: undefined }),
       // Round 120 (#304): an explicit "no result yet" stays true until a report arrives.
       ...(markers.resultPending && !markers.reported ? { resultPending: true as const } : { resultPending: undefined }),

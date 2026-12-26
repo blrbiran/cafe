@@ -226,16 +226,16 @@ describe("v4-31 helpers", () => {
     expect(matched).toHaveLength(1);
     expect(matched[0]).toMatchObject({ name: "team restore", level: "warn", detail: expect.stringContaining("stopped by you: manual") });
   });
-  it("only suggests restarting the members whose restoration a terminal reservation blocked", () => {
+  it("only suggests restarting the members whose restoration an open terminal blocked", () => {
     const roster = { ...synced("/blocked team", "blocked"), desired: ["writer", "tester", "healthy"], stopped: ["manual"],
-      restoreFailures: [{ code: "terminal_reservation" as const, blocker: "terminal", members: ["writer", "tester"] }] };
+      restoreFailures: [{ code: "terminal_open" as const, blocker: "terminal", members: ["writer", "tester"] }] };
     const [check] = teamRosterChecks([roster]);
     expect(check?.next).toContain("cafe team start --dir '/blocked team' -- 'writer' 'tester'");
     expect(check?.next).not.toMatch(/\b(manual|healthy)\b/);
   });
   it("never suggests starting the whole team for a restore warning with no affected members", () => {
     const roster = { ...synced("/blocked", "blocked"), stopped: ["manual"],
-      restoreFailures: [{ code: "terminal_reservation" as const, members: [] }] };
+      restoreFailures: [{ code: "terminal_open" as const, members: [] }] };
     expect(teamRosterChecks([roster])[0]?.next).not.toContain("cafe team start");
   });
   it("reports the local sync fence even when all applied members are stopped", () => {
@@ -246,7 +246,7 @@ describe("v4-31 helpers", () => {
     }]);
   });
   it("retries a blocked sync with sync itself, not a fenced team start or relocation", () => {
-    for (const code of ["terminal_reservation", "directory_unavailable"] as const) {
+    for (const code of ["terminal_open", "directory_unavailable"] as const) {
       const roster = { ...synced("/blocked", "blocked"), desired: ["writer"],
         syncRecovery: { state: "blocked" as const, reason: { code }, members: ["writer"] } };
       const [check] = teamRosterChecks([roster]);
@@ -314,7 +314,13 @@ it("start, stop and sync take a team's name from any directory; a member's name 
   };
   expect(await stop(elsewhere, "lab")).toEqual({ status: 0, body: { team: "lab", rosterDir: lab, stopped: 0, members: [], stillOnline: [], leftover: [] } });
   expect((await stop(elsewhere, "lab", "nobody")).body.message).toContain("unknown member(s): nobody; roster: orch, ops");
-  expect((await stop(elsewhere, "nothing")).body.error).toBe("no_roster");
+  // #555: a name nobody knows is answered as that name, not as "this directory has no roster".
+  for (const verb of ["stop", "start", "sync"]) {
+    const r = await run(elsewhere, d.home, d.addr, "--json", "team", verb, "nothing");
+    expect(r.status).toBe(1);
+    expect(JSON.parse(r.stdout)).toMatchObject({ error: "not_found", message: expect.stringMatching(/^no team nothing was synced on this machine.*known teams: (lab, ops|ops, lab)$/), next: expect.stringContaining("cafe team status --all") });
+  }
+  expect(JSON.parse((await run(elsewhere, d.home, d.addr, "--json", "team", "stop")).stdout).error).toBe("no_roster");
   // In lab's directory `ops` is lab's member; in any other it is the team.
   expect((await stop(lab, "ops")).body.team).toBe("lab");
   expect((await stop(lab, "lab")).body.team).toBe("lab");

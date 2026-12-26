@@ -56,7 +56,7 @@ describe("r55 waiting and unavailable in the Web outcome", () => {
 it.each(["zh", "en"] as const)("%s: an Order its member put off reads as queued, not as being worked on (#552)", (lang) => {
   const t = dictFor(lang);
   expect(outcome(t, meta({ mode: "unicast", targetStates: [{ agentId: "tui", state: "acked" }] }), { tui: agent() }, undefined, 1_000)).toEqual({ tone: "info", text: t.queuedAt("tui") });
-  expect(outcome(t, meta(), { tui: agent() }, undefined, 1_000).text).not.toContain(t.statusQueued);
+  expect(outcome(t, meta(), { tui: agent() }, undefined, 1_000).text).not.toBe(t.queuedAt("tui"));
 });
 
 it("names the candidate that has the request now, not the one that gave it up", () => {

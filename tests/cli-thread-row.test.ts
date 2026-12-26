@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatThreadRow, openQuestionsLine, stampLine, taskStopLines } from "../packages/cli/src/thread-row.ts";
+import { formatThreadRow, openQuestionsLine, queuedLine, stampLine, taskStopLines } from "../packages/cli/src/thread-row.ts";
 
 // #143: a notice is fire-and-forget. The Web shows it as "notice sent", but `cafe threads` printed a
 // bare status, so a delivered notice read like an ordinary failed conversation.
@@ -28,6 +28,18 @@ describe("cafe threads row (#143)", () => {
     expect(formatThreadRow(parent as never, new Map())).toContain("needs your answer");
     expect(openQuestionsLine(parent as never)).toBe("2 questions need your answer: cafe thread T1 --children");
     expect(openQuestionsLine(row({ kind: "order" }) as never)).toBeUndefined();
+  });
+
+  // #554: the row said "queued" and `cafe thread` said nothing about it.
+  it("says that a request waits, and who holds it now", () => {
+    const at = (agentId: string, state: string, startedAt?: number) => ({ agentId, state, address: `${agentId}#1@h`, ...(startedAt ? { startedAt } : {}) });
+    const waits = row({ kind: "order", status: "working", mode: "unicast", targets: ["dev", "dev2"], targetStates: [at("dev", "declined"), at("dev2", "acked")] });
+    const address = (id: string) => `${id}#1@h`;
+    expect(formatThreadRow(waits as never, new Map())).toMatch(/^queued .*→ dev2#1@h /);
+    expect(queuedLine(waits as never, address)).toBe("queued: starts by itself when dev2#1@h finishes its current work");
+    const runs = row({ kind: "order", status: "working", mode: "unicast", targets: ["dev"], targetStates: [at("dev", "acked", 5)] });
+    expect(formatThreadRow(runs as never, new Map())).toMatch(/^working /);
+    expect(queuedLine(runs as never, address)).toBeUndefined();
   });
 
   it("leaves an ordinary conversation unchanged", () => {

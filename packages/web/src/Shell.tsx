@@ -82,7 +82,7 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
   const duties = group.duties.join(" · ");
   const running = group.members.find((m) => m.currentThread);
   return (
-    <a className="nav-subagent" href={withChannel({ page: "teams" }, group.channel)} title={`${group.team} · ${hostLabel(group.host, daemons)}`}>
+    <a className="nav-subagent" href={hashFor({ page: "feed", filter: "all", channel: group.channel })} title={`${group.team} · ${hostLabel(group.host, daemons)}`}>
       <Dot tone={online > 0 ? "ok" : undefined} />
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
@@ -129,10 +129,10 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
     const v = prompt(t.settingsAliasPh);
     if (v?.trim()) void act(() => api.aliasAgent(a.address, v.trim()));
   };
-  // #259: the row navigates to this Agent's conversations (the #255 route/filter already exist),
-  // keeping the current channel. The ⋯ trigger inside stops propagation so the menu is not a link
+  // #259, #564: the row opens this Agent's conversations where it works, not in the channel that
+  // happens to be open (there it often has none). The ⋯ trigger inside stops propagation so the menu is not a link
   // click. Right-click / Shift+F10 still opens the same menu.
-  const href = hashFor({ page: "feed", filter: "all", channel: navChannel, agent: a.agentId });
+  const href = hashFor({ page: "feed", filter: "all", channel: a.teamChannel ?? a.channels?.[0] ?? navChannel, agent: a.agentId });
   const label = agentLabel(a, daemons);
   return (
     <a

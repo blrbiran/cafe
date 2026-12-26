@@ -219,11 +219,11 @@ export function teamRestoreNotes(roster: Pick<SyncedRoster, "rosterDir" | "team"
         : "restore the original directory, or use cafe team relocate if the roster moved"];
       case "directory_changed": return [`a committed write directory${target} changed`, `verify the current directory and roster, then run ${syncCommand}`];
       case "path_grant": return [`an external directory grant${target} is missing or stale`, `run cafe team paths ${dir}, then verify the declared directory before running cafe team trust-path${syncing ? `. After re-trusting, run ${syncCommand}` : ""}`];
-      case "terminal_reservation": {
+      case "terminal_open": {
         // An unqualified start clears intentional stops for the entire roster.
         const retry = syncing ? syncCommand : recovery.length
           ? `cafe team start --dir ${dir} -- ${recovery.map(quoteShellArg).join(" ")}` : undefined;
-        return [`an old terminal reservation${target} blocked a directory`, `check cafe team paths --stale. If the reservation is still listed, confirm its terminal is closed before running cafe team release-tui <id> --closed.${retry ? ` Then retry with ${retry}` : ""}`];
+        return [`${blocker ? `${blocker}'s terminal` : "a member's terminal"} is still open in a directory it no longer has`, `close that terminal${retry ? `, then run ${retry}` : ""}`];
       }
       default: return ["startup checks failed", `check the local Cafe daemon log for the cause${syncing ? `. After correcting it, run ${syncCommand}` : ""}`];
     }

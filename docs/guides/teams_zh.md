@@ -64,6 +64,9 @@ observer 默认只读；目录与其他成员（终端、写权限成员或另�
 会如实说明，不会要求它跑测试。显式的 `access: read-only` / `access: write` 总是
 优先。`cafe team start/sync` 会列出谁拿到了哪种默认值，`cafe team status` 逐个成员显示。
 
+成员可以在 `mode: tui` 和 `mode: headless` 之间切换，也可以换目录或移除。如果它的终端
+还开着，`cafe team sync` 会指出是哪个进程，请你先关掉它，避免两个 agent 写同一个目录。
+
 **channel 是消息范围，不是权限边界。** Feed 顶部有 channel 切换，composer 会
 显示 `→ #channel`；`cafe ask --channel <名字>` 可以发到别处。成员自己发起的新
 问题默认落在它的 home channel（它列出的第一个）。

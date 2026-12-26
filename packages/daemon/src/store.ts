@@ -156,8 +156,10 @@ export interface Tombstone {
 /** The exact-Order history markers, read together (Round 82). */
 export interface OrderResultMarkers {
   reported: boolean;
+  /** When the latest report was written. */
+  reportedAt?: number;
   finalReplyAt: number | undefined;
-  /** Round 97: children whose `subthread.closed` this Order recorded, and those before its last final. */
+  /** Round 97: child Orders whose `subthread.closed` this Order recorded, and those before its last final. */
   closedChildren: string[] | undefined;
   finalReplyChildren: string[] | undefined;
   /** Round 120 (#304): the exact Order's latest final reply declared that no result exists yet. */
@@ -1500,6 +1502,12 @@ export class Store {
     return this.hydrateAll(envelopesOf(rows));
   }
 
+  /** The Thread that holds this Order here. */
+  threadIdOfOrder(orderId: string): string | undefined {
+    const row = this.db.prepare("SELECT thread_id AS id FROM events WHERE order_id = ? AND type IN ('order.created', 'order.replaced') LIMIT 1").get(orderId) as { id: string } | undefined;
+    return row?.id;
+  }
+
   /** The thread id a journal path names, or undefined when it names none. */
   threadIdOf(file: string): string | undefined {
     return this.fileThreadId(file);
@@ -1733,7 +1741,8 @@ export class Store {
    */
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
     const threadId = this.requireThreadId(file);
-    const reported = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' LIMIT 1").get(threadId, orderId);
+    const report = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
+    const reported = report !== undefined;
     // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
     // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
     // (one or two rows) and sorts them.
@@ -1741,10 +1750,11 @@ export class Store {
     // A defer is accepted only as the first final response. An ordinary late reply cannot clear it.
     const resultPending = !reported && final && this.orderWasDeferred(file, orderId);
     // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
-    const closes = this.db.prepare("SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
+    const closes = this.db.prepare("SELECT COALESCE(json_extract(json, '$.event.childOrderId'), child_thread_id) AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
     const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
     return {
       reported,
+      ...(report ? { reportedAt: report.at } : {}),
       finalReplyAt: final?.at,
       ...(resultPending ? { resultPending: true as const } : {}),
       closedChildren: closes.length ? ids(closes) : undefined,
@@ -1890,6 +1900,14 @@ export class Store {
       if (parsed) events.push(this.hydrate(parsed));
     }
     return events;
+  }
+
+  /** The reports, declines and failures of these Orders, oldest first: how each of them ended besides its answer. */
+  readOrderEndings(file: string, orderIds: readonly string[]): ThreadEnvelope[] {
+    if (!orderIds.length) return [];
+    const rows = this.db.prepare(`SELECT json FROM events INDEXED BY events_order_type_seq WHERE order_id IN (${orderIds.map(() => "?").join(", ")}) AND type IN ('order.reported', 'order.declined', 'order.failed') AND thread_id = ? ORDER BY seq`)
+      .all(...orderIds, this.requireThreadId(file)) as { json: string }[];
+    return rows.flatMap((row) => parseEnvelope(row.json) ?? []);
   }
 
   /**

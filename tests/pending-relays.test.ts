@@ -30,13 +30,12 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
     const p = table();
     expect(p.isEmpty()).toBe(true);
     expect(p.stage(item("s1"), undefined, 1000)).toBe(true);
-    expect(p.stage(item("s2", { body: "target text", history: [{ from: "cli@h1", role: "customer", text: "q" }] }), undefined, 1001)).toBe(true);
+    expect(p.stage(item("s2", { body: "target text" }), undefined, 1001)).toBe(true);
     expect(p.isEmpty()).toBe(false);
     expect(p.backlog().count).toBe(2);
     const taken = p.takeFor("t", "o");
     expect(taken.map((x) => x.assignmentId)).toEqual(["s1", "s2"]);
     expect(taken[1]).toMatchObject({ body: "target text", stagedAt: 1001 });
-    expect(taken[1]!.history).toEqual([{ from: "cli@h1", role: "customer", text: "q" }]);
     p.remove("s1");
     p.remove("s2");
     expect(p.isEmpty()).toBe(true);

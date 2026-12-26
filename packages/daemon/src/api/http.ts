@@ -2,7 +2,7 @@ import type { z } from "zod";
 import { gzipSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
-import { DEFAULT_CHANNEL, MAX_HTTP_JSON_BYTES } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, MAX_HTTP_JSON_BYTES, THREAD_STATUS_FILTERS, type ThreadStatusFilter } from "@cafe/protocol";
 import { invalidInput, RpcError } from "@cafe/protocol/peer";
 
 /**
@@ -182,7 +182,6 @@ export function send(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export const MAX_LIMIT = 1000;
-export const THREAD_STATUSES = ["routing", "delivering", "working", "done", "failed", "cancelled"];
 
 /** A page-size query parameter. SQLite treats LIMIT -1 as "no limit", so nothing invalid may reach it. */
 export function parseLimit(raw: string | null, def: number, opts: { zeroOk?: boolean } = {}): number {
@@ -200,10 +199,11 @@ export function parseBefore(raw: string | null): number | undefined {
   return n;
 }
 
-export function parseStatus(raw: string | null): string | undefined {
+export function parseStatus(raw: string | null): ThreadStatusFilter | undefined {
   if (raw === null || raw === "") return undefined;
-  if (!THREAD_STATUSES.includes(raw)) throw new RpcError("bad_request", `invalid status: expected ${THREAD_STATUSES.join("|")}`);
-  return raw;
+  const status = THREAD_STATUS_FILTERS.find((known) => known === raw);
+  if (!status) throw new RpcError("bad_request", `invalid status: expected ${THREAD_STATUS_FILTERS.join("|")}`);
+  return status;
 }
 
 /** Re-exported so a route module can name the default channel without a protocol import. */

@@ -20,7 +20,7 @@ export interface Handover {
   resume?: AgentResumeState;
   asked: Array<Pair & { handedBack?: boolean; concluded?: boolean; seenIds: string[]; collected?: Array<[string, string]> }>;
   reports: Array<Pair & { closedAt: number; woke: boolean; seen: string[] }>;
-  delegations: Array<{ parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean; finals?: string[] }>;
+  delegations: Array<{ parentThreadId: string; parentOrderId: string; childThreadId: string; /** The round it waits for; absent before Round 197. */ childOrderId?: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean; finals?: string[] }>;
   lastDelegationWake?: string;
   lastAsked: Array<[string, string]>;
   lastFinished?: Pair & { from: string; at: number };

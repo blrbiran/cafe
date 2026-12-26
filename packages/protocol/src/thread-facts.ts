@@ -60,9 +60,26 @@ export function hasStarted(meta: Pick<ThreadMeta, "targetStates">): boolean {
  * Round 194: the latest Order waits in its member's queue and starts by itself. The one rule, for every
  * runtime. Only an Order for one member: a fan-out or a Notice ends after a short window, started or not.
  */
-export function isQueued(meta: Pick<ThreadMeta, "status" | "kind" | "mode" | "targetStates">): boolean {
+export function isQueued(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates">>): boolean {
   return isOpenStatus(meta.status) && meta.kind !== "notice" && meta.mode === "unicast" &&
     !!meta.targetStates?.some((t) => t.state === "acked") && !hasStarted(meta);
+}
+
+/** The state a list shows: the stored status, or `queued`. */
+export function shownStatus(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates">>): ThreadMeta["status"] | "queued" {
+  return isQueued(meta) ? "queued" : meta.status;
+}
+
+/**
+ * Who has the latest Order while it is open: whoever accepted it (it may have gone to the next
+ * candidate), else the targets that have not answered. The one rule for the lists and the pages.
+ */
+export function holders(meta: Pick<ThreadMeta, "targets" | "targetStates">): string[] {
+  const states = meta.targetStates ?? [];
+  const accepted = states.filter((t) => t.state === "acked").map((t) => t.agentId);
+  if (accepted.length) return accepted;
+  const waiting = meta.targets.filter((id) => (states.find((t) => t.agentId === id)?.state ?? "pending") === "pending");
+  return waiting.length ? waiting : meta.targets;
 }
 
 /** Round 194: when work on the latest Order began (the one at work now, else whoever answered). */

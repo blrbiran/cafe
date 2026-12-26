@@ -7,7 +7,6 @@ import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { existingDirectory } from "../../../daemon/src/path-errors.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
 import { CafeFileError, readTeamRoster, tuiAccessNotice } from "@cafe/protocol/cafe-file";
-import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, unboundRosterDetail, unboundRosterMatcher, unboundRosterNext, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg, shellWord } from "@cafe/protocol/shell";
@@ -61,7 +60,12 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: Purp
       return { ...rosterIn(named[0].rosterDir, purpose, synced), names: rest };
     }
   }
-  if (current instanceof Error) throw current;
+  if (current instanceof Error) {
+    // #555: the person named something; "no roster in this directory" alone does not answer that.
+    if (first === undefined || o.teamDir || o.dir || (current as CliError).code !== "no_roster") throw current;
+    const known = synced.map((roster) => roster.team).join(", ");
+    throw new PlainCliError("not_found", `no team ${first} was synced on this machine${purpose === "sync" ? "" : `, and there is no team roster here with a member ${first}`}${known ? `; known teams: ${known}` : ""}\nnext: cafe team status --all, or name the roster with --dir <roster directory>`);
+  }
   return { ...current, names: [...args] };
 }
 type Purpose = "read" | "change" | "sync" | "stop";
@@ -140,29 +144,10 @@ team
     out(`${revoked.member}: ${revoked.target} (${revoked.state})`, revoked);
   });
 team
-  .command("release-tui <reservationId>")
-  .description("release a stale directory reservation after closing its terminal")
-  .requiredOption("--closed", "confirm the old terminal is closed")
-  .action(async (reservationId: string) => {
-    const key = localOperatorKey();
-    const result = await api(`/api/team-tui-reservations/${encodeURIComponent(reservationId)}`, {
-      method: "DELETE", headers: { "x-cafe-operator-key": key }, redirect: "error",
-    });
-    out(`released terminal reservation ${reservationId}`, result);
-  });
-team
   .command("paths [rosterDir]")
   .description("list this Host's external team directory grants")
-  .option("--stale", "list stale terminal directory reservations")
-  .action(async (rosterDir: string | undefined, options: { stale?: boolean }, command: Command) => {
-    if (options.stale && rosterDir) throw usageError(command, "--stale lists every directory; drop <rosterDir>");
+  .action(async (rosterDir: string | undefined) => {
     const key = localOperatorKey();
-    if (options.stale) {
-      const reservations = await api<Array<{ reservationId: string; member: string; path: string }>>("/api/team-tui-reservations", {
-        headers: { "x-cafe-operator-key": key },
-      });
-      return out(reservations.map((entry) => `${entry.member}: ${entry.path} (${entry.reservationId})`).join("\n") || "no stale terminal reservations", reservations);
-    }
     const query = rosterDir ? `?rosterDir=${encodeURIComponent(resolve(rosterDir))}` : "";
     const grants = await api<Array<{ grantId: string; team: string; member: string; target: string; state: string }>>(`/api/team-paths${query}`, {
       headers: { "x-cafe-operator-key": key }, redirect: "error",
@@ -271,7 +256,7 @@ team
     const all = await api<any[]>("/api/teams");
     const published = all.filter((t) => t.authoritative);
     const heading = (t: typeof all[number]) =>
-      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${threadOutcome(t)}${t.partial ? " (partial: this Host's view)" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
+      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${t.partial ? " (partial: this Host's view)" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
     if (o.all) return out(published.map(heading).join("\n") || "(no published teams)", published);
 
     let t: typeof all[number];
@@ -495,12 +480,12 @@ team
     if (oldSpec.name !== newSpec.name || oldSpec.channel !== newSpec.channel) throw new PlainCliError("bad_request", `the roster in ${destination} is for ${newSpec.name} (#${newSpec.channel}), not ${oldSpec.name} (#${oldSpec.channel})\nnext: give it the same team name and channel, then relocate again`);
     await ensureDaemon();
     await requireProtocol();
-    const result = await api<{ relocated: boolean; pending: string[]; publishPending: boolean; staleTuiReservations: Array<{ reservationId: string; member: string; path: string }> }>("/api/team-relocate", {
+    const result = await api<{ relocated: boolean; pending: string[]; publishPending: boolean; openTerminals: Array<{ member: string; path: string; pid: number }> }>("/api/team-relocate", {
       method: "POST", headers: { "x-cafe-operator-key": localOperatorKey() }, redirect: "error",
       body: JSON.stringify({ oldRosterDir: source, newRosterDir: destination }),
     });
     const lines = [`relocated ${oldSpec.name} (#${oldSpec.channel}) from ${source} to ${destination}`,
-      ...(result.staleTuiReservations.length ? [`old terminal scopes remain reserved: ${result.staleTuiReservations.map((entry) => `${entry.member} ${entry.path} (${entry.reservationId})`).join(", ")}`] : []),
+      ...(result.openTerminals.length ? [`close these terminals; until then nobody else can use their directories: ${result.openTerminals.map((t) => `${t.member} (process ${t.pid}) in ${t.path}`).join(", ")}`] : []),
       ...(result.publishPending ? ["local relocation is complete; roster publication is pending"] : [])];
     const leftover = await readLeftover({ rosterDirs: [source] });
     out([...lines, ...leftoverLines(leftover)].join("\n"), { ...result, ...(leftover ? { leftover } : {}) });

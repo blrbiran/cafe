@@ -33,7 +33,7 @@ async function renderActiveCard() {
   });
   await act(async () => refreshStore());
   render(<FeedPage filter="all" channel="default" />);
-  const card = screen.getByRole("link", { name: new RegExp(`^build the thing — ${t.statusWorking}`) });
+  const card = screen.getByRole("link", { name: new RegExp(`^build the thing — ${t.working(".+")}$`) });
   const tick = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
   return { card, tick };
 }
@@ -60,5 +60,37 @@ describe("Feed card ticking (#33)", () => {
       await tick(1_000);
       expect(within(card).getByText(t.dur(s * 1_000))).toBeTruthy();
     }
+  });
+});
+
+// #566: two running cards both said "Working"; only opening them told which developer had which.
+describe("who has the request (#566)", () => {
+  const card = (name: string) => screen.getByRole("link", { name });
+  const running = (id: string, over: object) => thread({ threadId: id, orderId: `${id}-o`, summary: id, status: "working", createdAt: 1, turnStartedAt: 1, mode: "unicast", ...over });
+
+  it.each(["en", "zh"] as const)("names every holder on the card and to a screen reader (%s)", async (lang) => {
+    setLang(lang);
+    const words = dictFor(lang);
+    const at = (agentId: string, startedAt?: number) => ({ agentId, state: "acked" as const, address: `${agentId}#3@solo`, ...(startedAt ? { startedAt } : {}) });
+    stubApi({
+      "/api/snapshot": snapshot({ threads: [
+        running("one", { targets: ["dev"], targetStates: [at("dev", 2)] }),
+        running("two", { targets: ["dev2"], targetStates: [at("dev2", 2)] }),
+        running("many", { mode: "broadcast", targets: ["dev", "dev2", "rev"], targetStates: [at("dev", 2), at("dev2", 2), { agentId: "rev", state: "replied", address: "rev#1@solo" }] }),
+        running("waits", { targets: ["dev"], targetStates: [at("dev")] }),
+        running("new", { status: "routing", targets: [], targetStates: [] }),
+      ] }),
+      "/api/channels": [],
+      "/api/teams": [],
+    });
+    await act(async () => refreshStore());
+    render(<FeedPage filter="all" channel="default" />);
+    for (const [id, text] of [
+      ["one", words.working("dev")],
+      ["two", words.working("dev2")],
+      ["many", words.working(words.list(["dev", "dev2"]))],
+      ["waits", words.queuedAt("dev")],
+      ["new", words.routing],
+    ] as const) expect(within(card(`${id} — ${text}`)).getByText(text)).toBeTruthy();
   });
 });

@@ -58,7 +58,7 @@ export function scenarios(): Scenario[] {
   const overridden = (orderId: string, agentId: string, final: boolean, text = "operator") =>
     env(T, orderId, { type: "order.overridden", targetAgentId: agentId, text, final });
   const childClosed = (parentOrderId: string, childThreadId: string) =>
-    env(T, parentOrderId, { type: "subthread.closed", childThreadId, status: "done", summary: "done" });
+    env(T, parentOrderId, { type: "subthread.closed", childThreadId, childOrderId: `${childThreadId}-o1`, status: "done", summary: "done" });
 
   const plain = [created("o1"), assigned("o1", "as1"), delivered("o1"), replied("o1", "doing it", false), heartbeat("o1"),
     replied("o1", "final answer"), reported("o1", "extra result"), overridden("o1", "worker", true, "override"),
@@ -136,7 +136,7 @@ export function capture(scenario: Scenario): Record<string, unknown> {
       factsClarificationQuestion: safe(() => facts.clarificationQuestion(file, "o1")),
       factsReportExists: safe(() => facts.reportExists(file, "o1", "extra result")),
       factsOverridden: safe(() => facts.overridden(file, "o1", "worker")),
-      factsChildClosed: safe(() => facts.childClosed(file, "child-t1")),
+      factsChildClosed: safe(() => facts.childClosed(file, "child-t1", "child-t1-o1")),
     };
     return answers;
   } finally {

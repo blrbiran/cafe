@@ -27,7 +27,7 @@ program
   .option("--thread <threadId>", "follow-up in an existing thread (goes to whoever answered there)")
   .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
   .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
-  .addOption(new DependentOption("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)").conflicts(["thread", "broadcast"]).needs("to", "parentThread"))
+  .addOption(new DependentOption("--delegate", "assign linked work under --parent-thread's current Order: a new piece for --to, or with --thread the next round of the piece in that linked Thread").conflicts("broadcast").needs("parentThread"))
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
   .addOption(new DependentOption("--replace", "with --thread: put this question in the place of the thread's still-open one, which is cancelled even if it has started; its files stay unless you attach others").needs("thread"))
@@ -43,6 +43,7 @@ program
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
   .action(async (words: string[], o, command: Command) => {
+    if (o.delegate && !o.to && !o.thread) throw usageError(command, "--delegate needs --to <address>, or --thread <threadId> for the next round of a piece", "missing_option");
     const bodyFile = o.bodyFile as string | undefined;
     if (bodyFile !== undefined && words.length) {
       command.error("error: choose either --body-file or a positional body, not both", { exitCode: 2, code: "commander.conflictingArgument" });
@@ -87,8 +88,7 @@ program
       replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
     }
     // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,
-    // so the front door does not have to copy two ULIDs. Never --thread: that is a follow-up in the
-    // same Thread, not a new sub-Thread.
+    // so the front door does not have to copy two ULIDs. With --thread it is that child's next round.
     let parentOrderId = o.parent as string | undefined;
     let parentThreadId = o.parentThread as string | undefined;
     // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a

@@ -107,6 +107,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.orderId = ev.order.orderId;
       // v4-20: the owner of this turn's Order, persisted (knownOrders is in memory and trimmed).
       meta.orderHost = ev.order.from.host;
+      // A later round of linked work can belong to a later Order of the same parent Thread.
+      if (ev.order.parentOrderId && ev.order.parentThreadId && ev.order.parentThreadId === meta.parentThreadId) meta.parentOrderId = ev.order.parentOrderId;
       meta.turns = Math.max(meta.turns + 1, ev.order.turn);
       if (firstTurn || editsTitle) {
         meta.summary = summarize(ev.order.body);
@@ -244,11 +246,13 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       break;
     case "subthread.closed": {
       const list = (meta.closedChildren ??= []);
-      if (!list.includes(ev.childThreadId)) pushBounded(list, ev.childThreadId, MAX_CLOSED_CHILDREN);
+      const child = ev.childOrderId ?? ev.childThreadId;
+      if (!list.includes(child)) pushBounded(list, child, MAX_CLOSED_CHILDREN);
       break;
     }
     case "order.reported": {
       meta.reportedOrderId = env.orderId;
+      meta.reportedAt = env.at;
       // Round 120 (#304): the promised report arrived; the result is no longer pending.
       if (env.orderId === meta.orderId) meta.resultPending = undefined;
       // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the

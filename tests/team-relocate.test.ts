@@ -52,7 +52,7 @@ async function relocate(d: Awaited<ReturnType<typeof startDaemon>>, source: stri
 }
 
 describe("local team relocation", () => {
-  it("moves the exact local owner, preserves old TUI reservations, and rejects the old root after restart", async () => {
+  it("moves the exact local owner, frees the old directories, and rejects the old root after restart", async () => {
     const { home, source, destination } = fixture();
     const sourceSpec = readCafeFile(join(source, ".cafe")).team!;
     const daemon = await startDaemon("relocate-local", home);
@@ -60,15 +60,14 @@ describe("local team relocation", () => {
       const supervisor = new Supervisor({ home, store: daemon.daemon.store, daemonAddr: `127.0.0.1:${daemon.server.port}`, cliBin: FAKE_PI });
       daemon.daemon.supervisor = supervisor;
       daemon.daemon.publishRoster(source, sourceSpec);
-      const oldReservations = supervisor.staleTuiReservations();
-      expect(oldReservations).toEqual([]);
-
+      // The terminal of this member is still open (this test's own process stands for it).
+      supervisor.terminalOpened(source, "worker", process.pid);
       const response = await relocate(daemon, source, destination);
-      expect(response.status, await response.text()).toBe(200);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ openTerminals: [{ member: "worker", path: realpathSync(join(source, "worker")), pid: process.pid }] });
       expect(readPathGrants(stateStore(home)).every((grant) => grant.rosterRoot !== source)).toBe(true);
-      expect(supervisor.staleTuiReservations()).toEqual(expect.arrayContaining([
-        expect.objectContaining({ rosterDir: realpathSync(source), member: "worker" }),
-      ]));
+      for (const dir of ["", "worker"]) writeFileSync(join(source, dir, ".cafe"), "name: solo\n");
+      expect(() => supervisor.start({ dir: join(source, "worker"), access: "workspace-write" })).toThrow(/worker's terminal .* is still open/);
       expect(() => daemon.daemon.publishRoster(source, sourceSpec)).toThrow(/relocat|uses roster directory/i);
       daemon.daemon.publishRoster(destination, readCafeFile(join(destination, ".cafe")).team!);
       await supervisor.shutdown();
@@ -120,7 +119,7 @@ describe("local team relocation", () => {
       const { memberLaunchHash } = await import("../packages/protocol/src/cafeFile.ts");
       await c.connect({ name: member.name, member: member.name, team: spec.name, teamChannel: spec.channel!,
         channels: [spec.channel!], role: "barista", mode: "tui", cwd: join(source, member.dir),
-        memberLaunchHash: memberLaunchHash(source, spec, member), description: "", tags: [], scope: [], concurrency: 1 });
+        memberLaunchHash: memberLaunchHash(source, spec, member), pid: process.pid, description: "", tags: [], scope: [], concurrency: 1 });
       expect(daemon.daemon.registry.all().some((r) => r.member === member.name && r.status !== "offline")).toBe(true);
       const response = await relocate(daemon, source, destination);
       expect(response.status, await response.text()).toBe(200);

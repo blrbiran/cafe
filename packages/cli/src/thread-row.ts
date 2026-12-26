@@ -1,5 +1,5 @@
 import { clock } from "./clock.ts";
-import { addressOn, clarificationProgress, isOpenStatus, isQueued, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
+import { addressOn, clarificationProgress, holders, isOpenStatus, isQueued, shownStatus, taskStopReasonText, type AgentRecord, type TaskStopView, type ThreadMeta } from "@cafe/protocol";
 
 type ClarificationRow = Pick<ThreadMeta, "clarification" | "status"> & Partial<Pick<ThreadMeta, "turns">>;
 
@@ -28,6 +28,13 @@ export function clarificationAnswerHint(t: ThreadMeta): string | undefined {
   return `cafe answer ${t.parentThreadId} ${t.threadId} '<answer>'`;
 }
 
+/** #554: the line `cafe thread` shows while the request waits in its member's queue. */
+export function queuedLine(t: Pick<ThreadMeta, "status" | "targets"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates">>, address: (agentId: string) => string | undefined): string | undefined {
+  if (!isQueued(t)) return undefined;
+  const who = holders(t).map((id) => address(id) ?? "its member").join(", ");
+  return `queued: starts by itself when ${who} finishes its current work`;
+}
+
 /** The clock label for a list row (`cafe threads`). */
 const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) => string): string =>
   t.closedAt === undefined ? `created ${time(t.createdAt)}` : `closed ${time(t.closedAt)}`;
@@ -47,10 +54,10 @@ export function formatThreadRow(
   const known = (id: string) => address(id) ?? "an agent no longer online";
   // Round 166: no target on a closed Thread means nobody got it; on an open one routing has not chosen yet.
   // Walkthrough P3-2: a question sent to a name still names it, so a typo does not read as "nobody".
-  const targets = [...new Set(t.targets.map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : t.to ? `${t.to} (not delivered)` : "nobody");
+  const targets = [...new Set((isOpenStatus(t.status) ? holders(t) : t.targets).map(known))].join(",") || (isOpenStatus(t.status) ? "(choosing)" : t.to ? `${t.to} (not delivered)` : "nobody");
   const kind = t.kind === "notice" ? "notice " : "";
   const stop = t.taskStop ? (t.taskStop.state === "stopped" ? "stopped" : t.taskStop.state === "stopping" ? "stopping" : "stop unconfirmed") : undefined;
-  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : isQueued(t) ? "queued" : t.status);
+  const status = clarificationLabel(t) ?? (t.openQuestions ? "needs your answer" : shownStatus(t));
   return `${kind}${status.padEnd(9)} ${t.threadId}  ${when(t, time)}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}${stop ? `  [task: ${stop}]` : ""}${t.mirror ? `  [${mirrorText(t.mirror)}]` : ""}`;
 }
 

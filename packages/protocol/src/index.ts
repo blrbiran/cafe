@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { isOrchestratorDuty, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
+import { isOrchestratorDuty, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
 import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export * from "./thread-facts.ts";
@@ -163,7 +163,7 @@ export type MemberRunState = "running" | "starting" | "stopped" | "held" | "term
 
 /** A saved team could not restore these members. Only the local roster view carries this. */
 export interface TeamRestoreFailure {
-  code: "directory_unavailable" | "directory_changed" | "path_grant" | "terminal_reservation" | "see_log";
+  code: "directory_unavailable" | "directory_changed" | "path_grant" | "terminal_open" | "see_log";
   blocker?: string;
   members: string[];
 }
@@ -349,11 +349,14 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   if (isOrchestratorDuty(self.duty) || self.name === orchestrator) {
     lines.push(
       "Your job as orchestrator:",
-      "- Split the task. Assign each part to one member at a time with to: \"<member>\".",
+      "- Split the task into pieces. Each piece goes to one member with to: \"<member>\" and has one child Thread; a retry, a fix after review or a hand-over is the next round in that same Thread. A second review or test of the same change continues the Thread of the first one.",
+      "- A developer has one piece at a time. Pieces run side by side when their members are free. You may ask a tester or a reviewer for several; Cafe queues them.",
+      "- Say which commit a piece starts from. Unless the request names another base, that is the current main branch: ask the member to start there, not from whatever its directory holds, and to report the commit it started from.",
+      "- When you merge pieces that ran side by side, have the merged result tested: each was tested alone.",
       ...roster.flatMap((m) => m.duty && m.dutyAliases?.length ? [`- Job phrases for ${m.duty}: ${m.dutyAliases.join(", ")}.`] : []),
       "- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation.",
       "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
-      "- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true }).",
+      "- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; give the same piece another round with cafe_ask({ delegate: true, threadId }) (add to for someone else), start a different piece with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }), or finish with cafe_reply({ finalResult: true }).",
       // #176: "unless it is small" was not decidable. The rule below is: a model can apply it and a
       // person can check it afterwards (`cafe thread` says "delegated N" or "finished it alone").
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
@@ -369,7 +372,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
       // #552: a front door sent the same idle members a second goal, and both slowed down or conflicted.
       hasTool("queue")
-        ? "- A new, unrelated request while work you delegated or asked for is unfinished waits its turn, unless the asker says it is urgent: assign nobody to do it yet. Call cafe_reply({ queue: true, text }) with what it waits behind, and end the turn. Cafe gives you the request again when that work is finished; answer it then as usual. A question you can answer now is not such a request: answer it."
+        ? "- A new, unrelated request while work you delegated is unfinished: hand it out now if a developer who can change files has no unfinished piece from you and has a directory of its own. Otherwise it waits its turn, unless the asker says it is urgent: assign nobody to do it yet. Call cafe_reply({ queue: true, text }) with what it waits behind, and end the turn. Cafe gives you the request again when that work is finished; answer it then as usual. A question you can answer now is not such a request: answer it."
         : "- Requests reach you one at a time: a later one waits in line by itself until this run ends. Finish the goal you have before you end the run; do not mix a second goal into it.",
       "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
       // #350: routine observer work must not keep the requester's result behind a busy session.
@@ -959,6 +962,12 @@ export type RoutingHint = z.infer<typeof RoutingHint>;
 
 export const ThreadStatus = z.enum(["routing", "delivering", "working", "done", "failed", "cancelled"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
+/** What a list of Threads can be filtered by: the stored statuses, and `queued` (`isQueued`), which is derived. */
+export const THREAD_STATUS_FILTERS = [...ThreadStatus.options, "queued"] as const;
+export type ThreadStatusFilter = (typeof THREAD_STATUS_FILTERS)[number];
+export function hasStatus(meta: ThreadMeta, status: ThreadStatusFilter): boolean {
+  return status === "queued" ? isQueued(meta) : meta.status === status;
+}
 
 /**
  * E4 (#350): one linked child's recorded outcome in an exact Order result. `silent` is a closed
@@ -1259,8 +1268,8 @@ export type OrderAssignmentDelivery = z.infer<typeof OrderAssignmentDelivery>;
 /**
  * #319 v18 §3.F (protocol 7): one relay target for a Root-mediated link, by reference. The receiver
  * already holds the creation and assignment rows through the v16 log (`log/append`/`log/page`), so
- * the frame names them and carries only what the log cannot reconstruct: the per-target `body` and
- * `history` when they differ from the canonical Order. Direct links (Root offline) keep the full
+ * the frame names them and carries only what the log cannot reconstruct: the per-target `body` when
+ * it differs from the canonical Order. Direct links (Root offline) keep the full
  * `order/relay` frame — they have no log and the frame is the only carrier.
  */
 export const RelayRefItem = z.object({
@@ -1275,8 +1284,6 @@ export const RelayRefItem = z.object({
   ownerHostId: z.string().min(1),
   /** The target's own text, only when it differs from the creation's body (v4-7 #39 variants). */
   body: z.string().optional(),
-  /** The target's filtered history, only when it differs from the creation's. */
-  history: z.array(z.object({ from: z.string(), agentId: z.string().optional(), role: z.enum(["customer", "barista"]), text: z.string() })).optional(),
 });
 export type RelayRefItem = z.infer<typeof RelayRefItem>;
 
@@ -1463,6 +1470,8 @@ export const ThreadMeta = z.object({
   orderHost: z.string().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
+  /** When that report was written: work handed out afterwards needs another one. Absent on old rows. */
+  reportedAt: z.number().optional(),
   /**
    * #292: the latest result report (`order.reported`), kept apart from `replies` (progress and
    * answers): a front door's real conclusion is the report, not its last interim reply. `orderId`
@@ -1482,9 +1491,10 @@ export const ThreadMeta = z.object({
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
   finalReplyAt: z.number().optional(),
   /**
-   * Round 97: child Thread IDs whose `subthread.closed` this turn recorded, in event order, and the
+   * Round 97: child Order IDs whose `subthread.closed` this turn recorded, in event order, and the
    * ones recorded before the latest final reply. They decide "answered after the child work" by
-   * event order, which the millisecond cannot (`taskReported`). Absent on old rows. Bounded.
+   * event order, which the millisecond cannot (`taskReported`). Rows older than protocol 14 hold
+   * Thread IDs, which match nothing. Bounded.
    */
   closedChildren: z.array(z.string()).optional(),
   finalReplyChildren: z.array(z.string()).optional(),
@@ -1585,14 +1595,35 @@ export const MAX_CLOSED_CHILDREN = 64;
  * Host, an old row) the time decides, a tie counting as reported.
  */
 function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean): boolean {
-  if (parent.reportedOrderId === parent.orderId) return true;
+  if (reportCovers(parent, linked)) return true;
   if (parent.resultPending || partial || parent.finalReplyAt === undefined || linked.length === 0) return false;
   return linked.every((c) => {
     if (c.closedAt === undefined) return false;
-    if (parent.finalReplyChildren?.includes(c.threadId)) return true;
-    if (parent.closedChildren?.includes(c.threadId)) return false;
+    if (parent.finalReplyChildren?.includes(c.orderId)) return true;
+    if (parent.closedChildren?.includes(c.orderId)) return false;
+    // A person's round in the child is not recorded here: what counts is the work before it. With no
+    // record of that work (a child on another Host) nobody knows that it was reported.
+    if (askedInChild(c)) return !!parent.closedChildren?.length && parent.closedChildren.every((id) => parent.finalReplyChildren?.includes(id));
     return c.closedAt <= parent.finalReplyAt!;
   });
+}
+
+/** A person continued this linked Thread themselves: they read the answer there, so nobody owes a report about it. */
+export function askedInChild(child: Pick<ThreadMeta, "origin" | "turns" | "clarification">): boolean {
+  // The answer to a clarification is a person's turn too, but it lets the Agent go on.
+  return child.turns > 1 && child.origin !== "agent" && !child.clarification;
+}
+
+/** An agent handed out this child's current round after `at`. */
+export function handedOutAfter(child: Pick<ThreadMeta, "origin" | "turns" | "clarification" | "turnStartedAt" | "createdAt">, at: number): boolean {
+  return !child.clarification && !askedInChild(child) && (child.turnStartedAt ?? child.createdAt) > at;
+}
+
+/** The parent Order has a result report, and no work was handed out for it afterwards. */
+export function reportCovers(parent: ThreadMeta, children: ThreadMeta[]): boolean {
+  if (parent.reportedOrderId !== parent.orderId) return false;
+  const at = parent.reportedAt;
+  return at === undefined || !children.some((child) => child.parentOrderId === parent.orderId && handedOutAfter(child, at));
 }
 
 /** Derive whole-task status from one parent Order and its authenticated linked children. */

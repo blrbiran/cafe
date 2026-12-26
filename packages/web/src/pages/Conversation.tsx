@@ -1,16 +1,16 @@
 import { projectWorkState, reportedTerminalWait } from "@cafe/protocol/work-state";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AgentRecord, Attachment, Order, RoutingDecision, TaskStopView, ThreadEnvelope, ThreadMeta, ThreadStatus } from "@cafe/protocol";
-import { clarificationProgress, isQueued, orderReplyView, shownTurns, workStartedAt, SUBTHREAD_REPLY_CHARS } from "@cafe/protocol/thread-facts";
+import { clarificationProgress, isQueued, orderReplyView, shownTurns } from "@cafe/protocol/thread-facts";
 import { api, ApiError, token, viewerKey } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, cancelledWaitingText, clarificationOutcome, declineKind, declineStep, expiredText, holders, partyLabel, unavailableText, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, bucketOf, cancelledWaitingText, declineKind, declineStep, expiredText, openSince, outcome, partyLabel, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hostLabel } from "../display.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
 import { isOpenStatus, linkedChildOutcome } from "@cafe/protocol/status";
-import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
+import { Disclosure, ElapsedText, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 
 interface Turn {
@@ -22,9 +22,8 @@ interface Turn {
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
-  /** #194: linked child Threads that finished during this turn (shown as system notes, not replies). */
-  linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string; truncated?: true; length?: number }; at: number }[];
-  failures: { agentId?: string; reason: string; at: number }[];
+  /** #194: how each linked child ended during this turn, by child Thread. The tasks show it, not the answers. */
+  linked: Map<string, { status: string; summary: string }>;
   acked: Set<string>;
   /** Round 193: the turn whose request took the place of this one. */
   replacedBy?: Turn;
@@ -45,7 +44,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
   for (const env of events) {
     let turn = byId.get(env.orderId);
     if (!turn) {
-      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], linked: [], acked: new Set() };
+      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], linked: new Map(), acked: new Set() };
       byId.set(env.orderId, turn);
       turns.push(turn);
     }
@@ -79,7 +78,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
         break;
       case "subthread.closed":
-        turn.linked.push({ childThreadId: ev.childThreadId, status: ev.status, summary: ev.summary, ...(ev.lastReply ? { lastReply: ev.lastReply } : {}), at: env.at });
+        turn.linked.set(ev.childThreadId, { status: ev.status, summary: ev.summary });
         break;
       case "order.replied":
       case "order.final-accepted":
@@ -94,9 +93,6 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (ev.skipped) turn.skips.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
         else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) });
         break;
-      case "order.failed":
-        turn.failures.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
-        break;
       case "order.closed":
         turn.closed = { status: ev.status, at: env.at };
         break;
@@ -109,50 +105,11 @@ function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: 
   return !!agent && projectWorkState(agent, { threadId, orderId, open: true }).kind === "waiting-input";
 }
 
-/** `mine`: this viewer can answer the question this Thread asks ("your answer" is then true). */
-function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string, AgentRecord>, meta: ThreadMeta, now: number, mine = false): { tone: Tone; text: string } {
-  const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
-  const finals = turn.replies.filter((r) => r.final && !r.late);
-  if (turn.decision?.needsHuman) {
-    return (meta.clarification?.orderId === turn.orderId ? clarificationOutcome(t, meta, mine) : undefined) ?? { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
-  }
-  if (active) {
-    const targets = turn.decision?.targets ?? [];
-    if (!turn.decision || targets.length === 0) return { tone: "info", text: t.routing };
-    const pending = targets.filter((id) => !finals.some((r) => r.agentId === id) && !turn.declines.some((d) => d.agentId === id) && !turn.skips.some((s) => s.agentId === id));
-    if (turn.acked.size === 0) return { tone: "info", text: t.delivering(names(pending.length ? pending : targets)) };
-    // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
-    const waiting = pending.filter((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId));
-    if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
-    if (meta.orderId === turn.orderId && isQueued(meta)) return { tone: "info", text: t.queuedAt(names(holders(meta, targets))) };
-    return { tone: "info", text: t.working(names(holders(meta, pending.length ? pending : targets)), t.dur(now - (workStartedAt(meta) ?? turn.startedAt))) };
-  }
-  if (turn.closed?.status === "cancelled") return { tone: undefined, text: t.cancelled };
-  const operatorFinals = finals.filter((reply) => reply.source === "operator");
-  if (operatorFinals.length) return { tone: "warn", text: t.operatorOverride(names(operatorFinals.map((reply) => reply.agentId))) };
-  if (finals.length > 0) return { tone: "ok", text: t.answeredBy(names(finals.map((r) => r.agentId)), t.dur(finals[0]!.at - turn.startedAt)) };
-  if (turn.declines.length > 0 && turn.declines.every((d) => d.unavailable)) return { tone: "warn", text: unavailableText(t, turn.declines, names) };
-  if (turn.declines.length > 0) return { tone: "warn", text: t.nobody(turn.declines.length) };
-  if (finals.length === 0 && turn.skips.length > 0) return { tone: "info", text: t.skipped(turn.skips.length) };
-  return { tone: "danger", text: t.noAnswer };
-}
-
-/**
- * The outcome text of a turn. Only this ticks every second while the turn is working, so a long
- * conversation is not re-rendered each second just to advance one duration (#33).
- */
-function OutcomeText({ turn, active, agents, meta }: { turn: Turn; active: boolean; agents: Record<string, AgentRecord>; meta: ThreadMeta }) {
-  const t = useT();
-  const now = useNow(active ? 1_000 : 30_000);
-  const mine = useStore((s) => mineOf(s.inbox).has(meta.threadId));
-  return <>{turnOutcome(t, turn, active, agents, meta, now, mine).text}</>;
-}
-
 function clockOf(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour12: false });
 }
 
-export function ConversationPage({ threadId, drawer = false, onClose }: { threadId: string; drawer?: boolean; onClose?: () => void }) {
+export function ConversationPage({ threadId, onClose }: { threadId: string; onClose?: () => void }) {
   const t = useT();
   const detail = useStore((s) => s.detail);
   const agents = useStore((s) => s.agents);
@@ -164,7 +121,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const mineThread = useStore((s) => !!detail && mineOf(s.inbox).has(detail.meta.threadId));
   const threadStatus = detail?.meta.status ?? "";
   const threadActive = isActive(threadStatus);
-  // Relative times ("3 min ago") only; live durations tick in <OutcomeText>.
+  // Relative times ("3 min ago") only; the time of running work ticks in <ElapsedText>.
   const now = useNow(30_000);
   const [showLog, setShowLog] = useState(false);
   const [cancelOperation, setCancelOperation] = useState<{ threadId: string; orderId: string; busy: boolean; recovered?: string[]; error?: string }>();
@@ -276,33 +233,26 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
 
   if (!detail || detail.meta.threadId !== threadId) {
     return (
-      <>
-        {!drawer && back}
-        <div className="hint">{t.loading}</div>
-      </>
+      <div className="hint">{t.loading}</div>
     );
   }
 
   const { meta } = detail;
   const taskStatus = meta.taskStatus;
-  const taskLabel = taskStatus === "working" ? t.taskWorking
-    : taskStatus === "awaiting_report" ? (meta.resultPending ? t.taskResultPending : t.taskAwaitingReport)
-    : taskStatus === "unknown" ? t.taskStatusUnknown
-    : undefined;
-  const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;
   // Round 193: a request that was edited before it started is shown under the one that took its place.
   // One that had started stays a card of its own: its notes, reports and linked tasks are real. So does one
   // whose start or answer was on its way here when the edit was made.
-  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked.length && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
+  const hiddenTurns = turns.filter((turn) => turn.unstarted && !turn.replies.some((r) => r.final || r.report) && !turn.linked.size && !linkedTasks.some((child) => child.parentOrderId === turn.orderId));
   const cards = turns.filter((turn) => !hiddenTurns.includes(turn));
   const standsFor = (turn: Turn): Turn => (turn.replacedBy && hiddenTurns.includes(turn) ? standsFor(turn.replacedBy) : turn);
   // An edited request stays with whoever had it, for the reason it went there first ("a follow-up" would be wrong).
   const chosenBy = (turn: Turn | undefined) => (turn?.decision?.router === "followup" ? hiddenTurns.find((old) => standsFor(old) === turn)?.decision : undefined) ?? turn?.decision;
   const first = cards[0];
   const last = turns.at(-1);
-  // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
-  const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now, mineThread).tone : undefined;
-  const lastOutcome = last ? <OutcomeText turn={last} active={threadActive} agents={agents} meta={meta} /> : undefined;
+  // The same text as the conversation's card, once on the page (#568). Its time ticks on its own.
+  const latest = last && { startedAt: last.startedAt, targets: last.decision?.targets };
+  const status = outcome(t, meta, agents, latest, undefined, mineThread);
+  const since = bucketOf(meta) === "active" ? openSince(meta, latest) : undefined;
   // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
   const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
   const shownOrder = { threadId: meta.threadId, orderId: meta.orderId, open: threadActive };
@@ -323,9 +273,6 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           ? [{ agent, waiting }] : [];
       })
     : [];
-  const router = chosenBy(last)?.router;
-  const routerText = router ? (t.router[router] ?? router) : "—";
-
   const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
   const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
   // #410: a task still running after its first reply (delegated work) gets one Stop task action.
@@ -362,36 +309,41 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     }
   };
 
-  const main = (
-    <div className="thread-main flex flex-col gap-5">
-      {drawer && (
-        <div className="thread-summary well grid grid-cols-2 gap-x-4 gap-y-2 px-3 py-2.5 text-xs min-[900px]:grid-cols-4">
-          <div>
-            <div className="cap">{t.ctxStatus}</div>
-            <div className="text-fg-strong">{lastOutcome ?? t.loading}</div>
-            {(taskStopText ?? taskStatusText) && <div className="mt-1 text-warn">{taskStopText ?? taskStatusText}</div>}
-          </div>
-          <div>
-            <div className="cap">{t.ctxPeople}</div>
-            <div className="truncate text-fg-strong">{participants.join(" · ")}</div>
-          </div>
-          <div>
-            <div className="cap">{t.ctxTurns}</div>
-            <div className="text-fg-strong">{t.turns(shownTurns(meta))}</div>
-          </div>
-          <div>
-            <div className="cap">{t.ctxRouter}</div>
-            <div className="text-fg-strong">{routerText}</div>
-            {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
-            {meta.delegationTarget && (meta.delegationTarget === "delegated" || meta.status === "done" || isOpenStatus(meta.status)) && (
-              <div className="mt-1 text-muted">
-                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : isOpenStatus(meta.status) ? t.delegatedNoneYet : t.delegatedAlone}
-              </div>
-            )}
+  // One set of facts, in one place: a strip over the thread, or a column beside it on a very wide
+  // screen (`.thread-facts` in index.css). How a request was routed is said once, with that request.
+  const facts = (
+    <aside className="thread-facts well px-3 py-2.5 text-xs" aria-label={t.threadFacts}>
+      <div className="thread-facts-status">
+        <div className="cap">{t.ctxStatus}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="status" aria-live="polite" aria-atomic="true"><Pill tone={status.tone}>{status.text}</Pill></span>
+          {since !== undefined && <span className="mono text-muted"><ElapsedText since={since} /></span>}
+        </div>
+      </div>
+      <div>
+        <div className="cap">{t.ctxPeople}</div>
+        <div className="text-fg-strong">{t.list(participants)}</div>
+      </div>
+      <div>
+        <div className="cap">{t.ctxTurns}</div>
+        <div className="text-fg-strong">{t.turns(shownTurns(meta))}</div>
+      </div>
+      {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
+      {meta.delegationTarget && (meta.delegationTarget === "delegated" || meta.status === "done" || isOpenStatus(meta.status)) && (
+        <div>
+          <div className="cap">{t.ctxTasks}</div>
+          <div className="text-fg-strong">
+            {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : isOpenStatus(meta.status) ? t.delegatedNoneYet : t.delegatedAlone}
           </div>
         </div>
       )}
+    </aside>
+  );
+  const open = (child: ThreadMeta) => clarificationProgress(child) === "awaiting";
+  const settled = clarificationThreads.filter((child) => !open(child));
 
+  const main = (
+    <div className="thread-main flex flex-col gap-5">
       {meta.mirror && <MirrorBanner meta={meta} />}
       {recovered.map((address) => {
         const member = Object.values(agents).find((a) => a.address === address);
@@ -422,13 +374,11 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       )}
 
       {childView?.threadId === threadId && childView.partial && (taskStatus === "unknown" || linkedTasks.length > 0) && <p className="hint" role="status">{t.linkedTasksPartial}</p>}
-      {taskStop ? (
+      {taskStop && (
         <div className="well flex flex-col gap-1 px-3 py-2 text-sm" data-tone={taskStop.state === "stopped" ? undefined : "warn"} role="status" aria-live="polite">
           <div>{taskStopText}</div>
           {taskStop.state !== "stopped" && taskStop.reasons.map((r, i) => <div key={i} className="text-muted">· {t.taskStopReason(r)}</div>)}
         </div>
-      ) : (
-        <p className={taskStatusText ? "well text-sm" : "sr-only"} role="status" aria-live="polite" aria-atomic="true">{taskStatusText ?? ""}</p>
       )}
       {canStopTask && (stopTaskConfirm ? (
         <div className="well flex flex-col gap-2 px-3 py-2 text-sm">
@@ -443,10 +393,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       ))}
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
       {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
-      {clarificationThreads.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
+      {clarificationThreads.filter(open).map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
       {cards.map((turn, i) => {
         const active = threadActive && turn === last;
-        const o = turnOutcome(t, turn, active, agents, meta, now, mineThread);
         const isFirst = i === 0;
         const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
         const why = whyText(t, chosenBy(turn), agents, meta);
@@ -464,51 +413,22 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                 <span>{asker.verb}</span>
                 <span>· {ago(t, turn.startedAt, now)}</span>
               </div>
-              {isFirst ? (
-                <h1 className="m-0 text-xl leading-snug text-fg-strong">
-                  <span className="prose-text">{turn.order?.body ?? meta.summary}</span>
-                </h1>
-              ) : (
-                <div className="answer">
-                  <Markdown text={turn.order?.body ?? ""} />
-                </div>
-              )}
+              <Clamped text={turn.order?.body ?? meta.summary}>
+                {isFirst ? (
+                  <h1 className="prose-text m-0 text-lg leading-snug text-fg-strong">{turn.order?.body ?? meta.summary}</h1>
+                ) : (
+                  <div className="answer">
+                    <Markdown text={turn.order?.body ?? ""} />
+                  </div>
+                )}
+              </Clamped>
               <AttachmentList items={turn.order?.attachments} />
               <EarlierWording turns={hiddenTurns.filter((old) => standsFor(old) === turn)} />
-              <div className="flex flex-wrap items-center gap-2.5">
-                <Pill tone={o.tone}>
-                  <OutcomeText turn={turn} active={active} agents={agents} meta={meta} />
-                </Pill>
-                {active && turn.orderId === meta.orderId && !meta.mirror && viewer?.cancel && (
-                  <button type="button" className="btn-sm btn-danger" aria-busy={cancellation?.busy} disabled={cancellation?.busy} onClick={() => void stop(turn.orderId)}>
-                    {t.stopWaiting}
-                  </button>
-                )}
-              </div>
-              {turn.decision && (
-                <div className="well flex flex-col gap-1 px-3.5 py-2.5">
-                  <div className="cap">{t.routedTo}</div>
-                  <div className="text-base">
-                    {targets.length ? (
-                      <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        {targets.map((id) => (
-                          <span key={id} className="inline-flex items-center gap-2">
-                            <span className="mono text-fg-strong">{whoAddress(id, agents, meta)}</span>
-                            <KindTag a={agents[id]} />
-                          </span>
-                        ))}
-                      </span>
-                    ) : (
-                      <span className="text-muted">{t.stepNoTarget}</span>
-                    )}
-                  </div>
-                  {why && (
-                    <div className="text-sm text-muted">
-                      {targets.length ? t.why : null}
-                      {why}
-                    </div>
-                  )}
-                </div>
+              {turn.decision && <RoutedTo targets={targets} why={why} router={chosenBy(turn)?.router} agents={agents} meta={meta} />}
+              {active && turn.orderId === meta.orderId && !meta.mirror && viewer?.cancel && (
+                <button type="button" className="btn-sm btn-danger self-start" aria-busy={cancellation?.busy} disabled={cancellation?.busy} onClick={() => void stop(turn.orderId)}>
+                  {t.stopWaiting}
+                </button>
               )}
               {cancellation?.error && active && turn.orderId === cancellation.orderId && (
                 <div role="alert" className="well text-sm" data-tone="danger">
@@ -517,7 +437,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
               )}
             </div>
             <Replies turn={turn} active={active} meta={meta} />
-            <LinkedTasks children={linkedTasks.filter((child) => child.parentOrderId === turn.orderId)} meta={meta} agents={agents} />
+            <LinkedTasks children={linkedTasks.filter((child) => child.parentOrderId === turn.orderId)} ended={turn.linked} meta={meta} agents={agents} />
           </div>
         );
       })}
@@ -527,18 +447,11 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           {childView.loadingMore ? t.loading : t.loadMoreLinked}
         </button>
       )}
-      {meta.targetStates?.length ? (
-        <div className="card flex flex-col gap-2 px-5 py-4">
-          <div className="cap">{t.latestTargets}</div>
-          <div className="flex flex-wrap gap-2">
-            {meta.targetStates.map((s) => (
-              <Pill key={s.agentId} tone={s.state === "replied" ? "ok" : s.state === "declined" ? "warn" : s.state === "failed" ? "danger" : "info"}>
-                <span className="mono">{whoAddress(s.agentId, agents, meta)}</span> · {t.targetState[s.state] ?? s.state}
-              </Pill>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {settled.length > 0 && (
+        <section className="flex flex-col gap-1.5" aria-label={t.settledQuestions}>
+          {settled.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={false} />)}
+        </section>
+      )}
       {first === undefined && <div className="hint">{t.loading}</div>}
       <Disclosure show={t.processShow} hide={t.processHide} open={showLog} onToggle={() => setShowLog((v) => !v)}>
         <DeliveryLog events={events} meta={meta} />
@@ -546,38 +459,10 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     </div>
   );
 
-  // Wide screens show the rail (status, people, router, turns) beside the thread. The thread summary
-// grid in the body carries the same four facts and is hidden at ≥1920 px (`.thread-summary` in
-// index.css), so nothing is rendered twice (#64). The thread id stays in the header and the
-// delivery log in the body's disclosure; the rail does not repeat them.
-  const rail = (
-    <aside className="thread-rail" aria-label={t.navFeed}>
-      <div className="card flex flex-col gap-1.5 p-3 text-xs">
-        <div className="cap">{t.ctxStatus}</div>
-        <div className="text-fg-strong">{lastOutcome ?? "—"}</div>
-        <div className="text-muted">
-          {t.ctxRouter}: {routerText}
-        </div>
-        <div className="text-muted">
-          {t.ctxTurns}: {t.turns(shownTurns(meta))}
-        </div>
-      </div>
-      <div className="card flex flex-col gap-1 p-3 text-xs">
-        <div className="cap">{t.ctxPeople}</div>
-        {participants.map((p) => (
-          <div key={p} className="mono truncate">
-            {p}
-          </div>
-        ))}
-      </div>
-    </aside>
-  );
-
   const queuedOrder = threadActive && isQueued(meta) && !meta.mirror && viewer?.replace && last?.orderId === meta.orderId ? last.order : undefined;
-  const composer = !meta.clarification && <FollowUp key={meta.threadId} meta={meta} busy={threadActive} queued={queuedOrder} drawer={drawer} />;
+  const composer = !meta.clarification && <FollowUp key={meta.threadId} meta={meta} busy={threadActive} queued={queuedOrder} />;
 
-  if (drawer) {
-    return (
+  return (
       <div className="flex h-full min-h-0 flex-col">
         <header className="flex items-center gap-2 border-b border-line px-4 py-3">
           <button type="button" className="iconbtn" aria-label={t.drawerClose} onClick={onClose}>
@@ -593,30 +478,20 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             </div>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
-            {lastOutcome && <Pill tone={lastTone}>{lastOutcome}</Pill>}
             <button type="button" className="btn-sm whitespace-nowrap max-md:hidden" onClick={copy}>
               {copied ? t.copied : t.copyId}
             </button>
           </div>
         </header>
         <div className="thread-body min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4">
+          {facts}
           {main}
-          {rail}
         </div>
         <div className="border-t border-line bg-card px-5 py-3 max-md:px-4">
           {composer}
           {meta.clarification && back}
         </div>
       </div>
-    );
-  }
-
-  return (
-    <>
-      {back}
-      {main}
-      {composer}
-    </>
   );
 }
 
@@ -653,32 +528,99 @@ function AttachmentList({ items }: { items?: Attachment[] }) {
   );
 }
 
-function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta: ThreadMeta; agents: Record<string, AgentRecord> }) {
+/** Shows the first lines of a long text, with a button for the rest. A short text has no button. */
+function Clamped({ text, children }: { text: string; children: ReactNode }) {
   const t = useT();
-  if (!children.length) return null;
+  const box = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || open) return;
+    const measure = () => setLong(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, open]);
   return (
-    <section className="card flex flex-col gap-2 px-5 py-4">
-      <h2 className="cap">{t.linkedTasks(children.length)}</h2>
-      <p className="text-xs text-muted">{t.linkedTaskSummaryNote}</p>
-      {children.map((child) => {
-        const outcome = linkedChildOutcome(child);
-        const unanswered = outcome === "failed" || outcome === "silent";
+    <div className="flex flex-col gap-1.5">
+      <div ref={box} className={open ? undefined : "clamp-lines"} data-long={long && !open ? true : undefined}>{children}</div>
+      {(long || open) && (
+        <button type="button" className="linkbtn self-start text-sm" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          {open ? t.showLess : t.showAll}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Who got this request, in one line; opening it says why. */
+function RoutedTo({ targets, why, router, agents, meta }: { targets: string[]; why?: string; router?: string; agents: Record<string, AgentRecord>; meta: ThreadMeta }) {
+  const t = useT();
+  const line = targets.length
+    ? <>{t.routedTo} <span className="mono text-fg">{t.list(targets.map((id) => whoAddress(id, agents, meta)))}</span>{router && <> · {t.router[router] ?? router}</>}</>
+    : t.stepNoTarget;
+  if (!why) return <div className="text-sm text-muted">{line}</div>;
+  // Nobody got it: the reason is what the person needs, so it is not folded.
+  return (
+    <details className="fold text-sm text-muted" open={!targets.length}>
+      <summary>{line}</summary>
+      <div className="pt-1">{targets.length ? t.why : null}{why}</div>
+    </details>
+  );
+}
+
+/** The tasks handed out for one request, once and folded; open by itself when one needs attention. */
+function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]; ended?: Turn["linked"]; meta: ThreadMeta; agents: Record<string, AgentRecord> }) {
+  const t = useT();
+  const now = useNow(30_000);
+  // What the person chose stays; until then it follows the tasks.
+  const [chosen, setChosen] = useState<boolean>();
+  // Work of this turn that is listed elsewhere now: a later request continued it, or it is not in this page's list.
+  const moved = [...ended ?? []].filter(([id]) => !children.some((child) => child.threadId === id));
+  const total = children.length + moved.length;
+  if (!total) return null;
+  const rows = children.map((child) => {
+    const end = linkedChildOutcome(child);
+    const state = outcome(t, child, agents, undefined, now);
+    const unanswered = end === "failed" || end === "silent";
+    return { child, unanswered, running: end === "open", state, attention: unanswered || !!child.openQuestions || (end === "open" && state.tone === "warn") };
+  }).sort((a, b) => Number(b.attention) - Number(a.attention));
+  const running = rows.filter((row) => row.running).length;
+  const unanswered = rows.filter((row) => row.unanswered).length + moved.filter(([, end]) => end.status === "failed").length;
+  const attention = rows.some((row) => row.attention);
+  const open = chosen ?? attention;
+  return (
+    <section className="well flex flex-col gap-2 px-4 py-2.5 text-sm">
+      <h2 className="m-0 text-sm font-normal">
+        <button type="button" className="foldbtn" aria-expanded={open} onClick={() => setChosen(!open)}>
+          {t.linkedTasks(total)}
+          {running > 0 && <span className="text-muted"> · {t.linkedRunning(running)}</span>}
+          {unanswered > 0 && <span className="text-warn"> · {t.linkedUnanswered(unanswered)}</span>}
+        </button>
+      </h2>
+      {open && <p className="m-0 text-xs text-muted">{t.linkedTaskSummaryNote}</p>}
+      {open && rows.map(({ child, unanswered, state }) => {
+        const reply = child.replies.at(-1);
         return (
-          <div key={child.threadId} className="flex flex-col gap-1">
-            <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"
-              href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>
-              <span>{child.summary}</span>
-              <span className="text-xs text-muted">{child.clarification?.state === "expired" ? expiredText(t, child.clarification) : t.linkedStatus[child.status]}</span>
-            </a>
-            {unanswered && <p className="text-xs text-warn">{t.linkedTaskNoAnswer}</p>}
-            {child.replies.map((reply) => (
-              <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
-                {reply.source === "operator" ? t.operatorOverride(partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)) : partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)} · {reply.text}
-              </p>
-            ))}
+          <div key={child.threadId} className="flex flex-col gap-0.5 border-t border-line pt-2">
+            <a className="linkbtn clamp2" href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>{child.summary}</a>
+            <div className="flex flex-wrap gap-x-2 text-xs text-muted">
+              <span className={unanswered || state.tone === "warn" ? "text-warn" : undefined}>{unanswered && state.tone === "ok" ? t.linkedTaskNoAnswer : state.text}</span>
+              {shownTurns(child) > 1 && <span>· {t.turns(shownTurns(child))}</span>}
+            </div>
+            {reply && <p className="clamp2 m-0 text-xs text-muted">{reply.text}</p>}
           </div>
         );
       })}
+      {open && moved.map(([threadId, end]) => (
+        <div key={threadId} className="flex flex-col gap-0.5 border-t border-line pt-2">
+          <a className="linkbtn clamp2" href={hashFor({ page: "thread", threadId, channel: meta.channel ?? "default" })}>{end.summary}</a>
+          <div className={`text-xs ${end.status === "failed" ? "text-warn" : "text-muted"}`}>{t.linkedEnded(end.status)}</div>
+        </div>
+      ))}
     </section>
   );
 }
@@ -699,9 +641,21 @@ function Clarification({ parent, child, answerable }: { parent: string; child: T
     : submitted && child.status === "failed" ? t.clarificationFailed
     : submitted ? t.clarificationAccepted : answerable ? t.needsHuman : t.waitingPerson;
   const id = `clarification-${child.threadId}`;
+  const link = <a className="linkbtn self-start" href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? "default" })}>{t.clarificationThread}</a>;
+  const head = <>{status} · {partyLabel(child.from, agents, child)}</>;
+  // Nothing left to do here: one line, and the question when it is opened.
+  if (progress !== "awaiting") return (
+    <details className="fold text-sm text-muted">
+      <summary>{head}</summary>
+      <div className="flex flex-col gap-1.5 pt-1">
+        <div className="prose-text">{question.question}</div>
+        {link}
+      </div>
+    </details>
+  );
   return (
-    <article className="well flex flex-col gap-2 px-3.5 py-2.5">
-      <div role="status" className="text-sm font-medium">{status} · {partyLabel(child.from, agents, child)}</div>
+    <article className="well flex flex-col gap-2 px-3.5 py-2.5" data-tone={submitted ? undefined : "warn"}>
+      <div role="status" className="text-sm font-medium">{head}</div>
       <div className="prose-text">{question.question}</div>
       {!submitted && !expired && answerable && (
         <form className="flex flex-col gap-2" onSubmit={(event) => {
@@ -720,7 +674,7 @@ function Clarification({ parent, child, answerable }: { parent: string; child: T
           {error && <p role="alert" className="text-sm">{error}</p>}
         </form>
       )}
-      <a className="linkbtn self-start" href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? "default" })}>{t.clarificationThread}</a>
+      {link}
     </article>
   );
 }
@@ -730,11 +684,12 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const agents = useStore((s) => s.agents);
   const items = [
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
-    // #194: a linked child's conclusion, marked as a system note rather than a reply.
-    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}${l.lastReply.truncated || l.lastReply.text.length === SUBTHREAD_REPLY_CHARS ? `…\n\n${t.subthreadReplyClipped(l.lastReply.truncated && l.lastReply.length !== undefined ? l.lastReply.length : undefined)}` : ""}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
+  // Asked several: whoever could not be reached or never answered is not in the list above.
+  const states = turn.orderId === meta.orderId && (meta.targetStates?.length ?? 0) > 1 ? meta.targetStates! : [];
+  const silent = states.filter((s) => s.state === "failed" || s.state === "unanswered").map((s) => whoName(s.agentId, agents, meta));
   return (
     <section className="flex flex-col gap-2.5">
       <h2 className="section-cap">{t.replies}</h2>
@@ -758,7 +713,9 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : isQueued(meta) ? t.noRepliesQueued : t.noRepliesYet) : t.noReplyFinal}</div>}
+      {silent.length > 0 && <div className="hint">{t.noAnswerFrom(t.list(silent))}</div>}
+      {turn.closed?.status === "cancelled" ? <div className="hint">{t.turnCancelled}</div>
+        : items.length === 0 && <div className="hint">{active ? ((turn.decision?.targets ?? []).some((id) => waitsInTurn(agents[id], meta.threadId, turn.orderId)) ? t.noRepliesWaiting : isQueued(meta) ? t.noRepliesQueued : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }
@@ -778,7 +735,7 @@ function EarlierWording({ turns }: { turns: Turn[] }) {
 }
 
 /** `queued`: the current Order, while it waits in its member's queue and this viewer may edit it. */
-function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; busy: boolean; queued?: Order; drawer?: boolean }) {
+function FollowUp({ meta, busy, queued }: { meta: ThreadMeta; busy: boolean; queued?: Order }) {
   const t = useT();
   const input = useRef<HTMLTextAreaElement>(null);
   const [body, setBody] = useState("");
@@ -823,7 +780,7 @@ function FollowUp({ meta, busy, queued, drawer = false }: { meta: ThreadMeta; bu
 
   return (
     <form
-      className={drawer ? "flex flex-col gap-2" : "card flex flex-col gap-2.5 px-4.5 py-3.5"}
+      className="flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault();
         void send();
@@ -944,6 +901,9 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
         break;
       case "order.cancelled":
         text = t.stepCancelled;
+        break;
+      case "subthread.closed":
+        text = `${t.linkedEnded(ev.status)} · ${ev.summary}`;
         break;
       case "order.closed":
         text = t.stepClosed[ev.status] ?? ev.status;

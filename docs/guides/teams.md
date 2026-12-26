@@ -90,6 +90,10 @@ ls and the cafe tools), and its playbook says so instead of asking it to run
 tests. `access: read-only` or `access: write` always wins. `cafe team start/sync`
 lists who got which default, and `cafe team status` shows it per member.
 
+You can change a member between `mode: tui` and `mode: headless`, move it, or
+remove it. If its terminal is still open, `cafe team sync` names that process and
+asks you to close it first, so that two agents never write in one directory.
+
 **Channels are message scopes, not permissions.** The Feed has channel chips
 and the composer shows `→ #channel`; `cafe ask --channel <name>` posts
 elsewhere. A member's fresh question defaults to its home channel (the first
@@ -109,7 +113,9 @@ also asks for a recipient. A follow-up with no online prior recipient fails
 as `responders_offline`.
 
 In pi/omp, use `cafe_ask` with `delegate: true` and `to` while handling an Order
-to create a child Thread. Use `cafe thread <threadId> --children` to see the
+to create a child Thread. A retry, a fix or a hand-over continues that Thread:
+`cafe_ask` with `delegate: true` and its `threadId`, and `to` when somebody else
+takes over. Use `cafe thread <threadId> --children` to see the
 linked tasks and their latest results.
 
 A registering member receives a **team playbook** (its duty, the roster, how

@@ -110,7 +110,8 @@ it("keeps a replaced request that had started, with its report and its running l
   const child = thread({ threadId: "c", orderId: "co", parentThreadId: "q", parentOrderId: "o1", status: "working", summary: "paint the header" });
   stubApi({ "/api/threads/q": detail([replaced]), "/api/threads": { children: [child], partial: false } });
   await open();
-  expect(await screen.findByText(/paint the header/)).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: `${t.linkedTasks(1)} · ${t.linkedRunning(1)}` }));
+  expect(screen.getByText("paint the header")).toBeTruthy();
 });
 
 it("keeps an edited request whose answer was already on its way", async () => {
