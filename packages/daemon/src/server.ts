@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { DEFAULT_THREAD_PAGE, MAX_CLIENT_FRAME_BYTES, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, hasStatus, MAX_CLIENT_FRAME_BYTES, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { readCafeFile, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
@@ -1020,7 +1020,7 @@ const ROUTES: Route[] = [
       const childBefore = url.searchParams.get("beforeId") ?? undefined;
       if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
       const view = await daemon.childView(parent, limit, childBefore);
-      const children = view.children.filter((r) => (!status || r.status === status) && (!channel || (r.channel ?? "default") === channel));
+      const children = view.children.filter((r) => (!status || hasStatus(r, status)) && (!channel || (r.channel ?? "default") === channel));
       if (url.searchParams.get("view") !== "1") return send(res, 200, children);
       // Spec 2026-12-19 one person §4.3: which of these questions this viewer can answer.
       const viewerKey = viewerOwnerKey(req);
@@ -1032,12 +1032,24 @@ const ROUTES: Route[] = [
     // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
     const agent = url.searchParams.get("agent");
     if (agent !== null && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(agent)) throw new RpcError("bad_request", "agent must be an Agent ID");
-    const rows = agent
-      ? daemon.store.threads.listByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
-      : channel ? daemon.store.threads.listIn(channel, limit, status, before, beforeId) : daemon.store.threads.list(limit, status, before, beforeId);
-    // v4-20: a copy waiting on an offline owner is not "working" here; filter after the projection.
-    const projected = await daemon.projectTaskMetas(rows);
-    return send(res, 200, status ? projected.filter((r) => r.status === status && !r.mirror) : projected);
+    // The table knows the stored status only: a queued Order is stored as working.
+    const stored = status === "queued" ? "working" : status;
+    const page = (at?: number, id?: string) => agent
+      ? daemon.store.threads.listByParticipant(agent, limit, at, id)
+      : channel ? daemon.store.threads.listIn(channel, limit, stored, at, id) : daemon.store.threads.list(limit, stored, at, id);
+    // What the table cannot filter is dropped here, so read on until the page is full: a short page means the end.
+    const found: ThreadMeta[] = [];
+    let rows = page(before, beforeId);
+    for (;;) {
+      const wanted = rows.filter((r) => (!channel || (r.channel ?? "default") === channel) && (!status || hasStatus(r, status)));
+      // v4-20: a copy waiting on an offline owner is not "working" here, which only the projection knows.
+      const projected = await daemon.projectTaskMetas(wanted);
+      found.push(...(status ? projected.filter((r) => hasStatus(r, status) && !r.mirror) : projected));
+      const last = rows.at(-1);
+      if (found.length >= limit || rows.length < limit || !last) break;
+      rows = page(last.createdAt, last.threadId);
+    }
+    return send(res, 200, found.slice(0, limit));
   } },
   { method: "GET", path: "/api/search", handler: async ({ daemon, res, url }) => {
     const q = url.searchParams.get("q") ?? "";

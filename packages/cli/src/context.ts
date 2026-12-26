@@ -955,7 +955,7 @@ export function describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string,
       const reply = orderReplyView(e);
       if (!reply) return undefined;
       const speaker = reply.source === "operator" ? `operator override for ${who(reply.agentId)}` : who(reply.agentId);
-      return `\n## ${speaker}${reply.final ? "" : " (interim)"}${late}\n${reply.text}\n`;
+      return `\n## ${speaker}${reply.final ? "" : reply.queued ? " (queued: it starts by itself later)" : " (interim)"}${late}\n${reply.text}\n`;
     }
     case "order.final-accepted": {
       // #250: the accepted copy carries the text of a reply that `order.replied` hides while it

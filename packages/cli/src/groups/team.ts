@@ -61,7 +61,12 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: Purp
       return { ...rosterIn(named[0].rosterDir, purpose, synced), names: rest };
     }
   }
-  if (current instanceof Error) throw current;
+  if (current instanceof Error) {
+    // #555: the person named something; "no roster in this directory" alone does not answer that.
+    if (first === undefined || o.teamDir || o.dir || (current as CliError).code !== "no_roster") throw current;
+    const known = synced.map((roster) => roster.team).join(", ");
+    throw new PlainCliError("not_found", `no team ${first} was synced on this machine${purpose === "sync" ? "" : `, and there is no team roster here with a member ${first}`}${known ? `; known teams: ${known}` : ""}\nnext: cafe team status --all, or name the roster with --dir <roster directory>`);
+  }
   return { ...current, names: [...args] };
 }
 type Purpose = "read" | "change" | "sync" | "stop";

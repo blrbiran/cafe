@@ -381,7 +381,7 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
       const reply = orderReplyView(ev);
       if (!reply) return undefined;
       const speaker = reply.source === "operator" ? `an operator override for ${addr(reply.agentId)}` : addr(reply.agentId);
-      const label = reply.resultPending ? "Result pending" : reply.final ? "Reply" : "Interim reply";
+      const label = reply.resultPending ? "Result pending" : reply.final ? "Reply" : reply.queued ? "Queued" : "Interim reply";
       return `☕ ${label} from ${speaker} (threadId ${env.threadId}):\n\n${reply.text}`;
     }
     case "order.declined":

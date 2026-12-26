@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { isOrchestratorDuty, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
+import { isOrchestratorDuty, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
 import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export * from "./thread-facts.ts";
@@ -959,6 +959,12 @@ export type RoutingHint = z.infer<typeof RoutingHint>;
 
 export const ThreadStatus = z.enum(["routing", "delivering", "working", "done", "failed", "cancelled"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
+/** What a list of Threads can be filtered by: the stored statuses, and `queued` (`isQueued`), which is derived. */
+export const THREAD_STATUS_FILTERS = [...ThreadStatus.options, "queued"] as const;
+export type ThreadStatusFilter = (typeof THREAD_STATUS_FILTERS)[number];
+export function hasStatus(meta: ThreadMeta, status: ThreadStatusFilter): boolean {
+  return status === "queued" ? isQueued(meta) : meta.status === status;
+}
 
 /**
  * E4 (#350): one linked child's recorded outcome in an exact Order result. `silent` is a closed

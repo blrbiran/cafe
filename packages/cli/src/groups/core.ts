@@ -8,7 +8,7 @@ import { writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { startAgentNext } from "../start-next.ts";
 import { Command, Option } from "commander";
-import { afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { THREAD_STATUS_FILTERS, afterCancelEventIds, hubLink, START_AGENT_NEXT, type HubLinkInput, waitingText, cancelWaitingLines, isOpenStatus, addressOn, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { InboxView } from "@cafe/protocol/views";
 import { makeDirectory } from "../../../daemon/src/path-errors.ts";
@@ -161,7 +161,7 @@ program
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
       .map((a) => {
         const waiting = reportedTerminalWait(a);
-        return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${addressOf(a).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
+        return `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${addressOf(a).padEnd(28)} ${a.team ? `(${a.team}) ` : ""}${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${waiting ? `\n        ⏸ ${waitingText(a.address, waiting)}` : ""}`;
       });
     // Round 164: other machines' agents come through the Root; without it, an empty list is not "no agents".
     const link = hubLink(health);
@@ -287,7 +287,7 @@ program
 program
   .command("search")
   .description("find past questions and answers containing some text")
-  .argument("<text...>")
+  .argument("<query...>", "words, or a whole Thread or Order ID")
   .option("--limit <n>", "max threads", integerOption(1), 20)
   .option("--channel <name>", "only search this channel")
   .action(async (words: string[], o: { limit: string; channel?: string }) => {
@@ -323,7 +323,7 @@ program
 program
   .command("threads")
   .description("list recent threads")
-  .option("--status <status>")
+  .addOption(new Option("--status <status>", "only threads in this state").choices(THREAD_STATUS_FILTERS))
   .option("--channel <name>", "only this channel")
   .option("--limit <n>", "", integerOption(1), 30)
   .action(async (o) => {

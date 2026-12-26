@@ -3999,11 +3999,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!p.replaceQueuedOnly || !prior || !hasStarted(this.metaOf(prior.threadId) ?? prior)) return;
       throw new RpcError("order_started", `the request has already started, so it was not changed; ask again when it is answered, or put the new one in its place with \`cafe ask --thread ${prior.threadId} --replace "<question>"\``);
     };
-    if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", "the Order selected for replacement is no longer current");
+    if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", `the Order selected for replacement is no longer current\nnext: cafe thread ${p.threadId ?? "<threadId>"}`);
     if (prior) {
       const tracked = this.tracking.get(prior.orderId);
       const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
-      if (p.replaceOrderId && !open) throw new RpcError("stale_order", "the Order selected for replacement is no longer open");
+      if (p.replaceOrderId && !open) throw new RpcError("stale_order", `the Order selected for replacement is no longer open, so there is nothing to replace\nnext: ask it as a follow-up: cafe ask --thread ${prior.threadId} "<question>"`);
       const openElsewhere = !open && isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId);
       if (p.kind === "notice" && !p.replaceOrderId && (open || openElsewhere)) {
         const state = open ? "is still open" : "may still be open on its originating Host";

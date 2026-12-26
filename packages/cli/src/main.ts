@@ -99,7 +99,9 @@ if (!invalidCommand) program.parseAsync(argv, { from: "user" }).catch((err) => {
   if (err instanceof AskSubmittedError) err = err.cause;
   if (err instanceof CliError || err instanceof RpcError || err instanceof ConfigValidationError) {
     const json = WANTS_JSON || jsonOut();
-    const message = json || err instanceof PlainCliError || err instanceof CafeFileError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
+    let message = json || err instanceof PlainCliError || err instanceof CafeFileError ? err.message : formatApiError({ error: err.code, message: err.message }, 0);
+    // Whoever refuses a value need not know the command it came from; its help is the step that always exists.
+    if ((err.code === "bad_request" || err.code === "not_found") && !splitNext(message).next) message += `\nnext: ${commandPath(argv)} --help`;
     const linkedWork = err instanceof CliError ? err.linkedWork : undefined;
     const advice = json ? [] : cancelLinkedWorkLines(linkedWork);
     return fail(err.code, message, { issues: "issues" in err ? err.issues : undefined, receipt, linkedWork, hint: advice.join("\n") });

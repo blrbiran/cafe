@@ -314,7 +314,13 @@ it("start, stop and sync take a team's name from any directory; a member's name 
   };
   expect(await stop(elsewhere, "lab")).toEqual({ status: 0, body: { team: "lab", rosterDir: lab, stopped: 0, members: [], stillOnline: [], leftover: [] } });
   expect((await stop(elsewhere, "lab", "nobody")).body.message).toContain("unknown member(s): nobody; roster: orch, ops");
-  expect((await stop(elsewhere, "nothing")).body.error).toBe("no_roster");
+  // #555: a name nobody knows is answered as that name, not as "this directory has no roster".
+  for (const verb of ["stop", "start", "sync"]) {
+    const r = await run(elsewhere, d.home, d.addr, "--json", "team", verb, "nothing");
+    expect(r.status).toBe(1);
+    expect(JSON.parse(r.stdout)).toMatchObject({ error: "not_found", message: expect.stringMatching(/^no team nothing was synced on this machine.*known teams: (lab, ops|ops, lab)$/), next: expect.stringContaining("cafe team status --all") });
+  }
+  expect(JSON.parse((await run(elsewhere, d.home, d.addr, "--json", "team", "stop")).stdout).error).toBe("no_roster");
   // In lab's directory `ops` is lab's member; in any other it is the team.
   expect((await stop(lab, "ops")).body.team).toBe("lab");
   expect((await stop(lab, "lab")).body.team).toBe("lab");

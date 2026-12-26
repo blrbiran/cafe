@@ -41,6 +41,8 @@ it.each([
   ["bad_request", ["host", "address", "pc1"]],
   ["bad_request", ["host", "address", "pc1", "1.2.3.4:4777", "--clear"]],
   ["bad_request", ["team", "paths", ".", "--stale"]],
+  ["bad_request", ["search", ""]],
+  ["bad_request", ["search", "   "]],
 ] as const)("%s: cafe %j says which command's help to read, before it does anything", async (error, args) => {
   const r = await runner()(...args);
   expect(r).toMatchObject({ status: 1, error, next: expect.stringMatching(/^cafe [a-z -]+ --help$/) });

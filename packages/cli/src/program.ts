@@ -25,7 +25,7 @@ import { registerMaintenance } from "./groups/maintenance.ts";
 /** Values a person may leave empty on purpose: a setting, and the free text of an identity. */
 const MAY_BE_EMPTY = new Set(["value", "description", "tags", "scope"]);
 /** A message made of words: its command says what is missing. */
-const MESSAGE = new Set(["body", "text"]);
+const MESSAGE = "body";
 
 /**
  * An empty name, ID or option is most often an unset shell variable. An empty argument became a path
@@ -36,7 +36,7 @@ function assertNothingBlank(action: Command): void {
   const refuse = (what: string) => { throw usageError(action, `${what} must not be empty`); };
   const blank = (value: unknown): boolean => typeof value === "string" ? !value.trim() : Array.isArray(value) && value.some(blank);
   action.registeredArguments.forEach((argument, i) => {
-    if (!MAY_BE_EMPTY.has(argument.name()) && !MESSAGE.has(argument.name()) && blank(action.processedArgs[i])) refuse(`<${argument.name()}>`);
+    if (!MAY_BE_EMPTY.has(argument.name()) && argument.name() !== MESSAGE && blank(action.processedArgs[i])) refuse(`<${argument.name()}>`);
   });
   for (const option of action.options) {
     const name = option.attributeName();
