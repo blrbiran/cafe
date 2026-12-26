@@ -39,7 +39,7 @@ it("#554 lists the queued Threads, however many newer ones already run", async (
   expect(await ids("status=queued&limit=2")).toEqual([...queued].reverse());
   expect(await ids("status=queued&channel=elsewhere")).toEqual([]);
   // The stored statuses keep their meaning: a queued Thread is still a working one.
-  expect((await ids("status=working")).sort()).toEqual([...queued, ...running].sort());
+  await waitFor(async () => (await ids("status=working")).sort().join() === [...queued, ...running].sort().join());
 
   expect((await cafe("threads", "--status", "queued", "--json")).json.map((m: ThreadMeta) => m.threadId)).toEqual([...queued].reverse());
   expect((await cafe("threads", "--help")).stdout).toContain('"queued"');

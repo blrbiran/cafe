@@ -1,5 +1,6 @@
 import { useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
+import { agentKey, workChannel } from "@cafe/protocol/names";
 import { api } from "./api.ts";
 import { chooseChannel, hubLinkOf, refreshStore, useStore } from "./store.ts";
 import { bucketOf } from "./outcome.ts";
@@ -103,7 +104,7 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
  * The menu opens on right-click (or the keyboard context-menu keys); a visible ⋯ button
  * would land on a second grid row and clutter the compact list.
  */
-function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonRecord[]; navChannel: string }) {
+function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [err, setErr] = useState<string>();
@@ -129,10 +130,10 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
     const v = prompt(t.settingsAliasPh);
     if (v?.trim()) void act(() => api.aliasAgent(a.address, v.trim()));
   };
-  // #259, #564: the row opens this Agent's conversations where it works, not in the channel that
+  // #259, #564, #569: the row opens this Agent's conversations where it works, not in the channel that
   // happens to be open (there it often has none). The ⋯ trigger inside stops propagation so the menu is not a link
   // click. Right-click / Shift+F10 still opens the same menu.
-  const href = hashFor({ page: "feed", filter: "all", channel: a.teamChannel ?? a.channels?.[0] ?? navChannel, agent: a.agentId });
+  const href = hashFor({ page: "feed", filter: "all", channel: workChannel(a), agent: agentKey(a.address) });
   const label = agentLabel(a, daemons);
   return (
     <a
@@ -396,7 +397,7 @@ export function Shell({
               {rail.length === 0 && <div className="hint px-2 py-1">{t.agentsEmpty}</div>}
               {rail.map((g) => g.kind === "team"
                 ? <NavTeam key={g.key} group={g} daemons={daemons} t={t} />
-                : <NavAgent key={g.members[0].agentId} a={g.members[0]} daemons={daemons} navChannel={navChannel} />)}
+                : <NavAgent key={g.members[0].agentId} a={g.members[0]} daemons={daemons} />)}
               <a className="nav-sublink" href={withChannel({ page: "agents" }, navChannel)} aria-current={current === "agents" ? "page" : undefined}>
                 <span>{t.agentsAll}</span>
                 <span aria-hidden="true">→</span>

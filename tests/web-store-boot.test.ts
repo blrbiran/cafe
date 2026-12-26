@@ -54,6 +54,7 @@ interface FetchPlan {
   history?: (after: string) => { events: ThreadEnvelope[]; gap: boolean } | Promise<{ events: ThreadEnvelope[]; gap: boolean }>;
   gateSnapshot?: Promise<void>;
   snapshot?: () => Partial<SnapshotView>;
+  older?: ThreadMeta[];
 }
 
 function mockWorld(plan: FetchPlan = {}) {
@@ -70,7 +71,7 @@ function mockWorld(plan: FetchPlan = {}) {
     } else if (p.startsWith("/api/events/history")) {
       const after = decodeURIComponent(p.split("after=")[1] ?? "");
       body = plan.history ? await plan.history(after) : { events: [], gap: false };
-    }
+    } else if (p.startsWith("/api/threads?")) body = plan.older ?? [];
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   }));
   return calls;
@@ -357,5 +358,22 @@ describe("web boot and reconnect gap (#319)", () => {
     expect(seen).toEqual(["e1"]);
     expect(store.getState().lastEventId).toBe("e9");
     expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1", "e9"]);
+  });
+});
+
+describe("an Agent's list, live (#569)", () => {
+  it("shows the newest copy of an older conversation, once, and keeps what only the projection knew", async () => {
+    const by = (id: string, at: number, over = {}) => ({ ...meta(id, at), from: { id: "cli:1", address: "cli@h", host: "h" }, replies: [{ agentId: "a", address: "dev#1@h", text: "ok", at }], ...over }) as ThreadMeta;
+    mockWorld({ snapshot: () => ({ threads: Array.from({ length: 200 }, (_, i) => meta(`n${i}`, 9000 - i)) }), older: [by("old", 10, { delegatedChildren: 2 }), by("older", 5)] });
+    const store = await import("../packages/web/src/store.ts");
+    store.syncList("default", "dev@h");
+    store.start();
+    await settle();
+    const list = () => store.agentThreads("dev@h", store.getState().threads, store.getState().agentList);
+    expect(list().map((t) => t.threadId)).toEqual(["old", "older"]);
+    // The Agent's last turn goes on: the event carries the conversation without its derived counts.
+    FakeSocket.instances[0]!.notify("thread/event", { env: envelope("e1", 10_000), meta: by("old", 10, { status: "working" }) });
+    expect(list().map((t) => [t.threadId, t.status])).toEqual([["old", "working"], ["older", "done"]]);
+    expect(list()[0]!.delegatedChildren).toBe(2);
   });
 });

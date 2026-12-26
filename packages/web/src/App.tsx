@@ -4,7 +4,7 @@ import { TokenGate } from "./ui/TokenGate.tsx";
 import { PlainHttpBanner } from "./ui/Security.tsx";
 import { Shell } from "./Shell.tsx";
 import { channelOfRoute, hashFor, navigate, useRoute, canonicalizeRoute } from "./route.ts";
-import { closeThread, openThread, syncChannel, useStore } from "./store.ts";
+import { closeThread, openThread, syncList, useStore } from "./store.ts";
 import { useT } from "./i18n.ts";
 import { FeedPage } from "./pages/Feed.tsx";
 import { ConversationPage } from "./pages/Conversation.tsx";
@@ -47,13 +47,14 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const threadId = route.page === "thread" ? route.threadId : undefined;
   const from = route.page === "thread" ? (route.from ?? "all") : "all";
+  const agent = route.page === "feed" || route.page === "thread" ? route.agent : undefined;
   // #119: the channel is workspace-wide, so every page reads it from the URL (feed/thread query or
   // the #/channel/<name>/<page> prefix) and keeps the store in step.
   const channel = channelOfRoute(window.location.hash);
 
   useEffect(() => {
-    syncChannel(channel);
-  }, [route.page, channel]);
+    syncList(channel, agent);
+  }, [route.page, channel, agent]);
   // #119 criterion 1 (round 47): a Thread belongs to one channel. A bare link or a search hit from
   // another channel used to leave the rail (and the Feed behind the drawer) on the old channel, so
   // the page said "#default" over a #teamlab Thread. Once the Thread is loaded, its channel becomes
@@ -89,7 +90,7 @@ export function App() {
 
   const closeDetail = () => {
     const id = threadId;
-    navigate({ page: "feed", filter: from, channel });
+    navigate({ page: "feed", filter: from, channel, agent });
     // Put focus back on the card that opened the drawer.
     if (id) setTimeout(() => document.querySelector<HTMLElement>(`[data-thread-id="${id}"]`)?.focus(), 0);
   };
@@ -116,7 +117,7 @@ export function App() {
       return () => window.removeEventListener("keydown", onKey);
     }
     return;
-  }, [settingsOpen, threadId, from]);
+  }, [settingsOpen, threadId, from, channel, agent]);
 
   if (needsToken) return <TokenGate />;
 
@@ -174,9 +175,9 @@ export function App() {
       ) : route.page === "teams" ? (
         <TeamsPage />
       ) : route.page === "thread" ? (
-        <FeedPage filter={from} channel={channel} />
+        <FeedPage filter={from} channel={channel} agent={agent} />
       ) : (
-        <FeedPage filter={route.filter} channel={route.channel} {...(route.agent ? { agent: route.agent } : {})} />
+        <FeedPage filter={route.filter} channel={route.channel} agent={agent} />
       )}
     </Shell>
   );

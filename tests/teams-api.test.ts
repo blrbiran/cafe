@@ -179,7 +179,7 @@ describe("team records and team addressing", () => {
         file: `/nonexistent/NEWER${i}.jsonl`, turns: 1, replies: [], declines: [],
       } as never);
     }
-    expect(d.daemon.store.threads.listIn("myteam", 200).some((m) => m.threadId === old.threadId)).toBe(false);
+    expect(d.daemon.store.threads.list(200, { channel: "myteam" }).some((m) => m.threadId === old.threadId)).toBe(false);
     const r = d.daemon.pruneTeams({ dryRun: true });
     expect(r.wouldPurge).toEqual([]);
     expect(r.skipped[0]?.reason).toMatch(/open Thread/);

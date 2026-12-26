@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isOpenStatus as openStatus } from "./status.ts";
-import { isOrchestratorDuty, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
+import { isOrchestratorDuty, isPersonId, isQueued, recordedAddresses, SUBTHREAD_REPLY_CHARS } from "./thread-facts.ts";
 import { ADDRESS_LABEL_SOURCE, CHANNEL_NAME_SOURCE, channelWithoutHash } from "./names.ts";
 export { linkedChildOutcome } from "./status.ts";
 export * from "./thread-facts.ts";
@@ -1319,31 +1319,6 @@ export type TaskStatus = z.infer<typeof TaskStatus>;
 export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden", "unanswered"]);
 export type TargetState = z.infer<typeof TargetState>;
 
-/**
- * #255: participants of a whole Thread across every turn. `ThreadMeta.replies`/`declines` describe
- * the latest Order only, so the index is rebuilt from the journal: each turn's asker plus who
- * replied or declined in that turn. Bounded by `caps` so a pathological Thread cannot flood the set.
- */
-export function threadParticipantsFromEvents(events: readonly { event: unknown }[], caps = { replies: 500, declines: 500 }): string[] {
-  const ids = new Set<string>();
-  let replies = 0;
-  let declines = 0;
-  for (const { event } of events) {
-    const ev = event as { type?: string; order?: { from?: { id?: string } }; agentId?: string };
-    if (ev.type === "order.created" || ev.type === "order.replaced") {
-      const from = ev.order?.from?.id;
-      if (from) ids.add(from);
-    } else if (ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") {
-      if (replies++ >= caps.replies) continue;
-      if (ev.agentId) ids.add(ev.agentId);
-    } else if (ev.type === "order.declined") {
-      if (declines++ >= caps.declines) continue;
-      if (ev.agentId) ids.add(ev.agentId);
-    }
-  }
-  return [...ids];
-}
-
 export const ThreadMeta = z.object({
   threadId: z.string(),
   orderId: z.string(),
@@ -1643,7 +1618,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3 (r49): any asker waits for the report, a person or an Agent. Human-only made sense
   // while a report could only reach a person; since v4-22 it reaches an Agent too.
-  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
+  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !isPersonId(child.from.id));
   return agentCreatedWork ? "awaiting_report" : "done";
 }
 
@@ -1668,7 +1643,7 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   // Round 120 (#304): the producer declared that this run has no result yet.
   if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3: the same for any asker (see projectTaskStatus).
-  const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !child.from.id.startsWith("cli:");
+  const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !isPersonId(child.from.id);
   const latestAgentCreatedWork = latestTurn.some(isAgentCreatedWork);
   const earlierUnreportedWork = parent.finalReplyAt === undefined && linked.some((child) => child.parentOrderId !== parent.orderId && isAgentCreatedWork(child));
   return latestAgentCreatedWork || earlierUnreportedWork ? "awaiting_report" : "done";

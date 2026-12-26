@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { threadParticipantsFromEvents, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { openStore } from "./harness/store.ts";
 
@@ -86,7 +86,7 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
       store.putThread(thread("t1", { replies, status: "done", lastActivityAt: at + 1 }));
       expect(participantDelete(statements), "an unchanged set must not be rewritten").toBe(0);
     } finally { restore(); }
-    expect(store.threads.listByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.list(200, { agent: "a@solo" }).map((t) => t.threadId)).toEqual(["t1"]);
   });
 
   it("writes only the difference when the participant set changes", () => {
@@ -94,47 +94,12 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
     const base = [{ agentId: "a", address: "a@solo", text: "x", at }];
     store.putThread(thread("t1", { replies: base }));
     store.putThread(thread("t1", { replies: [...base, { agentId: "b", address: "b@solo", text: "y", at }] }));
-    expect(store.threads.listByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
-    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.list(200, { agent: "a@solo" }).map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.list(200, { agent: "b@solo" }).map((t) => t.threadId)).toEqual(["t1"]);
     // And removing a participant drops it.
     store.putThread(thread("t1", { replies: [{ agentId: "b", address: "b@solo", text: "y", at }] }));
-    expect(store.threads.listByParticipant("a")).toHaveLength(0);
-    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
-  });
-
-  it("keeps the index equal to the journal-derived participant set after the backfill", () => {
-    // The index is written from `threadParticipants(meta)`, which describes the CURRENT turn only;
-    // the journal-derived oracle spans every turn. They are deliberately different until
-    // `backfillParticipants()` has folded the older turns in — that is what makes the steady-state
-    // write cheap. So the contract is: the live write covers the current turn, and the backfill
-    // reconciles the rest.
-    const store = fresh();
-    const file = store.threadFile("t1", at);
-    // The Thread row must exist before its events, or the backfill would have nothing to reconcile.
-    store.putThread(thread("t1", { orderId: "o1" }));
-    const events: ThreadEnvelope[] = [
-      { eventId: "e0", threadId: "t1", orderId: "o1", host: "solo", at, event: { type: "order.created", order: { orderId: "o1", threadId: "t1", from: { id: "asker", address: "cli@solo", host: "solo" }, body: "q", kind: "order", turn: 1, createdAt: at, chain: [], depth: 0, history: [] } } },
-      { eventId: "e1", threadId: "t1", orderId: "o1", host: "solo", at: at + 1, event: { type: "order.replied", agentId: "a", text: "answer", final: true } },
-      // A second turn with a different asker and a different replier.
-      { eventId: "e2", threadId: "t1", orderId: "o2", host: "solo", at: at + 2, event: { type: "order.created", order: { orderId: "o2", threadId: "t1", from: { id: "asker2", address: "cli2@solo", host: "solo" }, body: "follow-up", kind: "order", turn: 2, createdAt: at + 2, chain: [], depth: 0, history: [] } } },
-      { eventId: "e3", threadId: "t1", orderId: "o2", host: "solo", at: at + 3, event: { type: "order.replied", agentId: "b", text: "second", final: true } },
-    ];
-    for (const env of events) store.appendEvent(file, env);
-    // The live write covers the current meta only: the Thread's `from` and turn 2's replier, not
-    // turn 1's replier `a` and not the second turn's asker `asker2` (an asker lives on the Order).
-    store.putThread(thread("t1", {
-      orderId: "o2", turns: 2,
-      replies: [{ agentId: "b", address: "b@solo", text: "second", at: at + 3 }],
-    }));
-    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
-    expect(store.threads.listByParticipant("a")).toHaveLength(0);
-    expect(store.threads.listByParticipant("asker2")).toHaveLength(0);
-    // After it, the index matches the whole-journal oracle.
-    store.backfillParticipants((f) => store.readEvents(f));
-    for (const id of ["asker", "a", "asker2", "b"]) {
-      expect(store.threads.listByParticipant(id).map((t) => t.threadId), id).toEqual(["t1"]);
-    }
-    expect(new Set(threadParticipantsFromEvents(events))).toEqual(new Set(["asker", "a", "asker2", "b"]));
+    expect(store.threads.list(200, { agent: "a@solo" })).toHaveLength(0);
+    expect(store.threads.list(200, { agent: "b@solo" }).map((t) => t.threadId)).toEqual(["t1"]);
   });
 });
 

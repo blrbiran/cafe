@@ -1,4 +1,5 @@
 import type { TargetState, ThreadEventBody, ThreadMeta, WaitingFor } from "./index.ts";
+import { agentKey } from "./names.ts";
 import { isOpenStatus } from "./status.ts";
 
 // What a Thread or an event says, as plain functions. The Web page loads this module, so it must not
@@ -36,17 +37,24 @@ export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody,
 }
 
 /**
- * #255: every Agent that took part in a Thread — who asked, who was targeted, who replied or
- * declined. Pure and derived, so the store's participant index and the Web filter agree.
+ * Every Agent a Thread was given to or that asked in it, by `agentKey`: whatever became of it, in any
+ * turn (Round 198, #569). The store's index and the Web's list both use it. A person is no Agent: a
+ * question from a Codex shell is `codex@host`, like an Agent of that name.
  */
-export function threadParticipants(meta: Pick<ThreadMeta, "from" | "replies" | "declines">): string[] {
-  const ids = new Set<string>();
-  if (meta.from?.id) ids.add(meta.from.id);
-  // A target is only a routing candidate; it may never have answered. Participation means the
-  // Agent actually replied or declined (the issue's "initiated or replied, including decline").
-  for (const reply of meta.replies ?? []) if (reply.agentId) ids.add(reply.agentId);
-  for (const decline of meta.declines ?? []) if (decline.agentId) ids.add(decline.agentId);
-  return [...ids];
+export function threadAgents(meta: Pick<ThreadMeta, "from" | "origin" | "via"> & Parameters<typeof recordedAddresses>[0]): string[] {
+  const asker = askingAgent(meta);
+  return [...new Set([...recordedAddresses(meta).values(), ...(asker ? [asker.address] : [])].map(agentKey))];
+}
+
+/** The Agent that asked: the sender, or the one whose shell ran `cafe ask` (`via`). Nothing when a person did. */
+export function askingAgent(o: { from: { id: string; address: string }; origin?: string | undefined; via?: { id?: string | undefined; address: string } | undefined }): { id: string; address: string } | undefined {
+  if (o.origin === "agent" && o.via?.id) return { id: o.via.id, address: o.via.address };
+  return o.from?.id && o.from.address && !isPersonId(o.from.id) ? o.from : undefined;
+}
+
+/** Whether an asker is a person's surface (CLI, Web) and not a registered Agent. */
+export function isPersonId(id: string): boolean {
+  return id.startsWith("cli:");
 }
 
 const working = (t: { state: TargetState; startedAt?: number }) => t.state === "acked" && t.startedAt !== undefined;

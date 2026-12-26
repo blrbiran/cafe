@@ -81,7 +81,7 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 197 — 一件工作只有一个子会话，两个需求可以同时做
+### Round 198 — 点一个 agent 就看到它的全部会话
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
 
@@ -89,37 +89,32 @@ The rules live in one file per subject, each with its decisions and the traps al
 2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
 3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
 
-npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。源码是协议 **14**（本轮从 13 升上来）、schema 15。未修改外部台账。
+npm 上是 0.3.0（协议 11、schema 15），Round 187 到本轮的改动都不在其中。源码是协议 14、schema 15，本轮都没变。未修改外部台账。
 
-**本轮改了什么。** 台账 #554–#568 从用户角度重新设计，不逐条打补丁。维护者批准了 Q173–Q178。
+**本轮改了什么。** 起因是 #569，查下来是同一处设计的八个问题。规格：[`agent-conversations`](../superpowers/specs/2026-12-26-cafe-agent-conversations-design.md)。
 
-- **一件工作一个子会话。** 重试、评审后修改、换人都是同一个子会话的下一轮，后来的请求也能接着用它。接手的成员看得到前面的完整历史（以前团队里会过滤掉别人的答复，Q174）。重新派活之后要重新汇报，不会因为旧汇报显示已完成。规格：[`one-child-per-requirement`](../superpowers/specs/2026-12-26-cafe-one-child-per-requirement-design.md)。
-- **独立的新需求**在有空闲、有自己目录的开发成员时马上开始，否则排队；同时做的改动合并后要再测一次。
-- **目录占用看终端进程是否还在。** 删掉了残留预留和 `release-tui`。规格：[`directory-in-use`](../superpowers/specs/2026-12-26-cafe-directory-in-use-design.md)。
-- **状态只有一种说法。** 卡片、搜索、子任务和会话页都写明谁在处理、谁在排队；CLI 同样。
-- **会话页重排。** 状态只出现一次，回答区只放真正的回答，子任务折叠、有问题时自动展开。1 轮 7 个子任务的页面在 1600×1000 下从 6,916 px 降到 1,299 px，第一条回答的位置从 1,494 px 提到 419 px。
-- 查找和筛选：`cafe threads --status queued`、按完整会话或 Order 编号搜索、`cafe agents` 显示团队、未知团队名和非法参数都有下一步、左侧栏点团队或 agent 进入它的频道。
+- **按名字找 agent，不按会话编号。** 以前 agent 重开一次就换编号，列表随之变空。旧索引在启动时自动换成名字，不升 schema，所以更新失败仍能自动退回 0.3.0。
+- **交给它的都算它的会话**：还没回答的、别人后来接手的也在。
+- **网页的 agent 列表有自己的翻页位置**，较早的会话自动加载；清掉过滤后，频道列表不会漏会话；打开再关上会话，过滤还在。
+- **人问一个指定的 agent，问题进它工作的频道。** 以前从 Agents 页提问，团队成员的问题会落到 `#default`。agent 自己发出的问题仍在它自己的频道，从它的 shell 里用 `cafe ask` 发的现在也一样（以前进 `#default`）。
 
-规则在 [`rules/orders.md`](rules/orders.md)、[`rules/teams.md`](rules/teams.md) 和 [`rules/clients.md`](rules/clients.md)。
+规则在 [`rules/clients.md`](rules/clients.md) 和 [`rules/teams.md`](rules/teams.md)。
 
 **请维护者审核（已按我的建议做完）。**
 
-- 会话页没有先给原型看就实现了。
-- `cafe team status` 去掉了失败和完成的累计数；接口里的 `failedThreads`、`doneThreads` 保留，现在只有接口使用者会读到。
-- 升级那一刻正在进行的转派追问可能要重发一次。
+- Q179：地址从 `?agent=<编号>` 改成 `?agent=dev@mac`；旧链接打开的是不过滤的列表。
+- Q180：没人回答就结束的会话，也列在被问的 agent 名下。
+- Q181：没有团队、但加入了自定义频道的 agent，`cafe ask --to` 不写频道时，问题从 `#default` 改到它的第一个频道。
 
 **验证。**
 
-- 真实付费模型（pi 默认模型）：两个独立需求由两个开发成员同时完成；每个都有一次评审不通过，修改和合并都留在原来的子会话里；合并后的测试通过，两份汇报都到了。中途重启 daemon，4 个成员都回来。评审原来会新开会话，补了一句团队约定后再跑一次，第二次评审留在了原会话。没有取得花费金额。
-- 独立代码评审 13 条：5 个中等问题全部修了，8 个低危问题修了 5 条。上面的付费运行在这些修正之前；修正之后又付费跑了一个需求：开发、评审通过、合并、汇报都正常，合并留在原来的子会话里。这次评审一次就通过，所以修正后没有再验证“不通过再修改”。
-- 全量 3420 通过、4 跳过、0 失败。类型检查、路由 74/74、Web 检查和构建、发布冒烟（含 pi 1.12.0、oh-my-pi 19.4.1）、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。会话页用无头 Chromium 在四种宽度下看过，数据是模拟的。
-- 没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
+- 规格和代码各有一次独立评审。代码评审没有高危问题，2 个中等和 5 个低危问题全部修了：重连后旧状态盖住新状态、agent 在 shell 里用 `cafe ask` 提的问题被当成人问的、长时间断线后列表中间缺一段等。
+- 无头 Chromium 在临时 Home 里走过一遍（代码评审修正之前）：不同频道点 agent、重开后的 agent、正在处理的会话、接手、关闭会话后过滤还在、清掉过滤再翻页（214 条一条不漏）、从 Agents 页提问。修正部分由新增的网页测试覆盖。
+- 全量 3437 通过、4 跳过、3 失败。两条是帮助文本快照和注释位置，已修，相关测试重跑通过；另一条 `clarification-direct` 单独重跑通过，以前也间歇失败过。修完后没有在本机再跑一次全量，由 CI 跑。
+- 类型检查、路由 74/74、Web 检查和构建、发布冒烟（含 pi 1.12.0、oh-my-pi 19.4.1）、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。本机那次第一回撞上 macOS 占用的 49152 端口，已把脚本的随机端口范围收小。
+- 没有跑付费真跑：本轮不涉及模型行为。没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
 
-**评审里没有处理的低危项。**
-
-- 从 shell 用 `cafe ask --delegate --thread` 派的下一轮按“人问的”处理，不会要求前门再汇报一次；答案在子会话里。
-- 没有取到启动时间的终端，如果进程号后来被别的程序用了，目录会多占一会儿，直到那个程序退出。
-- 前门换了身份（丢失会话记录后重新加入）时，只写子会话编号可能找不到原来的父请求，要写明父请求编号。
+**已知限度。** 一个会话最多记住 32 个较早轮次的参与者。本轮之前就被别人接手的会话，前一位成员只在记录里还留着他的地址时才会列出。
 
 **需要人处理。**
 
@@ -130,25 +125,11 @@ npm 上是 0.3.0（协议 11），Round 187 到本轮的改动都不在其中。
 **给台账维护者（只读，以下是建议）。**
 
 ```text
-#554｜复验后关闭。cafe threads --status queued 可用，非法值会列出有效值；cafe thread 写明“排队中，由谁自动开始”，排队的临时回复标 queued。
-#555｜复验后关闭。未知团队名会被点名，并给出下一步。
-#556｜决定不改，关闭。只在人为拼出成员环境、又没有 agent 祖先进程时出现；多列一个进程没有危害，Cafe 也不会去结束它。
-#557｜复验后关闭。cafe agents 显示所属团队，--json 不变。
-#558｜改判据后复验关闭。新判据：终端没开着时，成员从终端改为后台（同目录）、换目录或移除，team sync 直接成功；终端还开着时，报 terminal_open，写明是哪个成员、哪个进程，关掉它再 sync 就成功。release-tui、paths --stale 和预留编号已经删除，原判据的“路径 B”作废。
-#559｜改判据后复验关闭。采用约定加原有机制：有空闲且有自己目录的开发成员时，独立需求立即派出，否则排队；合并后重新测试。真实付费模型已跑通两个需求并行。不做 Cafe 内置的需求条目、优先级和自动重试。
-#560｜复验后关闭。历史过滤已删除，接手的成员看得到前任的答复。原判据 1 里“广播和 collect all 保持过滤”作废：频道是范围，不是保密边界。
-#561｜按“决定不改”关闭。不加 owner、branch、base 字段：一件工作只有一个子会话，它的当前成员就是负责人，分支和提交写在答复里，换人后历史也在。
-#562｜改判据后关闭。派单不再要求前门知道提交号：让开发成员从当前主分支开始，并报告实际起点。只读前门不加 git 命令。合并由谁做不作规定。
-#563｜复验后关闭。列出的命令在非法输入时都有 next；release-tui 已删除，相应那条判据作废。
-#564｜改判据后复验关闭。点团队进入该团队频道的会话列表，点 agent 进入它的频道并按它过滤，空列表会说明过滤条件。不做“团队参与者过滤”：团队有自己的频道，按频道看就是这个团队的会话。
-#565｜改判据后复验关闭。重试留在原来的子会话，不再有第二个会话，所以不需要“重试关联”。cafe team status 不再显示累计失败数。运行日志路径没有加进会话页。
-#566｜复验后关闭。卡片写明谁在处理、谁在排队，多个目标都列出。
-#567｜复验后关闭。CLI 和网页都能用完整的会话编号或 Order 编号搜到会话，团队页的当前会话可以点击。
-#568｜改判据后复验关闭。新判据：1280×800 和 1600×1000 首屏能看到状态、接手人和第一条回答；子任务只在折叠区出现一次，失败或等人时自动展开；同一状态不重复。不再有抽屉和整页两套布局。
-#482、#552、#553｜台账里已关闭，没有新的建议。
+#569｜改判据后复验关闭。原判据里的地址 #/?agent=<agentId> 改为 #/?agent=<名字@主机>。新判据：在 #teamlab 页面点左侧没有团队的 agent，进入 #default 并只显示它的会话；它重开之后，以前的会话还在；它正在处理、还没回答的会话也在；别人接手的会话，两个人的列表里都有；打开一个会话再关上，过滤还在；清掉过滤再翻页，不漏会话；从 Agents 页向团队成员提问，问题进入它的团队频道。
+#554–#568｜台账里已关闭，没有新的建议。
 ```
 
-Earlier rounds (Round 196 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 197 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test
 
@@ -185,7 +166,7 @@ They are in the subject files listed in §4. Shell, test and tooling traps are i
 
 ## 9. Working with this user
 
-- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q172**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
+- They write in Chinese; answer in Chinese. They decide quickly when given numbered questions with a recommended answer (last used number: **Q181**). On 2026-11-24 night they approved the Web small fixes (#63/#74/#64) directly and asked that the session finish every non-blocking task, report review items at the end, and hand off; do not wait on them for anything that does not need a person. On 2026-11-20 they approved #20 Q1–Q4, #27 Q1–Q5 and #28 Q1–Q4 (Discord), accepted a brief stop for upgrades, deferred read-only tokens, and required that **large attachment contents never be put into an agent's context automatically**. On 2026-11-21 they asked for **one intuitive `/cafe` entry across Claude/pi/omp** and for the inconsistent group to be renamed: the Customer command is `/cafe` everywhere; the Claude plugin's session pause/resume moved to `/cafe-barista`.
 - New feature areas: go through the decisions first; small fixes go straight ahead. When they are away, follow the recommendations, keep going on what does not need them, and list the review items at the end.
 - Commit when asked (or at the end of an away batch they asked to hand off), with a stat or diff shown first; messages end with the Co-Authored-By line.
 - Restart their daemon yourself after daemon / web changes (section 8). Publishing to npm and changing their Claude / Codex config stay with them.

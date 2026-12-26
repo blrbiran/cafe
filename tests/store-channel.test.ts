@@ -42,7 +42,7 @@ describe("channel filtering in the store and HTTP API (v4-11)", () => {
     cleanup.push(() => c.close());
     const a = await c.ask({ body: "plain", to: "def" });
     await waitFor(() => d.daemon.store.threads.get(a.threadId) !== undefined, 5000);
-    const defaults = d.daemon.store.threads.listIn("default");
+    const defaults = d.daemon.store.threads.list(200, { channel: "default" });
     expect(defaults.map((m) => m.threadId)).toContain(a.threadId);
   });
 });

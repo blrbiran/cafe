@@ -28,7 +28,7 @@ program
   .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
   .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
   .addOption(new DependentOption("--delegate", "assign linked work under --parent-thread's current Order: a new piece for --to, or with --thread the next round of the piece in that linked Thread").conflicts("broadcast").needs("parentThread"))
-  .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
+  .option("--channel <name>", "message scope (default: this agent's home channel; from a person, the channel --to works in, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
   .addOption(new DependentOption("--replace", "with --thread: put this question in the place of the thread's still-open one, which is cancelled even if it has started; its files stay unless you attach others").needs("thread"))
   .option("--async", "return the thread id immediately")

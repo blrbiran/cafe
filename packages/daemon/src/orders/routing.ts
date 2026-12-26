@@ -1,4 +1,4 @@
-import type { RoutingDecision } from "@cafe/protocol";
+import { isPersonId, type RoutingDecision } from "@cafe/protocol";
 
 /**
  * Round 90 (#319 v7 C1): the pure decision builders behind `Daemon.route()`.
@@ -78,7 +78,7 @@ export function escalationDecision(input: {
   if (input.hasTo) return { targets: [], mode: "unicast", reason: "", router: "explicit", candidates: [] }; // caller handles explicit first
   const parent = input.parent;
   const rec = input.parentRecord;
-  if (parent && (parent.from.id.startsWith("cli:") || rec?.role === "customer")) {
+  if (parent && (isPersonId(parent.from.id) || rec?.role === "customer")) {
     return { targets: [], mode: "unicast", reason: "the requester is a person; ask for clarification in the original conversation", router: "explicit", candidates: [], failure: "parent_not_agent" };
   }
   if (rec && rec.role === "barista" && rec.status !== "offline") {

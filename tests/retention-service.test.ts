@@ -23,7 +23,6 @@ function deps(over: Partial<RetentionDeps> = {}) {
       threads: { all: () => [], exists: () => false },
       threadIdOfOrder: () => undefined,
       readEvents: () => [],
-      backfillParticipants: () => ({ completed: true, scanned: 0 }),
     },
     meta: () => undefined,
     addressOf: (id) => id,

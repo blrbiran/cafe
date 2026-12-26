@@ -649,7 +649,14 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // Round 93: the search index is a catch-up projection; resume it once the registry can name agents.
   daemon.store.startSearchCatchUp();
   daemon.retention.backfillSearchIndex();
-  daemon.retention.backfillParticipants();
+  // Round 198: Agent IDs in the index of who took part become names that outlive a session.
+  // A list for display: a failure must not keep the daemon down, and the next start tries again.
+  try {
+    const converted = daemon.store.convertParticipants((id, error) => log(`agents of Thread ${id} not indexed: ${error.message}`));
+    if (converted) log(`indexed the agents of ${converted} thread(s)`);
+  } catch (error) {
+    log(`agents of older threads not indexed: ${(error as Error).message}`);
+  }
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";

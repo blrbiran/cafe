@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { ThreadMeta } from "@cafe/protocol";
-import { threadParticipants } from "@cafe/protocol";
 import { hashFor, parseRoute } from "../packages/web/src/route.ts";
 
 // #255: a participant dimension (agent) and a canonical landing URL, alongside the existing
@@ -10,9 +8,10 @@ describe("participant route (#255)", () => {
     "#/",
     "#/?filter=active",
     "#/?filter=active&channel=teamlab",
-    "#/?channel=teamlab&agent=01ABCdef",
-    "#/?filter=expired&agent=01ABCdef",
+    "#/?channel=teamlab&agent=dev@mac.local",
+    "#/?filter=expired&agent=dev@mac.local",
     "#/threads/01THREAD?filter=answered&channel=ops",
+    "#/threads/01THREAD?channel=ops&agent=dev@mac",
     "#/agents",
     "#/teams",
   ];
@@ -24,44 +23,25 @@ describe("participant route (#255)", () => {
   // Legacy prefix shapes are accepted on input (old links, the #119 sidebar) but canonicalised by
   // hashFor, so only the shapes hashFor itself emits must round-trip exactly.
   it("canonicalises a legacy channel prefix into the Feed query", () => {
-    expect(parseRoute("#/feed/channel/shop?agent=01XYZ")).toMatchObject({ page: "feed", channel: "shop", agent: "01XYZ" });
+    expect(parseRoute("#/feed/channel/shop?agent=dev@mac")).toMatchObject({ page: "feed", channel: "shop", agent: "dev@mac" });
     expect(parseRoute("#/channel/teamlab/agents")).toMatchObject({ page: "agents" });
   });
 
   it("reads an agent from the query and ignores a malformed one", () => {
-    const r = parseRoute("#/?agent=01ABCdef&channel=ops");
-    expect(r).toMatchObject({ page: "feed", agent: "01ABCdef", channel: "ops" });
+    const r = parseRoute("#/?agent=dev@mac.local&channel=ops");
+    expect(r).toMatchObject({ page: "feed", agent: "dev@mac.local", channel: "ops" });
     expect(parseRoute("#/?agent=not a valid id")).not.toHaveProperty("agent");
+    expect(parseRoute("#/?agent=01SESSIONID")).not.toHaveProperty("agent");
+    // One session's Address names the Agent, whatever session it has now.
+    expect(parseRoute("#/?agent=dev%232%40mac")).toMatchObject({ agent: "dev@mac" });
   });
 
   it("keeps the channel when a participant view is deep-linked", () => {
-    expect(parseRoute("#/?channel=teamlab&agent=01ABCdef")).toMatchObject({ channel: "teamlab", agent: "01ABCdef" });
+    expect(parseRoute("#/?channel=teamlab&agent=dev@mac.local")).toMatchObject({ channel: "teamlab", agent: "dev@mac.local" });
   });
 
   it("gives the empty hash a canonical Feed route", () => {
     expect(parseRoute("")).toMatchObject({ page: "feed", filter: "all", channel: "default" });
     expect(hashFor(parseRoute(""))).toBe("#/");
-  });
-});
-
-describe("threadParticipants (#255)", () => {
-  it("unions who asked, who was targeted, who replied and who declined", () => {
-    const meta = {
-      from: { id: "asker", address: "cli@solo", host: "solo" },
-      targets: ["dev", "rev"],
-      replies: [{ agentId: "dev", address: "dev@solo", text: "ok", at: 1 }],
-      declines: [{ agentId: "rev", address: "rev@solo", reason: "not mine", at: 2 }],
-    } as unknown as ThreadMeta;
-    expect(threadParticipants(meta).sort()).toEqual(["asker", "dev", "rev"]);
-  });
-
-  it("counts a decline-only participant", () => {
-    const meta = {
-      from: { id: "asker", address: "cli@solo", host: "solo" },
-      targets: [],
-      replies: [],
-      declines: [{ agentId: "dev", address: "dev@solo", reason: "not mine", at: 2 }],
-    } as unknown as ThreadMeta;
-    expect(threadParticipants(meta)).toContain("dev");
   });
 });

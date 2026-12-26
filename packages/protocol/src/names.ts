@@ -40,6 +40,19 @@ export function isAddressLabel(value: string): boolean {
   return ADDRESS_LABEL.test(value);
 }
 
+/**
+ * Round 198 (#569): what an Agent is called across its sessions: its Address without the instance number
+ * (`dev#2@mac` → `dev@mac`). An Agent ID is one session; a new one gets a new ID and maybe a new number.
+ */
+export function agentKey(address: string): string {
+  return address.replace(/#\d+(?=@|$)/, "");
+}
+
+/** Round 198 (#569): the channel a person finds an Agent's work in, and where a question to it goes. */
+export function workChannel(a: Pick<AgentRecord, "teamChannel" | "channels">): string {
+  return a.teamChannel ?? a.channels?.[0] ?? "default";
+}
+
 /** The machine name a hostname gives: usable in an address and, label by label, in a certificate. */
 export function hostSlug(hostname: string): string {
   return hostname.replace(/\.local$/, "").replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60)

@@ -11,11 +11,11 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { DEFAULT_THREAD_PAGE, hasStatus, MAX_CLIENT_FRAME_BYTES, Methods, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_THREAD_PAGE, hasStatus, MAX_CLIENT_FRAME_BYTES, Methods, parseAddress, parseUnsignedInteger, PROTOCOL_VERSION, relayUnverified, rosterDriftSummary, sameJson, unresolvedAcceptedReply, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { readCafeFile, readTeamRoster } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
-import { channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
+import { agentKey, channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
 import { resumeOptions, syncRequired } from "./supervisor.ts";
@@ -1029,19 +1029,17 @@ const ROUTES: Route[] = [
         ...(viewerKey ? { answerable: daemon.answerableChildren(children, viewerKey) } : {}),
       });
     }
-    // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
+    // #255, #569: an Agent's conversations, found by its name in every session it had.
     const agent = url.searchParams.get("agent");
-    if (agent !== null && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(agent)) throw new RpcError("bad_request", "agent must be an Agent ID");
+    if (agent !== null && !parseAddress(agent)?.host) throw new RpcError("bad_request", "agent must be an Address such as dev@mac");
     // The table knows the stored status only: a queued Order is stored as working.
     const stored = status === "queued" ? "working" : status;
-    const page = (at?: number, id?: string) => agent
-      ? daemon.store.threads.listByParticipant(agent, limit, at, id)
-      : channel ? daemon.store.threads.listIn(channel, limit, stored, at, id) : daemon.store.threads.list(limit, stored, at, id);
+    const page = (at?: number, id?: string) => daemon.store.threads.list(limit, { status: stored, channel, agent: agent ? agentKey(agent) : undefined, before: at, beforeId: id });
     // What the table cannot filter is dropped here, so read on until the page is full: a short page means the end.
     const found: ThreadMeta[] = [];
     let rows = page(before, beforeId);
     for (;;) {
-      const wanted = rows.filter((r) => (!channel || (r.channel ?? "default") === channel) && (!status || hasStatus(r, status)));
+      const wanted = rows.filter((r) => !status || hasStatus(r, status));
       // v4-20: a copy waiting on an offline owner is not "working" here, which only the projection knows.
       const projected = await daemon.projectTaskMetas(wanted);
       found.push(...(status ? projected.filter((r) => hasStatus(r, status) && !r.mirror) : projected));

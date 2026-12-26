@@ -7,7 +7,6 @@ export interface RetentionStore {
   threads: { all(): ThreadMeta[]; exists(threadId: string): boolean };
   threadIdOfOrder(orderId: string): string | undefined;
   readEvents(file: string): ThreadEnvelope[];
-  backfillParticipants(readEvents: (file: string) => { event: unknown }[]): { completed: boolean; scanned: number };
 }
 
 export type SearchResult = { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] };
@@ -33,7 +32,7 @@ export interface RetentionDeps {
 
 /**
  * Round 92 (#319 v9 S2, split per review I1): search over questions and answers, the background
- * search/participant backfills, and the daily prune timer. Deleting a Thread stays on the Daemon,
+ * search backfill, and the daily prune timer. Deleting a Thread stays on the Daemon,
  * which owns the open-Order check, the meta cache and the mirror marks; this service only schedules
  * it. Owns the backfill's batch timer, so `stop()` ends the chain (review M1).
  */
@@ -186,19 +185,6 @@ export class Retention {
     }
     fill(scanned, false);
     return out;
-  }
-
-  /**
-   * #255: fill the participant index for Threads written before it existed. Runs in the background
-   * like the search backfill, is resumable, and uses the journal so every turn's asker counts.
-   */
-  backfillParticipants(): void {
-    try {
-      const { completed, scanned } = this.deps.store.backfillParticipants((file) => this.deps.store.readEvents(file));
-      if (scanned) this.deps.log(`indexed participants for ${scanned} thread(s)${completed ? "" : " (continuing next start)"}`);
-    } catch (err) {
-      this.deps.log(`participant backfill failed: ${(err as Error).message}`);
-    }
   }
 
   /**

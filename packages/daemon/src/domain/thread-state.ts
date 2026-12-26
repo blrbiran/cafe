@@ -1,4 +1,4 @@
-import { eventRoute, MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { askingAgent, eventRoute, MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
 import { pushBounded } from "../bounded.ts";
 import { reportPreview } from "./thread-view.ts";
 
@@ -102,6 +102,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     if (ev.order.turn < meta.turns) return;
     if (ev.order.orderId !== meta.orderId || meta.turns === 0) {
       const firstTurn = meta.turns === 0;
+      const askers = [askingAgent(meta), askingAgent(ev.order)];
       // Round 193: an edit of the question the title shows moves the title with it.
       const editsTitle = ev.type === "order.replaced" && ev.previousOrderId === meta.orderId && meta.summaryTurn === meta.turns;
       meta.orderId = ev.order.orderId;
@@ -136,6 +137,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
         // Refresh the position of a party seen again, so the bound evicts the least recent first.
         for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
+        // Round 198: Agents that asked took part too; `from` stays the first turn's, `via` is the latest one's.
+        for (const asker of askers) if (asker && asker.id !== meta.from.id) { earlier.delete(asker.id); earlier.set(asker.id, asker.address); }
         const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
         if (kept.length) meta.earlierAddresses = kept;
       }

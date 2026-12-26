@@ -87,7 +87,7 @@ describe("web store channel switch and pagination (v4-11)", () => {
       }),
     );
     const store = await import("../packages/web/src/store.ts");
-    store.syncChannel("team");
+    store.syncList("team");
     await store.refreshStore();
     expect(store.getState().channel).toBe("team");
     expect(store.getState().channels).toEqual([]);
