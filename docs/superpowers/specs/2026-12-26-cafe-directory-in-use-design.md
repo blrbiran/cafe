@@ -20,21 +20,24 @@ Nobody confirms anything. A pi that never joined Cafe is not a member; Cafe know
 
 ## Changes
 
-- `RosterWriteScope` gets `terminal?: { pid, startedAt }`: the last terminal session that registered as this member from this machine. The daemon records it at registration. `startedAt` is the process start time, so a reused process ID is not mistaken for it.
-- When a commit, a revoked directory or a relocation drops an entry, the entry stays (marked `stale`) only while that process runs. It is checked when it is read; a finished one is removed.
-- A stale entry blocks a new writer or terminal in an overlapping directory. Exceptions, as today: a terminal member whose entry did not change, and the same terminal member coming back to the same directory, which takes its entry over.
+- `RosterWriteScope` gets `terminals?: { pid, startedAt? }[]`: the terminal sessions that registered as this member from this machine. A session may leave Cafe and stay open while the next one starts, so it is a list; finished ones are dropped when it is read. The daemon adds an entry at registration.
+- Running means `process.kill(pid, 0)` does not say `ESRCH`. The start time only proves that a process ID was reused: when it is known, was read again, and differs, the terminal has ended. A start time that cannot be read counts as running. Start times are read before the synchronous part of a commit.
+- When a commit or a relocation drops an entry, the entry stays (marked `stale`) only while one of its terminals runs. `cafe team remove` drops the team's entries by the same rule; until now nothing released them.
+- A stale entry blocks a new writer or terminal in an overlapping directory. Exception: the same member of the same team with the same directory and the same declared mode takes its entry over, whatever the mode is. A terminal can hold a member declared headless, and then the worker does not start anyway.
+- A terminal in the place of a read-only headless member has no entry, as today: the roster does not give that member the directory for writing.
 - The error is `terminal_open`: `<member>'s terminal (process <pid>) is still open in <path>`, next: close it, then `cafe team sync`. A start that fails for this reason at daemon start shows the same code in `team status`.
-- Without a process ID (an older or foreign client), the connection decides. The daemon closes the connection of a session whose roster entry changed, so the directory is free then.
+- A terminal that registers as a roster member must send its process ID. Both clients that can do it do so already.
 - Removed: `reservationId`, `cafe team release-tui`, `cafe team paths --stale`, `/api/team-tui-reservations`, `staleTuiReservationIds` in the relocation record, the code `terminal_reservation`, and the reasons `retired`, `directory_missing` and `directory_identity_changed`. A directory that was moved or replaced is captured again by the next sync.
 - Stored entries of the old form need no migration: a stale one has no process and is dropped.
 
 ## Risk
 
-This check protects against two agents writing in one directory. A terminal that is open but was refused at registration, because the roster had changed already, is not recorded by that attempt; it is recorded from its last successful registration. A terminal opened for the first time after its entry was dropped never was a member.
+This check protects against two agents writing in one directory. A terminal that is open but was refused at registration, because the roster had changed already, is not recorded by that attempt; it is recorded from its last successful registration. A terminal registered before this upgrade is recorded when it registers again, which the daemon restart of the upgrade causes. A terminal opened for the first time after its entry was dropped never was a member.
 
 ## Tests
 
 - `tui` to `headless` in the same directory: works with no terminal, also in a dry run, and starts the worker. With a live process it is refused with `terminal_open`, and works once the process ended.
 - The same across a daemon restart; a process ID with another start time does not block.
-- Removing a nested terminal member, moving a member, revoking a path, relocating a team.
+- Removing a nested terminal member, moving a member, relocating a team, removing a team and using its directory for another one.
+- Two terminals of one member in turn, the first still open. A terminal that holds a headless member: other syncs work, removing the member keeps the directory taken until it is closed.
 - Different members in overlapping directories are still refused.

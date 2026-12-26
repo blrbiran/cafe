@@ -28,9 +28,9 @@ it("#554 lists the queued Threads, however many newer ones already run", async (
   const works = await barista(d.addr, identity("works", { concurrency: 9 }), async (h) => { await h.ack(); await h.begin(); await forever; });
   const c = await customer(d.addr);
   cleanup.push(() => c.close(), () => waits.client.close(), () => works.client.close());
-  const queued = [];
+  const queued: string[] = [];
   for (let i = 0; i < 2; i++) queued.push((await c.ask({ body: `later ${i}`, to: "waits" })).threadId);
-  const running = [];
+  const running: string[] = [];
   for (let i = 0; i < 3; i++) running.push((await c.ask({ body: `now ${i}`, to: "works" })).threadId);
   const ids = async (query: string) => (await get<ThreadMeta[]>(`/api/threads?${query}`)).map((m) => m.threadId);
   await waitFor(async () => (await ids("status=queued")).sort().join() === [...queued].sort().join());
