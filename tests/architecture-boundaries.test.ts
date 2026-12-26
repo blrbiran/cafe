@@ -6,7 +6,8 @@ const domain = join(import.meta.dirname, "../packages/daemon/src/domain");
 
 // A source-level dependency check, not a security boundary or a proof of purity.
 const specifiers = (text: string) => [...text.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["']([^"']+)["']/g)].map((match) => match[1]!);
-const allowed = (name: string) => name === "@cafe/protocol" || name === "../bounded.ts" || /^\.\/[\w-]+\.ts$/.test(name);
+const PURE = new Set(["@cafe/protocol", "@cafe/protocol/names", "@cafe/protocol/peer", "../bounded.ts", "../summary.ts"]);
+const allowed = (name: string) => PURE.has(name) || /^\.\/[\w-]+\.ts$/.test(name);
 
 it("keeps kernel rules independent of Daemon, Store, and runtime dependencies", () => {
   const files = readdirSync(domain).filter((name) => name.endsWith(".ts"));
