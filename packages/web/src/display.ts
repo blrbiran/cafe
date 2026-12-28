@@ -19,12 +19,12 @@ export function removableHostAliases(d: DaemonRecord | undefined): string[] {
 }
 
 /**
- * #126: a roster member is shown as `duty · team` instead of `dev#1@host`. A member's Address is a
+ * #126/#578: a roster member is shown by name, with role and team as context. A member's Address is a
  * delivery detail, not something a person should read or copy from the Web; the CLI still takes an
  * explicit `--to <member>` when a person really needs to reach one directly.
  */
 export function memberLabel(a: Pick<AgentRecord, "duty" | "member" | "name" | "team" | "teamChannel">): string | undefined {
   if (!a.member && !a.duty) return undefined;
-  const role = a.duty ?? a.member ?? a.name;
-  return a.team ? `${role} · ${a.team}` : role;
+  const name = a.member ?? a.name;
+  return [name, a.duty !== name ? a.duty : undefined, a.team].filter(Boolean).join(" · ");
 }

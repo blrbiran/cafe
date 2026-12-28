@@ -586,19 +586,24 @@ function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]
     const end = linkedChildOutcome(child);
     const state = outcome(t, child, agents, undefined, now);
     const unanswered = end === "failed" || end === "silent";
-    return { child, unanswered, running: end === "open", state, attention: unanswered || !!child.openQuestions || (end === "open" && state.tone === "warn") };
-  }).sort((a, b) => Number(b.attention) - Number(a.attention));
-  const running = rows.filter((row) => row.running).length;
+    const attention = unanswered || end === "awaiting_report" || child.taskStatus === "unknown" || !!child.openQuestions || (end === "open" && state.tone === "warn");
+    const group = attention ? 0 : end === "open" ? 1 : end === "cancelled" ? 3 : 2;
+    return { child, unanswered, state, group };
+  }).sort((a, b) => a.group - b.group);
+  const running = rows.filter((row) => row.group === 1).length;
+  const complete = rows.filter((row) => row.group === 2).length;
   const unanswered = rows.filter((row) => row.unanswered).length + moved.filter(([, end]) => end.status === "failed").length;
-  const attention = rows.some((row) => row.attention);
-  const open = chosen ?? attention;
+  const attention = rows.filter((row) => row.group === 0).length - rows.filter((row) => row.unanswered).length;
+  const open = chosen ?? rows.some((row) => row.group === 0);
   return (
     <section className="well flex flex-col gap-2 px-4 py-2.5 text-sm">
       <h2 className="m-0 text-sm font-normal">
         <button type="button" className="foldbtn" aria-expanded={open} onClick={() => setChosen(!open)}>
           {t.linkedTasks(total)}
+          {complete > 0 && complete < total && <span className="text-muted"> · {t.linkedComplete(complete)}</span>}
           {running > 0 && <span className="text-muted"> · {t.linkedRunning(running)}</span>}
           {unanswered > 0 && <span className="text-warn"> · {t.linkedUnanswered(unanswered)}</span>}
+          {attention > 0 && <span className="text-warn"> · {t.linkedAttention(attention)}</span>}
         </button>
       </h2>
       {open && <p className="m-0 text-xs text-muted">{t.linkedTaskSummaryNote}</p>}
@@ -608,7 +613,7 @@ function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]
           <div key={child.threadId} className="flex flex-col gap-0.5 border-t border-line pt-2">
             <a className="linkbtn clamp2" href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>{child.summary}</a>
             <div className="flex flex-wrap gap-x-2 text-xs text-muted">
-              <span className={unanswered || state.tone === "warn" ? "text-warn" : undefined}>{unanswered && state.tone === "ok" ? t.linkedTaskNoAnswer : state.text}</span>
+              <Pill tone={unanswered && state.tone === "ok" ? "warn" : state.tone}>{unanswered && state.tone === "ok" ? t.linkedTaskNoAnswer : state.text}</Pill>
               {shownTurns(child) > 1 && <span>· {t.turns(shownTurns(child))}</span>}
             </div>
             {reply && <p className="clamp2 m-0 text-xs text-muted">{reply.text}</p>}
@@ -618,7 +623,7 @@ function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]
       {open && moved.map(([threadId, end]) => (
         <div key={threadId} className="flex flex-col gap-0.5 border-t border-line pt-2">
           <a className="linkbtn clamp2" href={hashFor({ page: "thread", threadId, channel: meta.channel ?? "default" })}>{end.summary}</a>
-          <div className={`text-xs ${end.status === "failed" ? "text-warn" : "text-muted"}`}>{t.linkedEnded(end.status)}</div>
+          <div className="text-xs"><Pill tone={end.status === "failed" ? "danger" : undefined}>{end.status === "done" ? t.linkedRoundEnded : t.linkedEnded(end.status)}</Pill></div>
         </div>
       ))}
     </section>

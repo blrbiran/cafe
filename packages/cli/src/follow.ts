@@ -460,13 +460,14 @@ async function followStream(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
       ).catch(() => undefined)
       : undefined;
-    // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
-    // Older daemons only project the latest turn in the Thread detail.
-    // #332: a `done` close may leave members that had not answered yet (the Thread's `unanswered`).
+    // The wait is pinned to its selected Order. The Thread detail supplies same-round unanswered
+    // targets and is a fallback only when the exact read was unavailable.
     const taskDetail = closed && selectedOrder && (!opts.orderId || !result || status === "done")
       ? await read<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
       : undefined;
-    const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
+    const projected = result?.taskStatus ?? (taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined);
+    const taskStatus = pending.some((c) => !c.clarification) ? "working" as const
+      : projected ?? (!result && (closeLinkedOpen ?? 0) > 0 ? "unknown" as const : undefined);
     const unanswered = taskDetail?.meta.orderId === selectedOrder
       ? (taskDetail?.meta.targetStates ?? []).filter((s) => s.state === "unanswered").map((s) => s.address ?? agents.get(s.agentId)?.address ?? s.agentId)
       : [];
@@ -492,9 +493,15 @@ async function followStream(
     const reported = new Set(snap.linked.filter((c) => !snap.pending.includes(c)).map((c) => c.threadId));
     const stopWait = new Promise<"stop">((res) => aborters.push(() => res("stop")));
     let quietSince: number | undefined;
+    let unknownSince: number | undefined;
     while (awaitingReport(snap)) {
+      const now = Date.now();
+      // An incomplete view gets a short reconnect window, never the result grace or a success claim.
+      const unknown = stepReportGrace(unknownSince, snap.taskStatus === "unknown", now, 12_000);
+      unknownSince = unknown.since;
+      if (unknown.expired) break;
       // All linked work done and still no report: wait a bounded grace, then say so plainly.
-      const grace = stepReportGrace(quietSince, workFinished({ taskStatus: snap.taskStatus, pendingChildren: snap.pending.length }), Date.now(), opts.reportGraceMs ?? 120_000);
+      const grace = stepReportGrace(quietSince, workFinished({ taskStatus: snap.taskStatus, pendingChildren: snap.pending.length }), now, opts.reportGraceMs ?? 120_000);
       quietSince = grace.since;
       if (grace.expired) break;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -552,7 +559,7 @@ async function followStream(
         ? `… the answer says this run has no result yet; the sender can report it later: ${waitCommand(threadId, { orderId: selectedOrder })}`
         : `… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, { orderId: selectedOrder })}`);
     }
-    else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
+    else if (taskStatus === "unknown") deps.log(`? this Host cannot confirm the linked task status. Check again with ${waitCommand(threadId, { orderId: selectedOrder })}`);
     else if (statusLine && !pending.length) deps.log(statusLine);
     if (replacedBy) deps.log(`A newer question took the place of this one. Follow it with \`${waitCommand(threadId, { orderId: replacedBy })}\``);
     // The current snapshot may now show the linked tasks running: that is today's state, while the

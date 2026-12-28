@@ -93,11 +93,20 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // The adapter's child read may have a side effect, so take it exactly once for both projections.
   const children = args.children();
   const reportedAt = events.findLast(({ event }) => event.type === "order.reported")?.at;
-  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reportedAt !== undefined ? { reportedOrderId: orderId, reportedAt } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, children, false);
+  // `linkedOpen` is only a historical lower bound. It can disprove completeness but cannot prove it.
+  const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
+  const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
+  const markers = childClosesByOrder(events, meta);
+  const linked = children.filter((c) => c.parentThreadId === threadId && c.parentOrderId === orderId);
+  const visibleChildren = new Set(linked.filter((c) => !c.clarification || c.turns > 1).map((c) => c.threadId));
+  const historicMissing = events.some(({ event }) => event.type === "subthread.closed" && !visibleChildren.has(event.childThreadId));
+  const missing = (linkedOpen ?? 0) > linked.filter((c) => !c.clarification).length || historicMissing;
+  const status = projectTaskStatus({ ...meta, finalReplyAt, ...(reportedAt !== undefined ? { reportedOrderId: orderId, reportedAt } : {}), resultPending: resultPending ? true : undefined, ...markers }, children, missing || children.length >= 10_001);
+  const taskStatus = status ?? (missing && meta.status === "done" ? "unknown" : undefined);
   // E4 (#350): the linked children this caller may see, named only when the outcome needs attention.
   // The aggregate `taskStatus` above still uses the full list, so visibility never changes it.
   const facts = childFacts(children, threadId, orderId, args.childVisible);
-  const childrenPartial = facts.partial || children.length >= 10_001;
+  const childrenPartial = missing || facts.partial || children.length >= 10_001;
   // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
   const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
@@ -108,9 +117,6 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
     ...(relayUnverified(creation)
       ? { unverifiedRelay: creation.via?.address ?? creation.from.address } : {}),
   } : undefined;
-  // #336: keep the exact Order's recorded close separate from current task progress.
-  const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
-  const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
   // WS readers already project their own authorized declines; only HTTP readers need this preview.
   const failure = authorized ? undefined : failurePreview(events, threadId, orderId);
   const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failure, ...(evidencePartial ? { evidencePartial: true as const } : {}), ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
@@ -126,12 +132,14 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
  * before its last final reply, by event order (see `taskReported`). A window without a final keeps
  * the metadata's own markers.
  */
-function childClosesByOrder(events: ThreadEnvelope[], meta: ThreadMeta): Pick<ThreadMeta, "closedChildren" | "finalReplyChildren"> {
-  const closed: string[] = [];
-  let beforeFinal: string[] | undefined;
-  for (const { event } of events) {
-    if (event.type === "subthread.closed") { const child = event.childOrderId ?? event.childThreadId; if (!closed.includes(child)) closed.push(child); }
+function childClosesByOrder(events: ThreadEnvelope[], meta: ThreadMeta): Pick<ThreadMeta, "closedChildren" | "finalReplyChildren" | "reportedChildren"> {
+  const closed = new Set<string>();
+  let beforeFinal = meta.finalReplyChildren;
+  let beforeReport = meta.reportedChildren;
+  for (const { event, host } of events) {
+    if (event.type === "subthread.closed") closed.add(event.childOrderId ?? event.childThreadId);
+    else if (event.type === "order.reported") beforeReport = host === (meta.orderHost ?? meta.from.host) ? [...closed] : undefined;
     else if (orderReplyView(event)?.final) beforeFinal = [...closed];
   }
-  return beforeFinal ? { closedChildren: closed, finalReplyChildren: beforeFinal } : { closedChildren: meta.closedChildren, finalReplyChildren: meta.finalReplyChildren };
+  return { closedChildren: closed.size ? [...closed] : meta.closedChildren, finalReplyChildren: beforeFinal, reportedChildren: beforeReport };
 }

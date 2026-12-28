@@ -10,6 +10,12 @@ export function teamsIn(agents: AgentRecord[], rosters: { team: string }[] = [])
   return [...new Set(names.filter((t): t is string => typeof t === "string" && t.length > 0))].sort();
 }
 
+/** No running-state evidence (e.g. a remote roster) is not a voluntary stop. */
+export function backgroundStopped(roster: TeamView["roster"]): boolean {
+  const members = roster.filter((m) => m.mode !== "tui" && m.run !== "terminal");
+  return members.length > 0 && members.every((m) => m.run === "stopped");
+}
+
 /** Which of stop and start would change something for a team's background members. */
 export function backgroundControls(roster: TeamView["roster"]): { stop: boolean; start: boolean } {
   const background = roster.filter((m) => m.mode !== "tui");

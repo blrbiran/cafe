@@ -118,6 +118,8 @@ to create a child Thread. A retry, a fix or a hand-over continues that Thread:
 takes over. Use `cafe thread <threadId> --children` to see the
 linked tasks and their latest results.
 
+Send a finished piece to review and testing as soon as it can be checked on its own. Do not wait for unrelated pieces. Test the merged result after combining parallel work.
+
 A registering member receives a **team playbook** (its duty, the roster, how
 to assign/report/escalate) in the registration result. When `.cafe` membership
 changes, online members get one short `team/roster` note — not an Order and

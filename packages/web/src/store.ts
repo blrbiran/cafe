@@ -576,6 +576,18 @@ function onNotification(method: string, params: any): void {
 }
 
 let rootExpectedSeq = 0;
+let teamsSeq = 0;
+let teamsAppliedSeq = 0;
+
+/** Refresh the one roster view shared by Teams and the navigation rail. */
+export async function refreshTeamRosters(): Promise<void> {
+  const seq = ++teamsSeq;
+  const teams = await api.teams();
+  if (seq > teamsAppliedSeq) {
+    teamsAppliedSeq = seq;
+    set({ teams });
+  }
+}
 
 async function refresh(): Promise<void> {
   const channel = state.channel;
@@ -583,15 +595,15 @@ async function refresh(): Promise<void> {
   const daemonsAtStart = state.daemons;
   const expectedAtStart = rootExpectedSeq;
   try {
-    const [snap, channels, teamProbe] = await Promise.all([
+    const [snap, channels] = await Promise.all([
       api.snapshot(channel),
       api.channels().catch(() => [] as ChannelInfo[]),
-      api.teams().then((list) => ({ ok: true, list })).catch(() => ({ ok: false, list: [] as TeamView[] })),
+      refreshTeamRosters().catch(() => {}),
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
     applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
     startAgentList();
-    set({ channels, teams: teamProbe.list });
+    set({ channels });
     void refreshInbox();
     void refreshOwnerStatus();
     const open = state.detail?.meta.threadId;

@@ -82,56 +82,37 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 199 — 一条请求是什么、能不能建，只在一处判断
+### Round 200 — 已回应不等于已交付
 
-**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+**接续入口。** 用 `git status --short --branch`、`git log --oneline -5`、`gh run list -L 3` 看源码和 CI；`cafe daemon status` 单独查实际进程。源码协议 15、schema 15；协议变化来自 team start 预演请求和任务读取契约。没有改 npm 版本、打 tag 或发版。外部台账只读，截止核对有 #570–#580 未决；旧归档仍未随副本过来（W294）。
 
-1. 没有遗留的开发项。先看维护者对下面“请维护者审核”几条的意见，再处理测试者复验后的新问题。
-2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
-3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
+**本轮改动。**
 
-npm 上是 0.3.0（协议 11、schema 15），Round 187 到本轮的改动都不在其中。源码是协议 14、schema 15，本轮都没变。本轮没有用户可见的变化。未修改外部台账。
+- #573/#575：父 Order 保持按执行回合关闭。汇总要覆盖子任务的结果，不只覆盖派单；早报保留但不能结束等待，缺证据时不能声称已交付。CLI 列表和 `thread` JSON 给 `shownStatus`，原 `status` 和筛选含义不变。pi/omp 的报告绑定正在处理的唤醒，而非最新到达的消息，显式错配被拒绝。规格与计划：[规格](../superpowers/specs/2026-12-28-cafe-result-delivery-design.md)、[计划](../superpowers/plans/2026-12-28-cafe-result-delivery.md)。
+- #578/#580/#577：成员名在前，角色和团队是辅助。子任务有状态徽章和计数，只数有对应证据的结果；历史关闭不等于完成。侧栏保留已停团队、本机主动停止后台成员有标识，不用在线数猜状态。
+- #571/#572：`team start --dry-run` 走 daemon 的启动检查，不启动 daemon、不发布名册、不启动成员；人读文本与 JSON 分开，权限提示限本次选中成员、判定仍用完整名册。
+- #576：只在明确的输出预算耗尽证据上给建议，不把供应商原文写入会话。#579：独立子片可滚动进入评审、测试，合并态仍重测；不引入调度器和自动合并。
 
-**本轮改了什么。** 台账里没有未关闭的问题，所以做的是减少以后出错的三件事。
+**验证与待审。** 规格与代码分别由独立 subagent 核对；评审驱动增加了跨父单唤醒、错配目的、确认后重报、缺子单证据和 Web 混合成员状态用例。全量门禁结果见本轮最终复核。设计上继续区分「等待终止」与「任务终止」，保留已有命令退出码；按精确 Order 在本机证据缺失时保守显示未知，不重建所有被改绑的旧子轮。异机时钟与部分历史的现场覆盖仍有限。
 
-- **建 Order 的入口拆成“判断”和“执行”。** `createOrderInner` 是量过的方法里修错最多的一个（三周 20 次修复，417 行、37 处拒绝）。它是新问题、子任务、上报还是下一轮，谁能建，继承什么，先报哪个拒绝，现在都在 `domain/order-intake.ts`，不写任何东西；`daemon.ts` 只负责提交和投递。规格：[`order-intake`](../superpowers/specs/2026-12-26-cafe-order-intake-design.md)。
-- **网页有了真 daemon 加真浏览器的检查**：`npm run check:web`，约 10 秒，CI 里是单独的 `web-page` 任务。
-- **间歇失败的记录写明失败位置**（`tests/.flaky.jsonl` 的 `at`），下次不用猜是哪一行。
+**未做、需要人处理。** 真实 Discord 需要在维护者的机器上授权，以测试 bot 和 Message Content intent 验证原频道回帖、重连及去重；之后再考虑第二个平台。实体机三项见 §6。测试者那次编排器未交汇总的现场日志仍待核对；隔离用例能证明明确提交不串单，不能证明模型一定调用工具。本机 daemon 仍在协议 14，现场查询有未结束工作，所以没有重启。空闲时再从最新 main 部署/重建 Web，和其它 Host 一起升级；不要为验证打断真实任务。
 
-规则在 [`rules/orders.md`](rules/orders.md) 和 [`rules/testing.md`](rules/testing.md)。
-
-**请维护者审核（已按我的建议做完）。**
-
-- Q179–Q181（Round 198）：没有收到不同意见，按原建议保留，条目在 [`history.md`](history.md)。
-- Q182：新增开发依赖 `playwright-core` 和 CI 任务 `web-page`。它不进发布包；本机第一次运行前要装一次无头 Chromium（`npx playwright-core install chromium-headless-shell`）。
-
-**验证。**
-
-- 改写前后各跑一遍同样的 293,381 种请求组合，拒绝的代码和文字、建出的 Order 每个字段完全一致。记录停在第一次写入，所以提交和投递部分靠独立代码评审逐行对照，加原有测试。
-- 规格和代码各有一次独立评审。规格评审指出初稿会改变三种拒绝的先后，已改；代码评审没有发现真正的缺陷，建议都已采纳。
-- 新增 43 条规则测试；故意改坏 13 处规则，每处都有测试变红。
-- 全量 3485 通过、4 跳过、0 失败；类型检查、路由 74/74、Web 检查和构建、`check:web`、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
-- `check:web` 也验过会失败：退回 Round 198 的两处修复，它各自报错。
-- 没有跑付费真跑：本轮不涉及模型行为。没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
-
-**已知限度。** `missed-publication-insert` 间歇超时过一次，单独跑 18 次没有重现，原因未知；再出现时先看记录里的 `at`。
-
-**需要人处理。**
-
-- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
-- 真实 Discord 测试需要维护者的 bot token。
-- 实体机上的三项检查（§6）。
-
-**给台账维护者（只读，以下是建议）。**
+**给台账维护者（只读，以下是复验建议）。**
 
 ```text
-#569｜已修，保持关闭。本轮重写了它涉及的“问题进哪个频道”的判断，行为不变；真浏览器检查覆盖了其中的主要步骤。
-#482、#556、#561｜维持“决定不改”。
-#554–#568｜其余各条已关闭，没有新的建议。
-台账本身｜issue-20261119.archive.md 不在台账旁边，近期的 git 记录里也没有，issuemd 报 W294，已关闭条目的证据读不到。请确认这个文件还在，并和台账一起提交。
+#570｜延期。先做维护者机器上的真实 Discord 验证，再按具体第二个平台抽共性；本轮不加平台。
+#571、#572｜建议源码复验后关闭。`team start <成员> --dry-run` 对照纯文本/JSON，确认只提示选中成员，名册漂移时拒绝且没有副作用。
+#573｜建议部分解决。复验两子单先后结束、早报后同文重报、重新派工、交错唤醒和显式错配；待用真实编排器确认最后一次唤醒是否会主动交汇总，跨 Host 及改绑的历史证据不全时保留未知。
+#574｜建议不做。`team paths [rosterDir]` 已明确，省略参数列本机授权；不另造目录别名。
+#575｜建议源码复验后关闭。对同一排队 Thread 核对列表与详情 JSON 的 shownStatus=queued、原 status=working；working 筛选仍包括排队。
+#576｜建议源码复验后关闭。回放有明确推理耗尽证据的错误应给调整建议；单纯空回复不猜原因，日志原文不进会话。
+#577｜建议源码复验后关闭。Web 停启后立即更新侧栏，TUI 不受影响，普通离线和远端未知不能误判；其它页面观察到的外部启停仍以刷新为准。
+#578｜建议源码复验后关闭。多位同职责成员用名字区分，回复、参与者和投递目标名称可辨认，不露出裸投递地址。
+#579｜建议观察。编排约定已补，下一轮实际并行任务看独立子片是否在其它片结束前进入审查；不新增调度器。
+#580｜建议源码复验后关闭。子任务可扫到状态，覆盖进行中、待汇总、完成、未答复、取消及历史关闭；不要把页内摘要当全量计数。
 ```
 
-Earlier rounds (Round 198 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 199 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test
 

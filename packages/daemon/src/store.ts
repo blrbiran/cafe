@@ -158,6 +158,7 @@ export interface OrderResultMarkers {
   reported: boolean;
   /** When the latest report was written. */
   reportedAt?: number;
+  reportedChildren?: string[];
   finalReplyAt: number | undefined;
   /** Round 97: child Orders whose `subthread.closed` this Order recorded, and those before its last final. */
   closedChildren: string[] | undefined;
@@ -1741,7 +1742,7 @@ export class Store {
    */
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
     const threadId = this.requireThreadId(file);
-    const report = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
+    const report = this.db.prepare("SELECT at, seq, host, origin_host AS source, origin_seq AS originSeq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number; seq: number; host: string; source: string | null; originSeq: number | null } | undefined;
     const reported = report !== undefined;
     // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
     // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
@@ -1750,11 +1751,14 @@ export class Store {
     // A defer is accepted only as the first final response. An ordinary late reply cannot clear it.
     const resultPending = !reported && final && this.orderWasDeferred(file, orderId);
     // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
-    const closes = this.db.prepare("SELECT COALESCE(json_extract(json, '$.event.childOrderId'), child_thread_id) AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
+    const closes = this.db.prepare("SELECT COALESCE(json_extract(json, '$.event.childOrderId'), child_thread_id) AS child, seq, host, origin_host AS source, origin_seq AS originSeq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number; host: string; source: string | null; originSeq: number | null }[];
     const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
+    const sameSource = report ? closes.filter((r) => r.source !== null && report.source !== null ? r.source === report.source : r.host === report.host) : [];
+    const covered = report && sameSource.length ? ids(sameSource.filter((r) => r.originSeq !== null && report.originSeq !== null ? r.originSeq < report.originSeq : r.seq < report.seq)) : undefined;
     return {
       reported,
       ...(report ? { reportedAt: report.at } : {}),
+      ...(covered ? { reportedChildren: covered } : {}),
       finalReplyAt: final?.at,
       ...(resultPending ? { resultPending: true as const } : {}),
       closedChildren: closes.length ? ids(closes) : undefined,

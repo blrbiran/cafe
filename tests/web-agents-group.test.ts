@@ -37,8 +37,8 @@ describe("team-aware Agents grouping (#126)", () => {
 describe("participant labels (#126)", () => {
   it("shows a roster member as duty · team, never an address", () => {
     const member = agent({ agentId: "a1", name: "dev", address: "dev#1@solo", duty: "developer", member: "dev", team: "teamlab", teamChannel: "lab" });
-    expect(memberLabel(member)).toBe("developer · teamlab");
-    expect(whoAddress("a1", { a1: member })).toBe("developer · teamlab");
+    expect(memberLabel(member)).toBe("dev · developer · teamlab");
+    expect(whoAddress("a1", { a1: member })).toBe("dev · developer · teamlab");
   });
 
   it("falls back to the Address for a non-roster agent and to the meta copy when unknown", () => {
@@ -55,8 +55,8 @@ describe("participant labels (#126)", () => {
 describe("party labels in a Thread (#126)", () => {
   const member = agent({ agentId: "m1", name: "dev", address: "dev#1@U-V6DYPJ6V-0002", duty: "developer", member: "dev", team: "teamlab", teamChannel: "lab" });
   it("labels a member by id or by its address, never with #n@host", () => {
-    expect(partyLabel({ id: "m1", address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("developer · teamlab");
-    expect(partyLabel({ address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("developer · teamlab");
+    expect(partyLabel({ id: "m1", address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("dev · developer · teamlab");
+    expect(partyLabel({ address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("dev · developer · teamlab");
   });
   it("keeps an unknown party's address, without the instance number", () => {
     expect(partyLabel({ address: "discord:bob@root" }, {})).toBe("discord:bob@root");
@@ -66,7 +66,7 @@ describe("party labels in a Thread (#126)", () => {
   });
   it("names a relaying member by its label", () => {
     const asker = askerOf(dictFor("en"), { from: { address: "x@h" }, origin: "agent", via: { address: "dev#1@U-V6DYPJ6V-0002" } }, false, { m1: member });
-    expect(asker.who).toBe("developer · teamlab");
+    expect(asker.who).toBe("dev · developer · teamlab");
   });
 });
 

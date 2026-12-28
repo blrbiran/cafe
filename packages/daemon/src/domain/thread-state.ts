@@ -150,6 +150,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.resultPending = undefined;
       meta.closedChildren = undefined;
       meta.finalReplyChildren = undefined;
+      meta.reportedChildren = undefined;
       // A replacement, or (v14 L9) a creation whose route was known, carries the route itself.
       const route = eventRoute(ev);
       if (route) {
@@ -256,6 +257,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     case "order.reported": {
       meta.reportedOrderId = env.orderId;
       meta.reportedAt = env.at;
+      meta.reportedChildren = env.host === (meta.orderHost ?? meta.from.host) ? [...(meta.closedChildren ?? [])] : undefined;
       // Round 120 (#304): the promised report arrived; the result is no longer pending.
       if (env.orderId === meta.orderId) meta.resultPending = undefined;
       // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the

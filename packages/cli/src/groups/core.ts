@@ -331,7 +331,7 @@ program
     const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
     const list = await api<ThreadMeta[]>(`/api/threads?${q}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
-    out(printThreads(list, agents), list);
+    out(printThreads(list, agents), list.map((meta) => ({ ...meta, shownStatus: shownStatus(meta) })));
   });
 
 program
@@ -541,7 +541,7 @@ program
       }) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
       ...(pending ? [pendingResultNote(id, orderId)] : []),
     ];
-    out(lines.join("\n"), children ? { ...t, children } : t);
+    out(lines.join("\n"), { ...t, meta: { ...t.meta, shownStatus: shownStatus(t.meta) }, ...(children ? { children: children.map((meta) => ({ ...meta, shownStatus: shownStatus(meta) })) } : {}) });
   });
 
 program

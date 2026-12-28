@@ -137,7 +137,7 @@ import {
   hasStarted,
   askedInChild,
   declineStartedNote,
-  handedOutAfter,
+  projectTaskStatus,
   isOpenStatus,
   TaskGrant,
   TaskRef,
@@ -3086,7 +3086,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.supervisor!.completeTeamRelocation(relocation.id);
   }
 
-  publishRoster(rosterDir: string, team: TeamSpec, relocationId?: string, options?: { preserveCommittedWriterIdentity?: boolean }): void {
+  publishRoster(rosterDir: string, team: TeamSpec, relocationId?: string, options?: { preserveCommittedWriterIdentity?: boolean; dryRun?: boolean }): void {
     const parsed = TeamLaunchSpec.safeParse(team);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     team = parsed.data;
@@ -3116,16 +3116,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (canonicalOwner !== canonical) {
         throw new RpcError("bad_request", `team ${team.name} uses roster directory ${owner}; run \`cafe team sync\` there, or \`cafe team relocate\` to move it`);
       }
-      if (owner !== canonical) {
-        owners.set(key, canonical);
-        this.store.setKv("rosterOwners", Object.fromEntries(owners));
-      }
     }
     try {
       this.supervisor?.commitRosterWriteScopes(canonical, team, options);
     } catch (err) {
       throw err instanceof RpcError ? err : new RpcError("bad_request", (err as Error).message);
     }
+    if (options?.dryRun) return;
     owners.set(key, canonical);
     this.store.setKv("rosterOwners", Object.fromEntries(owners));
     this.store.setKv(`team-tui-launches:${key}`, launches);
@@ -9040,17 +9037,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Both report writers consult the same committed facts before appending. No await in between. */
   private existingResultReport(order: Order, file: string, text: string, author: { agentId: string } | { source: "operator" }): ThreadEnvelope | undefined {
-    // Work handed out after the last report needs its own, also in the same words.
-    const last = this.facts.lastReport(file, order.orderId);
-    if (last && this.views.localTaskChildren(order.threadId, order.orderId).some((child) => handedOutAfter(child, last.at))) return undefined;
-    if (!this.store.orderWasDeferred(file, order.orderId)) return this.facts.reportExists(file, order.orderId, text, author);
-    if (order.from.host !== this.host) throw new RpcError("not_owner", "report the deferred result on the Order's Host");
+    const deferred = this.store.orderWasDeferred(file, order.orderId);
+    if (deferred && order.from.host !== this.host) throw new RpcError("not_owner", "report the deferred result on the Order's Host");
+    // Deferred results deduplicate exact text across recipients as well as across attempts.
+    const duplicate = this.facts.reportExists(file, order.orderId, text, deferred ? undefined : author);
+    const last = duplicate && (!deferred || duplicate.event.type === "order.reported" && duplicate.event.text === text) && this.facts.lastReport(file, order.orderId);
+    if (last) {
+      const children = this.views.localTaskChildren(order.threadId, order.orderId);
+      const parent = this.taskOrderMeta(order.threadId, order.orderId);
+      // Keep retries idempotent while work is open. Once the work ends, identical text can be a new report.
+      if (parent && projectTaskStatus(parent, children, children.length >= 10_001) === "awaiting_report") return undefined;
+    }
+    if (!deferred) return duplicate;
     const first = this.facts.firstReport(file, order.orderId);
     if (!first || (first.event.type === "order.reported" && first.event.text === text)) return first;
     // A predecessor could have committed several reports. Preserve retries of those facts.
-    const duplicate = this.facts.reportExists(file, order.orderId, text);
-    if (duplicate?.event.type === "order.reported" && duplicate.event.text === text) return duplicate;
-    if (duplicate) {
+    const deferredDuplicate = this.facts.reportExists(file, order.orderId, text);
+    if (deferredDuplicate?.event.type === "order.reported" && deferredDuplicate.event.text === text) return deferredDuplicate;
+    if (deferredDuplicate) {
       // Legacy aliases are the rare collision case; the hash is not exact text evidence.
       const exact = this.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.reported" && event.text === text);
       if (exact) return exact;
@@ -9451,6 +9455,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(markers.resultPending && !markers.reported ? { resultPending: true as const } : { resultPending: undefined }),
       closedChildren: markers.closedChildren,
       finalReplyChildren: markers.finalReplyChildren,
+      reportedChildren: markers.reportedChildren,
     };
   }
 

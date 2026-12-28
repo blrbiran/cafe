@@ -54,7 +54,7 @@ export const Body = {
   teamRelocate: z.strictObject({ oldRosterDir: filled, newRosterDir: filled }),
   teamPath: z.strictObject({ rosterDir: filled, member: filled, path: filled }),
   teamSync: z.strictObject({ rosterDir: filled, dryRun: z.boolean().default(false) }),
-  teamStart: z.strictObject(rosterTarget),
+  teamStart: z.strictObject({ ...rosterTarget, dryRun: z.boolean().optional() }),
   teamStop: z.strictObject(rosterTarget),
   teamsPrune: z.strictObject({ dryRun: z.boolean().default(false) }),
   // Only cafe's own agents (#65): a free-form `bin`/`args` would let any page that reached this API

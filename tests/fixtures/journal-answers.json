@@ -303,6 +303,7 @@
     "readOrderResultMarkersO1": {
       "reported": true,
       "reportedAt": 1735689600007,
+      "reportedChildren": [],
       "finalReplyAt": 1735689600008,
       "closedChildren": [
         "child-t1-o1"
@@ -618,6 +619,7 @@
     "factsResultMarkers": {
       "reported": true,
       "reportedAt": 1735689600007,
+      "reportedChildren": [],
       "finalReplyAt": 1735689600008,
       "closedChildren": [
         "child-t1-o1"

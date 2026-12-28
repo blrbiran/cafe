@@ -352,7 +352,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Split the task into pieces. Each piece goes to one member with to: \"<member>\" and has one child Thread; a retry, a fix after review or a hand-over is the next round in that same Thread. A second review or test of the same change continues the Thread of the first one.",
       "- A developer has one piece at a time. Pieces run side by side when their members are free. You may ask a tester or a reviewer for several; Cafe queues them.",
       "- Say which commit a piece starts from. Unless the request names another base, that is the current main branch: ask the member to start there, not from whatever its directory holds, and to report the commit it started from.",
-      "- When you merge pieces that ran side by side, have the merged result tested: each was tested alone.",
+      "- Send a finished piece to review and testing as soon as it can be checked on its own; do not wait for unrelated pieces. When you merge pieces that ran side by side, have the merged result tested: each was tested alone.",
       ...roster.flatMap((m) => m.duty && m.dutyAliases?.length ? [`- Job phrases for ${m.duty}: ${m.dutyAliases.join(", ")}.`] : []),
       "- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation.",
       "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
@@ -1445,8 +1445,10 @@ export const ThreadMeta = z.object({
   orderHost: z.string().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
-  /** When that report was written: work handed out afterwards needs another one. Absent on old rows. */
+  /** When that report was written. Absent on old rows. */
   reportedAt: z.number().optional(),
+  /** Child closures observed before a same-source report, bounded like `closedChildren`. */
+  reportedChildren: z.array(z.string()).optional(),
   /**
    * #292: the latest result report (`order.reported`), kept apart from `replies` (progress and
    * answers): a front door's real conclusion is the report, not its last interim reply. `orderId`
@@ -1598,13 +1600,23 @@ export function handedOutAfter(child: Pick<ThreadMeta, "origin" | "turns" | "cla
 export function reportCovers(parent: ThreadMeta, children: ThreadMeta[]): boolean {
   if (parent.reportedOrderId !== parent.orderId) return false;
   const at = parent.reportedAt;
-  return at === undefined || !children.some((child) => child.parentOrderId === parent.orderId && handedOutAfter(child, at));
+  const known = parent.reportedChildren === undefined ? undefined : new Set(parent.closedChildren);
+  const covered = known === undefined ? undefined : new Set(parent.reportedChildren);
+  return children.every((child) => {
+    if (child.parentOrderId !== parent.orderId || child.clarification || askedInChild(child)) return true;
+    if (child.closedAt === undefined || isOpenStatus(child.status)) return false;
+    if (covered?.has(child.orderId)) return true;
+    if (known?.has(child.orderId)) return false;
+    // Older rows and reports from another Host do not carry a same-source witness.
+    return at === undefined || (!handedOutAfter(child, at) && child.closedAt <= at);
+  });
 }
 
 /** Derive whole-task status from one parent Order and its authenticated linked children. */
 export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && child.parentOrderId === parent.orderId && (!child.clarification || child.turns > 1));
-  if (!linked.length) return parent.resultPending && parent.status === "done" ? "awaiting_report" : undefined;
+  if (!linked.length) return partial && parent.status === "done" && parent.closedChildren?.length ? "unknown"
+    : parent.resultPending && parent.status === "done" ? "awaiting_report" : undefined;
   const terminal = parent.status === "failed" || parent.status === "cancelled";
   const openChild = linked.some((child) => (!terminal || !child.clarification) && isOpenStatus(child.status));
   if (openChild) return "working";

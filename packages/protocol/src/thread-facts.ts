@@ -73,9 +73,10 @@ export function isQueued(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadM
     !!meta.targetStates?.some((t) => t.state === "acked") && !hasStarted(meta);
 }
 
-/** The state a list shows: the stored status, or `queued`. */
-export function shownStatus(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates">>): ThreadMeta["status"] | "queued" {
-  return isQueued(meta) ? "queued" : meta.status;
+/** The state a reader sees, distinct from the underlying Order state and filters. */
+export function shownStatus(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates" | "taskStatus" | "taskStop">>): ThreadMeta["status"] | "queued" | NonNullable<ThreadMeta["taskStatus"]> {
+  if (isQueued(meta)) return "queued";
+  return meta.taskStop ? meta.status : meta.taskStatus ?? meta.status;
 }
 
 /**

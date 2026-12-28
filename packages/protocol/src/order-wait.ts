@@ -149,8 +149,9 @@ export function awaitingReport(s: {
   pendingChildren: number;
   openClarification?: boolean;
 }): boolean {
-  if (s.status !== "done" || s.reports > 0 || s.openClarification) return false;
-  return s.taskStatus === "working" || s.taskStatus === "awaiting_report" || (s.taskStatus === undefined && s.pendingChildren > 0);
+  if (s.status !== "done" || s.openClarification) return false;
+  // An earlier report is history. The projection knows whether it still covers the work.
+  return s.pendingChildren > 0 || s.taskStatus === "working" || s.taskStatus === "awaiting_report" || s.taskStatus === "unknown";
 }
 
 /**
@@ -158,7 +159,7 @@ export function awaitingReport(s: {
  * missing, and the bounded grace runs).
  */
 export function workFinished(s: { taskStatus?: TaskStatus; pendingChildren: number }): boolean {
-  return s.pendingChildren === 0 && s.taskStatus !== "working";
+  return s.pendingChildren === 0 && s.taskStatus !== "working" && s.taskStatus !== "unknown";
 }
 
 /** The report grace counts consecutive observations of finished work, not time since close. */

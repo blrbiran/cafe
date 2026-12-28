@@ -51,7 +51,8 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
 export function currentReport(t: ThreadMeta): NonNullable<ThreadMeta["finalReport"]> | undefined {
   const r = t.finalReport;
   // A failed Order's report is not its conclusion either: the failure is.
-  return r && !r.afterCancel && r.orderId === t.orderId && t.status !== "failed" ? r : undefined;
+  const unfinished = t.taskStatus === "working" || t.taskStatus === "awaiting_report" || t.taskStatus === "unknown";
+  return r && !unfinished && !r.afterCancel && r.orderId === t.orderId && t.status !== "failed" ? r : undefined;
 }
 
 export function bucketOf(t: ThreadMeta): Bucket {
@@ -80,19 +81,36 @@ export function bucketOf(t: ThreadMeta): Bucket {
 /** Display name of an agent id, preferring the live registry, then addresses carried in the meta. */
 export function whoName(id: string, agents: Record<string, AgentRecord>, meta?: ThreadMeta): string {
   const a = agents[id];
-  if (a) return a.displayName ?? a.name;
+  if (a) return a.member ?? a.displayName ?? a.name;
   // r56: target states record the address too, so a member removed from the roster keeps its name.
   const fromMeta = meta ? recordedAddresses(meta).get(id) : undefined;
   return fromMeta ? nameOf(fromMeta) : id.slice(-6);
 }
 
+const rosterLabels = new WeakMap<Record<string, AgentRecord>, Map<string, string | null>>();
+function rosterLabelConflicts(label: string, agents: Record<string, AgentRecord>): boolean {
+  let labels = rosterLabels.get(agents);
+  if (!labels) {
+    labels = new Map();
+    for (const a of Object.values(agents)) {
+      const key = memberLabel(a);
+      if (!key) continue;
+      const roster = `${a.host}/${a.teamChannel ?? ""}`;
+      const previous = labels.get(key);
+      labels.set(key, previous === undefined || previous === roster ? roster : null);
+    }
+    rosterLabels.set(agents, labels);
+  }
+  return labels.get(label) === null;
+}
+
 export function whoAddress(id: string, agents: Record<string, AgentRecord>, meta?: ThreadMeta): string {
-  // #126: a roster member is a `duty · team`, never `dev#1@host`. Its Address stays available to the
-  // CLI, but the Web does not put a direct delivery target on screen for someone to copy.
+  // A delivery Address is not a roster member's visible identity.
   const known = agents[id];
   if (known) {
     const member = memberLabel(known);
-    if (member) return member;
+    if (member) return rosterLabelConflicts(member, agents)
+      ? `${member} · ${known.host}${known.teamChannel ? ` #${known.teamChannel}` : ""}` : member;
     return known.address;
   }
   const recorded = meta ? recordedAddresses(meta).get(id) : undefined;
@@ -134,7 +152,16 @@ export function askerOf(
 }
 
 /** The names of the members, each once, in plain words. */
-const namesOf = (t: Dict, agents: Record<string, AgentRecord>, meta: ThreadMeta) => (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
+const namesOf = (t: Dict, agents: Record<string, AgentRecord>, meta: ThreadMeta) => (ids: string[]) => {
+  const names = new Map<string, string[]>();
+  for (const id of new Set(ids)) {
+    const name = whoName(id, agents, meta);
+    const same = names.get(name);
+    if (same) same.push(id);
+    else names.set(name, [id]);
+  }
+  return t.list([...names].flatMap(([name, same]) => same.length === 1 ? [name] : [...new Set(same.map((id) => whoAddress(id, agents, meta)))]));
+};
 
 /** Whether this member waits at a dialog in its terminal, so it is not at work on the latest Order. */
 function atDialog(agent: AgentRecord | undefined, meta: ThreadMeta): boolean {
@@ -183,8 +210,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
   if (question) return question;
   if (meta.openQuestions) return { tone: "warn", text: mine ? t.needsHuman : t.waitingPerson };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
+  if (meta.status === "done" && meta.resultPending) return { tone: "warn", text: t.taskResultPending };
   if (meta.taskStatus === "awaiting_report") {
-    if (meta.resultPending) return { tone: "warn", text: t.taskResultPending };
     // #237: say what is (and is not) still going on, so "needs a report" does not read as "running".
     const done = meta.pendingChildren === 0 || meta.pendingChildren === undefined;
     return { tone: "warn", text: done ? t.taskAwaitingReportDone : t.taskAwaitingReport };
