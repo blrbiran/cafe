@@ -195,7 +195,13 @@ it("team start describes the receipt, not a subsequent same-member launch", asyn
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ host: "local", protocolVersion: PROTOCOL_VERSION }));
-    if (req.url === "/api/team-start" && req.method === "POST") return res.end(JSON.stringify([worker]));
+    if (req.url === "/api/team-start" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => res.end(JSON.stringify(JSON.parse(body).dryRun
+        ? { rosterDir: realpathSync(dir), team: "receipt-team", channel: "receipt-team", present: [], start: ["dev"], tui: [] } : [worker])));
+      return;
+    }
     if (req.url === "/api/baristas") return res.end(JSON.stringify(++reads === 1 ? [] : [{ ...worker, instanceId: "replacement", startup: { phase: "needs_attention" } }]));
     return res.end("[]");
   });
@@ -205,7 +211,7 @@ it("team start describes the receipt, not a subsequent same-member launch", asyn
   const result = await cafeAsync(dir, `127.0.0.1:${port}`, "team", "start", "--dir", dir, "dev");
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain("dev: waiting to register");
-  expect(reads).toBe(1);
+  expect(reads).toBe(0);
 });
 
 describe("team setup guidance", () => {

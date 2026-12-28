@@ -1020,8 +1020,10 @@ const ROUTES: Route[] = [
       const childBefore = url.searchParams.get("beforeId") ?? undefined;
       if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
       const view = await daemon.childView(parent, limit, childBefore);
-      const children = view.children.filter((r) => (!status || hasStatus(r, status)) && (!channel || (r.channel ?? "default") === channel));
-      if (url.searchParams.get("view") !== "1") return send(res, 200, children);
+      const window = view.children.filter((r) => (!status || hasStatus(r, status)) && (!channel || (r.channel ?? "default") === channel));
+      if (url.searchParams.get("view") !== "1") return send(res, 200, window);
+      // One batch for the visible page, not a recursive walk of its descendants.
+      const children = await daemon.projectTaskMetas(window);
       // Spec 2026-12-19 one person §4.3: which of these questions this viewer can answer.
       const viewerKey = viewerOwnerKey(req);
       return send(res, 200, {
@@ -1329,11 +1331,16 @@ const ROUTES: Route[] = [
       const synced = sup.syncedSpec?.(rosterDir);
       const drift = synced && rosterDrift(canonicalPathOrMissing(rosterDir), synced);
       if (drift && drift.state !== "matches") throw syncRequired(`the .cafe file differs from the running team (${rosterDriftSummary(drift)}); apply it first, then start`, rosterDir);
-      const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
-      if (held.length) throw syncRequired(`${held.join(", ")} held after a safety stop`, rosterDir);
-      daemon.publishRoster(rosterDir, team, undefined, { preserveCommittedWriterIdentity: true });
+      const request = { ...team, members: selected };
+      const publish = (dryRun: boolean) => daemon.publishRoster(rosterDir, team, undefined, { preserveCommittedWriterIdentity: true, dryRun });
       // v4-24: defaults are judged against the whole roster, not the selected names.
-      const workers = sup.startTeam(rosterDir, { ...team, members: selected }, true, team.members);
+      publish(true); // Refuse a changed write directory before doing any selected launch validation.
+      if (input.dryRun) {
+        const terminals = new Set(daemon.registry.all().filter((a) => a.host === daemon.host && a.team === team.name && a.teamChannel === team.channel && a.mode === "tui" && a.status !== "offline" && a.member).map((a) => a.member!));
+        const plan = sup.previewTeamStart(rosterDir, request, team.members, terminals);
+        return send(res, 200, { rosterDir: canonicalPathOrMissing(rosterDir), team: team.name, channel: team.channel, ...plan });
+      }
+      const workers = sup.startTeam(rosterDir, request, true, team.members, () => publish(false));
       return send(res, 200, workers.filter((worker) => worker.member && names.includes(worker.member)));
     });
   } },

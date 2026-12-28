@@ -71,8 +71,8 @@ export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?
   const writers: string[] = [];
   const shared: string[] = [];
   const ownTree: string[] = [];
-  for (const member of members) {
-    if (desired && !desired.has(member.name)) continue;
+  const selected = desired ? members.filter((member) => desired.has(member.name)) : members;
+  for (const member of selected) {
     const resolved = memberAccess(member, members);
     if (resolved.why === "own-directory") writers.push(member.name);
     else if (resolved.why === "shared") {
@@ -82,7 +82,7 @@ export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?
       else shared.push(`${member.name} (with ${resolved.with})`);
     }
   }
-  const warnings = [...(rosterDir ? gitlinkWarnings(members, rosterDir) : []), ...recordingObserverWarnings(members)];
+  const warnings = [...(rosterDir ? gitlinkWarnings(members, selected, rosterDir) : []), ...recordingObserverWarnings(members, selected)];
   if (!writers.length && !shared.length && !ownTree.length && !warnings.length) return undefined;
   return [
     ...(writers.length ? [`Can run commands and change files (default for a working member): ${writers.join(", ")}.`] : []),
@@ -116,9 +116,9 @@ export function nestedGitTree(rosterDir: string, outer: string | undefined, inne
  * repository only if it is ignored; otherwise `git add -A` there records it as a gitlink. Warn, do
  * not refuse: the CLI may run git, the daemon never does.
  */
-function gitlinkWarnings(members: readonly AccessMember[], rosterDir: string): string[] {
+function gitlinkWarnings(members: readonly AccessMember[], selected: readonly AccessMember[], rosterDir: string): string[] {
   const out: string[] = [];
-  for (const member of members) {
+  for (const member of selected) {
     if (memberAccess(member, members).access !== "write") continue;
     for (const other of members) {
       if (other.name === member.name || !nestedGitTree(rosterDir, other.dir, member.dir)) continue;
@@ -152,9 +152,9 @@ const RECORDING = /\b(record|records|recording|ledger|write to|log to)\b|台账/
  * v4-26 (#290): a read-only observer whose description says it records cannot write anything. Warn
  * once at start/sync with the step that makes it possible; never refuse, never change behaviour.
  */
-function recordingObserverWarnings(members: readonly AccessMember[]): string[] {
+function recordingObserverWarnings(members: readonly AccessMember[], selected: readonly AccessMember[]): string[] {
   const orchestrator = members.find((m) => isOrchestratorDuty(m.duty))?.name ?? "the orchestrator";
-  return members.flatMap((m) => {
+  return selected.flatMap((m) => {
     const description = (m as { description?: string }).description ?? "";
     if (!m.observer || memberAccess(m, members).access !== "read-only" || !RECORDING.test(description)) return [];
     return [`warning: ${m.name} is read-only, so it cannot record anything itself. To let it record, set access: write and give it a directory of its own (outside the team directory, or its own git worktree) with cafe team trust-path; otherwise it only reports to ${orchestrator}.`];

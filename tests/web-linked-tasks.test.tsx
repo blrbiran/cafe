@@ -142,7 +142,7 @@ describe("what the conversation page shows first (#568)", () => {
 
   it("opens the tasks by itself when one ended without an answer", async () => {
     const t = await show([child("c1", "build the package"), { ...child("c2", "run the smoke test"), status: "failed", replies: [] }]);
-    const button = await screen.findByRole("button", { name: `${t.linkedTasks(2)} · ${t.linkedUnanswered(1)}` });
+    const button = await screen.findByRole("button", { name: `${t.linkedTasks(2)} · ${t.linkedComplete(1)} · ${t.linkedUnanswered(1)}` });
     expect(screen.getByText("run the smoke test")).toBeTruthy();
     fireEvent.click(button);
     expect(screen.queryByText("run the smoke test")).toBeNull();

@@ -761,9 +761,9 @@ export class Supervisor {
   }
 
   /** Keep all configured managed write scopes, including members omitted from a partial start. */
-  commitRosterWriteScopes(rosterDir: string, team: TeamSpec, options?: { preserveCommittedWriterIdentity?: boolean }): void {
+  commitRosterWriteScopes(rosterDir: string, team: TeamSpec, options?: { preserveCommittedWriterIdentity?: boolean; dryRun?: boolean }): void {
     const next = this.prepareRosterWriteScopes(rosterDir, team, this.rosterWriteScopes, options);
-    this.saveRosterWriteScopes(next);
+    if (!options?.dryRun) this.saveRosterWriteScopes(next);
   }
 
   private prepareRosterWriteScopes(rosterDir: string, team: TeamSpec, current: RosterWriteScope[],
@@ -1017,7 +1017,7 @@ export class Supervisor {
    * live worker or a worker in restart backoff is left alone, so `team start` can fill gaps.
    * TUI members are never started here (the person owns that terminal).
    */
-  startTeam(rosterDir: string, team: TeamSpec, persist = true, fullRoster?: TeamSpec["members"]): WorkerInfo[] {
+  private prepareTeamStart(rosterDir: string, team: TeamSpec, persist: boolean, fullRoster?: TeamSpec["members"]) {
     team = TeamLaunchSpec.parse(team);
     // v4-24: a subset start (one member, a restore) still judges defaults against the whole roster.
     // A person's start passes the roster it read (the API passes the whole file). A restore of a saved
@@ -1036,7 +1036,6 @@ export class Supervisor {
     if (persist && held.length) throw syncRequired(`${held.join(", ")} held after a safety stop`, dir);
     const terminal = this.terminalHolds.get(dir);
     if (terminal) team = { ...team, members: team.members.filter((member) => !terminal.has(member.name)) };
-    const rosterTag = createHash("sha256").update(dir).digest("hex").slice(0, 8);
     for (const member of team.members) {
       if (member.mode !== "tui" && this.hasRetiringTeamGroup(dir, member.name)) throw retiringError(`${member.name} has a worker still stopping`);
     }
@@ -1076,6 +1075,25 @@ export class Supervisor {
         other.writeScope && writeScopesOverlap(target, other.writeScope));
       if (active) throw overlapError(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
     }
+    return { team, roster, dir, selected, accessOf, validatedPaths, writeScopes };
+  }
+
+  /** Preview and start use the same launch validation; only start commits and creates processes. */
+  previewTeamStart(rosterDir: string, team: TeamSpec, fullRoster: TeamSpec["members"], terminals: ReadonlySet<string>) {
+    const plan = this.prepareTeamStart(rosterDir, team, true, fullRoster);
+    const workers = new Set(this.workers.filter((w) => w.rosterDir === plan.dir && !w.failed).map((w) => w.member));
+    const launch = new Set(plan.team.members.map((m) => m.name));
+    return {
+      present: team.members.filter((m) => !launch.has(m.name) || (m.mode === "tui" ? terminals.has(m.name) : workers.has(m.name))).map((m) => m.name),
+      start: plan.team.members.filter((m) => m.mode !== "tui" && !workers.has(m.name)).map((m) => m.name),
+      tui: plan.team.members.filter((m) => m.mode === "tui" && !terminals.has(m.name)).map((m) => m.name),
+    };
+  }
+
+  startTeam(rosterDir: string, request: TeamSpec, persist = true, fullRoster?: TeamSpec["members"], beforeStart?: () => void): WorkerInfo[] {
+    const { team, roster, dir, selected, accessOf, validatedPaths, writeScopes } = this.prepareTeamStart(rosterDir, request, persist, fullRoster);
+    beforeStart?.();
+    const rosterTag = createHash("sha256").update(dir).digest("hex").slice(0, 8);
     // v4-32: only a person's start (`persist`) changes the stopped list; a restore or sync start does not.
     if (persist) this.persistExplicitStarts(dir, team, fullRoster, selected);
     // Each worker keeps only its own member definition; save() unions them per roster. A partial

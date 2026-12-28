@@ -158,7 +158,8 @@ describe("team start never learns an executable from the request body", () => {
       list: () => [],
       commitRosterWriteScopes: () => {},
       pendingTeamRelocation: () => undefined,
-      startTeam: (_dir: string, team: (typeof calls)[number]["team"]) => {
+      startTeam: (_dir: string, team: (typeof calls)[number]["team"], _persist: boolean, _roster: unknown, beforeStart: () => void) => {
+        beforeStart();
         calls.push({ team });
         return [];
       },

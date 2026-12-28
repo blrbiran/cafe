@@ -4,6 +4,55 @@ Earlier rounds, newest first, moved out of [`handoff.md`](handoff.md) §5 so the
 
 When a round ends, the previous newest round in `handoff.md` §5 moves to the top of this file.
 
+### Round 199 — 一条请求是什么、能不能建，只在一处判断
+
+**接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。
+
+1. 没有遗留的开发项。先看维护者对下面“请维护者审核”几条的意见，再处理测试者复验后的新问题。
+2. 用户可见的改动攒在 [`docs/releases/next.md`](../releases/next.md)。不要主动改版本号、打 tag 或提议发版。
+3. `gh run list -w audit -L 3` 看每周的依赖检查；红了就升级那个依赖。
+
+npm 上是 0.3.0（协议 11、schema 15），Round 187 到本轮的改动都不在其中。源码是协议 14、schema 15，本轮都没变。本轮没有用户可见的变化。未修改外部台账。
+
+**本轮改了什么。** 台账里没有未关闭的问题，所以做的是减少以后出错的三件事。
+
+- **建 Order 的入口拆成“判断”和“执行”。** `createOrderInner` 是量过的方法里修错最多的一个（三周 20 次修复，417 行、37 处拒绝）。它是新问题、子任务、上报还是下一轮，谁能建，继承什么，先报哪个拒绝，现在都在 `domain/order-intake.ts`，不写任何东西；`daemon.ts` 只负责提交和投递。规格：[`order-intake`](../superpowers/specs/2026-12-26-cafe-order-intake-design.md)。
+- **网页有了真 daemon 加真浏览器的检查**：`npm run check:web`，约 10 秒，CI 里是单独的 `web-page` 任务。
+- **间歇失败的记录写明失败位置**（`tests/.flaky.jsonl` 的 `at`），下次不用猜是哪一行。
+
+规则在 [`rules/orders.md`](rules/orders.md) 和 [`rules/testing.md`](rules/testing.md)。
+
+**请维护者审核（已按我的建议做完）。**
+
+- Q179–Q181（Round 198）：没有收到不同意见，按原建议保留，条目在 [`history.md`](history.md)。
+- Q182：新增开发依赖 `playwright-core` 和 CI 任务 `web-page`。它不进发布包；本机第一次运行前要装一次无头 Chromium（`npx playwright-core install chromium-headless-shell`）。
+
+**验证。**
+
+- 改写前后各跑一遍同样的 293,381 种请求组合，拒绝的代码和文字、建出的 Order 每个字段完全一致。记录停在第一次写入，所以提交和投递部分靠独立代码评审逐行对照，加原有测试。
+- 规格和代码各有一次独立评审。规格评审指出初稿会改变三种拒绝的先后，已改；代码评审没有发现真正的缺陷，建议都已采纳。
+- 新增 43 条规则测试；故意改坏 13 处规则，每处都有测试变红。
+- 全量 3485 通过、4 跳过、0 失败；类型检查、路由 74/74、Web 检查和构建、`check:web`、发布冒烟、`check-machines.ts`（本机和 Mac ↔ Linux 虚拟机）都通过。
+- `check:web` 也验过会失败：退回 Round 198 的两处修复，它各自报错。
+- 没有跑付费真跑：本轮不涉及模型行为。没有实测：真实 Discord、两台实体机、睡眠唤醒、换网络、重启后自启动。
+
+**已知限度。** `missed-publication-insert` 间歇超时过一次，单独跑 18 次没有重现，原因未知；再出现时先看记录里的 `at`。
+
+**需要人处理。**
+
+- 重启已打开的 oh-my-pi 会话；用 0.3.0 或更早版本打开的 pi、Claude Code 会话也要手动重启一次。
+- 真实 Discord 测试需要维护者的 bot token。
+- 实体机上的三项检查（§6）。
+
+**给台账维护者（只读，以下是建议）。**
+
+```text
+#569｜已修，保持关闭。本轮重写了它涉及的“问题进哪个频道”的判断，行为不变；真浏览器检查覆盖了其中的主要步骤。
+#482、#556、#561｜维持“决定不改”。
+#554–#568｜其余各条已关闭，没有新的建议。
+台账本身｜issue-20261119.archive.md 不在台账旁边，近期的 git 记录里也没有，issuemd 报 W294，已关闭条目的证据读不到。请确认这个文件还在，并和台账一起提交。
+```
+
 ### Round 198 — 点一个 agent 就看到它的全部会话
 
 **接续入口。** 开工前用 `git log --oneline -5`、`gh run list -L 3` 和 `npm view @blrbiran/cafe version` 看当前状态。

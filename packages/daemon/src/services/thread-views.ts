@@ -135,7 +135,7 @@ export class ThreadViews {
       const partial = threadScoped && childView.partial;
       const localStatus = threadScoped
         ? projectThreadTaskStatus(meta, children, partial)
-        : projectTaskStatus(meta, children, false);
+        : projectTaskStatus(meta, children, childView.partial);
       // #236: the count of linked children still running, from the same evidence as the status.
       // Only a complete view writes an integer; a partial view leaves it to the Root's answer.
       const localPending = threadScoped && !partial ? this.pendingChildCount(children) : undefined;
@@ -163,7 +163,7 @@ export class ThreadViews {
         // fills a status Root omitted (work created here that has not synced yet) or a view Root
         // called incomplete.
         let taskStatus = projected.taskStatus;
-        if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
+        if (localStatus === "working" || taskStatus === undefined || (projected.childrenPartial && localStatus)) taskStatus = localStatus ?? taskStatus;
         const rootKnows = projected.reportedOrderId === meta.orderId;
         // This Home may hold a report the Root has not received; one the Root knows is in its status already.
         const reportedHere = !rootKnows && reportCovers(meta, children);

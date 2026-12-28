@@ -44,7 +44,7 @@ const when = (t: Pick<ThreadMeta, "createdAt" | "closedAt">, time: (at: number) 
  * labelled as a notice rather than left to read like an unanswered question.
  */
 export function formatThreadRow(
-  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "mode" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "followupOutcome" | "earlierAddresses" | "to">>,
+  t: Pick<ThreadMeta, "threadId" | "status" | "kind" | "createdAt" | "closedAt" | "channel" | "from" | "targets" | "summary"> & Partial<Pick<ThreadMeta, "mirror" | "mode" | "turns" | "clarification" | "openQuestions" | "taskStop" | "replies" | "declines" | "targetStates" | "taskStatus" | "followupOutcome" | "earlierAddresses" | "to">>,
   agents: Map<string, AgentRecord>,
   time: (at: number) => string = defaultTime,
 ): string {

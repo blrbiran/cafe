@@ -88,6 +88,7 @@ async function main(): Promise<void> {
       await h.ack();
       if (!await h.begin()) return;
       if (h.order.body.startsWith("hold ")) return void keepAlive(h);
+      if (h.order.body.startsWith("fail ")) return await h.decline("the scripted check failed");
       await h.reply(`${name}: ${h.order.body}`);
     })().catch(() => {}));
     await client.connect({ name, description: `${name} of the web check`, tags: [], scope: [], role: "barista", mode: "headless", concurrency: 50, cwd: home, ...(channels ? { channels } : {}) });
@@ -243,6 +244,22 @@ async function main(): Promise<void> {
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await until("the question in #ops", async () => (await get<ThreadMeta[]>("/api/threads?channel=ops")).some((m) => m.summary === "asked in the browser" && m.status === "done"));
     await page.getByText("ops-dev: asked in the browser").first().waitFor();
+  });
+
+  await check("linked work shows success and failure once, even while the original result is pending", async () => {
+    const fresh = await ask("verify the linked work", "solo");
+    await until("the original Order to close", async () => (await get<{ meta: ThreadMeta }>(`/api/threads/${fresh.threadId}`)).meta.status === "done");
+    const parent = await get<{ meta: ThreadMeta }>(`/api/threads/${fresh.threadId}`);
+    const link = { parentThreadId: fresh.threadId, parentOrderId: parent.meta.orderId };
+    await solo.ask({ to: "other", body: "check the artifact", ...link });
+    await solo.ask({ to: "other", body: "fail the scripted check", ...link });
+    await until("the parent awaits a result", async () => (await get<{ meta: ThreadMeta }>(`/api/threads/${fresh.threadId}`)).meta.taskStatus === "awaiting_report");
+    await open(`#/threads/${fresh.threadId}`);
+    const summary = page.getByRole("button", { name: /Linked tasks \(2\).*1 complete.*1 without an answer/ });
+    await summary.waitFor();
+    const section = page.locator("section").filter({ has: summary });
+    await section.locator(".pill[data-tone=ok]").waitFor();
+    await section.locator(".pill[data-tone=danger], .pill[data-tone=warn]").waitFor();
   });
 
   await check("no script error on the page", async () => {

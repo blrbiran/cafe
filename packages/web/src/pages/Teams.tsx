@@ -5,7 +5,7 @@ import { stamp } from "../format.ts";
 import { useT } from "../i18n.ts";
 import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
 import { backgroundControls } from "../teams.ts";
-import { openComposer, routeChannel, setChannel, useStore } from "../store.ts";
+import { openComposer, refreshTeamRosters, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
 
 const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
@@ -17,7 +17,8 @@ export function TeamsPage() {
   const connected = useStore((s) => s.connected);
   const channels = useStore((s) => s.channels);
   const host = useStore((s) => s.host);
-  const [teams, setTeams] = useState<TeamView[]>();
+  const teams = useStore((s) => s.teams);
+  const [loaded, setLoaded] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
   // thread activity refetched /api/teams for every event in every other Thread.
@@ -31,10 +32,9 @@ export function TeamsPage() {
 
   useEffect(() => {
     let alive = true;
-    api
-      .teams()
-      .then((list) => alive && (setTeams(list), setUnavailable(false)))
-      .catch(() => alive && (setTeams([]), setUnavailable(true)));
+    void refreshTeamRosters()
+      .then(() => { if (alive) { setLoaded(true); setUnavailable(false); } })
+      .catch(() => { if (alive) { setLoaded(true); setUnavailable(true); } });
     return () => {
       alive = false;
     };
@@ -90,7 +90,7 @@ export function TeamsPage() {
       setBusy(false);
     }
   };
-  const reload = async () => setTeams(await api.teams());
+  const reload = refreshTeamRosters;
   // #551: no confirmation. The roster stays, and the other button undoes it.
   const stopTeam = (x: TeamView) => act(x, async () => {
     await api.stopTeam(x.team, x.channel);
@@ -101,16 +101,16 @@ export function TeamsPage() {
     if (!window.confirm(t.teamRemoveConfirm.replace("{team}", x.team))) return;
     await act(x, async () => {
       await api.removeTeam(x.team, x.host, x.channel);
-      setTeams((prev) => prev?.filter((entry) => keyOf(entry) !== keyOf(x)));
       setSelected(undefined);
+      await reload();
     });
   };
 
   return (
     <>
       <PageHeader title={t.teamsTitle} sub={t.teamsSub} />
-      {unavailable ? <Empty>{t.teamsUnavailable}</Empty> : teams && teams.length === 0 ? <Empty>{t.noTeams}</Empty> : null}
-      {!teams && <div className="hint">{t.loading}</div>}
+      {unavailable ? <Empty>{t.teamsUnavailable}</Empty> : loaded && teams.length === 0 ? <Empty>{t.noTeams}</Empty> : null}
+      {!loaded && teams.length === 0 && <div className="hint">{t.loading}</div>}
       <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(270px,1fr))]">
         {teams?.map((x) => {
           const key = keyOf(x);

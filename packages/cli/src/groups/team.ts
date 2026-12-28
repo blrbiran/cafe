@@ -15,7 +15,7 @@ import { usageError } from "../usage.ts";
 import { leftoverLines, readLeftover } from "../leftover.ts";
 
 import type { SupervisedWorker } from "@cafe/protocol/views";
-import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, time, workerStartupText } from "../context.ts";
+import { api, ensureDaemon, isLocalDaemon, jsonOut, localOperatorKey, out, requireProtocol, requireRunning, time, workerStartupText } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
@@ -35,7 +35,7 @@ const rosterAtFromCwd = (dir: string) => {
   return { rosterDir: found.rosterDir, team: found.team, ignored: found.ignored };
 };
 /** v4-31: this Host's running teams, best effort (a stopped daemon gives none). */
-const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((r) => (Array.isArray(r) ? r : [])).catch(() => [] as SyncedRoster[]);
+const fetchSyncedRosters = (readOnly = false) => api<SyncedRoster[]>("/api/team-rosters", {}, { readOnly }).then((r) => (Array.isArray(r) ? r : [])).catch(() => [] as SyncedRoster[]);
 /**
  * v4-31 (#302): find the roster for a team command. An explicit --dir is used as given. Otherwise the
  * nearest .cafe upward, unless it is a copy of a running team's roster (a git worktree inside it): then
@@ -44,8 +44,8 @@ const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((
  *
  * #551: the first of `args` may name a team this Host synced, from any directory; `names` is the rest.
  */
-async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: Purpose, args: readonly string[] = []): Promise<LocatedRoster & { names: string[] }> {
-  const synced = await fetchSyncedRosters();
+async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: Purpose, args: readonly string[] = [], readOnly = false): Promise<LocatedRoster & { names: string[] }> {
+  const synced = await fetchSyncedRosters(readOnly);
   const current = (() => { try { return rosterHere(o, purpose, synced); } catch (error) { return error as Error; } })();
   const [first, ...rest] = args;
   // A member's name wins over a team's: `cafe team stop dev1` means this roster's dev1. A sync takes no member.
@@ -160,44 +160,35 @@ team
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .option("--dry-run", "print the plan")
-  .option("--force", "start a headless member even if an unowned same-name agent is online")
+  .option("--force", "deprecated; does not override the daemon's start checks")
   .action(async (args: string[], o) => {
-    await ensureDaemon();
-    await requireProtocol();
-    const { rosterDir, team: spec, ignored, names } = await locateRoster(o, "change", args);
-    const trackedWarning = trackedRosterWarning(rosterDir);
-    if (trackedWarning) console.error(trackedWarning);
-    if (ignored.length) console.error(tuiAccessNotice(ignored));
-    const accessNotice = defaultAccessNotice(spec.members, rosterDir);
-    if (accessNotice) console.error(accessNotice);
+    if (o.dryRun) await requireRunning();
+    else await ensureDaemon();
+    await requireProtocol({ readOnly: o.dryRun === true });
+    const { rosterDir, team: spec, ignored, names } = await locateRoster(o, "change", args, o.dryRun === true);
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
     if (unknown.length) throw new PlainCliError("not_found", `unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
-    const selected = names.length ? spec.members.filter((m) => names.includes(m.name)) : spec.members;
-    const health = await api<{ host: string }>("/api/health");
-    const agents = await api<AgentRecord[]>("/api/agents");
-    const workers = await api<{ rosterDir?: string; member?: string; state?: string }[]>("/api/baristas");
-    // Presence must be local: a same-named member on another Host is not this Host's process.
-    const onlineAny = new Set(agents.filter((a) => a.team === spec.name && a.member).map((a) => a.member!));
-    const onlineHere = new Set(agents.filter((a) => a.host === health.host && a.team === spec.name && a.member).map((a) => a.member!));
-    // A failed worker is not present: `team start` is how the person retries it (v4-11 review).
-    const canonicalRosterDir = realpathSync(rosterDir);
-    const supervised = new Set(workers.filter((w) => w.rosterDir === canonicalRosterDir && w.member && w.state !== "failed").map((w) => w.member!));
-    const missingHeadless = selected.filter((m) => m.mode !== "tui" && (o.force || (!onlineHere.has(m.name) && !supervised.has(m.name))));
-    const missingTui = selected.filter((m) => m.mode === "tui" && !onlineHere.has(m.name));
-    const plan = {
-      rosterDir,
-      team: spec.name,
-      channel: spec.channel,
-      present: selected.filter((m) => onlineAny.has(m.name) || supervised.has(m.name)).map((m) => m.name),
-      start: missingHeadless.map((m) => m.name),
-      tui: missingTui.map((m) => m.name),
-    };
-    if (o.dryRun) return out(JSON.stringify(plan, null, 2), plan);
-    // The daemon publishes the roster from disk even when only TUI members remain, so a team that
-    // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
-    const publish = selected;
-    const launched = publish.length ? await api<SupervisedWorker[]>("/api/team-start", { method: "POST", body: JSON.stringify({ rosterDir, members: publish.map((m) => m.name) }) }) : [];
-    const requested = new Set(missingHeadless.map((m) => m.name));
+    const selected = new Set(names.length ? names : spec.members.map((m) => m.name));
+    const trackedWarning = trackedRosterWarning(rosterDir);
+    if (trackedWarning) console.error(trackedWarning);
+    const ignoredSelected = ignored.filter((name) => selected.has(name));
+    if (ignoredSelected.length) console.error(tuiAccessNotice(ignoredSelected));
+    const accessNotice = defaultAccessNotice(spec.members, rosterDir, selected);
+    if (accessNotice) console.error(accessNotice);
+    const request = { rosterDir, members: [...selected] };
+    const canonical = await api<{ rosterDir: string; team: string; channel: string; present: string[]; start: string[]; tui: string[] }>("/api/team-start", { method: "POST", body: JSON.stringify({ ...request, dryRun: true }) }, { readOnly: true });
+    const { rosterDir: canonicalRosterDir, ...actions } = canonical;
+    const plan = { rosterDir, ...actions };
+    if (o.dryRun) return out([
+      `${plan.team} (#${plan.channel}) in ${rosterDir}`,
+      `already present: ${plan.present.join(", ") || "none"}`,
+      `would start in the background: ${plan.start.join(", ") || "none"}`,
+      `start in a terminal: ${plan.tui.join(", ") || "none"}`,
+    ].join("\n"), plan);
+    // The daemon rechecks before applying, and publishes the full roster even for a TUI-only start.
+    const launched = await api<SupervisedWorker[]>("/api/team-start", { method: "POST", body: JSON.stringify(request) });
+    const missingTui = spec.members.filter((m) => plan.tui.includes(m.name));
+    const requested = new Set(plan.start);
     const states = Array.isArray(launched) ? launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member)) : [];
     const readiness = new Map<string, boolean>();
     const extensionReady = (kind: string): boolean => {

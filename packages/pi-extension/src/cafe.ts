@@ -148,7 +148,7 @@ type RunEnd = { host: "pi"; aborted: boolean } | { host: "omp"; messages: readon
  * the Thread: regex redaction cannot guarantee a secret-free string, and a provider error body can
  * carry private paths or payloads. The raw message stays in the runtime's own worker log.
  */
-export type ModelFailureCategory = "module_load" | "rate_limit" | "auth" | "network" | "unknown";
+export type ModelFailureCategory = "module_load" | "rate_limit" | "auth" | "network" | "output_limit" | "unknown";
 
 export function classifyModelFailure(errorMessage: string | undefined): ModelFailureCategory {
   const s = (errorMessage ?? "").toLowerCase();
@@ -156,6 +156,7 @@ export function classifyModelFailure(errorMessage: string | undefined): ModelFai
   if (/rate.?limit|\b429\b|too many requests|quota exceeded|resource_exhausted/.test(s)) return "rate_limit";
   if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication|invalid api key|incorrect api key|permission denied/.test(s)) return "auth";
   if (/econnreset|econnrefused|econnaborted|etimedout|enotfound|eai_again|epipe|socket hang up|network|fetch failed|connection reset|getaddrinfo|timed out|timeout/.test(s)) return "network";
+  if (/\b(?:whole|entire) output spent on reasoning\b|\b(?:output|reasoning) (?:token )?budget (?:was )?exhausted\b/.test(s)) return "output_limit";
   return "unknown";
 }
 
@@ -164,6 +165,7 @@ const FAILURE_TEXT: Record<ModelFailureCategory, string> = {
   rate_limit: "model_error (provider rate limit)",
   auth: "model_error (provider authentication failed)",
   network: "model_error (network failure reaching the provider)",
+  output_limit: "model_error (output budget exhausted; lower the reasoning budget or raise the output limit)",
   unknown: "model_error (the model call failed)",
 };
 
@@ -620,10 +622,12 @@ export default function cafe(pi: ExtensionAPI) {
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   /** A wake about several Orders rebuilds its message from the granted ones. */
-  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string; again?: true };
+  type Wake = { message: WakeMessage | ((granted: Pair[]) => WakeMessage); pairs: Pair[]; notice: string; parent?: Pair; again?: true };
   const wakes: Wake[] = [];
   /** Round 192: the wake whose run has not ended. A background member that is restarted in it is woken once more. */
   let waking: Wake | undefined;
+  let activeReportParent: Pair | undefined;
+  let lastInjectedParent: Pair | undefined;
   /** This process is ending: start nothing more, and leave the work of others alone. */
   let closing = false;
   const exiting = () => shuttingDown || closing;
@@ -653,13 +657,13 @@ export default function cafe(pi: ExtensionAPI) {
    * turn only for an Order whose start the daemon granted, and only when idle. A wake that names no
    * Order (nothing to grant) is shown to the person, never given to the model.
    */
-  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string): void {
+  function sendWake(message: Wake["message"], pair: Pair | Pair[] | undefined, notice: string, parent?: Pair): void {
     const pairs = pair === undefined ? [] : Array.isArray(pair) ? pair : [pair];
     if (!pairs.length) {
       if (ctxRef?.hasUI && notice) ctxRef.ui.notify(notice, "info");
       return;
     }
-    wakes.push({ message, pairs, notice });
+    wakes.push({ message, pairs, notice, parent });
     work.changed();
     void drain();
   }
@@ -1004,7 +1008,8 @@ export default function cafe(pi: ExtensionAPI) {
         const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
         const content = lines.join("\n\n");
         const fullText = fullBody && fullBody !== body ? lines.map((l) => (l === body ? fullBody : l)).join("\n\n") : undefined;
-        sendWake({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}), wake: true } }, { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: Thread ${env.threadId} finished, but its task was stopped; nothing new was started`);
+        const parent = { threadId: del.parentThreadId, orderId: del.parentOrderId };
+        sendWake({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}), wake: true, parent } }, { threadId: env.threadId, orderId: env.orderId }, `☕ cafe: Thread ${env.threadId} finished, but its task was stopped; nothing new was started`, parent);
         // #260: the regular path below must not wake a second time for this same close.
         const suppressed = asked.get(env.threadId);
         if (suppressed) {
@@ -1259,6 +1264,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       wakes.shift();
       waking = { ...wake, message };
+      lastInjectedParent = wake.parent;
       work.changed();
       // #552: a model that remembers what it put off would start it here, and then once more when its turn comes.
       const later = queue.some((q) => q.held) ? "\n\nThe requests you put in your queue are not part of this: Cafe gives them to you again after this turn. Do not start them now." : "";
@@ -1550,8 +1556,8 @@ export default function cafe(pi: ExtensionAPI) {
     for (const [key, w, channel] of h.observed.waiting) { waitingMembers.set(key, w); waitingChannel.set(key, channel); }
     for (const id of h.observed.seenOrders) observedOrders.add(id);
     for (const key of h.observed.seenWaits) observedWaits.add(key);
-    for (const { message, pairs, notice, run } of h.wakes) {
-      wakes.push(run === "begun" ? { message: { ...message, content: CUT_OFF_WAKE + message.content }, pairs, notice, again: true } : { message, pairs, notice, ...(run ? { again: true as const } : {}) });
+    for (const { message, pairs, notice, parent, run } of h.wakes) {
+      wakes.push(run === "begun" ? { message: { ...message, content: CUT_OFF_WAKE + message.content }, pairs, notice, parent, again: true } : { message, pairs, notice, parent, ...(run ? { again: true as const } : {}) });
     }
     for (const [orderId, why] of h.over?.withdrawn ?? []) withdrawn.set(orderId, why);
     for (const c of h.over?.cancelled ?? []) cancelledSeen.set(c.orderId, c);
@@ -1561,7 +1567,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   /** The session's place in its conversations, for a reload or (Round 192) for the next process. */
   function handover(): Handover {
-    const plain = ({ message, pairs, notice }: Wake) => ({ message: (typeof message === "function" ? message(pairs) : message) as Handover["wakes"][number]["message"], pairs, notice });
+    const plain = ({ message, pairs, notice, parent }: Wake) => ({ message: (typeof message === "function" ? message(pairs) : message) as Handover["wakes"][number]["message"], pairs, notice, parent });
     return {
       v: 1,
       resume: client?.resumeAs(),
@@ -1944,7 +1950,11 @@ export default function cafe(pi: ExtensionAPI) {
     // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
     // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
     // the run is one until it settles.
-    if (activeRun === undefined) { activeRun = ++runSeq; runStartedAt = Date.now(); }
+    if (activeRun === undefined) {
+      activeRun = ++runSeq;
+      runStartedAt = Date.now();
+      activeReportParent = waking?.parent;
+    }
     if (current && !current.frozen && !current.settlement) {
       current.ending = undefined;
       current.ownedToolCalls?.clear();
@@ -1959,6 +1969,10 @@ export default function cafe(pi: ExtensionAPI) {
   // our cafe-order custom message. The Reply is the last assistant text after it and
   // before any later human (role "user") message. A run without it never replies.
   pi.on("message_end", async (event, ctx) => {
+    const delivered = event.message as { role?: string; customType?: string; details?: { wake?: boolean; parent?: Pair } };
+    if (delivered.role === "custom" && delivered.customType === "cafe-reply" && delivered.details?.wake && delivered.details.parent) {
+      activeReportParent = delivered.details.parent;
+    }
     const w = current;
     if (!w || w.settlement) return;
     const m = event.message as { role?: string };
@@ -2013,6 +2027,7 @@ export default function cafe(pi: ExtensionAPI) {
     const run = activeRun;
     activeRun = undefined;
     wokenBy = undefined;
+    activeReportParent = undefined;
     if (closing) end = { host: "shutdown" };
     else waking = undefined;
     // #425: report grant settlement once the stopped run's commands have ended.
@@ -2644,12 +2659,17 @@ export default function cafe(pi: ExtensionAPI) {
         // of failing — but only when the binding matches the child that actually woke us (staleness
         // guard), so a report never lands on the wrong Thread.
         if (!w?.seen || w.frozen || w.declined) {
-          // #260: with no exact pair, preserve the legacy child selector or the latest child wake.
-          const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
-          // v4-29: a delegation whose parent Order was cancelled after it started owes nothing.
-          const parentCancelled = target ? cancelledSeen.get(target.parentOrderId) : undefined;
-          if (parentCancelled) throw cancelledError(parentCancelled);
-          if (target) return reportResult(target.parentThreadId, target.parentOrderId, { text: params.text });
+          const selected = params.reportThreadId ? delegationFor(params.reportThreadId) : undefined;
+          const legacy = activeRun === undefined && !lastInjectedParent ? delegationFor(lastDelegationWake ?? "") : undefined;
+          const parent = selected ? { threadId: selected.parentThreadId, orderId: selected.parentOrderId }
+            : params.reportThreadId ? undefined
+            : activeReportParent ?? (activeRun === undefined ? lastInjectedParent ?? (legacy && { threadId: legacy.parentThreadId, orderId: legacy.parentOrderId }) : undefined);
+          if (parent) {
+            if ((params.threadId && params.threadId !== parent.threadId) || (params.orderId && params.orderId !== parent.orderId)) {
+              throw new Error(`This wake is for ${parent.threadId} / ${parent.orderId}. To report on a different Order, use both reportThreadId and reportOrderId.`);
+            }
+            return reportResult(parent.threadId, parent.orderId, params);
+          }
           const named = cancelledFor(params.orderId, params.threadId);
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
@@ -2657,9 +2677,8 @@ export default function cafe(pi: ExtensionAPI) {
         const { threadId, orderId } = w.handle.order;
         // v4-22: a delegated task of ANOTHER (closed) Order woke this session after the active Order
         // arrived. Which one does this result finish? Refuse rather than finalize the wrong Order.
-        const woke = lastDelegationWake ? delegationFor(lastDelegationWake) : undefined;
-        if (woke?.wokeAt !== undefined && woke.wokeAt > (w.startedAt ?? 0) && woke.parentOrderId !== orderId) {
-          throw new Error(`Two Orders could take this result. To report the delegated task (child ${woke.childThreadId}), use cafe_reply({ reportThreadId: "${woke.parentThreadId}", reportOrderId: "${woke.parentOrderId}", text }). To answer the active Order (${orderId}), call cafe_reply({ finalResult: true, text }) after reporting, or just end your turn with the answer.`);
+        if (activeReportParent && activeReportParent.orderId !== orderId) {
+          throw new Error(`Two Orders could take this result. To report the delegated task, use cafe_reply({ reportThreadId: "${activeReportParent.threadId}", reportOrderId: "${activeReportParent.orderId}", text }). To answer the active Order (${orderId}), call cafe_reply({ finalResult: true, text }) after reporting, or just end your turn with the answer.`);
         }
         // v4-29 (r55 live): a final result names only the active Order. Naming another Thread used to
         // finalize the active Order with the other Order's answer.

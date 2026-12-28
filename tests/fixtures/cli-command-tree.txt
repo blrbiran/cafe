@@ -1099,8 +1099,7 @@ Options:
   --dir <dir>       directory holding the roster .cafe
   --team-dir <dir>  same as --dir (explicit roster)
   --dry-run         print the plan
-  --force           start a headless member even if an unowned same-name agent
-                    is online
+  --force           deprecated; does not override the daemon's start checks
   -h, --help        display help for command
 
 === cafe team status

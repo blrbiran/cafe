@@ -1,7 +1,8 @@
 import type { AgentView, TeamView } from "./api.ts";
+import { backgroundStopped } from "./teams.ts";
 
 export type AgentGroup =
-  | { kind: "team"; key: string; team: string; channel: string; host: string; members: AgentView[]; total: number; duties: string[] }
+  | { kind: "team"; key: string; team: string; channel: string; host: string; members: AgentView[]; total: number; duties: string[]; backgroundStopped?: true }
   | { kind: "agent"; key: string; members: [AgentView] };
 
 /**
@@ -25,6 +26,7 @@ export function groupAgents(agents: AgentView[], rosters: TeamView[] = []): Agen
   for (const r of rosters) {
     const group = groupFor(r.host, r.team, r.channel);
     group.total = r.total;
+    if (backgroundStopped(r.roster)) group.backgroundStopped = true;
     group.duties = r.roster.flatMap((m) => (m.duty ? [m.duty] : []));
   }
   for (const a of agents) {

@@ -93,7 +93,7 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
         <div className="truncate text-[10px] text-muted">{duties || `${group.total}`}</div>
       </div>
       <span className={`text-[10px] ${online > 0 ? "text-ok" : "text-muted"}`}>
-        {running ? t.busy : `${online}/${group.total}`}
+        {group.backgroundStopped ? t.teamBackgroundStopped : running ? t.busy : `${online}/${group.total}`}
       </span>
     </a>
   );

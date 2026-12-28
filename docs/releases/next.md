@@ -43,6 +43,10 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **Choosing an agent on the Web shows all its conversations in the channel it works in**: also those from before its last restart, those it has not answered yet, and those someone else took over. Older ones load by themselves, and the list is still there after you close a conversation. Choosing a team opens its channel.
 - **A question to an agent goes to the channel that agent works in** unless you name one with `--channel`. "Ask it" on the Agents page put a team member's question in `#default`, and `cafe ask --to` did so for an agent without a team but with a channel of its own. A question an agent asks with `cafe ask` in its shell goes to that agent's own channel, as one asked with its tool does.
 - `GET /api/threads?agent=` takes the agent's name, such as `dev@mac`, not its ID. Links with an ID open the unfiltered list.
+- **An early acknowledgement no longer looks like delivery.** While delegated pieces run, or while their result is still due, `cafe threads` and `cafe wait` say so even if the parent Order has closed or received an earlier report. The CLI's JSON includes `shownStatus` in `cafe threads` and `cafe thread` alongside the raw execution status.
+- **A delegated wake writes back to the right request.** Pi and oh-my-pi bind a result to the wake they are handling, even when a different child finishes during that turn. When a provider confirms that reasoning exhausted the output budget, Cafe suggests adjusting those limits without posting the raw provider error.
+- **Team start previews show what will happen.** The daemon checks the same roster and launch guardrails as a real start without starting the daemon, publishing the roster or launching a member. Text describes already-present, background and terminal members; permission hints apply to the selected members.
+- **Team and conversation progress is easier to scan on the Web.** Responses identify the member, not only their role. Linked tasks have status badges and a short count. The sidebar distinguishes explicitly stopped background members from a team merely being offline.
 
 ## Removed
 
