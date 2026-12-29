@@ -1165,6 +1165,13 @@ export const ReportReceipt = z.object({
 });
 export type ReportReceipt = z.infer<typeof ReportReceipt>;
 
+/** Bounded, exact evidence supplied to the model before automatic reporting is permitted. */
+export interface ReportBasis {
+  token: string;
+  request: string;
+  children: Array<{ threadId: string; orderId: string; status: "done" | "failed" | "cancelled"; text: string }>;
+}
+
 /** Bounded failure evidence from the HTTP exact Order result, not a peer event schema. */
 export type OrderFailureEvent = Extract<ThreadEnvelope["event"], { type: "order.failed" | "order.declined" }>;
 export type OrderFailureEvidence = OrderFailureEvent & Pick<ThreadEnvelope, "eventId" | "at">;
@@ -1974,6 +1981,7 @@ export const Methods = {
    */
   orderWithdrawn: "order/withdrawn",
   orderReport: "order/report",
+  orderReportBasis: "order/report-basis",
   orderResult: "order/result",
   orderResumeResults: "order/resume-results",
   orderRelay: "order/relay",

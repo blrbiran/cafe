@@ -640,6 +640,8 @@ export default function cafe(pi: ExtensionAPI) {
   let waking: Wake | undefined;
   let activeReportParent: Pair | undefined;
   let lastInjectedParent: Pair | undefined;
+  let reportRun: { parent: Pair; basis: string; final?: { ending: RunEnding; text?: RunText; message: unknown }; interrupted?: true } | undefined;
+  let reporting = false;
   /** This process is ending: start nothing more, and leave the work of others alone. */
   let closing = false;
   const exiting = () => shuttingDown || closing;
@@ -1155,7 +1157,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   async function drain(): Promise<void> {
     const c = client;
-    if (exiting() || draining || current || interruptedRun !== undefined || !c || reload.pending) return;
+    if (exiting() || draining || reporting || current || interruptedRun !== undefined || !c || reload.pending) return;
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
@@ -1268,8 +1270,17 @@ export default function cafe(pi: ExtensionAPI) {
       }
       // A wake about several Orders carries only those still allowed to start work.
       const allowed = wake.pairs.filter((_, i) => answers[i]?.granted);
-      wokenBy = allowed[0];
       let message = typeof wake.message === "function" ? wake.message(allowed) : wake.message;
+      const parent = wake.parent;
+      // The local map is only a cheap reason not to ask yet. The daemon decides whether all of the
+      // exact Order's results are ready, and supplies the evidence actually put in this prompt.
+      const basis = parent && !cancelledSeen.has(parent.orderId) && ![...delegations.values()].some((d) => d.parentOrderId === parent.orderId && !d.closed)
+        ? await c.reportBasis(parent).catch(() => null) : null;
+      if (exiting() || client !== c || current || !isIdle() || granted.some((g) => stoppedGrants.has(g.grantId))) {
+        settleGrants(granted.map((g) => g.grantId), c);
+        again = true;
+        return;
+      }
       const cutOff = untold.filter((o) => o.interrupted);
       if (cutOff.length && typeof message.content === "string") {
         message = { ...message, content: `${cancelledNote(cutOff)}\n\n${message.content}` };
@@ -1277,7 +1288,16 @@ export default function cafe(pi: ExtensionAPI) {
       }
       wakes.shift();
       waking = { ...wake, message };
-      lastInjectedParent = wake.parent;
+      wokenBy = allowed[0];
+      lastInjectedParent = parent;
+      if (basis && typeof message.content === "string") {
+        const evidence = basis.children.map((child) => `- ${child.status}: ${child.text || "no answer"} (${resultPointer(child.threadId, child.orderId)})`).join("\n");
+        message = {
+          ...message,
+          content: `${message.content}\n\nThe original request and all recorded pieces now available for delivery:\n${basis.request}\n${evidence}\nIf no further work is needed, end with the complete answer, including any failed pieces. Cafe will submit your final answer to this original Order. If you hand out another piece, Cafe waits for the new work.`,
+          details: { ...message.details as object | undefined, reportBasis: basis.token },
+        };
+      }
       work.changed();
       // #552: a model that remembers what it put off would start it here, and then once more when its turn comes.
       const later = queue.some((q) => q.held) ? "\n\nThe requests you put in your queue are not part of this: Cafe gives them to you again after this turn. Do not start them now." : "";
@@ -1285,8 +1305,8 @@ export default function cafe(pi: ExtensionAPI) {
       again = wakes.length > 0;
     } finally {
       draining = false;
+      if (again && isIdle() && !current) void drain();
     }
-    if (again) void drain();
   }
 
   /** r53: Orders injected but withdrawn before the runtime reached them, newest last (bounded). */
@@ -2012,9 +2032,20 @@ export default function cafe(pi: ExtensionAPI) {
   // our cafe-order custom message. The Reply is the last assistant text after it and
   // before any later human (role "user") message. A run without it never replies.
   pi.on("message_end", async (event, ctx) => {
-    const delivered = event.message as { role?: string; customType?: string; details?: { wake?: boolean; parent?: Pair } };
-    if (delivered.role === "custom" && delivered.customType === "cafe-reply" && delivered.details?.wake && delivered.details.parent) {
-      activeReportParent = delivered.details.parent;
+    const delivered = event.message as { role?: string; customType?: string; details?: { wake?: boolean; parent?: Pair; reportBasis?: string } };
+    const details = delivered.details;
+    if (reportRun) {
+      if (delivered.role === "user" || (delivered.role === "custom" && details?.wake)) reportRun.interrupted = true;
+      else if (delivered.role === "assistant") {
+        const ending = finalAssistantEnding([event.message]);
+        reportRun.final = ending ? { ending, text: assistantRunText(event.message), message: event.message } : undefined;
+      }
+    }
+    if (delivered.role === "custom" && delivered.customType === "cafe-reply" && details?.wake && details.parent) {
+      activeReportParent = details.parent;
+      if (!current && !reportRun && activeRun !== undefined && details.reportBasis && waking?.parent && sameOrder(waking.parent, details.parent)) {
+        reportRun = { parent: details.parent, basis: details.reportBasis };
+      }
     }
     const w = current;
     if (!w || w.settlement) return;
@@ -2068,6 +2099,8 @@ export default function cafe(pi: ExtensionAPI) {
     ctxRef = ctx;
     firstOmpContext = false;
     const run = activeRun;
+    const draft = reportRun;
+    reportRun = undefined;
     activeRun = undefined;
     wokenBy = undefined;
     activeReportParent = undefined;
@@ -2086,8 +2119,21 @@ export default function cafe(pi: ExtensionAPI) {
       // No proof of cleanup: keep both the grants and the slot. A failed probe is not an empty group list.
     });
     if (!runCleanup) settleRunGrants();
+    const final = draft?.final;
+    const text = final?.text?.text.trim();
+    const confirmed = end.host === "pi" ? !end.aborted : end.host === "omp" && sameAssistant(final?.message, end.messages.findLast(isAssistant));
+    const delivery = draft && !draft.interrupted && !w && !reap && c && confirmed && final?.ending.stopReason === "stop" &&
+      !final.text?.withTool && text && text.length <= 12_000 && !cancelledSeen.has(draft.parent.orderId)
+      ? (() => {
+          reporting = true;
+          return c.report({ ...draft.parent, text, basis: draft.basis }).then((receipt) => {
+            if (receipt) settleWakes(draft.parent.orderId);
+          }).catch((error: { code?: string }) => {
+            if (error.code !== "report_stale") ctx.ui.notify("Cafe could not confirm automatic result delivery; check the original conversation.", "warning");
+          }).finally(() => { reporting = false; });
+        })() : undefined;
     // A shutdown settlement may already own w; even then this host boundary waits for #425.
-    await Promise.all([w && finish(w, end, ctx, runCleanup), runCleanup]);
+    await Promise.all([w && finish(w, end, ctx, runCleanup), runCleanup, delivery]);
     if (exiting() || c !== client || interruptedRun !== undefined) return;
     work.changed();
     if (queue.length || wakes.length) await drain();

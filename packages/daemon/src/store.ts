@@ -2000,6 +2000,13 @@ export class Store {
     return env ? this.hydrate(env) : undefined;
   }
 
+  /** Bounded parent-side witnesses of which child rounds this exact Order recorded. */
+  readChildCloseRefs(file: string, orderId: string, limit: number): Array<{ threadId: string; orderId: string | null; eventId: string }> {
+    return this.db.prepare(`SELECT child_thread_id AS threadId, json_extract(json, '$.event.childOrderId') AS orderId, event_id AS eventId
+      FROM events INDEXED BY events_order_type_seq WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed'
+      ORDER BY seq LIMIT ?`).all(this.requireThreadId(file), orderId, limit) as Array<{ threadId: string; orderId: string | null; eventId: string }>;
+  }
+
   /** Exact publication candidates. A third row is enough to rule out an unambiguous pair. */
   readClarificationPublicationEvents(file: string, orderId: string): ThreadEnvelope[] | undefined {
     const rows = this.db.prepare(`SELECT json FROM events INDEXED BY events_order_type_seq

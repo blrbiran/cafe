@@ -115,7 +115,7 @@ import {
   type RelayRefItem,
   type Party,
   type RoutingDecision,
-  type ReportReceipt,
+  type ReportReceipt, type ReportBasis,
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
@@ -2092,7 +2092,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
       this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),
     );
-    peer.on(Methods.orderReport, async (p: { threadId: string; orderId: string; text: string }) => {
+    peer.on(Methods.orderReportBasis, (p: { threadId?: string; orderId?: string } | undefined) => {
+      const agentId = peer.meta.agentId as string | undefined;
+      if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
+      if (typeof p?.threadId !== "string" || typeof p.orderId !== "string") throw new RpcError("bad_request", "an exact Order is required");
+      const order = this.findParentOrder(p.orderId, p.threadId);
+      if (!order || order.threadId !== p.threadId || !this.findDelivery(order, agentId, this.host, true)) return null;
+      return this.automaticReportBasis(order) ?? null;
+    });
+    peer.on(Methods.orderReport, async (p: { threadId: string; orderId: string; text: string; basis?: string }) => {
       const agentId = peer.meta.agentId as string | undefined;
       if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
       if (typeof p.threadId !== "string" || typeof p.orderId !== "string" || typeof p.text !== "string" || !p.text.trim() || p.text.length > 12_000) {
@@ -2108,6 +2116,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metaOf(order.threadId)!;
       const duplicate = this.existingResultReport(order, meta.file, p.text, { agentId });
+      if (p.basis !== undefined) {
+        if (typeof p.basis !== "string" || !/^[a-f0-9]{64}$/.test(p.basis)) throw new RpcError("bad_request", "invalid result basis");
+        if (duplicate) return this.saveResultReport(duplicate, false);
+        if (this.automaticReportBasis(order)?.token !== p.basis) throw new RpcError("report_stale", "the results for this Order changed; the automatic report was not written");
+      }
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
         ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -9060,6 +9073,46 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
   // Retention and search (docs/specs/v2-5-retention-search.md)
   // -------------------------------------------------------------------------
+
+  /** Recomputed at prompt preparation and at commit. Only one Home can attest this leaf basis. */
+  private automaticReportBasis(order: Order): ReportBasis | undefined {
+    if (order.from.host !== this.host || !this.taskAdmits(order)) return;
+    const { threadId, orderId } = order;
+    const parent = this.taskOrderMeta(threadId, orderId);
+    if (parent?.status !== "done") return;
+    const close = this.facts.close(parent.file, orderId);
+    if (close?.event.type !== "order.closed" || close.event.status !== "done") return;
+    const limit = 16;
+    const linked = this.views.localTaskChildren(threadId, orderId, limit + 1);
+    if (!linked.length || linked.length > limit || projectTaskStatus(parent, linked) !== "awaiting_report") return;
+    if ((close.event.linkedOpen ?? 0) > linked.length) return;
+    // Earlier rounds of a still-linked piece are history. A piece that moved to a later parent
+    // does not have its exact results here, so do not claim the old parent's scope is complete.
+    const ids = new Set(linked.map((child) => child.threadId));
+    const closings = this.store.readChildCloseRefs(parent.file, orderId, 129);
+    if (closings.length > 128 || closings.some((c) => !ids.has(c.threadId))) return;
+    const closesByOrder = new Map(closings.map((c) => [c.orderId, c]));
+    const children: ReportBasis["children"] = [];
+    const witnesses = [close.eventId];
+    for (const child of linked.slice().sort((a, b) => a.orderId.localeCompare(b.orderId))) {
+      if (child.clarification || askedInChild(child) || child.parentOrderId !== orderId || (child.orderHost ?? child.from.host) !== this.host || child.mirror || child.resultPending) return;
+      if (child.status === "done" && !child.targetStates?.length) return;
+      if (child.targetStates?.some((target) => (target.address ? parseAddress(target.address)?.host : this.registry.get(target.agentId)?.host) !== this.host)) return;
+      if (child.closedChildren?.length || this.views.localTaskChildren(child.threadId, child.orderId, 1).length) return;
+      const seen = closesByOrder.get(child.orderId);
+      const end = this.facts.close(child.file, child.orderId);
+      if (seen?.threadId !== child.threadId || end?.event.type !== "order.closed" || end.event.status !== child.status || end.event.linkedOpen) return;
+      const status = end.event.status;
+      if (status !== "done" && status !== "failed" && status !== "cancelled") return;
+      const answer = status === "done" ? this.facts.lastReport(child.file, child.orderId) ?? this.facts.finalReply(child.file, child.orderId) : undefined;
+      const result = answer?.event.type === "order.reported" ? answer.event.text : answer && orderReplyView(answer.event)?.text;
+      if (status === "done" && !result?.trim()) return;
+      const text = result ?? child.declines?.map((item) => item.reason).filter(Boolean).join("; ") ?? "";
+      witnesses.push(seen.eventId, end.eventId, answer?.eventId ?? "");
+      children.push({ threadId: child.threadId, orderId: child.orderId, status, text: summarize(text, 320) });
+    }
+    return { token: createHash("sha256").update(JSON.stringify([threadId, orderId, witnesses])).digest("hex"), request: summarize(order.body, 1000), children };
+  }
 
   /** Both report writers consult the same committed facts before appending. No await in between. */
   private existingResultReport(order: Order, file: string, text: string, author: { agentId: string } | { source: "operator" }): ThreadEnvelope | undefined {
