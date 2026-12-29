@@ -123,6 +123,11 @@ export interface ChannelInfoView {
   hiddenAt?: number;
 }
 
+/** WebSocket roster facts. Presence still comes from the registry, and usage from `/api/teams`. */
+export type TeamNavigationView = Pick<TeamView, "host" | "team" | "channel" | "revision"> & {
+  roster: Array<Pick<TeamView["roster"][number], "name" | "mode" | "duty" | "run">>;
+};
+
 /** `/api/teams`. */
 export interface TeamView {
   team: string;

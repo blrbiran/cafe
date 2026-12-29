@@ -272,6 +272,38 @@ describe("cafe_reply({ queue: true }) (#552)", () => {
   }, 40_000);
 });
 
+it.each([false, true])("starts the next ordinary Order after its queued predecessor expires (missed close: %s)", async (missClose) => {
+  process.env.CAFE_AGENT_RESUME_FILE = join(tempDir(cleanup), "agent.json");
+  cleanup.push(() => { delete process.env.CAFE_AGENT_RESUME_FILE; });
+  const { root, c, pi } = await setup(undefined, { deadlineIdleMs: 60_000 });
+  const active = await c.ask({ body: "active", to: "widgets" });
+  await injected(pi, 1);
+  pi.setIdle(false);
+  const workerId = root.daemon.registry.all().find((r) => r.name === "widgets")!.agentId;
+  const notify = Peer.prototype.notify;
+  let expiredId: string | undefined;
+  const drop = vi.spyOn(Peer.prototype, "notify").mockImplementation(function (this: Peer, method, params, wire) {
+    const env = params as { orderId?: string; event?: { type?: string } } | undefined;
+    if (missClose && this.meta.agentId === workerId && method === Methods.threadEvent && env?.orderId === expiredId && env?.event?.type === "order.closed") return;
+    return notify.call(this, method, params, wire);
+  });
+  try {
+    const expired = await c.ask({ body: "expires before starting", to: "widgets", deadlineMs: 700 });
+    expiredId = expired.orderId;
+    const next = await c.ask({ body: "next", to: "widgets" });
+    await waitFor(() => isQueued(root.daemon.thread(expired.threadId)!.meta) && isQueued(root.daemon.thread(next.threadId)!.meta));
+    const events = await untilClosed(c, expired.threadId, expired.orderId);
+    expect(events.map((e) => e.event)).toContainEqual(expect.objectContaining({ type: "order.failed", reason: "deadline" }));
+    pi.setIdle(true);
+    await runTurn(pi, "first finished");
+    await untilClosed(c, active.threadId, active.orderId);
+    await waitFor(() => orders(pi).length > 1, 2_000);
+    expect(orders(pi).map((s) => s.message.details.order.orderId)).toEqual([active.orderId, next.orderId]);
+    await runTurn(pi, "next finished");
+    expect((await untilClosed(c, next.threadId, next.orderId)).at(-1)?.event).toMatchObject({ type: "order.closed", status: "done" });
+  } finally { drop.mockRestore(); }
+}, 15_000);
+
 describe("a queued Order across a restart and at the daemon (#552)", () => {
   it("comes back to the next process, marked as put off, after longer than its first deadline", async () => {
     const root = await startDaemon("root", { mode: "root", timing: { ...FAST, deadlineIdleMs: 60_000, heartbeatIntervalMs: 60_000 } });

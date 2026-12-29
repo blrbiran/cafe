@@ -233,6 +233,8 @@ export interface SupervisorOptions {
   log?: (msg: string) => void;
   /** Remove a member from routing after its revocation intent is durable and before signaling its group. */
   onTeamMemberStopping?: (rosterDir: string, member: string) => void;
+  /** A committed team roster or process state can change the Web roster view. */
+  onTeamRunChanged?: () => void;
   /** End the Orders a member that left had received; `file` is its state file. False: not possible yet. */
   onMemberLeft?: (file: string, reason: string) => boolean;
   /**
@@ -365,6 +367,7 @@ export class Supervisor {
   private readonly failAfter: number;
   private readonly quickExitMs: number;
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
+  private readonly onTeamRunChanged?: () => void;
   private readonly onMemberLeft?: (file: string, reason: string) => boolean;
   private readonly home: string;
   private readonly files: MemberFiles;
@@ -384,6 +387,7 @@ export class Supervisor {
     this.failAfter = opts.failAfter ?? 3;
     this.quickExitMs = opts.quickExitMs ?? 30_000;
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
+    this.onTeamRunChanged = opts.onTeamRunChanged;
     this.onMemberLeft = opts.onMemberLeft;
     this.home = opts.home;
     this.files = new MemberFiles(opts.home);
@@ -565,6 +569,13 @@ export class Supervisor {
   syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; desired: string[]; stopped: string[]; held: string[]; terminal: string[]; run: Record<string, MemberRunState>; restoreFailures?: TeamRestoreFailure[]; syncRecovery?: TeamSyncRecovery }> {
     let states: Record<string, TeamSyncState>;
     try { states = this.syncStates(); } catch { return []; }
+    const workersByRoster = new Map<string, Map<string, Worker>>();
+    for (const worker of this.workers) {
+      if (!worker.rosterDir || !worker.member) continue;
+      let members = workersByRoster.get(worker.rosterDir);
+      if (!members) workersByRoster.set(worker.rosterDir, (members = new Map()));
+      if (!members.has(worker.member)) members.set(worker.member, worker);
+    }
     return Object.entries(states)
       .filter(([dir]) => !this.isRelocatedRoot(dir))
       .map(([dir, state]) => {
@@ -584,12 +595,17 @@ export class Supervisor {
         const intended = interrupted && state.pendingSpec
           ? new Set(state.pendingSpec.members.filter((member) => member.mode !== "tui").map((member) => member.name)) : undefined;
         const wanted = interrupted ? new Set(desired) : undefined;
+        const workers = workersByRoster.get(dir);
+        const terminal = this.terminalHolds.get(dir);
+        const stopped = new Set(state.stopped);
+        const held = new Set(state.held);
+        const names = new Set(state.spec.members.map((member) => member.name));
         const run = Object.fromEntries(state.spec.members.filter((member) => member.mode !== "tui").map((member) => {
           const name = member.name;
-          const worker = this.workers.find((entry) => entry.rosterDir === dir && entry.member === name);
-          let status: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
-            : state.stopped?.includes(name) ? "stopped"
-            : state.held?.includes(name) ? "held"
+          const worker = workers?.get(name);
+          let status: MemberRunState = terminal?.has(name) ? "terminal"
+            : stopped.has(name) ? "stopped"
+            : held.has(name) ? "held"
             : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
             : skipped?.has(name) ? "failed" : "starting";
           if (interrupted && wanted?.has(name) && (!intended || intended.has(name)) &&
@@ -603,8 +619,8 @@ export class Supervisor {
           rosterDir: dir, spec: state.spec, desired, run,
           ...(restoreFailures.length ? { restoreFailures } : {}),
           ...(interrupted ? { syncRecovery: { ...interrupted, members: affected } } : {}),
-          stopped: (state.stopped ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
-          held: (state.held ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
+          stopped: (state.stopped ?? []).filter((name) => names.has(name)),
+          held: (state.held ?? []).filter((name) => names.has(name)),
           terminal: this.terminalHeld(dir),
         };
       });
@@ -633,6 +649,7 @@ export class Supervisor {
       if (remaining.length !== saved.length) this.store.state.replaceList("barista_specs", remaining);
       this.store.state.replaceMap("team_sync", states);
     });
+    this.onTeamRunChanged?.();
     this.releaseRosterScopes(directories);
     for (const dir of directories) {
       this.skippedTeamRestores.delete(dir);
@@ -931,15 +948,17 @@ export class Supervisor {
   holdByTerminal(rosterDir: string, member: string): void {
     const dir = canonicalPathOrMissing(rosterDir);
     const set = this.terminalHolds.get(dir) ?? new Set<string>();
+    if (set.has(member)) return;
     set.add(member);
     this.terminalHolds.set(dir, set);
+    this.onTeamRunChanged?.();
   }
   releaseTerminalHold(rosterDir: string, member: string): void {
     const dir = canonicalPathOrMissing(rosterDir);
     const set = this.terminalHolds.get(dir);
-    if (!set) return;
-    set.delete(member);
+    if (!set?.delete(member)) return;
     if (!set.size) this.terminalHolds.delete(dir);
+    this.onTeamRunChanged?.();
   }
   terminalHeld(rosterDir: string): string[] {
     return [...(this.terminalHolds.get(canonicalPathOrMissing(rosterDir)) ?? [])];
@@ -947,6 +966,7 @@ export class Supervisor {
 
   private writeSyncStates(states: Record<string, TeamSyncState>): void {
     this.store.durably(() => this.store.state.replaceMap("team_sync", states));
+    this.onTeamRunChanged?.();
   }
 
   private registrationChanged(before: TeamSpec, old: TeamMember, after: TeamSpec, next: TeamMember): boolean {
@@ -1495,6 +1515,7 @@ export class Supervisor {
       this.store.state.put("team_relocated_roots", relocation.fromPath, relocation.toPath);
       this.writePendingRelocation(undefined);
     });
+    this.onTeamRunChanged?.();
   }
 
   relocationFenceBlocks(path: string): boolean {
@@ -1923,6 +1944,7 @@ export class Supervisor {
 
   private launch(w: Worker): void {
     if (this.shuttingDown || w.stopping) return;
+    if (w.rosterDir) this.onTeamRunChanged?.();
     // Two processes never use one identity, and what a stopped member left is ended first.
     const identity = identityOf(w);
     const left = this.files.left(identity);
@@ -2133,6 +2155,7 @@ export class Supervisor {
       if (pgid && this.guards.get(pgid) === w) this.guards.delete(pgid);
       delete w.registration;
       w.child = undefined;
+      if (w.rosterDir) this.onTeamRunChanged?.();
       delete w.runtimeLaunch;
       delete w.dialogCancellations;
       w.startedAt = undefined;

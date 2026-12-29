@@ -4,6 +4,8 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 
 ## Changes
 
+- **Network protocol 16.** Upgrade connected machines together. There is no storage schema change in this round.
+
 - **Open sessions survive an update.** When this machine's Cafe moves to a new protocol, open pi and Claude Code sessions, `cafe serve` and `cafe barista run` load the new version by themselves once they are idle. The conversation stays, and answers a pi session still waits for arrive as usual. oh-my-pi cannot reload an extension; its status line asks you to restart it. **Sessions opened with 0.3.0 or older need one last restart.**
 - **A read-only pi or oh-my-pi member can call only the read-only tools.** Cafe now refuses every other call inside the member. Before, a read-only oh-my-pi member could call the tools of MCP servers in your own configuration, also ones that change things.
 - **A read-only Codex or Claude Code agent no longer loads the MCP servers of your own configuration.** They run outside the agent's sandbox. Give an agent `--write` (or `access: write`) if it needs them.
@@ -47,6 +49,11 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **A delegated wake writes back to the right request.** Pi and oh-my-pi bind a result to the wake they are handling, even when a different child finishes during that turn. When a provider confirms that reasoning exhausted the output budget, Cafe suggests adjusting those limits without posting the raw provider error.
 - **Team start previews show what will happen.** The daemon checks the same roster and launch guardrails as a real start without starting the daemon, publishing the roster or launching a member. Text describes already-present, background and terminal members; permission hints apply to the selected members.
 - **Team and conversation progress is easier to scan on the Web.** Responses identify the member, not only their role. Linked tasks have status badges and a short count. The sidebar distinguishes explicitly stopped background members from a team merely being offline.
+
+- **A background Pi stops an expired request and then takes the next one.** A fixed deadline interrupts that specific run. The next request waits for run cleanup. An expired request that never ran is skipped even if the member missed its close notice.
+- **A local delegated result can arrive without a follow-up.** When the front door sees the confirmed outcomes of all its directly assigned pieces on this machine, its normal final answer goes to the original conversation. If it sends more work, it must wait for the new results. Explicit reports still work.
+- **Open a conversation at its latest message.** Read earlier turns in order, or use **Jump to latest** without reopening the conversation.
+- **Teams you have stopped no longer fill the Agents rail.** They remain in Teams, where they can be started again. An offline or failed team still shows in the rail.
 
 ## Removed
 

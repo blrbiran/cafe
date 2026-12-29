@@ -107,6 +107,36 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       expect(d.daemon.store.agents.outcomes(0).filter((entry) => entry.agentId === held.rec.agentId && entry.kind === "answered")).toEqual([]);
     }
 
+    if (!interrupted) {
+      // The issuing child closes a request while the Pi on the Root has not yet seen that log frame.
+      const prev = process.env.CAFE_HEADLESS;
+      process.env.CAFE_HEADLESS = "1";
+      let run: OrderHandle | undefined;
+      const pi = await barista(root.addr, identity("slow-pi", { agent: "pi" }), async (h) => { await h.ack(); if (await h.begin()) run = h; }).finally(() => {
+        if (prev === undefined) delete process.env.CAFE_HEADLESS; else process.env.CAFE_HEADLESS = prev;
+      });
+      cleanup.push(() => pi.client.close());
+      const timed = await c.ask({ body: "absolute deadline", to: "slow-pi", deadlineMs: 1_200 });
+      await waitFor(() => !!run && !!child.daemon.thread(timed.threadId)?.events.some((e) => e.event.type === "order.started"));
+      const withheld: string[] = [];
+      const holdExpiry = vi.spyOn(uplink, "enqueueAfterCommit").mockImplementation((data) => {
+        if (!withheld.length && !(data.includes(timed.orderId) && /"type":"order\.(failed|closed)"/.test(data))) return enqueue(data);
+        withheld.push(data);
+      });
+      try {
+        const expiry = await untilClosed(c, timed.threadId, timed.orderId);
+        expect(expiry.some((e) => e.event.type === "order.failed" && e.event.reason === "deadline")).toBe(true);
+        expect(withheld.length).toBeGreaterThan(0);
+        await run!.reply("expired Pi text");
+        const history = () => child.daemon.thread(timed.threadId)!.events;
+        await waitFor(() => history().some((e) => e.event.type === "order.replied" && e.event.awaitingOwner === true));
+        expect(history()).not.toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "order.final-accepted" }) }));
+      } finally {
+        holdExpiry.mockRestore();
+        for (const frame of withheld) (uplink as unknown as { sendNow(data: string): void }).sendNow(frame);
+      }
+    }
+
     const durable = new CafeClient({ daemon: root.addr, resumeStore: managedAgentResumeStore(join(rootHome, "agent-identities", "receipt.json")) });
     cleanup.push(() => durable.close());
     let executions = 0;

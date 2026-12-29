@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { TeamNavigationView } from "@cafe/protocol/views";
 import { clarificationProgress, isPersonId, threadAgents } from "@cafe/protocol/thread-facts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
@@ -38,12 +39,22 @@ export interface State {
   channels: ChannelInfo[];
   /** Teams for the composer's front-door default and the Teams page (v4-13). */
   teams: TeamView[];
+  /** Committed roster facts, independent of conversation statistics and live presence. */
+  teamNavigation?: TeamNavigationView[];
+  teamDirectoryVersion?: string;
   /** The running daemon still serves an older web build than the one on disk. */
   webStale?: boolean;
   /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
   pageStale?: { loaded: string; served: string };
   /** The open Thread detail, kept live while open. */
-  detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean };
+  detail?: ThreadDetail & {
+    loading?: boolean;
+    loadingOlder?: boolean;
+    loadingLatest?: boolean;
+    beforeEventId?: string;
+    /** A reconnect has yet to join this window to the new stream. */
+    resync?: { after?: string };
+  };
   /** Latest update of a linked task while its parent is open, including across channels. */
   linkedActivity?: string;
   /** Per-thread facts about the latest turn that ThreadMeta does not carry. */
@@ -157,7 +168,10 @@ function norm(m: ThreadMeta): ThreadMeta {
   return { ...m, turns: m.turns ?? 1, replies: m.replies ?? [], declines: m.declines ?? [] };
 }
 
-function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, newlyExpected: boolean): void {
+type AgentChanges = Map<string, { version: number; value?: AgentRecord }>;
+let snapshotAgents: AgentChanges | undefined;
+
+function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, newlyExpected: boolean, changes: AgentChanges): void {
   // The refresh can finish after a newer WebSocket frame. Keep that daemon list and its Hub link.
   const liveRoot = newerDaemons?.find((d) => d.isRoot);
   const rootOnline = s.isRoot || (liveRoot?.online ?? s.rootOnline);
@@ -174,6 +188,14 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
   const joined = state.older.loaded && (fresh.length < SNAPSHOT_LIMIT || fresh.some((t) => previousById.has(t.threadId)));
   const done = joined ? state.older.done : fresh.length < SNAPSHOT_LIMIT;
   const cursor = joined ? state.older.cursor : boundary;
+  const agents = Object.fromEntries(s.agents.map((a) => [a.agentId, a]));
+  let registryVersion = s.registryVersion;
+  for (const [id, { version, value }] of changes) {
+    if (version <= s.registryVersion) continue;
+    registryVersion = Math.max(registryVersion, version);
+    if (value) agents[id] = value;
+    else delete agents[id];
+  }
   set({
     loaded: true,
     error: undefined,
@@ -184,8 +206,8 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     rootExpected,
     rootRefusal: rootOnline ? undefined : s.rootRefusal,
     router: s.router,
-    registryVersion: s.registryVersion,
-    agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
+    registryVersion,
+    agents,
     daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],
     older: { ...state.older, loaded: joined, cursor, done },
@@ -467,9 +489,21 @@ function boundedDetail(events: ThreadEnvelope[]): ThreadEnvelope[] {
   return events.length <= DETAIL_EVENT_MAX ? events : events.slice(0, DETAIL_EVENT_MAX);
 }
 
-function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: string | undefined }): void {
+function appendEvents(batch: ThreadEnvelope[], replay?: { after: string; startedAtCursor: string | undefined }): void {
   if (!batch.length) return;
   const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
+  // A newest page can race genuinely new frames. Replay is historical and may include rows from
+  // before the page's oldest event. It can only extend a window at a proven boundary below.
+  const request = newestDetailRead;
+  // The journal page omits heartbeats. Keep them in Live for diagnosis, not in the reader's window.
+  const forDetail = (event: ThreadEnvelope, threadId: string) => event.threadId === threadId && event.event.type !== "order.heartbeat";
+  if (!replay && request?.epoch === detailStreamEpoch) {
+    for (const event of uniq) {
+      if (!forDetail(event, request.threadId) || request.arrivals.has(event.eventId)) continue;
+      if (request.arrivals.size < DETAIL_EVENT_MAX) request.arrivals.set(event.eventId, event);
+      else request.truncated = true;
+    }
+  }
   set((s) => {
     // Use ring/delivery order, never wall-clock: peer clocks and replication can reorder `at`.
     // The cursor advances to the batch tail unless a live frame OUTSIDE this batch arrived after
@@ -488,36 +522,44 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
     const events = fresh.length
       ? [...fresh, ...s.events].sort((a, b) => b.at - a.at).slice(0, 300)
       : s.events;
-    const openId = s.detail?.meta.threadId;
-    const mine = openId ? uniq.filter((e) => e.threadId === openId) : [];
-    if (!s.detail || !mine.length) return { live, events, lastEventId };
-    const known = new Set(s.detail.events.map((e) => e.eventId));
-    const add = mine.filter((e) => !known.has(e.eventId));
-    if (!add.length) return { live, events, lastEventId };
-    const merged = boundedDetail([...s.detail.events, ...add]);
-    const dropped = merged.length < s.detail.events.length + add.length;
-    return {
-      live,
-      events,
-      lastEventId,
-      detail: { ...s.detail, events: merged, ...(dropped ? { truncated: true } : {}) },
-    };
+    const detail = s.detail;
+    const stream = { live, events, lastEventId };
+    if (!detail) return stream;
+    const openId = detail.meta.threadId;
+    let suffix = uniq;
+    let resync = detail.resync;
+    if (replay) {
+      if (!resync || detail.truncated || (request?.reset && request.threadId === openId)) return stream;
+      if (resync.after !== replay.after) {
+        const tail = detail.events.at(-1)?.eventId;
+        const boundary = uniq.findIndex((event) => event.eventId === tail);
+        if (boundary < 0) return stream;
+        suffix = uniq.slice(boundary + 1);
+      }
+      // This fills the lost interval the ring can prove. A newest HTTP page still has to join the
+      // resumed live stream, which may already have advanced beyond the end of this replay.
+      resync = { after: uniq.at(-1)!.eventId };
+    } else if (resync) {
+      // A frame on the new connection alone cannot prove that the missing interval was filled.
+      return stream;
+    }
+    const mine = suffix.filter((event) => forDetail(event, openId));
+    if (!mine.length && resync === detail.resync) return stream;
+    const known = new Set(detail.events.map((event) => event.eventId));
+    const add = mine.filter((event) => !known.has(event.eventId));
+    if (!add.length && resync === detail.resync) return stream;
+    const merged = boundedDetail(add.length ? [...detail.events, ...add] : detail.events);
+    const dropped = merged.length < detail.events.length + add.length;
+    return { ...stream, detail: { ...detail, resync, events: merged, ...(dropped ? { truncated: true } : {}) } };
   });
 }
 
-/** Merge two arrays that are each sorted by `at` without a full sort. */
-function mergeByAt<T extends { at: number }>(a: T[], b: T[]): T[] {
-  const out: T[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length || j < b.length) {
-    if (j >= b.length || (i < a.length && a[i]!.at <= b[j]!.at)) out.push(a[i++]!);
-    else out.push(b[j++]!);
-  }
-  return out;
-}
-
 function applyDelta(d: RegistryDelta): void {
+  const changes = snapshotAgents;
+  if (changes) {
+    for (const r of d.upsert) changes.set(r.agentId, { version: d.version, value: r });
+    for (const id of d.remove) changes.set(id, { version: d.version });
+  }
   set((s) => {
     const agents = { ...s.agents };
     for (const r of d.upsert) agents[r.agentId] = r;
@@ -559,6 +601,13 @@ function onNotification(method: string, params: any): void {
     case "registry/delta":
       applyDelta(params as RegistryDelta);
       break;
+    case "web/team-rosters": {
+      const teamNavigation = params as TeamNavigationView[];
+      // Membership or roster details changed only when the roster revision changed.
+      const teamDirectoryVersion = JSON.stringify(teamNavigation.map((t) => [t.host, t.team, t.channel, t.revision]));
+      set({ teamNavigation, teamDirectoryVersion });
+      break;
+    }
     case "root/refusal":
       set({ rootRefusal: (params as { refusal?: RootRefusal } | undefined)?.refusal });
       break;
@@ -594,6 +643,8 @@ async function refresh(): Promise<void> {
   const seq = ++snapshotSeq;
   const daemonsAtStart = state.daemons;
   const expectedAtStart = rootExpectedSeq;
+  const changes: AgentChanges = new Map();
+  snapshotAgents = changes;
   try {
     const [snap, channels] = await Promise.all([
       api.snapshot(channel),
@@ -601,7 +652,8 @@ async function refresh(): Promise<void> {
       refreshTeamRosters().catch(() => {}),
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
-    applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
+    if (snapshotAgents === changes) snapshotAgents = undefined;
+    applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq, changes);
     startAgentList();
     set({ channels });
     void refreshInbox();
@@ -611,6 +663,8 @@ async function refresh(): Promise<void> {
   } catch (err) {
     if (seq !== snapshotSeq) return;
     set({ error: (err as Error).message });
+  } finally {
+    if (snapshotAgents === changes) snapshotAgents = undefined;
   }
 }
 
@@ -632,7 +686,7 @@ async function backfillEvents(sock: WebSocket, after: string): Promise<void> {
     } else {
       // Apply the replay as one batch: the cursor advances to the ring's tail in transport order
       // unless a newer live frame already moved it while the request was in flight.
-      appendEvents(events, { startedAtCursor });
+      appendEvents(events, { after, startedAtCursor });
     }
   } catch {
     // The ring could not be read: the same detectable hole, not a silent partial stream.
@@ -695,7 +749,10 @@ function connect(): void {
     retry = 0;
     const reconnect = hadConnection;
     hadConnection = true;
-    set({ connected: true, initializeError: undefined });
+    if (reconnect) detailStreamEpoch++;
+    const detail = state.detail;
+    set({ connected: true, initializeError: undefined,
+      ...(reconnect && detail && !detail.resync ? { detail: { ...detail, resync: {} } } : {}) });
     void refresh();
     // Only a RE-connect replays history: the first subscription is covered by the snapshot.
     // The successor takes over the pending cursor, so a replay interrupted by another disconnect
@@ -713,7 +770,10 @@ function connect(): void {
   sock.addEventListener("close", () => {
     if (ws !== sock) return;
     ws = undefined;
-    set({ connected: false });
+    detailStreamEpoch++;
+    const detail = state.detail;
+    const after = detail?.loading || detail?.truncated ? undefined : state.lastEventId;
+    set({ connected: false, ...(detail && !detail.resync ? { detail: { ...detail, resync: { after } } } : {}) });
     httpFallback();
     scheduleConnect();
   });
@@ -859,63 +919,120 @@ export async function refreshStore(): Promise<void> {
   await refresh();
 }
 
+let newestDetailRead: { threadId: string; reset: boolean; epoch: number; arrivals: Map<string, ThreadEnvelope>; truncated: boolean } | undefined;
+let detailStreamEpoch = 0;
+let olderDetailSeq = 0;
+const DETAIL_PAGE = 100;
+
 export async function openThread(threadId: string): Promise<void> {
-  if (state.detail?.meta.threadId !== threadId) {
+  if (newestDetailRead?.threadId === threadId) return;
+  const entering = state.detail?.meta.threadId !== threadId;
+  if (entering) {
+    olderDetailSeq++;
     const meta = knownThread(threadId);
     set({ detail: meta ? { meta, events: [], loading: true } : undefined });
   }
+  await readNewestDetail(threadId, entering ? "enter" : "refresh");
+}
+
+/** Reset the window only when its newest events are missing. The caller can then position the viewport. */
+export async function jumpToLatest(): Promise<boolean> {
+  const detail = state.detail;
+  if (!detail || detail.loading || detail.loadingLatest) return false;
+  olderDetailSeq++;
+  if (!detail.truncated && !detail.resync) {
+    if (detail.loadingOlder) set({ detail: { ...detail, loadingOlder: false } });
+    return true;
+  }
+  set({ detail: { ...detail, loadingOlder: false, loadingLatest: true } });
+  return readNewestDetail(detail.meta.threadId, "jump");
+}
+
+async function readNewestDetail(threadId: string, reason: "enter" | "jump" | "refresh"): Promise<boolean> {
+  const read = { threadId, reset: reason !== "refresh", epoch: detailStreamEpoch, arrivals: new Map<string, ThreadEnvelope>(), truncated: false };
+  newestDetailRead = read;
   try {
-    const d = await api.thread(threadId, { limit: 100, asViewer: true });
+    const page = await api.thread(threadId, { limit: DETAIL_PAGE, asViewer: true });
+    if (newestDetailRead !== read) return false;
     // The detail response is the authoritative projection; propagate it to the Feed row too.
-    upsertThread(d.meta, "projected");
+    upsertThread(page.meta, "projected");
     set((s) => {
-      // Merge in any live events that arrived while fetching.
-        const pending = s.detail?.meta.threadId === threadId ? s.detail.events : [];
-      const known = new Set(d.events.map((e) => e.eventId));
-      const events = mergeByAt(
-        d.events,
-        pending.filter((e) => !known.has(e.eventId)),
-      );
-      const meta = knownThread(threadId) ?? s.detail?.meta ?? norm(d.meta);
-      return { detail: { meta, events, hasMore: d.hasMore, ...(d.viewer ? { viewer: d.viewer } : {}) }, live: liveFromEvents(events, s.live) };
+      const current = s.detail;
+      const meta = knownThread(threadId) ?? current?.meta ?? norm(page.meta);
+      const crossedReconnect = read.epoch !== detailStreamEpoch;
+      const resync = crossedReconnect || (current?.resync && !s.connected) ? {} : undefined;
+      const pageIds = new Set(page.events.map((e) => e.eventId));
+      const arrivals = crossedReconnect ? [] : [...read.arrivals.values()];
+      // If this stream also appears in the page, only keep frames beyond its last shared row.
+      const suffix = arrivals.slice(arrivals.findLastIndex((event) => pageIds.has(event.eventId)) + 1);
+      if (!read.reset && current?.events.length) {
+        // While reconnecting, `current.events` contains only the proven window. A new socket
+        // frame cannot create an overlap across a gap. A whole-history page also proves a join.
+        const firstShared = current.events.findIndex((event) => pageIds.has(event.eventId));
+        if (current.truncated || crossedReconnect || (firstShared < 0 && page.hasMore)) {
+          return { detail: { ...current, meta, viewer: page.viewer, truncated: true } };
+        }
+        if (firstShared >= 0) {
+          const first = current.events[firstShared]!;
+          const pageStart = page.events.findIndex((event) => event.eventId === first.eventId);
+          const lastShared = current.events.findLastIndex((event) => pageIds.has(event.eventId));
+          const throughPage = [...current.events.slice(0, firstShared), ...page.events.slice(pageStart), ...current.events.slice(lastShared + 1)];
+          const known = new Set(throughPage.map((event) => event.eventId));
+          const merged = [...throughPage, ...suffix.filter((event) => !known.has(event.eventId))];
+          const events = boundedDetail(merged);
+          return { detail: { ...current, meta, viewer: page.viewer, events, resync, truncated: read.truncated || events.length < merged.length },
+            live: liveFromEvents(page.events, s.live) };
+        }
+      }
+      const merged = [...page.events, ...suffix];
+      const events = boundedDetail(merged);
+      return {
+        detail: { ...page, meta, events, resync, beforeEventId: page.events[0]?.eventId,
+          ...(read.truncated || events.length < merged.length ? { truncated: true } : {}) },
+        live: liveFromEvents(events, s.live),
+      };
     });
+    return true;
   } catch (err) {
-    set({ error: (err as Error).message, detail: undefined });
+    if (newestDetailRead !== read) return false;
+    const detail = state.detail;
+    set({ detail: reason === "enter" || !detail ? undefined : { ...detail, loadingLatest: false }, error: (err as Error).message });
+    return false;
+  } finally {
+    if (newestDetailRead === read) newestDetailRead = undefined;
   }
 }
 
 export function closeThread(): void {
+  newestDetailRead = undefined;
+  olderDetailSeq++;
   set({ detail: undefined });
 }
 
-/** Fetch the page before the oldest event currently loaded (long conversations). */
+/** Fetch the page before the oldest persisted event returned by the detail API. */
 export async function loadOlderEvents(): Promise<void> {
-  const d = state.detail;
-  if (!d || d.loading || d.loadingOlder || !d.hasMore) return;
-  const oldest = d.events[0]?.eventId;
-  if (!oldest) return;
-  set({ detail: { ...d, loadingOlder: true } });
+  const detail = state.detail;
+  if (!detail || detail.loading || detail.loadingOlder || detail.loadingLatest || !detail.hasMore || !detail.beforeEventId) return;
+  const seq = ++olderDetailSeq;
+  set({ detail: { ...detail, loadingOlder: true } });
   try {
-    const page = await api.thread(d.meta.threadId, { limit: 100, before: oldest });
-    set((s) => {
-      const cur = s.detail;
-      if (!cur || cur.meta.threadId !== d.meta.threadId) return {};
-      const known = new Set(cur.events.map((e) => e.eventId));
-      const merged = boundedDetail([...page.events.filter((e) => !known.has(e.eventId)), ...cur.events]);
-      const dropped = merged.length < cur.events.length;
-      return {
-        detail: {
-          ...cur,
-          events: merged,
-          hasMore: page.hasMore,
-          loadingOlder: false,
-          // #319 v18 §3.B.4: prepending older events can still push the tail past the cap.
-          ...(dropped ? { truncated: true } : {}),
-        },
-      };
-    });
+    const page = await api.thread(detail.meta.threadId, { limit: DETAIL_PAGE, before: detail.beforeEventId });
+    const current = state.detail;
+    if (seq !== olderDetailSeq || !current) return;
+    const known = new Set(current.events.map((e) => e.eventId));
+    const merged = [...page.events.filter((e) => !known.has(e.eventId)), ...current.events];
+    const events = boundedDetail(merged);
+    set({ detail: {
+      ...current,
+      events,
+      hasMore: page.hasMore,
+      beforeEventId: page.events[0]?.eventId ?? current.beforeEventId,
+      loadingOlder: false,
+      ...(events.length < merged.length ? { truncated: true } : {}),
+    } });
   } catch (err) {
-    set({ detail: { ...d, loadingOlder: false }, error: (err as Error).message });
+    const current = state.detail;
+    if (seq === olderDetailSeq && current) set({ detail: { ...current, loadingOlder: false }, error: (err as Error).message });
   }
 }
 

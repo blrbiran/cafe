@@ -180,15 +180,4 @@ export function resolveDuty(view: TeamView, order: Order, sender: Party, duty: s
  * This indexes the registry once: roster key → member name → the FIRST matching agent in registry
  * order, which is exactly what `agents.find((r) => (r.member ?? r.name) === m.name)` returned.
  */
-export function agentsByMember(agents: readonly AgentRecord[]): Map<string, Map<string, AgentRecord>> {
-  const index = new Map<string, Map<string, AgentRecord>>();
-  for (const r of agents) {
-    if (!r.team || !r.teamChannel) continue;
-    const key = rosterKey({ host: r.host, team: r.team, channel: r.teamChannel });
-    let members = index.get(key);
-    if (!members) index.set(key, (members = new Map()));
-    const name = r.member ?? r.name;
-    if (!members.has(name)) members.set(name, r);
-  }
-  return index;
-}
+export { agentsByMember } from "@cafe/protocol/names";

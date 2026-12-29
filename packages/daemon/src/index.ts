@@ -607,6 +607,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
         daemonAddr: `127.0.0.1:${server.port}`,
         log: (m) => daemon.log(m),
         onTeamMemberStopping: (rosterDir, member) => daemon.quarantineTeamMember(rosterDir, member),
+        onTeamRunChanged: () => daemon.scheduleWebTeamRosters(),
         onMemberLeft: (file, reason) => daemon.memberLeft(file, reason),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);

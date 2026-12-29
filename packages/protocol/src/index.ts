@@ -1043,6 +1043,8 @@ export const ThreadEvent = z.discriminatedUnion("type", [
     source: z.enum(["agent", "operator"]).optional(),
     auditOnly: z.literal(true).optional(),
     awaitingOwner: z.literal(true).optional(),
+    /** Set by the assigned Host for a managed Pi final; the owner fences fixed deadline failures. */
+    fixedDeadlineExecution: z.literal(true).optional(),
     /**
      * Round 120 (#304): the producer declares that this run has no result yet and a report will
      * follow. It never reopens the Order; it only stops the close from reading as a finished result.
@@ -1164,6 +1166,13 @@ export const ReportReceipt = z.object({
   reported: z.boolean(), sync: z.enum(["local", "pending"]),
 });
 export type ReportReceipt = z.infer<typeof ReportReceipt>;
+
+/** Bounded, exact evidence supplied to the model before automatic reporting is permitted. */
+export interface ReportBasis {
+  token: string;
+  request: string;
+  children: Array<{ threadId: string; orderId: string; status: "done" | "failed" | "cancelled"; text: string }>;
+}
 
 /** Bounded failure evidence from the HTTP exact Order result, not a peer event schema. */
 export type OrderFailureEvent = Extract<ThreadEnvelope["event"], { type: "order.failed" | "order.declined" }>;
@@ -1856,7 +1865,7 @@ export type RegistryDelta = z.infer<typeof RegistryDelta>;
 export const ORDER_START_FEATURE = "order-start";
 
 /** #410: one start or wake a managed session asks for. */
-export const TaskGrant = z.object({ grantId: z.string().min(1).max(64), threadId: z.string().min(1), orderId: z.string().min(1) });
+export const TaskGrant = z.object({ grantId: z.string().min(1).max(64), threadId: z.string().min(1), orderId: z.string().min(1), execution: z.literal(true).optional() });
 export type TaskGrant = z.infer<typeof TaskGrant>;
 
 /**
@@ -1935,6 +1944,7 @@ export const Methods = {
   orderDeliver: "order/deliver",
   /** D→A: an Order you were working on was cancelled by its Customer. */
   orderCancelled: "order/cancelled",
+  orderExpired: "order/expired",
   orderAck: "order/ack",
   orderReceive: "order/receive",
   assignmentStatus: "order/assignment-status",
@@ -1973,6 +1983,7 @@ export const Methods = {
    */
   orderWithdrawn: "order/withdrawn",
   orderReport: "order/report",
+  orderReportBasis: "order/report-basis",
   orderResult: "order/result",
   orderResumeResults: "order/resume-results",
   orderRelay: "order/relay",
@@ -1996,6 +2007,7 @@ export const Methods = {
   registrySnapshot: "registry/snapshot",
   registrySync: "registry/sync",
   registryDelta: "registry/delta",
+  webTeamRosters: "web/team-rosters",
   registryUpsert: "registry/upsert",
   registryRemove: "registry/remove",
   routeDecide: "route/decide",

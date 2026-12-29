@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { agentKey, workChannel } from "@cafe/protocol/names";
 import { api } from "./api.ts";
@@ -6,7 +6,7 @@ import { chooseChannel, hubLinkOf, refreshStore, useStore } from "./store.ts";
 import { bucketOf } from "./outcome.ts";
 import { ChannelManager } from "./ui/ChannelManager.tsx";
 import { teamsIn } from "./teams.ts";
-import { groupAgents } from "./agents.ts";
+import { groupAgents, inAgentRail } from "./agents.ts";
 import { agentLabel, hostLabel, memberLabel } from "./display.ts";
 import { hashFor, withChannel, channelOfRoute, type Route } from "./route.ts";
 import { setLang, useLang, useT } from "./i18n.ts";
@@ -92,8 +92,8 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
         </div>
         <div className="truncate text-[10px] text-muted">{duties || `${group.total}`}</div>
       </div>
-      <span className={`text-[10px] ${online > 0 ? "text-ok" : "text-muted"}`}>
-        {group.backgroundStopped ? t.teamBackgroundStopped : running ? t.busy : `${online}/${group.total}`}
+      <span className={`text-[10px] ${group.launchFailed ? "text-warn" : online > 0 ? "text-ok" : "text-muted"}`}>
+        {group.backgroundStopped ? t.teamBackgroundStopped : group.launchFailed ? t.teamLaunchFailed : running ? t.busy : `${online}/${group.total}`}
       </span>
     </a>
   );
@@ -290,20 +290,16 @@ export function Shell({
 
   // v4-20: a copy waiting on an offline machine is not in progress here.
   const active = threads.filter((x) => bucketOf(x) === "active").length;
-  const baristaList = Object.values(agents)
-    .filter((a) => a.role === "barista")
-    .sort((a, b) => a.host.localeCompare(b.host) || a.address.localeCompare(b.address));
-  // #126: a roster's members collapse into one row (`team online/total`). A member's Address is a
-  // delivery detail; the rail shows the team, and the Agents page keeps the per-member duties.
-  // r48: rosters keep a fully offline team in the rail (its members left the registry).
-  const rosters = useStore((s) => s.teams);
-  const rail = groupAgents(baristaList, rosters);
-  const baristas = baristaList;
+  const agentList = useMemo(() => Object.values(agents), [agents]);
+  const baristas = useMemo(() => agentList.filter((a) => a.role === "barista"), [agentList]);
+  // An offline team still has a rail row unless this Home explicitly stopped its background members.
+  const rosters = useStore((s) => s.teamNavigation ?? s.teams);
+  const rail = useMemo(() => groupAgents(baristas, rosters).filter((group) => inAgentRail(group, host)), [baristas, rosters, host]);
   // #119: the channel is workspace-wide; a page without one reads it from the URL prefix.
   const navChannel = channelOfRoute(window.location.hash);
   const channels = useStore((s) => s.channels);
   const myQuestions = useStore((s) => (s.inbox && !s.inbox.keyless ? s.inbox.questions.length + (s.inbox.questionsOmitted ?? 0) : 0));
-  const teamCount = teamsIn(Object.values(agents), rosters).length;
+  const teamCount = useMemo(() => teamsIn(agentList, rosters).length, [agentList, rosters]);
   const nav: { page: Route["page"]; label: string; count: number; live?: boolean; route: Route }[] = [
     { page: "feed", label: t.navFeed, count: active, live: active > 0, route: { page: "feed", filter: "all", channel: navChannel } },
     // Spec 2026-12-19 one person §4.4: the count is the questions waiting for this viewer.

@@ -8,8 +8,8 @@ import { refreshStore } from "../packages/web/src/store.ts";
 import { snapshot, stubApi, thread } from "./web-dom.tsx";
 
 // #141: Teams and Agents listed "any thread activity" in their useEffect dependencies, so ten
-// unrelated Threads triggered 26 /api/teams and 25 /api/routing/hints calls. A roster or a hint
-// list does not change because some conversation moved; a registry change does.
+// unrelated Threads triggered 26 /api/teams and 25 /api/routing/hints calls. Teams reloads its
+// directory on roster revisions now, not mere agent traffic. Routing hints still use the registry.
 const t = dictFor("en");
 
 afterEach(() => {
@@ -44,7 +44,7 @@ function daemon() {
 }
 
 describe("no refetch on unrelated Thread activity (#141)", () => {
-  it("does not refetch teams when any Thread moves", async () => {
+  it("does not refetch teams when a Thread moves or an agent changes presence", async () => {
     setLang("en");
     const { api, threadsMove, registryChanges } = daemon();
     await act(async () => refreshStore());
@@ -58,7 +58,7 @@ describe("no refetch on unrelated Thread activity (#141)", () => {
     expect(byPage()).toBe(1);
 
     await registryChanges();
-    await waitFor(() => expect(byPage()).toBe(2));
+    expect(byPage()).toBe(1);
   });
 
   it("does not refetch routing hints when any Thread moves", async () => {

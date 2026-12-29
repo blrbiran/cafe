@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentRecord } from "@cafe/protocol";
-import { groupAgents } from "../packages/web/src/agents.ts";
+import { groupAgents, inAgentRail } from "../packages/web/src/agents.ts";
 import { memberLabel } from "../packages/web/src/display.ts";
 import { askerOf, partyLabel, whoAddress } from "../packages/web/src/outcome.ts";
 import { dictFor } from "../packages/web/src/i18n.ts";
@@ -97,6 +97,21 @@ describe("offline teams stay in the rail (#126)", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0]).toMatchObject({ kind: "team", total: 4 });
     expect(groups[0]!.members).toHaveLength(1);
+  });
+
+  it.each([
+    ["all background members stopped here", "h", ["stopped", "stopped"], false, false],
+    ["ordinary offline", "h", ["running", "starting"], false, true],
+    ["launch failed", "h", ["stopped", "failed"], false, true],
+    ["safety hold", "h", ["stopped", "held"], false, true],
+    ["unknown", "h", ["stopped", undefined], false, true],
+    ["remote", "another-host", ["stopped", "stopped"], false, true],
+    ["online TUI", "h", ["stopped", "stopped"], true, true],
+  ] as const)("accounts for %s in the live rail", (_case, host, run, online, visible) => {
+    const roster = view().roster.slice(0, 2).map((member, i) => ({ ...member, run: run[i] }));
+    const members = online ? [agent({ name: "terminal", member: "terminal", team: "lab", teamChannel: "lab" })] : [];
+    const [group] = groupAgents(members, [view({ host, roster })] as never);
+    expect(inAgentRail(group!, "h")).toBe(visible);
   });
 
   it("keeps today's grouping when no roster is known", () => {

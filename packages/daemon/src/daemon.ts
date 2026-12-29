@@ -14,8 +14,8 @@ import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation }
 import { StorageConflict } from "./store/errors.ts";
 import { assertReplaceable, filedIn, resolveIntake, taskOf, type Intake, type IntakeCaller, type IntakeFacts } from "./domain/order-intake.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
-import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
-import type { InboxView, SnapshotView, ViewerFacts } from "@cafe/protocol/views";
+import { clarificationPublication, fixedDeadlineTarget, type OrderFacts } from "./order-facts.ts";
+import type { InboxView, SnapshotView, TeamNavigationView, ViewerFacts } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -115,7 +115,7 @@ import {
   type RelayRefItem,
   type Party,
   type RoutingDecision,
-  type ReportReceipt,
+  type ReportReceipt, type ReportBasis,
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
@@ -471,7 +471,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  setSupervisorBooting(booting: boolean): void { this.supervisorBooting = booting; }
+  setSupervisorBooting(booting: boolean): void {
+    this.supervisorBooting = booting;
+    if (!booting) this.scheduleWebTeamRosters();
+  }
 
   assertSupervisorReady(): void {
     if (this.supervisorBooting) throw new RpcError("unavailable", "Cafe is still restoring its background workers; retry shortly");
@@ -765,7 +768,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
-      this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
+      this.rosterBook = new RosterBook(this.store, (m) => this.log(m), () => this.scheduleWebTeamRosters());
       this.linkTable = new LinkTable({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) }, idleMs: () => this.timing.linkIdleMs });
       this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
@@ -1821,7 +1824,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.bindLink(peer);
         return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
       }
-      if (p.kind === "ui") this.uis.add(peer);
+      if (p.kind === "ui") {
+        this.uis.add(peer);
+        // Initialize must reply before this connection sees notifications. One coalesced flush
+        // gives the new browser the current state, even if older tabs already know it.
+        this.lastWebTeamRosters = undefined;
+        this.scheduleWebTeamRosters();
+      }
       return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
     });
   }
@@ -1833,7 +1842,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private onPeerClosed(peer: Peer): void {
-    this.uis.delete(peer);
+    if (this.uis.delete(peer) && !this.uis.size) this.lastWebTeamRosters = undefined;
     this.taskControl.disconnected(peer);
     this.detachLog(peer);
     if (peer.meta.kind === "peer") this.linkTable.drop(peer);
@@ -2092,7 +2101,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
       this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),
     );
-    peer.on(Methods.orderReport, async (p: { threadId: string; orderId: string; text: string }) => {
+    peer.on(Methods.orderReportBasis, (p: { threadId?: string; orderId?: string } | undefined) => {
+      const agentId = peer.meta.agentId as string | undefined;
+      if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
+      if (typeof p?.threadId !== "string" || typeof p.orderId !== "string") throw new RpcError("bad_request", "an exact Order is required");
+      const order = this.findParentOrder(p.orderId, p.threadId);
+      if (!order || order.threadId !== p.threadId || !this.findDelivery(order, agentId, this.host, true)) return null;
+      return this.automaticReportBasis(order, agentId) ?? null;
+    });
+    peer.on(Methods.orderReport, async (p: { threadId: string; orderId: string; text: string; basis?: string }) => {
       const agentId = peer.meta.agentId as string | undefined;
       if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
       if (typeof p.threadId !== "string" || typeof p.orderId !== "string" || typeof p.text !== "string" || !p.text.trim() || p.text.length > 12_000) {
@@ -2108,6 +2125,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metaOf(order.threadId)!;
       const duplicate = this.existingResultReport(order, meta.file, p.text, { agentId });
+      if (p.basis !== undefined) {
+        if (typeof p.basis !== "string" || !/^[a-f0-9]{64}$/.test(p.basis)) throw new RpcError("bad_request", "invalid result basis");
+        if (duplicate) return this.saveResultReport(duplicate, false);
+        if (this.automaticReportBasis(order, agentId)?.token !== p.basis) throw new RpcError("report_stale", "the results for this Order changed; the automatic report was not written");
+      }
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
         ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -2141,7 +2163,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const grants = z.array(TaskGrant).max(256).safeParse(p?.grants ?? []);
       if (!grants.success) throw invalidInput(grants.error.issues);
       const { agentId, address } = managed();
-      return { stopped: this.taskControl.announce(agentId, address, peer, grants.data) };
+      const stopped = this.taskControl.announce(agentId, address, peer, grants.data);
+      const expired = this.managedPi(agentId) ? grants.data.flatMap((grant) => {
+        if (!grant.execution) return [];
+        const { threadId, orderId } = grant;
+        const file = this.metaOf(threadId)?.file;
+        return file && this.isExpiredExecution(file, orderId, agentId) ? [{ threadId, orderId }] : [];
+      }) : [];
+      return { stopped, ...(expired.length ? { expired } : {}) };
     });
     peer.on(Methods.taskStop, (p: { threadId: string; orderId: string }) => this.stopTask(p?.threadId, p?.orderId, { peer }));
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
@@ -2426,6 +2455,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const tracking = this.tracking.get(order.orderId);
     const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     const interim = event.type === "order.replied" && !event.final;
+    if ((closed || tracking?.state.targets.get(agentId) === "failed") && event.type === "order.replied" && event.final &&
+        meta && this.managedPi(agentId) && this.isExpiredExecution(meta.file, p.orderId, agentId)) {
+      throw new RpcError("order_closed", "that execution expired; its answer was not recorded");
+    }
     if (closed && interim) throw new RpcError("order_closed", "that Order is closed; interim progress was not recorded");
     if (closed && !(event.type === "order.replied" && event.final)) return {};
     if (tracking?.state.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) {
@@ -2441,6 +2474,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const assignmentId = p.assignmentId ?? (this.tlsContext?.network ? delivery.assignmentId : undefined);
     if (assignmentId && (accepted.type === "order.acked" || accepted.type === "order.started" || accepted.type === "order.heartbeat" || accepted.type === "order.replied" || accepted.type === "order.declined")) {
       accepted = { ...accepted, assignmentId };
+    }
+    if (accepted.type === "order.replied" && accepted.final && this.managedPi(agentId) && this.tlsContext?.network) {
+      accepted = { ...accepted, fixedDeadlineExecution: true };
     }
     if (!closed && ((accepted.type === "order.replied" && accepted.final) || accepted.type === "order.declined")) {
       this.clearActiveOrder(agentId, p.threadId, p.orderId);
@@ -2478,6 +2514,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
   // Teams (v4-11)
   // -------------------------------------------------------------------------
+
+  private webTeamRostersScheduled = false;
+  private lastWebTeamRosters?: string;
+
+  /** Coalesce state commits and worker transitions in the same turn. Registry traffic is separate. */
+  scheduleWebTeamRosters(): void {
+    if (this.webTeamRostersScheduled || !this.uis.size) return;
+    this.webTeamRostersScheduled = true;
+    setImmediate(() => {
+      this.webTeamRostersScheduled = false;
+      if (this.stopped || !this.uis.size) return;
+      const rosters = this.webTeamRosters();
+      const encoded = JSON.stringify(rosters);
+      if (encoded === this.lastWebTeamRosters) return;
+      this.lastWebTeamRosters = encoded;
+      for (const ui of this.uis) ui.notify(Methods.webTeamRosters, rosters, encoded);
+    });
+  }
+
+  private webTeamRosters(): TeamNavigationView[] {
+    const local = this.syncedTeamRosters();
+    const result: TeamNavigationView[] = [];
+    for (const t of this.rosterBook.values()) {
+      if (t.removed) continue;
+      const run = local.get(rosterKey(t))?.run;
+      result.push({ host: t.host, team: t.team, channel: t.channel, revision: t.revision,
+        roster: t.members.map(({ name, mode, duty }) => ({ name, mode, duty, run: run && Object.hasOwn(run, name) ? run[name] : undefined })),
+      });
+    }
+    return result;
+  }
 
   /** Published and loose rosters, without computing any Thread statistics. */
   private liveRosters(): TeamRecord[] {
@@ -3302,16 +3369,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return removed;
   }
 
+  private syncedTeamRosters() {
+    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    const owners = synced.length ? this.rosterOwners() : {};
+    const result = new Map<string, (typeof synced)[number]>();
+    for (const local of synced) {
+      if (!local.spec.name || !local.spec.channel) continue;
+      const key = rosterKey({ host: this.host, team: local.spec.name, channel: local.spec.channel });
+      const owner = owners[key];
+      if (owner ? owner === local.rosterDir : !result.has(key)) result.set(key, local);
+    }
+    return result;
+  }
+
   /**
    * v4-31 (#301): `/api/teams` for the Web, with how each local running team's .cafe file differs.
    * Computed per request (it reads files), not in teams(), which registrations and channel lists call.
    * No error text (it names absolute paths); member dirs are roster-relative and already in the roster.
    */
   teamsWithRosterFiles() {
-    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    const synced = this.syncedTeamRosters();
     return this.teams().map((t) => {
-      if (t.host !== this.host) return t;
-      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
+      const local = synced.get(rosterKey(t));
       if (!local) return t;
       const { error: _error, ...rosterFile } = rosterDrift(local.rosterDir, local.spec);
       return { ...t, rosterFile, roster: t.roster.map((member) => {
@@ -7818,6 +7897,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.notifyCancelled({ ...env, orderId: previousId, event: { type: "order.cancelled", by: "replaced" } });
       for (const id of meta?.targets ?? []) this.clearActiveOrder(id, env.threadId, previousId);
     }
+    const expired = fixedDeadlineTarget(env.event);
+    if (expired && meta && this.managedPi(expired) && this.targetExecutionExpired(env, this.facts.creation(meta.file, env.orderId)) === expired) {
+      this.agents.get(expired)?.notify(Methods.orderExpired, { orderId: env.orderId, threadId: env.threadId });
+    }
     if (env.event.type === "order.failed" && env.event.agentId) this.clearActiveOrder(env.event.agentId, env.threadId, env.orderId);
     if (env.event.type === "order.closed") for (const id of meta?.targets ?? []) this.clearActiveOrder(id, env.threadId, env.orderId);
     if (env.event.type === "order.overridden" && env.event.final) {
@@ -7851,6 +7934,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!order || order.threadId !== env.threadId || order.from.host !== this.host) return;
     const meta = this.metaOf(env.threadId);
     if (!meta || this.facts.accepted(meta.file, env.orderId, reply.agentId) || this.missingAssignmentEvidence(env)) return;
+    if (reply.fixedDeadlineExecution && this.isExpiredExecution(meta.file, env.orderId, reply.agentId)) return;
     this.emitEvent(order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
   }
 
@@ -7909,6 +7993,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     return held.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
       .map(({ threadId, orderId, startedAt }) => ({ threadId, orderId, ...(startedAt !== undefined ? { started: true as const } : {}) }));
+  }
+
+  private managedPi(agentId: string): boolean {
+    const agent = this.local.get(agentId);
+    return agent?.supervisedSession === true && agent.agent === "pi";
+  }
+
+  /** A recipient/replay peer's failure reason is not authority to interrupt this machine. */
+  private targetExecutionExpired(end: ThreadEnvelope, creation?: ThreadEnvelope): string | undefined {
+    if (!creation || (creation.event.type !== "order.created" && creation.event.type !== "order.replaced") ||
+        creation.event.order.kind === "notice" || creation.event.order.clarificationRecipient) return;
+    const ownLegacy = !this.tlsContext?.network && creation.host === this.host && end.host === this.host;
+    if (ownLegacy || isRecordedOwner(end, creation)) return fixedDeadlineTarget(end.event);
+  }
+
+  private isExpiredExecution(file: string, orderId: string, agentId: string): boolean {
+    const creation = this.facts.creation(file, orderId);
+    const end = creation && this.facts.ownerTargetEnd(file, orderId, agentId, creation);
+    return !!end && this.targetExecutionExpired(end, creation) === agentId;
   }
 
   /** Tell local Agents that were sent this Order that it was cancelled. Every Host in the Thread sees the event. */
@@ -9034,6 +9137,54 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
   // Retention and search (docs/specs/v2-5-retention-search.md)
   // -------------------------------------------------------------------------
+
+  /** Recomputed at prompt preparation and at commit. Only one Home can attest this leaf basis. */
+  private automaticReportBasis(order: Order, agentId: string): ReportBasis | undefined {
+    if (order.from.host !== this.host || !this.taskAdmits(order)) return;
+    const { threadId, orderId } = order;
+    // After a follow-up, a child piece may have moved while its earlier round was still running.
+    // The historical exact Order remains readable and reportable explicitly, not auto-deliverable.
+    const parent = this.metaOf(threadId);
+    if (parent?.orderId !== orderId || parent.status !== "done") return;
+    const opened = this.facts.creation(parent.file, orderId);
+    const routed = this.facts.route(parent.file, orderId);
+    const decision = (routed && eventRoute(routed.event)?.decision) ?? (opened && eventRoute(opened.event)?.decision);
+    if (decision?.mode !== "unicast" || decision.targets.length !== 1 || decision.targets[0] !== agentId) return;
+    const close = this.facts.close(parent.file, orderId);
+    if (close?.event.type !== "order.closed" || close.event.status !== "done") return;
+    const limit = 16;
+    const linked = this.views.localTaskChildren(threadId, orderId, limit + 1);
+    if (!linked.length || linked.length > limit || projectTaskStatus(parent, linked) !== "awaiting_report") return;
+    if ((close.event.linkedOpen ?? 0) > linked.length) return;
+    // Earlier rounds of a still-linked piece are history. A piece that moved to a later parent
+    // does not have its exact results here, so do not claim the old parent's scope is complete.
+    const ids = new Set(linked.map((child) => child.threadId));
+    const closings = this.store.readChildCloseRefs(parent.file, orderId, 129);
+    if (closings.length > 128 || closings.some((c) => !ids.has(c.threadId))) return;
+    const closesByOrder = new Map(closings.map((c) => [c.orderId, c]));
+    const children: ReportBasis["children"] = [];
+    const witnesses = [close.eventId];
+    for (const child of linked.slice().sort((a, b) => a.orderId.localeCompare(b.orderId))) {
+      if (child.clarification || askedInChild(child) || child.parentOrderId !== orderId || (child.orderHost ?? child.from.host) !== this.host || child.mirror || child.resultPending) return;
+      if (child.status === "done" && child.targetStates?.length !== 1) return;
+      if ((child.targetStates?.length ?? 0) > 1) return;
+      if (child.targetStates?.some((target) => (target.address ? parseAddress(target.address)?.host : this.registry.get(target.agentId)?.host) !== this.host)) return;
+      if (child.closedChildren?.length || this.views.localTaskChildren(child.threadId, child.orderId, 1).length) return;
+      const seen = closesByOrder.get(child.orderId);
+      const end = this.facts.close(child.file, child.orderId);
+      if (seen?.threadId !== child.threadId || end?.event.type !== "order.closed" || end.event.status !== child.status || end.event.linkedOpen) return;
+      const status = end.event.status;
+      if (status !== "done" && status !== "failed" && status !== "cancelled") return;
+      const answer = status === "done" ? this.facts.lastReport(child.file, child.orderId) ?? this.facts.finalReply(child.file, child.orderId) : undefined;
+      const result = answer?.event.type === "order.reported" ? answer.event.text : answer && orderReplyView(answer.event)?.text;
+      if (status === "done" && !result?.trim()) return;
+      const text = result ?? child.declines?.map((item) => item.reason).filter(Boolean).join("; ") ?? "";
+      witnesses.push(seen.eventId, end.eventId, answer?.eventId ?? "");
+      children.push({ threadId: child.threadId, orderId: child.orderId, status, text: summarize(text, 320) });
+    }
+    const request = summarize(this.textShownTo(order, agentId), 1000);
+    return { token: createHash("sha256").update(JSON.stringify([threadId, orderId, agentId, request, witnesses, children])).digest("hex"), request, children };
+  }
 
   /** Both report writers consult the same committed facts before appending. No await in between. */
   private existingResultReport(order: Order, file: string, text: string, author: { agentId: string } | { source: "operator" }): ThreadEnvelope | undefined {

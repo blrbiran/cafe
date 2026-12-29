@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { Peer } from "@cafe/protocol/peer";
 import { asCustom, orders, usePiExtensionFixture } from "./harness/pi-extension.ts";
 import { barista, identity, waitFor } from "./helpers.ts";
 
@@ -34,6 +35,41 @@ describe("managed Pi session and task stop (#410)", () => {
     await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
     await waitFor(() => root.daemon.taskStopOf(task.threadId, task.orderId)?.state === "stopped", 5000);
   }, 30_000);
+
+  it("does not attach an injected but unconsumed grant to an unrelated run", async () => {
+    const { pi, root } = await setup();
+    await ask(root.addr, "injected behind another turn");
+    await waitFor(() => orders(pi).length === 1);
+    const { grantId } = orders(pi)[0]!.message.details;
+    const agents = (root.daemon as unknown as { agents: Map<string, Peer> }).agents;
+    const peer = agents.get(root.daemon.registry.all().find((r) => r.name === "widgets")!.agentId)!;
+    pi.setIdle(false);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    peer.notify("task/stopped", { grantIds: [grantId] });
+    // Both frames use the same connection; the warning/close detector isn't the assertion.
+    await new Promise((r) => setTimeout(r, 60));
+    expect(pi.aborts()).toBe(0);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    expect(pi.aborts()).toBe(1);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+  });
+
+  it("binds a collected reply wake to the execution that consumes it", async () => {
+    const { pi, root } = await setup();
+    const worker = await barista(root.addr, identity("collector-worker"));
+    try {
+      await pi.tools.get("cafe_ask").execute("collect", { body: "piece", to: "collector-worker", collect: "all" });
+      const wake = () => pi.sent.find((s) => s.options.triggerTurn && s.message.customType === "cafe-reply");
+      await waitFor(() => !!wake());
+      await pi.fire("agent_start", { type: "agent_start" }, dir);
+      await pi.fire("message_end", { type: "message_end", message: asCustom(wake()!) }, dir);
+      const agents = (root.daemon as unknown as { agents: Map<string, Peer> }).agents;
+      const peer = agents.get(root.daemon.registry.all().find((r) => r.name === "widgets")!.agentId)!;
+      peer.notify("task/stopped", { grantIds: wake()!.message.details.grantIds });
+      await waitFor(() => pi.aborts() === 1, 1_000);
+      await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    } finally { worker.client.close(); }
+  });
 
   it("never injects a queued Order of a task stopped before its turn", async () => {
     const { pi, root } = await setup();

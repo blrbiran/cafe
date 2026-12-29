@@ -10,9 +10,7 @@ import type { TeamRecord } from "@cafe/protocol";
  */
 
 /** The key a roster is stored under: Host, team and channel, slash-separated. */
-export function rosterKey(rec: Pick<TeamRecord, "host" | "team" | "channel">): string {
-  return `${rec.host}/${rec.team}/${rec.channel}`;
-}
+export { rosterKey } from "@cafe/protocol/names";
 
 /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
 export function teamContentHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
