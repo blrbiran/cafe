@@ -204,6 +204,62 @@ async function main(): Promise<void> {
     await shows("channel=default&agent=solo@check");
   });
 
+  await check("a long conversation opens at its latest answer and the jump works by keyboard", async () => {
+    const { threadId } = await ask("first navigation request", "solo");
+    const details = () => get<{ meta: ThreadMeta }>(`/api/threads/${threadId}`);
+    await until("first answer", async () => (await details()).meta.status === "done");
+    const firstOrder = (await details()).meta.orderId;
+    for (let i = 2; i <= 20; i++) {
+      await ask(`navigation request ${i}`, "solo", { threadId });
+      await until(`answer ${i}`, async () => {
+        const { meta } = await details();
+        return meta.turns === i && meta.status === "done";
+      });
+    }
+    await open(`#/threads/${threadId}`);
+    const body = page.locator(".thread-body");
+    const last = body.getByText("solo: navigation request 20", { exact: true });
+    const visible = (locator: typeof last) => locator.evaluate((node) => {
+      const scroll = node.closest(".thread-body")!.getBoundingClientRect();
+      const item = node.getBoundingClientRect();
+      return item.top >= scroll.top && item.top < scroll.bottom;
+    });
+    await last.waitFor();
+    if (!(await visible(last))) throw new Error("the newest answer is outside the initial viewport");
+    let historyReads = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname.endsWith(`/api/threads/${threadId}`) && url.searchParams.get("limit") === "100") historyReads++;
+    });
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+    const before = await body.evaluate((node) => { node.scrollTop = 0; return node.scrollTop; });
+    await jump.focus();
+    await page.keyboard.press("Enter");
+    if (!(await visible(last))) throw new Error("the newest answer is outside the viewport after the keyboard jump");
+    if (historyReads) throw new Error("jumping within a complete newest page fetched history again");
+
+    await body.evaluate((node, previous) => { node.scrollTop = previous; }, before);
+    const older = body.getByRole("button", { name: "Load older conversations" });
+    await older.click();
+    const firstAnswer = body.getByText("solo: first navigation request", { exact: true });
+    await firstAnswer.waitFor();
+    if (await visible(firstAnswer)) throw new Error("loading earlier history jumped away from the previously visible turn");
+    await last.scrollIntoViewIfNeeded();
+    await solo.report({ threadId, orderId: firstOrder, text: "late result for the first navigation request" });
+    const report = body.getByText("late result for the first navigation request", { exact: true });
+    await report.waitFor();
+    if (!(await visible(last))) throw new Error("a live report moved the reader away from the visible answer");
+    await jump.focus();
+    await page.keyboard.press("Space");
+    if (!(await visible(report))) throw new Error("jump missed the late report on the first Order");
+    if (await report.evaluate((node) => node.closest("[data-conversation-turn]")?.getAttribute("data-conversation-turn")) !== firstOrder) {
+      throw new Error("the late report was not grouped with its original request");
+    }
+    await open(`#/threads/${threadId}`);
+    await report.waitFor();
+    if (!(await visible(report))) throw new Error("opening the newest page missed the late report");
+  });
+
   await check("without the filter, paging reaches every conversation once", async () => {
     await open("#/?agent=solo@check");
     await page.getByTitle("Remove the participant filter").click();

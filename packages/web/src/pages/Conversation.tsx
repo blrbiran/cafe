@@ -8,7 +8,7 @@ import { useNow } from "../format.ts";
 import { askerOf, bucketOf, cancelledWaitingText, declineKind, declineStep, expiredText, openSince, outcome, partyLabel, viewerReason, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hostLabel } from "../display.ts";
 import { hashFor } from "../route.ts";
-import { isActive, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
+import { isActive, jumpToLatest, loadOlderEvents, mergeProjectedMeta, mineOf, openThread, refreshStore, useStore } from "../store.ts";
 import { isOpenStatus, linkedChildOutcome } from "@cafe/protocol/status";
 import { Disclosure, ElapsedText, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
@@ -16,9 +16,10 @@ import { Markdown } from "../ui/Markdown.tsx";
 interface Turn {
   orderId: string;
   order?: Order;
+  requestEventId?: string;
   startedAt: number;
   decision?: RoutingDecision;
-  replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; }[];
+  replies: { eventId: string; agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; }[];
   declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
@@ -52,6 +53,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
     switch (ev.type) {
       case "order.created":
         turn.order = ev.order;
+        turn.requestEventId = env.eventId;
         turn.startedAt = ev.order.createdAt;
         if (ev.decision) turn.decision = ev.decision;
         break;
@@ -63,6 +65,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
           if (ev.unstarted) previous.unstarted = true;
         }
         turn.order = ev.order;
+        turn.requestEventId = env.eventId;
         turn.startedAt = ev.order.createdAt;
         turn.decision = ev.decision;
         break;
@@ -75,7 +78,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.acked.add(ev.agentId);
         break;
       case "order.reported":
-        turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
+        turn.replies.push({ eventId: env.eventId, agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
         break;
       case "subthread.closed":
         turn.linked.set(ev.childThreadId, { status: ev.status, summary: ev.summary });
@@ -86,7 +89,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         if (ev.type === "order.replied" && ev.awaitingOwner && !ev.auditOnly) break;
         const reply = ev.type === "order.replied" ? ev : orderReplyView(ev);
         const late = Boolean(turn.closed || (ev.type === "order.replied" && ev.auditOnly));
-        if (reply) turn.replies.push({ agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), });
+        if (reply) turn.replies.push({ eventId: env.eventId, agentId: reply.agentId, text: reply.text, final: reply.final, at: env.at, source: reply.source, late, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), });
         break;
       }
       case "order.declined":
@@ -152,6 +155,50 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
 
   const events = detail?.events ?? [];
   const turns = useMemo(() => buildTurns(events), [events]);
+  const body = useRef<HTMLDivElement>(null);
+  const positionedThread = useRef<string>(undefined);
+  const olderAnchor = useRef<{ threadId: string; node: HTMLElement; top: number }>(undefined);
+  const [jump, setJump] = useState<{ threadId: string }>();
+  const positionedJump = useRef<typeof jump>(undefined);
+
+  useLayoutEffect(() => {
+    const pane = body.current;
+    if (!pane || detail?.meta.threadId !== threadId || detail.loading) return;
+    const explicit = jump?.threadId === threadId && jump !== positionedJump.current;
+    if (positionedThread.current !== threadId || explicit) {
+      positionedThread.current = threadId;
+      positionedJump.current = jump;
+      olderAnchor.current = undefined;
+      // A late report can belong to any visible Order. Find the newest rendered content
+      // in journal order, while leaving the cards in their normal chronological order.
+      const shown = new Map([...pane.querySelectorAll<HTMLElement>("[data-message-event]")].map((node) => [node.dataset.messageEvent, node]));
+      const event = detail.events.findLast((event) => shown.has(event.eventId));
+      const target = (event && shown.get(event.eventId))
+        ?? [...pane.querySelectorAll<HTMLElement>("[data-conversation-turn]")].at(-1)
+        ?? pane.querySelector<HTMLElement>(".thread-facts");
+      if (!target) return;
+      const offset = target.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      if (offset < 0 || offset + Math.min(target.offsetHeight, pane.clientHeight) > pane.clientHeight) pane.scrollTop += offset - 12;
+      if (explicit) target.focus({ preventScroll: true });
+    } else if (!detail.loadingOlder && olderAnchor.current) {
+      const anchor = olderAnchor.current;
+      olderAnchor.current = undefined;
+      if (anchor.threadId === threadId && pane.contains(anchor.node)) {
+        pane.scrollTop += anchor.node.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.top;
+      }
+    }
+  }, [detail, jump, threadId]);
+
+  const rememberReadingPosition = () => {
+    const pane = body.current;
+    if (!pane) return;
+    const { top, bottom } = pane.getBoundingClientRect();
+    const anchor = [...pane.querySelectorAll<HTMLElement>("[data-message-event]")].find((node) => {
+      const bounds = node.getBoundingClientRect();
+      return bounds.bottom > top && bounds.top < bottom;
+    });
+    olderAnchor.current = anchor ? { threadId, node: anchor, top: anchor.getBoundingClientRect().top - top } : undefined;
+  };
 
   // v4-13 (#112): assignments and clarifications are separate Threads linked by parentThreadId.
   // The store carries the live ones; the API page catches children outside the snapshot.
@@ -312,7 +359,7 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
   // One set of facts, in one place: a strip over the thread, or a column beside it on a very wide
   // screen (`.thread-facts` in index.css). How a request was routed is said once, with that request.
   const facts = (
-    <aside className="thread-facts well px-3 py-2.5 text-xs" aria-label={t.threadFacts}>
+    <aside className="thread-facts well px-3 py-2.5 text-xs" aria-label={t.threadFacts} tabIndex={-1}>
       <div className="thread-facts-status">
         <div className="cap">{t.ctxStatus}</div>
         <div className="flex flex-wrap items-center gap-2">
@@ -367,7 +414,10 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
       )}
       {detail.hasMore && (
         <div className="flex justify-center">
-          <button type="button" className="btn-sm" aria-busy={detail.loadingOlder} disabled={detail.loadingOlder} onClick={() => void loadOlderEvents()}>
+          <button type="button" className="btn-sm" aria-busy={detail.loadingOlder} disabled={detail.loadingOlder || detail.loadingLatest} onClick={() => {
+            rememberReadingPosition();
+            void loadOlderEvents();
+          }}>
             {detail.loadingOlder ? t.loadingOlder : t.loadOlder}
           </button>
         </div>
@@ -400,9 +450,10 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
         const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
         const why = whyText(t, chosenBy(turn), agents, meta);
         const targets = turn.decision?.targets ?? [];
+        const request = turn.order?.body ?? (turn.orderId === meta.orderId ? meta.summary : undefined);
         return (
-          <div key={turn.orderId} className="flex flex-col gap-3.5">
-            <div className="card flex flex-col gap-3 px-5.5 py-5">
+          <div key={turn.orderId} data-conversation-turn={turn.orderId} tabIndex={-1} className="flex flex-col gap-3.5">
+            <div data-message-event={turn.requestEventId} tabIndex={turn.requestEventId ? -1 : undefined} className="card flex flex-col gap-3 px-5.5 py-5">
               <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
                 {cards.length > 1 && (
                   <Pill tone={undefined} dot={false}>
@@ -413,15 +464,15 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
                 <span>{asker.verb}</span>
                 <span>· {ago(t, turn.startedAt, now)}</span>
               </div>
-              <Clamped text={turn.order?.body ?? meta.summary}>
+              {request !== undefined && <Clamped text={request}>
                 {isFirst ? (
-                  <h1 className="prose-text m-0 text-lg leading-snug text-fg-strong">{turn.order?.body ?? meta.summary}</h1>
+                  <h1 className="prose-text m-0 text-lg leading-snug text-fg-strong">{request}</h1>
                 ) : (
                   <div className="answer">
-                    <Markdown text={turn.order?.body ?? ""} />
+                    <Markdown text={request} />
                   </div>
                 )}
-              </Clamped>
+              </Clamped>}
               <AttachmentList items={turn.order?.attachments} />
               <EarlierWording turns={hiddenTurns.filter((old) => standsFor(old) === turn)} />
               {turn.decision && <RoutedTo targets={targets} why={why} router={chosenBy(turn)?.router} agents={agents} meta={meta} />}
@@ -483,11 +534,15 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
             </button>
           </div>
         </header>
-        <div className="thread-body min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4">
+        <div ref={body} className="thread-body min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4">
           {facts}
           {main}
         </div>
-        <div className="border-t border-line bg-card px-5 py-3 max-md:px-4">
+        <div className="flex flex-col gap-2 border-t border-line bg-card px-5 py-3 max-md:px-4">
+          <button type="button" className="btn-sm self-end" aria-busy={detail.loadingLatest} disabled={detail.loading || detail.loadingLatest} onClick={() => {
+            olderAnchor.current = undefined;
+            void jumpToLatest().then((ready) => { if (ready) setJump({ threadId }); });
+          }}>{t.jumpToLatest}</button>
           {composer}
           {meta.clarification && back}
         </div>
@@ -688,7 +743,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const t = useT();
   const agents = useStore((s) => s.agents);
   const items = [
-    ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
+    ...turn.replies.map((r) => ({ key: r.eventId, eventId: r.eventId, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
@@ -699,7 +754,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
     <section className="flex flex-col gap-2.5">
       <h2 className="section-cap">{t.replies}</h2>
       {items.map((r) => (
-        <div key={r.key} className="card flex flex-col gap-2 px-4.5 py-3.5">
+        <div key={r.key} data-message-event={"eventId" in r ? r.eventId : undefined} tabIndex={"eventId" in r ? -1 : undefined} className="card flex flex-col gap-2 px-4.5 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="mono text-sm text-fg-strong">{whoAddress(r.who, agents, meta)}</span>
             <KindTag a={agents[r.who]} />

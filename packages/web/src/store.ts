@@ -43,7 +43,7 @@ export interface State {
   /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
   pageStale?: { loaded: string; served: string };
   /** The open Thread detail, kept live while open. */
-  detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean };
+  detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean; loadingLatest?: boolean; beforeEventId?: string };
   /** Latest update of a linked task while its parent is open, including across channels. */
   linkedActivity?: string;
   /** Per-thread facts about the latest turn that ThreadMeta does not carry. */
@@ -470,6 +470,16 @@ function boundedDetail(events: ThreadEnvelope[]): ThreadEnvelope[] {
 function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: string | undefined }): void {
   if (!batch.length) return;
   const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
+  // The newest page may have been read before these events committed. Buffer only arrivals
+  // during that read, including when the old window is already full or the Thread is unknown.
+  const request = newestDetailRead;
+  if (request?.reset) {
+    for (const event of uniq) {
+      if (event.threadId !== request.threadId || request.arrivals.has(event.eventId)) continue;
+      if (request.arrivals.size < DETAIL_EVENT_MAX) request.arrivals.set(event.eventId, event);
+      else request.truncated = true;
+    }
+  }
   set((s) => {
     // Use ring/delivery order, never wall-clock: peer clocks and replication can reorder `at`.
     // The cursor advances to the batch tail unless a live frame OUTSIDE this batch arrived after
@@ -503,18 +513,6 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
       detail: { ...s.detail, events: merged, ...(dropped ? { truncated: true } : {}) },
     };
   });
-}
-
-/** Merge two arrays that are each sorted by `at` without a full sort. */
-function mergeByAt<T extends { at: number }>(a: T[], b: T[]): T[] {
-  const out: T[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length || j < b.length) {
-    if (j >= b.length || (i < a.length && a[i]!.at <= b[j]!.at)) out.push(a[i++]!);
-    else out.push(b[j++]!);
-  }
-  return out;
 }
 
 function applyDelta(d: RegistryDelta): void {
@@ -859,63 +857,109 @@ export async function refreshStore(): Promise<void> {
   await refresh();
 }
 
+let newestDetailRead: { threadId: string; reset: boolean; arrivals: Map<string, ThreadEnvelope>; truncated: boolean } | undefined;
+let olderDetailSeq = 0;
+const DETAIL_PAGE = 100;
+
 export async function openThread(threadId: string): Promise<void> {
-  if (state.detail?.meta.threadId !== threadId) {
+  if (newestDetailRead?.threadId === threadId) return;
+  const entering = state.detail?.meta.threadId !== threadId;
+  if (entering) {
+    olderDetailSeq++;
     const meta = knownThread(threadId);
     set({ detail: meta ? { meta, events: [], loading: true } : undefined });
   }
+  await readNewestDetail(threadId, entering ? "enter" : "refresh");
+}
+
+/** Reset the window only when its newest events are missing. The caller can then position the viewport. */
+export async function jumpToLatest(): Promise<boolean> {
+  const detail = state.detail;
+  if (!detail || detail.loading || detail.loadingLatest) return false;
+  olderDetailSeq++;
+  if (!detail.truncated) {
+    if (detail.loadingOlder) set({ detail: { ...detail, loadingOlder: false } });
+    return true;
+  }
+  set({ detail: { ...detail, loadingOlder: false, loadingLatest: true } });
+  return readNewestDetail(detail.meta.threadId, "jump");
+}
+
+async function readNewestDetail(threadId: string, reason: "enter" | "jump" | "refresh"): Promise<boolean> {
+  const read = { threadId, reset: reason !== "refresh", arrivals: new Map<string, ThreadEnvelope>(), truncated: false };
+  newestDetailRead = read;
   try {
-    const d = await api.thread(threadId, { limit: 100, asViewer: true });
+    const page = await api.thread(threadId, { limit: DETAIL_PAGE, asViewer: true });
+    if (newestDetailRead !== read) return false;
     // The detail response is the authoritative projection; propagate it to the Feed row too.
-    upsertThread(d.meta, "projected");
+    upsertThread(page.meta, "projected");
     set((s) => {
-      // Merge in any live events that arrived while fetching.
-        const pending = s.detail?.meta.threadId === threadId ? s.detail.events : [];
-      const known = new Set(d.events.map((e) => e.eventId));
-      const events = mergeByAt(
-        d.events,
-        pending.filter((e) => !known.has(e.eventId)),
-      );
-      const meta = knownThread(threadId) ?? s.detail?.meta ?? norm(d.meta);
-      return { detail: { meta, events, hasMore: d.hasMore, ...(d.viewer ? { viewer: d.viewer } : {}) }, live: liveFromEvents(events, s.live) };
+      const current = s.detail;
+      const meta = knownThread(threadId) ?? current?.meta ?? norm(page.meta);
+      const known = new Set(page.events.map((e) => e.eventId));
+      if (!read.reset && current?.events.length) {
+        // Reconnect can fill in missed events if the pages meet. Keep the older cursor and
+        // the reader's window. With a gap, leave the explicit jump to read a fresh window.
+        const firstShared = current.events.findIndex((event) => known.has(event.eventId));
+        const first = firstShared < 0 ? undefined : current.events[firstShared];
+        if (current.truncated || !first) {
+          return { detail: { ...current, meta, viewer: page.viewer, truncated: true } };
+        }
+        const pageStart = page.events.findIndex((event) => event.eventId === first.eventId);
+        const merged = [...current.events.slice(0, firstShared), ...page.events.slice(pageStart),
+          ...current.events.slice(firstShared).filter((event) => !known.has(event.eventId))];
+        const events = boundedDetail(merged);
+        return { detail: { ...current, meta, viewer: page.viewer, events, truncated: events.length < merged.length }, live: liveFromEvents(page.events, s.live) };
+      }
+      const merged = [...page.events, ...[...read.arrivals.values()].filter((event) => !known.has(event.eventId))];
+      const events = boundedDetail(merged);
+      return {
+        detail: { ...page, meta, events, beforeEventId: page.events[0]?.eventId,
+          ...(read.truncated || events.length < merged.length ? { truncated: true } : {}) },
+        live: liveFromEvents(events, s.live),
+      };
     });
+    return true;
   } catch (err) {
-    set({ error: (err as Error).message, detail: undefined });
+    if (newestDetailRead !== read) return false;
+    const detail = state.detail;
+    set({ detail: reason === "enter" || !detail ? undefined : { ...detail, loadingLatest: false }, error: (err as Error).message });
+    return false;
+  } finally {
+    if (newestDetailRead === read) newestDetailRead = undefined;
   }
 }
 
 export function closeThread(): void {
+  newestDetailRead = undefined;
+  olderDetailSeq++;
   set({ detail: undefined });
 }
 
-/** Fetch the page before the oldest event currently loaded (long conversations). */
+/** Fetch the page before the oldest persisted event returned by the detail API. */
 export async function loadOlderEvents(): Promise<void> {
-  const d = state.detail;
-  if (!d || d.loading || d.loadingOlder || !d.hasMore) return;
-  const oldest = d.events[0]?.eventId;
-  if (!oldest) return;
-  set({ detail: { ...d, loadingOlder: true } });
+  const detail = state.detail;
+  if (!detail || detail.loading || detail.loadingOlder || detail.loadingLatest || !detail.hasMore || !detail.beforeEventId) return;
+  const seq = ++olderDetailSeq;
+  set({ detail: { ...detail, loadingOlder: true } });
   try {
-    const page = await api.thread(d.meta.threadId, { limit: 100, before: oldest });
-    set((s) => {
-      const cur = s.detail;
-      if (!cur || cur.meta.threadId !== d.meta.threadId) return {};
-      const known = new Set(cur.events.map((e) => e.eventId));
-      const merged = boundedDetail([...page.events.filter((e) => !known.has(e.eventId)), ...cur.events]);
-      const dropped = merged.length < cur.events.length;
-      return {
-        detail: {
-          ...cur,
-          events: merged,
-          hasMore: page.hasMore,
-          loadingOlder: false,
-          // #319 v18 §3.B.4: prepending older events can still push the tail past the cap.
-          ...(dropped ? { truncated: true } : {}),
-        },
-      };
-    });
+    const page = await api.thread(detail.meta.threadId, { limit: DETAIL_PAGE, before: detail.beforeEventId });
+    const current = state.detail;
+    if (seq !== olderDetailSeq || !current) return;
+    const known = new Set(current.events.map((e) => e.eventId));
+    const merged = [...page.events.filter((e) => !known.has(e.eventId)), ...current.events];
+    const events = boundedDetail(merged);
+    set({ detail: {
+      ...current,
+      events,
+      hasMore: page.hasMore,
+      beforeEventId: page.events[0]?.eventId ?? current.beforeEventId,
+      loadingOlder: false,
+      ...(events.length < merged.length ? { truncated: true } : {}),
+    } });
   } catch (err) {
-    set({ detail: { ...d, loadingOlder: false }, error: (err as Error).message });
+    const current = state.detail;
+    if (seq === olderDetailSeq && current) set({ detail: { ...current, loadingOlder: false }, error: (err as Error).message });
   }
 }
 
