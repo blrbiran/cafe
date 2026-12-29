@@ -40,7 +40,7 @@ class FakeSocket {
 }
 
 const at = 1_700_000_000_000;
-const threadEvent = (i: number) => baseEnvelope(heartbeat(), { eventId: `e${i}`, orderId: "o-t1", host: "h", at: at + i, threadId: "t1" });
+const threadEvent = (i: number) => baseEnvelope({ type: "order.replied", agentId: "a", text: `Update ${i}`, final: false }, { eventId: `e${i}`, orderId: "o-t1", host: "h", at: at + i, threadId: "t1" });
 const detailPage = (threadId: string, events: ThreadEnvelope[] = [], hasMore = false) =>
   Response.json({ meta: meta(threadId, 1000), events, hasMore });
 
@@ -111,6 +111,23 @@ describe("web Conversation buffer is bounded (#319 v18 §3.B.4)", () => {
     const detail = store.getState().detail!;
     expect(detail.events).toHaveLength(50);
     expect(detail.truncated).toBeUndefined();
+  });
+
+  it("uses the same heartbeat-free event window as the detail HTTP page", async () => {
+    let resolvePage!: (page: Response) => void;
+    mockWorld(() => new Promise((resolve) => { resolvePage = resolve; }));
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const opening = store.openThread("t1");
+    const beat = baseEnvelope(heartbeat(), { eventId: "beat1", threadId: "t1" });
+    await deliver(beat, threadEvent(1));
+    resolvePage(detailPage("t1"));
+    await opening;
+    const nextBeat = baseEnvelope(heartbeat(), { eventId: "beat2", threadId: "t1" });
+    await deliver(nextBeat, threadEvent(2));
+    expect(store.getState().detail?.events.map((e) => e.eventId)).toEqual(["e1", "e2"]);
+    expect(store.getState().events.some((e) => e.eventId === "beat2")).toBe(true);
   });
 
   it("recovers the newest page after prepending past the cap, including live arrivals during recovery", async () => {

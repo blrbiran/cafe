@@ -473,9 +473,11 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
   // The newest page may have been read before these events committed. Buffer only arrivals
   // during that read, including when the old window is already full or the Thread is unknown.
   const request = newestDetailRead;
+  // The journal page omits heartbeats. Keep them in Live for diagnosis, not in the reader's window.
+  const forDetail = (event: ThreadEnvelope, threadId: string) => event.threadId === threadId && event.event.type !== "order.heartbeat";
   if (request?.reset) {
     for (const event of uniq) {
-      if (event.threadId !== request.threadId || request.arrivals.has(event.eventId)) continue;
+      if (!forDetail(event, request.threadId) || request.arrivals.has(event.eventId)) continue;
       if (request.arrivals.size < DETAIL_EVENT_MAX) request.arrivals.set(event.eventId, event);
       else request.truncated = true;
     }
@@ -499,7 +501,7 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
       ? [...fresh, ...s.events].sort((a, b) => b.at - a.at).slice(0, 300)
       : s.events;
     const openId = s.detail?.meta.threadId;
-    const mine = openId ? uniq.filter((e) => e.threadId === openId) : [];
+    const mine = openId ? uniq.filter((e) => forDetail(e, openId)) : [];
     if (!s.detail || !mine.length) return { live, events, lastEventId };
     const known = new Set(s.detail.events.map((e) => e.eventId));
     const add = mine.filter((e) => !known.has(e.eventId));
