@@ -15,7 +15,7 @@ import { StorageConflict } from "./store/errors.ts";
 import { assertReplaceable, filedIn, resolveIntake, taskOf, type Intake, type IntakeCaller, type IntakeFacts } from "./domain/order-intake.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import { clarificationPublication, fixedDeadlineTarget, type OrderFacts } from "./order-facts.ts";
-import type { InboxView, SnapshotView, ViewerFacts } from "@cafe/protocol/views";
+import type { InboxView, SnapshotView, TeamNavigationView, ViewerFacts } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -471,7 +471,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  setSupervisorBooting(booting: boolean): void { this.supervisorBooting = booting; }
+  setSupervisorBooting(booting: boolean): void {
+    this.supervisorBooting = booting;
+    if (!booting) this.scheduleWebTeamRosters();
+  }
 
   assertSupervisorReady(): void {
     if (this.supervisorBooting) throw new RpcError("unavailable", "Cafe is still restoring its background workers; retry shortly");
@@ -765,7 +768,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
-      this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
+      this.rosterBook = new RosterBook(this.store, (m) => this.log(m), () => this.scheduleWebTeamRosters());
       this.linkTable = new LinkTable({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) }, idleMs: () => this.timing.linkIdleMs });
       this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
@@ -1821,7 +1824,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.bindLink(peer);
         return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
       }
-      if (p.kind === "ui") this.uis.add(peer);
+      if (p.kind === "ui") {
+        this.uis.add(peer);
+        // The new browser may see a different snapshot than an older one before the next flush.
+        this.lastWebTeamRosters = undefined;
+        peer.notify(Methods.webTeamRosters, this.webTeamRosters());
+      }
       return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
     });
   }
@@ -1833,7 +1841,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private onPeerClosed(peer: Peer): void {
-    this.uis.delete(peer);
+    if (this.uis.delete(peer) && !this.uis.size) this.lastWebTeamRosters = undefined;
     this.taskControl.disconnected(peer);
     this.detachLog(peer);
     if (peer.meta.kind === "peer") this.linkTable.drop(peer);
@@ -2500,6 +2508,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
   // Teams (v4-11)
   // -------------------------------------------------------------------------
+
+  private webTeamRostersScheduled = false;
+  private lastWebTeamRosters?: string;
+
+  /** Coalesce state commits and worker transitions in the same turn. Registry traffic is separate. */
+  scheduleWebTeamRosters(): void {
+    if (this.webTeamRostersScheduled || !this.uis.size) return;
+    this.webTeamRostersScheduled = true;
+    setImmediate(() => {
+      this.webTeamRostersScheduled = false;
+      if (this.stopped || !this.uis.size) return;
+      const rosters = this.webTeamRosters();
+      const encoded = JSON.stringify(rosters);
+      if (encoded === this.lastWebTeamRosters) return;
+      this.lastWebTeamRosters = encoded;
+      for (const ui of this.uis) ui.notify(Methods.webTeamRosters, rosters, encoded);
+    });
+  }
+
+  private webTeamRosters(): TeamNavigationView[] {
+    const local = this.syncedTeamRosters();
+    const result: TeamNavigationView[] = [];
+    for (const t of this.rosterBook.values()) {
+      if (t.removed) continue;
+      const run = local.get(rosterKey(t))?.run;
+      result.push({ host: t.host, team: t.team, channel: t.channel, revision: t.revision,
+        roster: t.members.map(({ name, mode, duty }) => ({ name, mode, duty, run: run && Object.hasOwn(run, name) ? run[name] : undefined })),
+      });
+    }
+    return result;
+  }
 
   /** Published and loose rosters, without computing any Thread statistics. */
   private liveRosters(): TeamRecord[] {
@@ -3324,16 +3363,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return removed;
   }
 
+  private syncedTeamRosters() {
+    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    const owners = synced.length ? this.rosterOwners() : {};
+    const result = new Map<string, (typeof synced)[number]>();
+    for (const local of synced) {
+      if (!local.spec.name || !local.spec.channel) continue;
+      const key = rosterKey({ host: this.host, team: local.spec.name, channel: local.spec.channel });
+      const owner = owners[key];
+      if (owner ? owner === local.rosterDir : !result.has(key)) result.set(key, local);
+    }
+    return result;
+  }
+
   /**
    * v4-31 (#301): `/api/teams` for the Web, with how each local running team's .cafe file differs.
    * Computed per request (it reads files), not in teams(), which registrations and channel lists call.
    * No error text (it names absolute paths); member dirs are roster-relative and already in the roster.
    */
   teamsWithRosterFiles() {
-    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    const synced = this.syncedTeamRosters();
     return this.teams().map((t) => {
-      if (t.host !== this.host) return t;
-      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
+      const local = synced.get(rosterKey(t));
       if (!local) return t;
       const { error: _error, ...rosterFile } = rosterDrift(local.rosterDir, local.spec);
       return { ...t, rosterFile, roster: t.roster.map((member) => {

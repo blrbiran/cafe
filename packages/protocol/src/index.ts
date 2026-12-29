@@ -2005,6 +2005,7 @@ export const Methods = {
   registrySnapshot: "registry/snapshot",
   registrySync: "registry/sync",
   registryDelta: "registry/delta",
+  webTeamRosters: "web/team-rosters",
   registryUpsert: "registry/upsert",
   registryRemove: "registry/remove",
   routeDecide: "route/decide",

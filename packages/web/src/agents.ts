@@ -1,9 +1,15 @@
-import type { AgentView, TeamView } from "./api.ts";
+import { rosterKey } from "@cafe/protocol/names";
+import type { TeamNavigationView } from "@cafe/protocol/views";
+import type { AgentView } from "./api.ts";
 import { backgroundStopped } from "./teams.ts";
 
 export type AgentGroup =
-  | { kind: "team"; key: string; team: string; channel: string; host: string; members: AgentView[]; total: number; duties: string[]; backgroundStopped?: true }
+  | { kind: "team"; key: string; team: string; channel: string; host: string; members: AgentView[]; total: number; duties: string[]; backgroundStopped?: true; launchFailed?: true }
   | { kind: "agent"; key: string; members: [AgentView] };
+
+export function inAgentRail(group: AgentGroup, host: string): boolean {
+  return group.kind === "agent" || group.host !== host || !group.backgroundStopped || group.members.some((member) => member.status !== "offline");
+}
 
 /**
  * #126: one row per team, not one per member. A roster member is grouped by (host, team, channel)
@@ -11,22 +17,23 @@ export type AgentGroup =
  * name stays its own row (two same-named instances are two Agents — §4).
  *
  * r48: a member that disconnects leaves the registry, so a fully offline team had no agent to
- * group and vanished. The rosters (`/api/teams`) are authoritative: every roster gets a group, with
- * the roster's total and duties, even when none of its members is registered.
+ * group and vanished. Every known roster gets a group with its total and duties, even when none
+ * of its members is registered. The navigation rail decides separately which groups to show.
  */
-export function groupAgents(agents: AgentView[], rosters: TeamView[] = []): AgentGroup[] {
+export function groupAgents(agents: AgentView[], rosters: Array<TeamNavigationView & { total?: number }> = []): AgentGroup[] {
   const teams = new Map<string, Extract<AgentGroup, { kind: "team" }>>();
   const solo: AgentGroup[] = [];
   const groupFor = (host: string, team: string, channel: string) => {
-    const key = `${host}/${team}/${channel}`;
+    const key = rosterKey({ host, team, channel });
     const group = teams.get(key) ?? { kind: "team" as const, key, team, channel, host, members: [], total: 0, duties: [] };
     teams.set(key, group);
     return group;
   };
   for (const r of rosters) {
     const group = groupFor(r.host, r.team, r.channel);
-    group.total = r.total;
+    group.total = r.total ?? r.roster.length;
     if (backgroundStopped(r.roster)) group.backgroundStopped = true;
+    if (r.roster.some((member) => member.run === "failed")) group.launchFailed = true;
     group.duties = r.roster.flatMap((m) => (m.duty ? [m.duty] : []));
   }
   for (const a of agents) {

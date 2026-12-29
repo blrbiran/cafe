@@ -1,27 +1,29 @@
+import { rosterKey } from "@cafe/protocol/names";
 import { isOrchestratorDuty } from "@cafe/protocol/thread-facts";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type LeftoverProcess, type TeamView } from "../api.ts";
 import { stamp } from "../format.ts";
 import { useT } from "../i18n.ts";
 import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
-import { backgroundControls } from "../teams.ts";
+import { backgroundControls, backgroundStopped, withLiveTeamFacts } from "../teams.ts";
 import { openComposer, refreshTeamRosters, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
-
-const keyOf = (x: TeamRef) => `${x.host}/${x.team}/${x.channel}`;
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
 export function TeamsPage() {
   const t = useT();
-  const registryVersion = useStore((s) => s.registryVersion);
+  const directoryVersion = useStore((s) => s.teamDirectoryVersion);
   const connected = useStore((s) => s.connected);
   const channels = useStore((s) => s.channels);
   const host = useStore((s) => s.host);
-  const teams = useStore((s) => s.teams);
+  const directory = useStore((s) => s.teams);
+  const navigation = useStore((s) => s.teamNavigation);
+  const agents = useStore((s) => s.agents);
+  const teams = useMemo(() => connected && navigation ? withLiveTeamFacts(directory, navigation, Object.values(agents)) : directory, [agents, connected, directory, navigation]);
   const [loaded, setLoaded] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
-  // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
-  // thread activity refetched /api/teams for every event in every other Thread.
+  // Only a roster membership or definition change needs another directory read. Live presence and
+  // start/stop intent arrive on the socket and can update the already-open drawer directly.
   // #309: the open drawer lives in the URL (#/teams?host=…&team=…&channel=…), so a link from the
   // Agents page opens it and refresh/back/forward restore it. Closing goes back to plain #/teams.
   const route = useRoute();
@@ -38,7 +40,7 @@ export function TeamsPage() {
     return () => {
       alive = false;
     };
-  }, [registryVersion, connected]);
+  }, [directoryVersion, connected]);
 
   const team = selected && teams?.find((x) => x.host === selected.host && x.team === selected.team && x.channel === selected.channel);
   const controls = team && backgroundControls(team.roster);
@@ -54,12 +56,12 @@ export function TeamsPage() {
   /** #553: what this machine's stopped members left running; without `processes`, not known. */
   const [leftover, setLeftover] = useState<{ key: string; processes?: LeftoverProcess[] }>();
   // Read again when the drawer opens and when a member starts or stops, not with every status change.
-  const runs = team && team.host === host ? `${keyOf(team)} ${team.roster.map((m) => m.run ?? "").join()}` : undefined;
+  const runs = team && team.host === host ? `${rosterKey(team)} ${team.roster.map((m) => m.run ?? "").join()}` : undefined;
   useEffect(() => {
     setLeftover(undefined);
     if (!runs || !team) return;
     let alive = true;
-    const key = keyOf(team);
+    const key = rosterKey(team);
     api.leftovers(team.team, team.channel).then((processes) => alive && setLeftover({ key, processes }), () => alive && setLeftover({ key }));
     return () => {
       alive = false;
@@ -85,24 +87,26 @@ export function TeamsPage() {
     try {
       await run();
     } catch (err) {
-      setFailure({ key: keyOf(x), text: (err as Error).message });
+      setFailure({ key: rosterKey(x), text: (err as Error).message });
     } finally {
       setBusy(false);
     }
   };
-  const reload = refreshTeamRosters;
   // #551: no confirmation. The roster stays, and the other button undoes it.
   const stopTeam = (x: TeamView) => act(x, async () => {
     await api.stopTeam(x.team, x.channel);
-    await reload();
+    if (!navigation || !connected) await refreshTeamRosters();
   });
-  const startTeam = (x: TeamView) => act(x, async () => { await api.startTeam(x.team, x.channel); await reload(); });
+  const startTeam = (x: TeamView) => act(x, async () => {
+    await api.startTeam(x.team, x.channel);
+    if (!navigation || !connected) await refreshTeamRosters();
+  });
   const removeTeam = async (x: TeamView) => {
     if (!window.confirm(t.teamRemoveConfirm.replace("{team}", x.team))) return;
     await act(x, async () => {
       await api.removeTeam(x.team, x.host, x.channel);
       setSelected(undefined);
-      await reload();
+      if (!navigation || !connected) await refreshTeamRosters();
     });
   };
 
@@ -113,7 +117,7 @@ export function TeamsPage() {
       {!loaded && teams.length === 0 && <div className="hint">{t.loading}</div>}
       <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(270px,1fr))]">
         {teams?.map((x) => {
-          const key = keyOf(x);
+          const key = rosterKey(x);
           return (
             <button
               key={key}
@@ -138,6 +142,7 @@ export function TeamsPage() {
                 <span className="mono">#{x.channel}</span>
                 {channels.find((c) => c.name === x.channel)?.conflict && <span title={t.channelConflict}>⚠</span>}
                 <span>{x.openThreads} {t.openThreads}</span>
+                {x.host === host && backgroundStopped(x.roster) && <span>{t.teamBackgroundStopped}</span>}
                 {x.partial && <span>{t.partialTeam}</span>}
                 {x.rosterFile && x.rosterFile.state !== "matches" && <span className="text-warn">⚠ {x.rosterFile.state === "differs" ? t.rosterFileDiffers : x.rosterFile.state === "missing" ? t.rosterFileMissing : t.rosterFileUnreadable}</span>}
               </div>
@@ -205,9 +210,9 @@ export function TeamsPage() {
             {team.host !== host && <p className="m-0 text-xs text-muted">{t.teamRemoveRemote}</p>}
             {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
-            {failure?.key === keyOf(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
-            {leftover?.key === keyOf(team) && !leftover.processes && controls?.start && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
-            {leftover?.key === keyOf(team) && !!leftover.processes?.length && (
+            {failure?.key === rosterKey(team) && <p role="alert" className="m-0 whitespace-pre-line text-xs text-danger">{failure.text}</p>}
+            {leftover?.key === rosterKey(team) && !leftover.processes && controls?.start && <p role="status" className="m-0 text-xs">{t.teamLeftoverUnknown}</p>}
+            {leftover?.key === rosterKey(team) && !!leftover.processes?.length && (
               <div role="status" className="text-xs">
                 <p className="m-0">{t.teamLeftover}</p>
                 <ul className="mono m-0 pl-4">

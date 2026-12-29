@@ -1,4 +1,23 @@
-import type { AgentRecord, DaemonRecord } from "./index.ts";
+import type { AgentRecord, DaemonRecord, TeamRecord } from "./index.ts";
+
+/** The durable and displayed identity of a roster. */
+export function rosterKey({ host, team, channel }: Pick<TeamRecord, "host" | "team" | "channel">): string {
+  return `${host}/${team}/${channel}`;
+}
+
+/** Index registry presence once by roster and member, keeping the first match in registry order. */
+export function agentsByMember(agents: readonly AgentRecord[]): Map<string, Map<string, AgentRecord>> {
+  const index = new Map<string, Map<string, AgentRecord>>();
+  for (const r of agents) {
+    if (!r.team || !r.teamChannel) continue;
+    const key = rosterKey({ host: r.host, team: r.team, channel: r.teamChannel });
+    let members = index.get(key);
+    if (!members) index.set(key, (members = new Map()));
+    const name = r.member ?? r.name;
+    if (!members.has(name)) members.set(name, r);
+  }
+  return index;
+}
 
 /** A channel as lists print it (`#name`) names the channel `name`; the grammar is shared by CLI and daemon. */
 export const CHANNEL_NAME_SOURCE = "[a-z0-9_-]{1,64}";

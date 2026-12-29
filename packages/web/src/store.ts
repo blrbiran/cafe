@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { TeamNavigationView } from "@cafe/protocol/views";
 import { clarificationProgress, isPersonId, threadAgents } from "@cafe/protocol/thread-facts";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { isOpenStatus } from "@cafe/protocol/status";
@@ -38,6 +39,9 @@ export interface State {
   channels: ChannelInfo[];
   /** Teams for the composer's front-door default and the Teams page (v4-13). */
   teams: TeamView[];
+  /** Committed roster facts, independent of conversation statistics and live presence. */
+  teamNavigation?: TeamNavigationView[];
+  teamDirectoryVersion?: string;
   /** The running daemon still serves an older web build than the one on disk. */
   webStale?: boolean;
   /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
@@ -559,6 +563,13 @@ function onNotification(method: string, params: any): void {
     case "registry/delta":
       applyDelta(params as RegistryDelta);
       break;
+    case "web/team-rosters": {
+      const teamNavigation = params as TeamNavigationView[];
+      // Membership or roster details changed only when the roster revision changed.
+      const teamDirectoryVersion = JSON.stringify(teamNavigation.map((t) => [t.host, t.team, t.channel, t.revision]));
+      set({ teamNavigation, teamDirectoryVersion });
+      break;
+    }
     case "root/refusal":
       set({ rootRefusal: (params as { refusal?: RootRefusal } | undefined)?.refusal });
       break;

@@ -11,12 +11,13 @@
  * through a small relay, which can be cut like a network. First run on a machine:
  *   npx playwright-core install chromium-headless-shell
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { chromium, type Page } from "playwright-core";
 import { stringify } from "yaml";
 import type { ThreadMeta } from "../packages/protocol/src/index.ts";
@@ -27,6 +28,8 @@ import { freePort } from "../tests/harness/ports.ts";
 process.env.CAFE_DISCOVERY = "0";
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const webDist = join(repo, "packages/web/dist");
+// The real supervisor sees only a scripted fixture, even if a host has a real Pi installed.
+process.env.CAFE_PI_BIN = join(repo, "tests/fixtures/fake-pi.mjs");
 /** More than one snapshot (200) can hold, so the page has to find the rest by itself. */
 const MANY = 215;
 
@@ -76,7 +79,7 @@ async function main(): Promise<void> {
   const daemonPort = await freePort();
   writeFileSync(join(home, "config.yml"), stringify({ host: "check", token: "t0k", port: daemonPort, advertise: "127.0.0.1", mode: "root", discovery: false, security: { mode: "plaintext" } }));
   let running: Running | undefined;
-  const start = async () => { running = await runDaemon({ home, webDist, noSupervisor: true, log: () => {} }); };
+  const start = async () => { running = await runDaemon({ home, webDist, log: () => {} }); };
   await start();
   ends.push(() => running?.stop());
   const base = `http://127.0.0.1:${daemonPort}`;
@@ -316,6 +319,52 @@ async function main(): Promise<void> {
     const section = page.locator("section").filter({ has: summary });
     await section.locator(".pill[data-tone=ok]").waitFor();
     await section.locator(".pill[data-tone=danger], .pill[data-tone=warn]").waitFor();
+  });
+
+  await check("CLI and Web background controls update the live rail and keep the team recoverable", async () => {
+    const roster = join(home, "rail-workspace");
+    mkdirSync(roster);
+    writeFileSync(join(roster, ".cafe"), "name: rail-team\nteam:\n  channel: nav-team\n  members:\n    - name: dev\n      duty: orchestrator\n      access: read-only\n");
+    const cli = (action: string) => promisify(execFile)(process.execPath, [join(repo, "packages/cli/src/main.ts"), "team", action, "--dir", roster, "--json"], {
+      cwd: roster, env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: `127.0.0.1:${daemonPort}`, CAFE_TOKEN: "t0k" },
+    }).catch((error: { stdout: string; stderr: string; message: string }) => { throw new Error(error.stderr.trim() || error.stdout.trim() || error.message); });
+    await cli("sync");
+    await open("#/");
+    const rail = page.locator("nav a.nav-subagent").filter({ hasText: "rail-team" });
+    await rail.getByText("Start failed", { exact: true }).waitFor();
+    let teamReads = 0;
+    page.on("request", (req) => { if (new URL(req.url()).pathname === "/api/teams") teamReads++; });
+    await cli("stop");
+    await rail.waitFor({ state: "detached" });
+    await cli("sync");
+    await rail.waitFor({ state: "detached" });
+    await cli("start");
+    await rail.getByText("Start failed", { exact: true }).waitFor();
+    await cli("stop");
+    await rail.waitFor({ state: "detached" });
+    if (teamReads) throw new Error("Feed refetched the Teams directory in response to a background change");
+
+    // The browser needs a fresh stop snapshot if it missed the change while disconnected.
+    net.cut();
+    await cli("start");
+    net.mend();
+    await rail.waitFor({ timeout: 15_000 });
+    await cli("stop");
+    await rail.waitFor({ state: "detached" });
+
+    await page.getByRole("link", { name: /^Teams/ }).click();
+    const stopped = page.getByRole("button", { name: /rail-team.*Background stopped/ });
+    await stopped.click();
+    const details = page.getByRole("dialog", { name: "rail-team" });
+    const directoryReads = teamReads;
+    await agent("rail-independent");
+    await row("rail-independent").waitFor();
+    await details.getByRole("button", { name: "Start background members" }).click();
+    await rail.waitFor();
+    await details.getByRole("button", { name: "Stop background members" }).click();
+    await rail.waitFor({ state: "detached" });
+    await details.getByRole("button", { name: "Start background members" }).waitFor();
+    if (teamReads !== directoryReads) throw new Error("live presence or background controls refetched the Teams directory");
   });
 
   await check("no script error on the page", async () => {

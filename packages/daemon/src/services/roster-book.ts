@@ -19,15 +19,17 @@ export interface RosterStore {
 export class RosterBook {
   private readonly store: RosterStore;
   private readonly log: (message: string) => void;
+  private readonly onCommit?: () => void;
   /**
    * A saved roster set existed when the daemon started (review I3: read once, at `load`). A legacy
    * sync with no record is only trusted when there was nothing to read.
    */
   loaded = false;
 
-  constructor(store: RosterStore, log: (message: string) => void) {
+  constructor(store: RosterStore, log: (message: string) => void, onCommit?: () => void) {
     this.store = store;
     this.log = log;
+    this.onCommit = onCommit;
   }
 
   load(): void {
@@ -95,5 +97,6 @@ export class RosterBook {
       write();
       this.store.setKv("rosterBookLoaded", true);
     });
+    this.onCommit?.();
   }
 }
