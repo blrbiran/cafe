@@ -9111,7 +9111,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       witnesses.push(seen.eventId, end.eventId, answer?.eventId ?? "");
       children.push({ threadId: child.threadId, orderId: child.orderId, status, text: summarize(text, 320) });
     }
-    return { token: createHash("sha256").update(JSON.stringify([threadId, orderId, witnesses])).digest("hex"), request: summarize(order.body, 1000), children };
+    return { token: createHash("sha256").update(JSON.stringify([threadId, orderId, witnesses, children])).digest("hex"), request: summarize(order.body, 1000), children };
   }
 
   /** Both report writers consult the same committed facts before appending. No await in between. */

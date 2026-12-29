@@ -1453,8 +1453,8 @@ export default function cafe(pi: ExtensionAPI) {
 
   const sameOrder = (order: Pair, pair: Pair): boolean => order.threadId === pair.threadId && order.orderId === pair.orderId;
 
-  function dropWaiting(pair: Pair): QueuedOrder | undefined {
-    const i = queue.findIndex((q) => sameOrder(q.handle.order, pair));
+  function dropWaiting(pair: Pair, keepNotice = false): QueuedOrder | undefined {
+    const i = queue.findIndex(({ handle: { order } }) => (!keepNotice || order.kind !== "notice") && sameOrder(order, pair));
     if (i < 0) return;
     const [entry] = queue.splice(i, 1);
     entry!.stopHeartbeat();
@@ -1774,10 +1774,9 @@ export default function cafe(pi: ExtensionAPI) {
         if (env.event.type !== "order.closed") return;
         // Cancellation has its own notification (a held Order needs the cancellation note).
         if (env.event.status !== "cancelled") {
-          const keep = (order: Order) => env.event.type === "order.closed" && env.event.status === "done" && order.kind === "notice";
-          const waiting = queue.find((q) => sameOrder(q.handle.order, env));
-          if (waiting && !keep(waiting.handle.order)) dropWaiting(env);
-          if (starting && sameOrder(starting.order.handle.order, env) && !keep(starting.order.handle.order)) starting.cancelled = true;
+          const keepNotice = env.event.status === "done";
+          dropWaiting(env, keepNotice);
+          if (starting && sameOrder(starting.order.handle.order, env) && (!keepNotice || starting.order.handle.order.kind !== "notice")) starting.cancelled = true;
           // The hold was accepted, but this still-running turn has not put the entry back yet.
           if (current?.putOff && sameOrder(current.handle.order, env)) current.declined = true;
         }
