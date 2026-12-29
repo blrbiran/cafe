@@ -47,7 +47,14 @@ export interface State {
   /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
   pageStale?: { loaded: string; served: string };
   /** The open Thread detail, kept live while open. */
-  detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean; loadingLatest?: boolean; beforeEventId?: string };
+  detail?: ThreadDetail & {
+    loading?: boolean;
+    loadingOlder?: boolean;
+    loadingLatest?: boolean;
+    beforeEventId?: string;
+    /** A reconnect has yet to join this window to the new stream. */
+    resync?: { after?: string };
+  };
   /** Latest update of a linked task while its parent is open, including across channels. */
   linkedActivity?: string;
   /** Per-thread facts about the latest turn that ThreadMeta does not carry. */
@@ -471,15 +478,15 @@ function boundedDetail(events: ThreadEnvelope[]): ThreadEnvelope[] {
   return events.length <= DETAIL_EVENT_MAX ? events : events.slice(0, DETAIL_EVENT_MAX);
 }
 
-function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: string | undefined }): void {
+function appendEvents(batch: ThreadEnvelope[], replay?: { after: string; startedAtCursor: string | undefined }): void {
   if (!batch.length) return;
   const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
-  // The newest page may have been read before these events committed. Buffer only arrivals
-  // during that read, including when the old window is already full or the Thread is unknown.
+  // A newest page can race genuinely new frames. Replay is historical and may include rows from
+  // before the page's oldest event. It can only extend a window at a proven boundary below.
   const request = newestDetailRead;
   // The journal page omits heartbeats. Keep them in Live for diagnosis, not in the reader's window.
   const forDetail = (event: ThreadEnvelope, threadId: string) => event.threadId === threadId && event.event.type !== "order.heartbeat";
-  if (request?.reset) {
+  if (!replay && request?.epoch === detailStreamEpoch) {
     for (const event of uniq) {
       if (!forDetail(event, request.threadId) || request.arrivals.has(event.eventId)) continue;
       if (request.arrivals.size < DETAIL_EVENT_MAX) request.arrivals.set(event.eventId, event);
@@ -504,20 +511,35 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
     const events = fresh.length
       ? [...fresh, ...s.events].sort((a, b) => b.at - a.at).slice(0, 300)
       : s.events;
-    const openId = s.detail?.meta.threadId;
-    const mine = openId ? uniq.filter((e) => forDetail(e, openId)) : [];
-    if (!s.detail || !mine.length) return { live, events, lastEventId };
-    const known = new Set(s.detail.events.map((e) => e.eventId));
-    const add = mine.filter((e) => !known.has(e.eventId));
-    if (!add.length) return { live, events, lastEventId };
-    const merged = boundedDetail([...s.detail.events, ...add]);
-    const dropped = merged.length < s.detail.events.length + add.length;
-    return {
-      live,
-      events,
-      lastEventId,
-      detail: { ...s.detail, events: merged, ...(dropped ? { truncated: true } : {}) },
-    };
+    const detail = s.detail;
+    const stream = { live, events, lastEventId };
+    if (!detail) return stream;
+    const openId = detail.meta.threadId;
+    let suffix = uniq;
+    let resync = detail.resync;
+    if (replay) {
+      if (!resync || detail.truncated || (request?.reset && request.threadId === openId)) return stream;
+      if (resync.after !== replay.after) {
+        const tail = detail.events.at(-1)?.eventId;
+        const boundary = uniq.findIndex((event) => event.eventId === tail);
+        if (boundary < 0) return stream;
+        suffix = uniq.slice(boundary + 1);
+      }
+      // This fills the lost interval the ring can prove. A newest HTTP page still has to join the
+      // resumed live stream, which may already have advanced beyond the end of this replay.
+      resync = { after: uniq.at(-1)!.eventId };
+    } else if (resync) {
+      // A frame on the new connection alone cannot prove that the missing interval was filled.
+      return stream;
+    }
+    const mine = suffix.filter((event) => forDetail(event, openId));
+    if (!mine.length && resync === detail.resync) return stream;
+    const known = new Set(detail.events.map((event) => event.eventId));
+    const add = mine.filter((event) => !known.has(event.eventId));
+    if (!add.length && resync === detail.resync) return stream;
+    const merged = boundedDetail(add.length ? [...detail.events, ...add] : detail.events);
+    const dropped = merged.length < detail.events.length + add.length;
+    return { ...stream, detail: { ...detail, resync, events: merged, ...(dropped ? { truncated: true } : {}) } };
   });
 }
 
@@ -643,7 +665,7 @@ async function backfillEvents(sock: WebSocket, after: string): Promise<void> {
     } else {
       // Apply the replay as one batch: the cursor advances to the ring's tail in transport order
       // unless a newer live frame already moved it while the request was in flight.
-      appendEvents(events, { startedAtCursor });
+      appendEvents(events, { after, startedAtCursor });
     }
   } catch {
     // The ring could not be read: the same detectable hole, not a silent partial stream.
@@ -706,7 +728,10 @@ function connect(): void {
     retry = 0;
     const reconnect = hadConnection;
     hadConnection = true;
-    set({ connected: true, initializeError: undefined });
+    if (reconnect) detailStreamEpoch++;
+    const detail = state.detail;
+    set({ connected: true, initializeError: undefined,
+      ...(reconnect && detail && !detail.resync ? { detail: { ...detail, resync: {} } } : {}) });
     void refresh();
     // Only a RE-connect replays history: the first subscription is covered by the snapshot.
     // The successor takes over the pending cursor, so a replay interrupted by another disconnect
@@ -724,7 +749,10 @@ function connect(): void {
   sock.addEventListener("close", () => {
     if (ws !== sock) return;
     ws = undefined;
-    set({ connected: false });
+    detailStreamEpoch++;
+    const detail = state.detail;
+    const after = detail?.loading || detail?.truncated ? undefined : state.lastEventId;
+    set({ connected: false, ...(detail && !detail.resync ? { detail: { ...detail, resync: { after } } } : {}) });
     httpFallback();
     scheduleConnect();
   });
@@ -870,7 +898,8 @@ export async function refreshStore(): Promise<void> {
   await refresh();
 }
 
-let newestDetailRead: { threadId: string; reset: boolean; arrivals: Map<string, ThreadEnvelope>; truncated: boolean } | undefined;
+let newestDetailRead: { threadId: string; reset: boolean; epoch: number; arrivals: Map<string, ThreadEnvelope>; truncated: boolean } | undefined;
+let detailStreamEpoch = 0;
 let olderDetailSeq = 0;
 const DETAIL_PAGE = 100;
 
@@ -890,7 +919,7 @@ export async function jumpToLatest(): Promise<boolean> {
   const detail = state.detail;
   if (!detail || detail.loading || detail.loadingLatest) return false;
   olderDetailSeq++;
-  if (!detail.truncated) {
+  if (!detail.truncated && !detail.resync) {
     if (detail.loadingOlder) set({ detail: { ...detail, loadingOlder: false } });
     return true;
   }
@@ -899,7 +928,7 @@ export async function jumpToLatest(): Promise<boolean> {
 }
 
 async function readNewestDetail(threadId: string, reason: "enter" | "jump" | "refresh"): Promise<boolean> {
-  const read = { threadId, reset: reason !== "refresh", arrivals: new Map<string, ThreadEnvelope>(), truncated: false };
+  const read = { threadId, reset: reason !== "refresh", epoch: detailStreamEpoch, arrivals: new Map<string, ThreadEnvelope>(), truncated: false };
   newestDetailRead = read;
   try {
     const page = await api.thread(threadId, { limit: DETAIL_PAGE, asViewer: true });
@@ -909,25 +938,35 @@ async function readNewestDetail(threadId: string, reason: "enter" | "jump" | "re
     set((s) => {
       const current = s.detail;
       const meta = knownThread(threadId) ?? current?.meta ?? norm(page.meta);
-      const known = new Set(page.events.map((e) => e.eventId));
+      const crossedReconnect = read.epoch !== detailStreamEpoch;
+      const resync = crossedReconnect || (current?.resync && !s.connected) ? {} : undefined;
+      const pageIds = new Set(page.events.map((e) => e.eventId));
+      const arrivals = crossedReconnect ? [] : [...read.arrivals.values()];
+      // If this stream also appears in the page, only keep frames beyond its last shared row.
+      const suffix = arrivals.slice(arrivals.findLastIndex((event) => pageIds.has(event.eventId)) + 1);
       if (!read.reset && current?.events.length) {
-        // Reconnect can fill in missed events if the pages meet. Keep the older cursor and
-        // the reader's window. With a gap, leave the explicit jump to read a fresh window.
-        const firstShared = current.events.findIndex((event) => known.has(event.eventId));
-        const first = firstShared < 0 ? undefined : current.events[firstShared];
-        if (current.truncated || !first) {
+        // While reconnecting, `current.events` contains only the proven window. A new socket
+        // frame cannot create an overlap across a gap. A whole-history page also proves a join.
+        const firstShared = current.events.findIndex((event) => pageIds.has(event.eventId));
+        if (current.truncated || crossedReconnect || (firstShared < 0 && page.hasMore)) {
           return { detail: { ...current, meta, viewer: page.viewer, truncated: true } };
         }
-        const pageStart = page.events.findIndex((event) => event.eventId === first.eventId);
-        const merged = [...current.events.slice(0, firstShared), ...page.events.slice(pageStart),
-          ...current.events.slice(firstShared).filter((event) => !known.has(event.eventId))];
-        const events = boundedDetail(merged);
-        return { detail: { ...current, meta, viewer: page.viewer, events, truncated: events.length < merged.length }, live: liveFromEvents(page.events, s.live) };
+        if (firstShared >= 0) {
+          const first = current.events[firstShared]!;
+          const pageStart = page.events.findIndex((event) => event.eventId === first.eventId);
+          const lastShared = current.events.findLastIndex((event) => pageIds.has(event.eventId));
+          const throughPage = [...current.events.slice(0, firstShared), ...page.events.slice(pageStart), ...current.events.slice(lastShared + 1)];
+          const known = new Set(throughPage.map((event) => event.eventId));
+          const merged = [...throughPage, ...suffix.filter((event) => !known.has(event.eventId))];
+          const events = boundedDetail(merged);
+          return { detail: { ...current, meta, viewer: page.viewer, events, resync, truncated: read.truncated || events.length < merged.length },
+            live: liveFromEvents(page.events, s.live) };
+        }
       }
-      const merged = [...page.events, ...[...read.arrivals.values()].filter((event) => !known.has(event.eventId))];
+      const merged = [...page.events, ...suffix];
       const events = boundedDetail(merged);
       return {
-        detail: { ...page, meta, events, beforeEventId: page.events[0]?.eventId,
+        detail: { ...page, meta, events, resync, beforeEventId: page.events[0]?.eventId,
           ...(read.truncated || events.length < merged.length ? { truncated: true } : {}) },
         live: liveFromEvents(events, s.live),
       };

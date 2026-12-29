@@ -20,7 +20,7 @@ interface Turn {
   startedAt: number;
   decision?: RoutingDecision;
   replies: { eventId: string; agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean; }[];
-  declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
+  declines: { eventId: string; agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
   /** #194: how each linked child ended during this turn, by child Thread. The tasks show it, not the answers. */
@@ -94,7 +94,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
       }
       case "order.declined":
         if (ev.skipped) turn.skips.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
-        else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) });
+        else turn.declines.push({ eventId: env.eventId, agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) });
         break;
       case "order.closed":
         turn.closed = { status: ev.status, at: env.at };
@@ -111,6 +111,8 @@ function waitsInTurn(agent: AgentRecord | undefined, threadId: string, orderId: 
 function clockOf(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour12: false });
 }
+
+const clarificationReplyId = (threadId: string) => `clarification-${threadId}`;
 
 export function ConversationPage({ threadId, onClose }: { threadId: string; onClose?: () => void }) {
   const t = useT();
@@ -206,6 +208,7 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
   const rootOnline = useStore((s) => s.rootOnline);
   const childActivity = useStore((s) => s.linkedActivity);
   const [childView, setChildView] = useState<{ threadId: string; children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string; loadingMore?: boolean; answerable?: string[] }>();
+  const [acceptedAnswers, setAcceptedAnswers] = useState(() => new Set<string>());
   useEffect(() => {
     let alive = true;
     const timer = setTimeout(() => {
@@ -387,7 +390,10 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
     </aside>
   );
   const open = (child: ThreadMeta) => clarificationProgress(child) === "awaiting";
+  const pending = clarificationThreads.filter(open);
   const settled = clarificationThreads.filter((child) => !open(child));
+  const firstAnswerable = pending.find((child) => answerable.has(child.threadId) && !acceptedAnswers.has(child.clarification!.orderId));
+  const answerInput = firstAnswerable && clarificationReplyId(firstAnswerable.threadId);
 
   const main = (
     <div className="thread-main flex flex-col gap-5">
@@ -409,7 +415,7 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
       )}
-      {!!detail.truncated && (
+      {(detail.truncated || detail.resync) && (
         <p className="hint" role="status">{t.detailTruncated}</p>
       )}
       {detail.hasMore && (
@@ -443,7 +449,8 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
       ))}
       {stopTaskError && <div className="well px-3 py-2 text-sm" data-tone="warn" role="alert">{stopTaskError}</div>}
       {reason && <p className="hint text-sm" role="note">{reason === "elsewhere" ? t.viewerReason.elsewhere(hostLabel(reasonHost!, daemons)) : t.viewerReason[reason]}</p>}
-      {clarificationThreads.filter(open).map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)} />)}
+      {pending.map((child) => <Clarification key={child.threadId} parent={meta.threadId} child={child} answerable={answerable.has(child.threadId)}
+        accepted={acceptedAnswers.has(child.clarification!.orderId)} onAccepted={(orderId) => setAcceptedAnswers((previous) => new Set(previous).add(orderId))} />)}
       {cards.map((turn, i) => {
         const active = threadActive && turn === last;
         const isFirst = i === 0;
@@ -534,15 +541,26 @@ export function ConversationPage({ threadId, onClose }: { threadId: string; onCl
             </button>
           </div>
         </header>
-        <div ref={body} className="thread-body min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4">
+        <div ref={body} className="thread-body min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4" onScroll={detail.loadingOlder ? (event) => {
+          const anchor = olderAnchor.current;
+          const pane = event.currentTarget;
+          if (anchor?.threadId === threadId && pane.contains(anchor.node)) {
+            anchor.top = anchor.node.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+          }
+        } : undefined}>
           {facts}
           {main}
         </div>
         <div className="flex flex-col gap-2 border-t border-line bg-card px-5 py-3 max-md:px-4">
-          <button type="button" className="btn-sm self-end" aria-busy={detail.loadingLatest} disabled={detail.loading || detail.loadingLatest} onClick={() => {
-            olderAnchor.current = undefined;
-            void jumpToLatest().then((ready) => { if (ready) setJump({ threadId }); });
-          }}>{t.jumpToLatest}</button>
+          <div className="flex flex-wrap justify-end gap-2">
+            {answerInput && <button type="button" className="btn-sm" aria-controls={answerInput} onClick={() => document.getElementById(answerInput)?.focus()}>
+              {t.answerQuestion}
+            </button>}
+            <button type="button" className="btn-sm" aria-busy={detail.loadingLatest} disabled={detail.loading || detail.loadingLatest} onClick={() => {
+              olderAnchor.current = undefined;
+              void jumpToLatest().then((ready) => { if (ready) setJump({ threadId }); });
+            }}>{t.jumpToLatest}</button>
+          </div>
           {composer}
           {meta.clarification && back}
         </div>
@@ -685,12 +703,13 @@ function LinkedTasks({ children, ended, meta, agents }: { children: ThreadMeta[]
   );
 }
 
-function Clarification({ parent, child, answerable }: { parent: string; child: ThreadMeta; answerable: boolean }) {
+function Clarification({ parent, child, answerable, accepted, onAccepted }: {
+  parent: string; child: ThreadMeta; answerable: boolean; accepted?: boolean; onAccepted?: (orderId: string) => void;
+}) {
   const t = useT();
   const agents = useStore((s) => s.agents);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState<string>();
   const question = child.clarification!;
   const progress = clarificationProgress(child);
@@ -700,7 +719,7 @@ function Clarification({ parent, child, answerable }: { parent: string; child: T
     : expired ? expiredText(t, question)
     : submitted && child.status === "failed" ? t.clarificationFailed
     : submitted ? t.clarificationAccepted : answerable ? t.needsHuman : t.waitingPerson;
-  const id = `clarification-${child.threadId}`;
+  const id = clarificationReplyId(child.threadId);
   const link = <a className="linkbtn self-start" href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? "default" })}>{t.clarificationThread}</a>;
   const head = <>{status} · {partyLabel(child.from, agents, child)}</>;
   // Nothing left to do here: one line, and the question when it is opened.
@@ -724,7 +743,7 @@ function Clarification({ parent, child, answerable }: { parent: string; child: T
           setSending(true);
           setError(undefined);
           void api.answerClarification(parent, child.threadId, question.orderId, text)
-            .then(() => setAccepted(true))
+            .then(() => onAccepted?.(question.orderId))
             .catch((err: Error) => setError(err.message))
             .finally(() => setSending(false));
         }}>
@@ -744,7 +763,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const agents = useStore((s) => s.agents);
   const items = [
     ...turn.replies.map((r) => ({ key: r.eventId, eventId: r.eventId, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
-    ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
+    ...turn.declines.map((d) => ({ key: d.eventId, eventId: d.unavailable ? undefined : d.eventId, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
   // Asked several: whoever could not be reached or never answered is not in the list above.
@@ -754,7 +773,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
     <section className="flex flex-col gap-2.5">
       <h2 className="section-cap">{t.replies}</h2>
       {items.map((r) => (
-        <div key={r.key} data-message-event={"eventId" in r ? r.eventId : undefined} tabIndex={"eventId" in r ? -1 : undefined} className="card flex flex-col gap-2 px-4.5 py-3.5">
+        <div key={r.key} data-message-event={"eventId" in r ? r.eventId : undefined} tabIndex={"eventId" in r && r.eventId ? -1 : undefined} className="card flex flex-col gap-2 px-4.5 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="mono text-sm text-fg-strong">{whoAddress(r.who, agents, meta)}</span>
             <KindTag a={agents[r.who]} />

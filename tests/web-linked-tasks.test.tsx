@@ -49,7 +49,10 @@ it("offers one reply form for an awaiting clarification and none for an accepted
   await act(async () => openThread("parent"));
   render(<ConversationPage threadId="parent" />);
   await screen.findByText("Which release?");
-  expect(screen.getAllByRole("textbox", { name: t.clarificationReply })).toHaveLength(1);
+  const replies = screen.getAllByRole("textbox", { name: t.clarificationReply });
+  expect(replies).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Answer question" }));
+  expect(document.activeElement).toBe(replies[0]);
   expect(screen.getByText((text) => text.startsWith(t.clarificationAccepted))).toBeTruthy();
   expect(screen.getByText((text) => text.startsWith(t.needsHuman))).toBeTruthy();
 });
@@ -66,6 +69,7 @@ it("offers no reply form for a question this browser cannot answer, and says why
   render(<ConversationPage threadId="parent" />);
   await screen.findByText("Which branch?");
   expect(screen.queryByRole("textbox", { name: t.clarificationReply })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Answer question" })).toBeNull();
   expect(screen.getByText((text) => text.startsWith(t.waitingPerson))).toBeTruthy();
   expect(screen.getByRole("note")).toBeTruthy();
 });

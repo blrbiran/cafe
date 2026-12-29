@@ -52,6 +52,7 @@ class FakeSocket {
 
 interface FetchPlan {
   history?: (after: string) => { events: ThreadEnvelope[]; gap: boolean } | Promise<{ events: ThreadEnvelope[]; gap: boolean }>;
+  detail?: () => unknown | Promise<unknown>;
   gateSnapshot?: Promise<void>;
   snapshot?: () => Partial<SnapshotView>;
   older?: ThreadMeta[];
@@ -71,7 +72,8 @@ function mockWorld(plan: FetchPlan = {}) {
     } else if (p.startsWith("/api/events/history")) {
       const after = decodeURIComponent(p.split("after=")[1] ?? "");
       body = plan.history ? await plan.history(after) : { events: [], gap: false };
-    } else if (p.startsWith("/api/threads?")) body = plan.older ?? [];
+    } else if (p.startsWith("/api/threads/t1")) body = await plan.detail?.();
+    else if (p.startsWith("/api/threads?")) body = plan.older ?? [];
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   }));
   return calls;
@@ -358,6 +360,94 @@ describe("web boot and reconnect gap (#319)", () => {
     expect(seen).toEqual(["e1"]);
     expect(store.getState().lastEventId).toBe("e9");
     expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1", "e9"]);
+  });
+});
+
+describe("the open Conversation across a reconnect (#582)", () => {
+  const message = (n: number) => baseEnvelope({ type: "order.replied", agentId: "dev", text: `answer ${n}`, final: false }, {
+    eventId: `m${n}`, threadId: "t1", orderId: "o-t1", at: 1_000 + n,
+  });
+  const page = (...events: ThreadEnvelope[]) => ({ meta: meta("t1", 1000), events, hasMore: true });
+
+  it("does not join a gapped HTTP page on a socket event that arrived after the disconnect", async () => {
+    let read = async () => page(message(1));
+    let finish!: (result: ReturnType<typeof page>) => void;
+    mockWorld({ detail: () => read(), history: () => ({ events: [], gap: true }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    await store.openThread("t1");
+    const first = FakeSocket.instances[0]!;
+    first.notify("thread/event", { env: message(1) });
+    await settle();
+    first.close();
+    read = () => new Promise((resolve) => { finish = resolve; });
+    await vi.advanceTimersByTimeAsync(500);
+    FakeSocket.instances[1]!.notify("thread/event", { env: message(102) });
+    await settle();
+    finish(page(message(101), message(102)));
+    await settle();
+
+    expect(store.getState().detail?.truncated).toBe(true);
+    expect(store.getState().detail?.events.map((event) => event.eventId)).toEqual(["m1"]);
+    read = async () => page(message(101), message(102));
+    expect(await store.jumpToLatest()).toBe(true);
+    expect(store.getState().detail?.events.map((event) => event.eventId)).toEqual(["m101", "m102"]);
+  });
+
+  it("uses a replay from the known pre-disconnect cursor to bridge to the newest page", async () => {
+    let read = async () => page(message(1));
+    mockWorld({ detail: () => read(), history: (after) => ({
+      events: after === "m1" ? [message(2), message(101)] : [], gap: after !== "m1",
+    }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    await store.openThread("t1");
+    const first = FakeSocket.instances[0]!;
+    first.notify("thread/event", { env: message(1) });
+    await settle();
+    first.close();
+    read = async () => page(message(101), message(102));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(store.getState().detail?.events.map((event) => event.eventId)).toEqual(["m1", "m2", "m101", "m102"]);
+    expect(store.getState().detail?.truncated).toBe(false);
+  });
+
+  it.each(["entering", "jumping"])("keeps replay prefixes out of the newest HTTP page while %s", async (mode) => {
+    let read = async () => page(message(1));
+    let finishRead!: (result: ReturnType<typeof page>) => void;
+    let finishReplay!: () => void;
+    const replay = new Promise<void>((resolve) => { finishReplay = resolve; });
+    mockWorld({ detail: () => read(), history: async () => {
+      await replay;
+      return { events: [message(2), message(3), message(101)], gap: false };
+    } });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const first = FakeSocket.instances[0]!;
+    first.notify("thread/event", { env: message(1) });
+    await settle();
+    if (mode === "jumping") {
+      await store.openThread("t1");
+      read = async () => page(message(101));
+      await store.refreshStore();
+      expect(store.getState().detail?.truncated).toBe(true);
+    }
+    first.close();
+    await vi.advanceTimersByTimeAsync(500);
+    read = () => new Promise((resolve) => { finishRead = resolve; });
+    const newest = mode === "entering" ? store.openThread("t1") : store.jumpToLatest();
+    finishReplay();
+    await settle();
+    FakeSocket.instances[1]!.notify("thread/event", { env: message(103) });
+    await settle();
+    finishRead(page(message(101), message(102)));
+    await newest;
+
+    expect(store.getState().detail?.events.map((event) => event.eventId)).toEqual(["m101", "m102", "m103"]);
+    expect(store.getState().events.map((event) => event.eventId)).toContain("m3");
   });
 });
 

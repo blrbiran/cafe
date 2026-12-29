@@ -103,8 +103,9 @@ async function main(): Promise<void> {
     if (!res.ok) throw new Error(`GET ${path}: ${res.status} ${await res.text()}`);
     return await res.json() as T;
   };
+  const ownerKey = "a".repeat(64);
   const ask = async (body: string, to: string, more: object = {}): Promise<{ threadId: string }> => {
-    const res = await fetch(`${base}/api/orders`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "a".repeat(64) }, body: JSON.stringify({ body, to, ...more }) });
+    const res = await fetch(`${base}/api/orders`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": ownerKey }, body: JSON.stringify({ body, to, ...more }) });
     if (!res.ok) throw new Error(`ask ${to}: ${res.status} ${await res.text()}`);
     return await res.json() as { threadId: string };
   };
@@ -219,7 +220,11 @@ async function main(): Promise<void> {
         return meta.turns === i && meta.status === "done";
       });
     }
+    const latestOrder = (await details()).meta.orderId;
+    await solo.ask({ body: "Which build should I use?", escalate: true, parentThreadId: threadId, parentOrderId: latestOrder });
     await open(`#/threads/${threadId}`);
+    await page.evaluate((key) => localStorage.setItem("cafe-order-owner", key), ownerKey);
+    await page.reload();
     const body = page.locator(".thread-body");
     const last = body.getByText("solo: navigation request 20", { exact: true });
     const visible = (locator: typeof last) => locator.evaluate((node) => {
@@ -229,6 +234,16 @@ async function main(): Promise<void> {
     });
     await last.waitFor();
     if (!(await visible(last))) throw new Error("the newest answer is outside the initial viewport");
+    const answer = page.getByRole("button", { name: "Answer question", exact: true });
+    const input = page.getByRole("textbox", { name: "Reply to the member who asked" });
+    await answer.focus();
+    await page.keyboard.press("Enter");
+    if (!(await visible(input)) || !await input.evaluate((node) => document.activeElement === node)) {
+      throw new Error("the shortcut did not focus the authorized answer form in view");
+    }
+    await input.fill("Use the test build.");
+    await page.getByRole("button", { name: "Send answer", exact: true }).click();
+    await answer.waitFor({ state: "detached" });
     let historyReads = 0;
     page.on("request", (request) => {
       const url = new URL(request.url());
@@ -243,10 +258,34 @@ async function main(): Promise<void> {
 
     await body.evaluate((node, previous) => { node.scrollTop = previous; }, before);
     const older = body.getByRole("button", { name: "Load older conversations" });
-    await older.click();
+    const olderUrl = (url: URL) => url.pathname.endsWith(`/api/threads/${threadId}`) && url.searchParams.has("before");
+    let olderRequested = false;
+    let releaseOlder!: () => void;
+    const olderGate = new Promise<void>((resolve) => { releaseOlder = resolve; });
+    await page.route(olderUrl, async (route) => {
+      olderRequested = true;
+      await olderGate;
+      await route.continue();
+    });
     const firstAnswer = body.getByText("solo: first navigation request", { exact: true });
-    await firstAnswer.waitFor();
-    if (await visible(firstAnswer)) throw new Error("loading earlier history jumped away from the previously visible turn");
+    const middle = body.getByText("solo: navigation request 15", { exact: true });
+    try {
+      await older.click();
+      await until("the pending older page", () => olderRequested);
+      const beforePrepend = await middle.evaluate(async (node) => {
+        const pane = node.closest<HTMLElement>(".thread-body")!;
+        pane.scrollTop += node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 180;
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return node.getBoundingClientRect().top;
+      });
+      releaseOlder();
+      await firstAnswer.waitFor();
+      const afterPrepend = await middle.evaluate((node) => node.getBoundingClientRect().top);
+      if (Math.abs(afterPrepend - beforePrepend) > 4) throw new Error("prepending moved the reader away from the turn they scrolled to");
+    } finally {
+      releaseOlder();
+      await page.unroute(olderUrl);
+    }
     await last.scrollIntoViewIfNeeded();
     await solo.report({ threadId, orderId: firstOrder, text: "late result for the first navigation request" });
     const report = body.getByText("late result for the first navigation request", { exact: true });
@@ -261,6 +300,17 @@ async function main(): Promise<void> {
     await open(`#/threads/${threadId}`);
     await report.waitFor();
     if (!(await visible(report))) throw new Error("opening the newest page missed the late report");
+    await ask("fail the newest navigation request", "solo", { threadId });
+    await until("the newest refusal", async () => (await details()).meta.declines.some((decline) => decline.reason === "the scripted check failed"));
+    await open(`#/threads/${threadId}`);
+    const refusal = body.getByText("the scripted check failed", { exact: true });
+    await refusal.waitFor();
+    if (!(await visible(refusal))) throw new Error("opening the newest page missed the refusal");
+    await jump.focus();
+    await page.keyboard.press("Enter");
+    if (!await refusal.evaluate((node) => document.activeElement?.contains(node))) {
+      throw new Error("the jump did not focus the newest refusal");
+    }
   });
 
   await check("without the filter, paging reaches every conversation once", async () => {
