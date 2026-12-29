@@ -181,6 +181,7 @@ export class CafeClient {
   private readonly acceptingAssignments = new Map<string, Peer>();
   private orderListeners = new Set<Listener<OrderHandle>>();
   private cancelListeners = new Set<Listener<{ orderId: string; threadId: string; by: string }>>();
+  private expiryListeners = new Set<Listener<{ orderId: string; threadId: string }>>();
   /** #410: the daemon stopped the task these grants belong to. */
   private taskStoppedListeners = new Set<Listener<{ grantIds: string[]; threadId?: string; orderId?: string }>>();
   /** #410: this session's unsettled grants, re-announced after every (re)registration. */
@@ -242,6 +243,12 @@ export class CafeClient {
   onTaskStopped(fn: Listener<{ grantIds: string[]; threadId?: string; orderId?: string }>): () => void {
     this.taskStoppedListeners.add(fn);
     return () => this.taskStoppedListeners.delete(fn);
+  }
+
+  /** The issuer ended an execution at its fixed deadline. Not a whole-task stop or a wake. */
+  onExecutionExpired(fn: Listener<{ orderId: string; threadId: string }>): () => void {
+    this.expiryListeners.add(fn);
+    return () => this.expiryListeners.delete(fn);
   }
 
   /** #410: ask before a start or wake. Throws when the daemon cannot answer (do not start then). */
@@ -451,6 +458,10 @@ export class CafeClient {
         this.forgetQueuedOrder(x.orderId, x.threadId);
         for (const fn of this.cancelListeners) fn(x);
       });
+      const expired = (pair: { orderId: string; threadId: string }) => {
+        if (current()) for (const fn of this.expiryListeners) fn(pair);
+      };
+      peer.on(Methods.orderExpired, expired);
       peer.on(Methods.taskStopped, (x: { grantIds?: string[]; threadId?: string; orderId?: string }) => {
         const grantIds = Array.isArray(x?.grantIds) ? x.grantIds : [];
         for (const fn of this.taskStoppedListeners) fn({ ...x, grantIds });
@@ -589,8 +600,10 @@ export class CafeClient {
             this.setTeamContext(registered.teamContext);
             // #410: tell the daemon which runs of ours may still be going (it forgets on restart).
             if (this.grantSource) {
-              void peer.request<{ stopped?: string[] }>(Methods.taskGrants, { grants: this.grantSource() }).then((r) => {
+              void peer.request<{ stopped?: string[]; expired?: Array<{ threadId: string; orderId: string }> }>(Methods.taskGrants, { grants: this.grantSource() }).then((r) => {
+                if (!current()) return;
                 if (r?.stopped?.length) for (const fn of this.taskStoppedListeners) fn({ grantIds: r.stopped });
+                for (const pair of r?.expired ?? []) expired(pair);
               }).catch((err: unknown) => this.warn(`could not report running Cafe work: ${(err as Error).message}`));
             }
             // #293 (r76): a reconnect (or a daemon restart) registers this process as idle; a session

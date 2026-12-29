@@ -1856,7 +1856,7 @@ export type RegistryDelta = z.infer<typeof RegistryDelta>;
 export const ORDER_START_FEATURE = "order-start";
 
 /** #410: one start or wake a managed session asks for. */
-export const TaskGrant = z.object({ grantId: z.string().min(1).max(64), threadId: z.string().min(1), orderId: z.string().min(1) });
+export const TaskGrant = z.object({ grantId: z.string().min(1).max(64), threadId: z.string().min(1), orderId: z.string().min(1), execution: z.literal(true).optional() });
 export type TaskGrant = z.infer<typeof TaskGrant>;
 
 /**
@@ -1935,6 +1935,7 @@ export const Methods = {
   orderDeliver: "order/deliver",
   /** D→A: an Order you were working on was cancelled by its Customer. */
   orderCancelled: "order/cancelled",
+  orderExpired: "order/expired",
   orderAck: "order/ack",
   orderReceive: "order/receive",
   assignmentStatus: "order/assignment-status",

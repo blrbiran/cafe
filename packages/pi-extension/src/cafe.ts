@@ -612,13 +612,25 @@ export default function cafe(pi: ExtensionAPI) {
    * A grant is held from the message until the run that consumed it settles; the daemon re-learns
    * them after a reconnect. `run` is the run the grant's message started.
    */
-  const grants = new Map<string, { threadId: string; orderId: string; run?: number }>();
+  const grants = new Map<string, Pair & { execution?: true; run?: number }>();
   const stoppedGrants = new Set<string>();
   let runSeq = 0;
   let activeRun: number | undefined;
   /** #425: when the active run started, and whether a task stop ended it (its commands are reaped). */
   let runStartedAt = 0;
-  let reapAfterRun = false;
+  let interruptedRun: number | undefined;
+  let interruptionWatch: ReturnType<typeof setTimeout> | undefined;
+  const managedPi = () => !isOmp() && process.env.CAFE_HEADLESS === "1";
+
+  function interruptRun(run: number): void {
+    if (interruptedRun !== undefined) return;
+    interruptedRun = run;
+    interruptionWatch = setTimeout(() => {
+      ctxRef?.ui.notify("Cafe has not confirmed that the interrupted run and its commands stopped; queued work will wait.", "warning");
+    }, 10_000);
+    interruptionWatch.unref?.();
+    try { ctxRef?.abort(); } catch { /* keep the slot pending if the runtime cannot abort */ }
+  }
   /** #410: wakes waiting for an idle session (managed sessions never steer a wake into a run). */
   type WakeMessage = Parameters<typeof pi.sendMessage>[0];
   /** A wake about several Orders rebuilds its message from the granted ones. */
@@ -636,11 +648,12 @@ export default function cafe(pi: ExtensionAPI) {
   /** #410: the Cafe event that woke the current run, for provenance of asks made in it. */
   let wokenBy: { threadId: string; orderId: string } | undefined;
   const workingOn = () => current?.seen ? { threadId: current.handle.order.threadId, orderId: current.handle.order.orderId } : activeRun !== undefined ? wokenBy : undefined;
-  async function askGrant(threadId: string, orderId: string): Promise<{ grantId: string; granted: boolean } | undefined> {
+  async function askGrant(threadId: string, orderId: string, execution?: true): Promise<{ grantId: string; granted: boolean } | undefined> {
     const grantId = randomUUID();
+    const pair = { threadId, orderId, ...(execution ? { execution } : {}) };
     try {
-      const answer = await client!.orderStart({ grantId, threadId, orderId });
-      if (answer.granted) grants.set(grantId, { threadId, orderId });
+      const answer = await client!.orderStart({ grantId, ...pair });
+      if (answer.granted) grants.set(grantId, pair);
       return { grantId, granted: answer.granted };
     } catch {
       // No answer: start nothing. The daemon may still have recorded it; release it.
@@ -1142,7 +1155,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   async function drain(): Promise<void> {
     const c = client;
-    if (exiting() || draining || current || !c || reload.pending) return;
+    if (exiting() || draining || current || interruptedRun !== undefined || !c || reload.pending) return;
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
@@ -1168,7 +1181,7 @@ export default function cafe(pi: ExtensionAPI) {
       // #410: ask before injecting; hold `draining` across the request and look again after it.
       const attempt = { order: next, cancelled: false };
       starting = attempt;
-      let grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId);
+      let grant = await askGrant(next.handle.order.threadId, next.handle.order.orderId, managedPi() ? true : undefined);
       await readonly?.hide(); // omp can start this run without `before_agent_start`
       const proceeds = () => !!grant?.granted && !attempt.cancelled && !exiting() && client === c;
       if (proceeds() && isIdle()) {
@@ -1426,6 +1439,24 @@ export default function cafe(pi: ExtensionAPI) {
     const [entry] = queue.splice(i, 1);
     entry!.stopHeartbeat();
     return entry;
+  }
+
+  function onExecutionExpired(pair: Pair): void {
+    if (!managedPi() || exiting()) return;
+    if (starting && sameOrder(starting.order.handle.order, pair)) starting.cancelled = true;
+    dropWaiting(pair);
+    const w = current;
+    if (!w || !sameOrder(w.handle.order, pair)) { void drain(); return; }
+    if (w.declined) return;
+    w.declined = true;
+    w.stopHeartbeat();
+    if (!w.seen) {
+      release(w);
+      withdraw(w, "its execution deadline expired");
+      void drain();
+    } else if (!w.frozen && activeRun !== undefined && w.grantId && grants.get(w.grantId)?.run === activeRun) {
+      interruptRun(activeRun);
+    }
   }
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
@@ -1704,7 +1735,8 @@ export default function cafe(pi: ExtensionAPI) {
       });
       // #410: the daemon re-learns our unsettled grants after every (re)registration, and tells us
       // when their task was stopped: end the run holding one, start nothing more of it.
-      c.manageTaskGrants(() => [...grants].map(([grantId, g]) => ({ grantId, threadId: g.threadId, orderId: g.orderId })));
+      c.manageTaskGrants(() => [...grants].map(([grantId, { run: _run, ...grant }]) => ({ grantId, ...grant })));
+      c.onExecutionExpired(onExecutionExpired);
       c.onTaskStopped(({ grantIds }) => {
         let abortRun = false;
         for (const id of grantIds) {
@@ -1712,10 +1744,7 @@ export default function cafe(pi: ExtensionAPI) {
           const g = grants.get(id);
           if (g && g.run !== undefined && g.run === activeRun) abortRun = true;
         }
-        if (abortRun) {
-          reapAfterRun = true;
-          try { ctxRef?.abort(); } catch { /* stale ctx */ }
-        }
+        if (abortRun && activeRun !== undefined) interruptRun(activeRun);
       });
       c.onThreadEvent((env) => {
         if (closing) return; // the next process hears it again
@@ -2045,16 +2074,21 @@ export default function cafe(pi: ExtensionAPI) {
     if (closing) end = { host: "shutdown" };
     else waking = undefined;
     // #425: report grant settlement once the stopped run's commands have ended.
-    const reap = reapAfterRun ? reapRunGroups(runStartedAt).catch(() => []) : undefined;
-    reapAfterRun = false;
+    const reap = run !== undefined && interruptedRun === run ? reapRunGroups(runStartedAt) : undefined;
     const settleRunGrants = () => {
       if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id), c);
     };
-    const runCleanup = reap ? reap.then(settleRunGrants) : undefined;
+    const runCleanup = reap?.then(() => {
+      settleRunGrants();
+      clearTimeout(interruptionWatch);
+      interruptedRun = undefined;
+    }, () => {
+      // No proof of cleanup: keep both the grants and the slot. A failed probe is not an empty group list.
+    });
     if (!runCleanup) settleRunGrants();
     // A shutdown settlement may already own w; even then this host boundary waits for #425.
     await Promise.all([w && finish(w, end, ctx, runCleanup), runCleanup]);
-    if (exiting() || c !== client) return;
+    if (exiting() || c !== client || interruptedRun !== undefined) return;
     work.changed();
     if (queue.length || wakes.length) await drain();
     else if (client && !current && !dialog) {

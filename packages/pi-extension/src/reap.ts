@@ -36,24 +36,34 @@ export function runGroups(psOutput: string, parent: number, runSeconds: number, 
 }
 
 function ps(): Promise<string> {
-  return new Promise((resolve) => {
-    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid=,etime="], { timeout: 5_000 }, (err, stdout) => resolve(err ? "" : stdout));
+  return new Promise((resolve, reject) => {
+    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid=,etime="], { timeout: 5_000 }, (err, stdout) => {
+      if (err) reject(err); else resolve(stdout);
+    });
   });
 }
 
-const alive = (pgid: number) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
+const alive = (pgid: number) => {
+  try { process.kill(-pgid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+};
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * End the command process groups the run that started at `runStartedAt` left running: SIGTERM,
- * then SIGKILL for any still alive after `graceMs`. Returns the groups found. Not on Windows.
+ * then SIGKILL for any still alive after `graceMs`. Returns the groups found only once they are
+ * gone; an unavailable check or a surviving group leaves settlement unconfirmed.
  */
 export async function reapRunGroups(runStartedAt: number, graceMs = 1_000, now = Date.now()): Promise<number[]> {
-  if (process.platform === "win32") return [];
+  if (process.platform === "win32") throw new Error("command group cleanup is unavailable");
   const groups = runGroups(await ps(), process.pid, Math.ceil((now - runStartedAt) / 1000));
-  for (const g of groups) try { process.kill(-g, "SIGTERM"); } catch { /* gone */ }
+  for (const g of groups) try { process.kill(-g, "SIGTERM"); } catch { /* checked below */ }
   if (groups.some(alive)) {
-    await new Promise((r) => setTimeout(r, graceMs));
-    for (const g of groups) if (alive(g)) try { process.kill(-g, "SIGKILL"); } catch { /* gone */ }
+    await pause(graceMs);
+    for (const g of groups) if (alive(g)) try { process.kill(-g, "SIGKILL"); } catch { /* checked below */ }
+    const until = Date.now() + graceMs;
+    while (groups.some(alive) && Date.now() < until) await pause(25);
   }
+  if (groups.some(alive)) throw new Error("interrupted command groups are still present");
   return groups;
 }

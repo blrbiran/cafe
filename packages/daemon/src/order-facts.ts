@@ -4,6 +4,12 @@ import { textHash } from "./event-columns.ts";
 
 type Question = ThreadEnvelope & { event: Extract<ThreadEnvelope["event"], { type: "order.created" }> };
 
+/** An absolute deadline ends execution; grace, idle time and missed leases do not revoke a run. */
+export function fixedDeadlineTarget(event: ThreadEnvelope["event"]): string | undefined {
+  if (event.type !== "order.failed" && !(event.type === "order.declined" && event.skipped)) return;
+  return event.reason === "deadline_hard" || event.reason === "deadline" ? event.agentId : undefined;
+}
+
 /** Match a complete publication, ignoring other events in a legacy history response. */
 export function clarificationPublication(events: readonly ThreadEnvelope[], ref: { threadId: string; parentThreadId: string; orderId?: string }): [Question, ThreadEnvelope] | undefined {
   const questions = events.filter((env): env is Question => {
@@ -56,6 +62,8 @@ export interface OrderFacts {
   resultMarkers(file: string, orderId: string): OrderResultMarkers;
   /** The last durable close of exactly this Order (including a replacement of it). */
   close(file: string, orderId: string): ThreadEnvelope | undefined;
+  /** Last owner failure/skip for a target, to reconcile an execution after reconnection. */
+  ownerTargetEnd(file: string, orderId: string, agentId: string, owner: Pick<ThreadEnvelope, "host" | "eventHostId">): ThreadEnvelope | undefined;
   /** The last `order.delivered` for (Order, agent, host), optionally protected-identity only. */
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity?: boolean): ThreadEnvelope | undefined;
   /**
@@ -157,6 +165,12 @@ export class SqlOrderFacts implements OrderFacts {
 
   close(file: string, orderId: string): ThreadEnvelope | undefined {
     return this.store.readOrderClose(file, orderId);
+  }
+
+  ownerTargetEnd(file: string, orderId: string, agentId: string, owner: Pick<ThreadEnvelope, "host" | "eventHostId">): ThreadEnvelope | undefined {
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.failed','order.declined') AND agent_id = ? AND host = ? AND coalesce(event_host_id, '') = ? ORDER BY +seq DESC LIMIT 1",
+      orderId, agentId, owner.host, owner.eventHostId ?? "");
   }
 
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity = false): ThreadEnvelope | undefined {

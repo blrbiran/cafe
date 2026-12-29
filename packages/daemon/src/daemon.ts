@@ -14,7 +14,7 @@ import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply, sameCreation }
 import { StorageConflict } from "./store/errors.ts";
 import { assertReplaceable, filedIn, resolveIntake, taskOf, type Intake, type IntakeCaller, type IntakeFacts } from "./domain/order-intake.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
-import { clarificationPublication, type OrderFacts } from "./order-facts.ts";
+import { clarificationPublication, fixedDeadlineTarget, type OrderFacts } from "./order-facts.ts";
 import type { InboxView, SnapshotView, ViewerFacts } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
@@ -2141,7 +2141,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const grants = z.array(TaskGrant).max(256).safeParse(p?.grants ?? []);
       if (!grants.success) throw invalidInput(grants.error.issues);
       const { agentId, address } = managed();
-      return { stopped: this.taskControl.announce(agentId, address, peer, grants.data) };
+      const stopped = this.taskControl.announce(agentId, address, peer, grants.data);
+      const expired = this.managedPi(agentId) ? grants.data.flatMap((grant) => {
+        if (!grant.execution) return [];
+        const { threadId, orderId } = grant;
+        const file = this.metaOf(threadId)?.file;
+        const creation = file && this.facts.creation(file, orderId);
+        const end = file && creation && this.facts.ownerTargetEnd(file, orderId, agentId, creation);
+        return end && this.targetExecutionExpired(end, creation) === agentId ? [{ threadId, orderId }] : [];
+      }) : [];
+      return { stopped, ...(expired.length ? { expired } : {}) };
     });
     peer.on(Methods.taskStop, (p: { threadId: string; orderId: string }) => this.stopTask(p?.threadId, p?.orderId, { peer }));
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
@@ -7818,6 +7827,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.notifyCancelled({ ...env, orderId: previousId, event: { type: "order.cancelled", by: "replaced" } });
       for (const id of meta?.targets ?? []) this.clearActiveOrder(id, env.threadId, previousId);
     }
+    const expired = fixedDeadlineTarget(env.event);
+    if (expired && meta && this.managedPi(expired) && this.targetExecutionExpired(env, this.facts.creation(meta.file, env.orderId)) === expired) {
+      this.agents.get(expired)?.notify(Methods.orderExpired, { orderId: env.orderId, threadId: env.threadId });
+    }
     if (env.event.type === "order.failed" && env.event.agentId) this.clearActiveOrder(env.event.agentId, env.threadId, env.orderId);
     if (env.event.type === "order.closed") for (const id of meta?.targets ?? []) this.clearActiveOrder(id, env.threadId, env.orderId);
     if (env.event.type === "order.overridden" && env.event.final) {
@@ -7909,6 +7922,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     return held.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
       .map(({ threadId, orderId, startedAt }) => ({ threadId, orderId, ...(startedAt !== undefined ? { started: true as const } : {}) }));
+  }
+
+  private managedPi(agentId: string): boolean {
+    const agent = this.local.get(agentId);
+    return agent?.supervisedSession === true && agent.agent === "pi";
+  }
+
+  /** A recipient/replay peer's failure reason is not authority to interrupt this machine. */
+  private targetExecutionExpired(end: ThreadEnvelope, creation?: ThreadEnvelope): string | undefined {
+    if (!creation || (creation.event.type !== "order.created" && creation.event.type !== "order.replaced") ||
+        creation.event.order.kind === "notice" || creation.event.order.clarificationRecipient) return;
+    const ownLegacy = !this.tlsContext?.network && creation.host === this.host && end.host === this.host;
+    if (ownLegacy || isRecordedOwner(end, creation)) return fixedDeadlineTarget(end.event);
   }
 
   /** Tell local Agents that were sent this Order that it was cancelled. Every Host in the Thread sees the event. */
