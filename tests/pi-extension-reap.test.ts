@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { expect, it } from "vitest";
-import { elapsedSeconds, reapRunGroups, runGroups } from "../packages/pi-extension/src/reap.ts";
+import { elapsedSeconds, reapRunGroups, runGroups, trackShellGroups } from "../packages/pi-extension/src/reap.ts";
 
 /** #425: after a task stop ends a run, the commands that run started do not outlive it. */
 it("reads ps elapsed times", () => {
@@ -19,6 +19,20 @@ it("picks only the run's own command groups: children of this process, group lea
     "  105   50  105 00:01", // the daemon starter this extension spawned
   ].join("\n");
   expect(runGroups(ps, 50, 10, new Set([105]))).toEqual([101]);
+});
+
+it("does not certify cleanup when a recorded shell's leader has already exited", async () => {
+  const tracked = trackShellGroups();
+  const command = spawn("/bin/sh", ["-c", tracked.wrap("sleep 15 </dev/null >/dev/null 2>&1 &")], { detached: true, stdio: "ignore" });
+  try {
+    await new Promise<void>((resolve, reject) => { command.once("error", reject); command.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`fixture shell exited ${code}`))); });
+    expect(() => process.kill(-command.pid!, 0)).not.toThrow();
+    await expect(tracked.verify(75)).rejects.toThrow(/still present/);
+    expect(() => process.kill(-command.pid!, 0)).not.toThrow(); // an automatic probe never signals
+  } finally {
+    try { process.kill(-command.pid!, "SIGKILL"); } catch { /* gone */ }
+    tracked.dispose();
+  }
 });
 
 it("ends a detached command started during the run, and leaves an older one", async () => {

@@ -19,7 +19,7 @@ import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
 import { selfReload, takeHandover, typing, type Handover, type Pair } from "./self-reload.ts";
 import { CUT_OFF_WAKE, isBackground, onTerminate, savedWork, useDefaultModel, workFile } from "./restart.ts";
-import { ownGroups, reapRunGroups, verifyRunGroups } from "./reap.ts";
+import { ownGroups, reapRunGroups, trackShellGroups } from "./reap.ts";
 import { reloads } from "@cafe/protocol/self-reload";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
@@ -621,6 +621,17 @@ export default function cafe(pi: ExtensionAPI) {
   let interruptedRun: { run: number; taskStop: boolean } | undefined;
   let interruptionWatch: ReturnType<typeof setTimeout> | undefined;
   const managedPi = () => !isOmp() && process.env.CAFE_HEADLESS === "1";
+  let runShellGroups: ReturnType<typeof trackShellGroups> | undefined;
+  pi.on("tool_call", (event) => {
+    if (!managedPi() || process.platform === "win32" || event.toolName !== "bash" || typeof event.input.command !== "string") return;
+    if (interruptedRun || activeRun === undefined) return { block: true, reason: "Cafe cannot start a command outside the current managed run" };
+    try {
+      runShellGroups ??= trackShellGroups();
+      event.input.command = runShellGroups.wrap(event.input.command);
+    } catch {
+      return { block: true, reason: "Cafe could not record this managed shell's execution group" };
+    }
+  });
 
   function interruptRun(run: number, taskStop = false): void {
     if (interruptedRun) {
@@ -1293,7 +1304,7 @@ export default function cafe(pi: ExtensionAPI) {
       waking = { ...wake, message };
       wokenBy = allowed[0];
       lastInjectedParent = parent;
-      message = { ...message, details: { ...message.details as object | undefined, grantIds: granted.map((g) => g.grantId) } };
+      message = { ...message, details: { ...message.details as object | undefined, wake: true, grantIds: granted.map((g) => g.grantId) } };
       if (basis && typeof message.content === "string") {
         const evidence = basis.children.map((child) => `- ${child.status}: ${child.text || "no answer"} (${resultPointer(child.threadId, child.orderId)})`).join("\n");
         message = {
@@ -2118,11 +2129,18 @@ export default function cafe(pi: ExtensionAPI) {
     else waking = undefined;
     // #425: report grant settlement once the stopped run's commands have ended.
     const interruption = interruptedRun?.run === run ? interruptedRun : undefined;
-    const reap = interruption ? (interruption.taskStop ? reapRunGroups(runStartedAt) : verifyRunGroups(runStartedAt)) : undefined;
+    const shell = runShellGroups;
+    runShellGroups = undefined;
+    const reap = interruption ? (async () => {
+      if (interruption.taskStop) await reapRunGroups(runStartedAt);
+      await shell?.verify();
+    })() : undefined;
+    if (!reap) shell?.dispose();
     const settleRunGrants = () => {
       if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id), c);
     };
     const runCleanup = reap?.then(() => {
+      shell?.dispose();
       settleRunGrants();
       clearTimeout(interruptionWatch);
       interruptedRun = undefined;

@@ -40,7 +40,7 @@ it("reports to the parent of the injected wake, not the last child that happened
   expect((await root.daemon.orderResult(second.threadId, second.orderId))?.reports).toEqual([]);
 });
 
-it.each(["automatic", "explicit", "new work", "ordinary ask", "aborted", "retry"])("settles an exact delegated wake without falsely delivering progress (%s)", async (mode) => {
+it.each(["automatic", "explicit", "new work", "ordinary ask", "aborted", "retry", "later parent"])("settles an exact delegated wake without falsely delivering progress (%s)", async (mode) => {
   const { root, pi, c } = await setup();
   const handles: OrderHandle[] = [];
   const worker = await barista(root.addr, identity("worker", { concurrency: 3 }), async (h) => { await h.ack(); handles.push(h); });
@@ -68,10 +68,16 @@ it.each(["automatic", "explicit", "new work", "ordinary ask", "aborted", "retry"
   }
   await run(pi, [asCustom(wake(handles[mode === "retry" ? 2 : 0]!)!), assistant("one piece still pending")]);
   expect((await result())?.reports).toEqual([]);
+  if (mode === "later parent") {
+    const next = await c.ask({ threadId: parent.threadId, body: "A new turn with its own task" });
+    await waitFor(() => orders(pi).length === 2);
+    await runTurn(pi, "an answer for the new Order only");
+    await untilClosed(c, next.threadId, next.orderId);
+  }
   await handles[1]!.decline("second piece unavailable", { unavailable: true });
   await waitFor(() => !!wake(handles[1]!));
   const message = wake(handles[1]!)!;
-  expect(message.message.content).toContain("first result");
+  if (mode !== "later parent") expect(message.message.content).toContain("first result");
   expect(message.message.content).toContain("second piece unavailable");
   await pi.fire("agent_start", { type: "agent_start" }, dir);
   await pi.fire("message_end", { type: "message_end", message: asCustom(message) }, dir);
@@ -83,7 +89,7 @@ it.each(["automatic", "explicit", "new work", "ordinary ask", "aborted", "retry"
   await pi.fire("agent_settled", { type: "agent_settled", aborted: mode === "aborted" }, dir);
   const delivered = await result();
   if (mode === "new work") expect(delivered).toMatchObject({ taskStatus: "working", reports: [] });
-  else if (mode === "aborted" || mode === "ordinary ask") expect(delivered).toMatchObject({ taskStatus: "awaiting_report", reports: [] });
+  else if (mode === "aborted" || mode === "ordinary ask" || mode === "later parent") expect(delivered).toMatchObject({ taskStatus: "awaiting_report", reports: [] });
   else expect(delivered).toMatchObject({ taskStatus: "done", reports: [{ text: mode === "explicit" ? "explicit delivery" : "the synthesized answer" }] });
 });
 

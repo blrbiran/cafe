@@ -1,4 +1,8 @@
 import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { quoteShellArg } from "@cafe/protocol/shell";
 
 /**
  * #425: a task stop aborts the run working on it, and the runtime's tools are expected to end their
@@ -54,12 +58,30 @@ async function groupsForRun(runStartedAt: number, now = Date.now()): Promise<num
   return runGroups(await ps(), process.pid, Math.ceil((now - runStartedAt) / 1000));
 }
 
-/** An automatic deadline may wait for cooperation, but the age scan alone must not signal anything. */
-export async function verifyRunGroups(runStartedAt: number, graceMs = 1_000): Promise<void> {
-  const groups = await groupsForRun(runStartedAt);
-  const until = Date.now() + graceMs;
-  while (groups.some(alive) && Date.now() < until) await pause(25);
-  if (groups.some(alive)) throw new Error("interrupted command groups are still present");
+/** Track the built-in managed Pi shell at launch, while the group leader is still here. */
+export function trackShellGroups() {
+  const dir = mkdtempSync(join(tmpdir(), "cafe-pi-run-"));
+  const file = join(dir, "groups");
+  writeFileSync(file, "", { flag: "wx", mode: 0o600 });
+  return {
+    wrap(command: string): string {
+      // Pi's built-in POSIX shell is a detached group leader. If tracking or this assumption
+      // fails, don't execute a command we could not account for. A private file follows the run.
+      return `test "$(/bin/ps -o pgid= -p "$$")" -eq "$$" && printf '%s\\n' "$$" >> ${quoteShellArg(file)} || exit 125\n${command}`;
+    },
+    async verify(graceMs = 1_000): Promise<void> {
+      const pids = readFileSync(file, "utf8"); // A missing/unreadable record is not empty evidence.
+      const groups = [...new Set(pids.trim().split("\n").filter(Boolean).map(Number))];
+      if (groups.some((id) => !Number.isSafeInteger(id) || id <= 1)) throw new Error("invalid shell group evidence");
+      const stillAlive = () => groups.some(alive);
+      const until = Date.now() + graceMs;
+      while (stillAlive() && Date.now() < until) await pause(25);
+      if (stillAlive()) throw new Error("interrupted command groups are still present");
+    },
+    dispose(): void {
+      try { rmSync(file, { force: true }); rmdirSync(dir); } catch { /* own scratch only */ }
+    },
+  };
 }
 
 /**

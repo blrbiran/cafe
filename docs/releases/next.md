@@ -48,6 +48,11 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **Team start previews show what will happen.** The daemon checks the same roster and launch guardrails as a real start without starting the daemon, publishing the roster or launching a member. Text describes already-present, background and terminal members; permission hints apply to the selected members.
 - **Team and conversation progress is easier to scan on the Web.** Responses identify the member, not only their role. Linked tasks have status badges and a short count. The sidebar distinguishes explicitly stopped background members from a team merely being offline.
 
+- **A background Pi stops an expired request and then takes the next one.** A fixed deadline interrupts that specific run. The next request waits for run cleanup. An expired request that never ran is skipped even if the member missed its close notice.
+- **A local delegated result can arrive without a follow-up.** When the front door sees the confirmed outcomes of all its directly assigned pieces on this machine, its normal final answer goes to the original conversation. If it sends more work, it must wait for the new results. Explicit reports still work.
+- **Open a conversation at its latest message.** Read earlier turns in order, or use **Jump to latest** without reopening the conversation.
+- **Teams you have stopped no longer fill the Agents rail.** They remain in Teams, where they can be started again. An offline or failed team still shows in the rail.
+
 ## Removed
 
 - `cafe team release-tui`, `cafe team paths --stale` and `/api/team-tui-reservations`: there is nothing to release by hand any more.

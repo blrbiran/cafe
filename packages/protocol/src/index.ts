@@ -1043,6 +1043,8 @@ export const ThreadEvent = z.discriminatedUnion("type", [
     source: z.enum(["agent", "operator"]).optional(),
     auditOnly: z.literal(true).optional(),
     awaitingOwner: z.literal(true).optional(),
+    /** Set by the assigned Host for a managed Pi final; the owner fences fixed deadline failures. */
+    fixedDeadlineExecution: z.literal(true).optional(),
     /**
      * Round 120 (#304): the producer declares that this run has no result yet and a report will
      * follow. It never reopens the Order; it only stops the close from reading as a finished result.

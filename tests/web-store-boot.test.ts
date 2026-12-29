@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DaemonRecord, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { AgentRecord, DaemonRecord, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import type { SnapshotView } from "@cafe/protocol/views";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { envelope as baseEnvelope, heartbeat } from "./fixtures/envelopes.ts";
@@ -152,6 +152,21 @@ describe("Hub status (#384)", () => {
 });
 
 describe("web boot and reconnect gap (#319)", () => {
+  it("retains agent presence changes newer than the in-flight snapshot", async () => {
+    let release!: () => void;
+    const gateSnapshot = new Promise<void>((r) => { release = r; });
+    const agent = (id: string) => ({ agentId: id, address: `${id}#1@h`, host: "h", name: id, status: "idle", role: "barista" }) as AgentRecord;
+    mockWorld({ gateSnapshot, snapshot: () => ({ registryVersion: 1, agents: [agent("gone"), agent("kept")] }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    FakeSocket.instances[0]!.notify("registry/delta", { version: 2, upsert: [agent("came")], remove: ["gone"] });
+    release();
+    await settle();
+    expect(Object.keys(store.getState().agents).sort()).toEqual(["came", "kept"]);
+    expect(store.getState().registryVersion).toBe(2);
+  });
+
   it("fetches the snapshot exactly once on a healthy start", async () => {
     const calls = mockWorld();
     const store = await import("../packages/web/src/store.ts");

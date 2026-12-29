@@ -1826,9 +1826,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (p.kind === "ui") {
         this.uis.add(peer);
-        // The new browser may see a different snapshot than an older one before the next flush.
+        // Initialize must reply before this connection sees notifications. One coalesced flush
+        // gives the new browser the current state, even if older tabs already know it.
         this.lastWebTeamRosters = undefined;
-        peer.notify(Methods.webTeamRosters, this.webTeamRosters());
+        this.scheduleWebTeamRosters();
       }
       return { protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, host: this.host, displayName: this.displayName, aliases: this.hostAliases, isRoot: this.isRoot };
     });
@@ -2473,6 +2474,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const assignmentId = p.assignmentId ?? (this.tlsContext?.network ? delivery.assignmentId : undefined);
     if (assignmentId && (accepted.type === "order.acked" || accepted.type === "order.started" || accepted.type === "order.heartbeat" || accepted.type === "order.replied" || accepted.type === "order.declined")) {
       accepted = { ...accepted, assignmentId };
+    }
+    if (accepted.type === "order.replied" && accepted.final && this.managedPi(agentId) && this.tlsContext?.network) {
+      accepted = { ...accepted, fixedDeadlineExecution: true };
     }
     if (!closed && ((accepted.type === "order.replied" && accepted.final) || accepted.type === "order.declined")) {
       this.clearActiveOrder(agentId, p.threadId, p.orderId);
@@ -7930,6 +7934,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!order || order.threadId !== env.threadId || order.from.host !== this.host) return;
     const meta = this.metaOf(env.threadId);
     if (!meta || this.facts.accepted(meta.file, env.orderId, reply.agentId) || this.missingAssignmentEvidence(env)) return;
+    if (reply.fixedDeadlineExecution && this.isExpiredExecution(meta.file, env.orderId, reply.agentId)) return;
     this.emitEvent(order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
   }
 
@@ -9137,8 +9142,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private automaticReportBasis(order: Order, agentId: string): ReportBasis | undefined {
     if (order.from.host !== this.host || !this.taskAdmits(order)) return;
     const { threadId, orderId } = order;
-    const parent = this.taskOrderMeta(threadId, orderId);
-    if (parent?.status !== "done") return;
+    // After a follow-up, a child piece may have moved while its earlier round was still running.
+    // The historical exact Order remains readable and reportable explicitly, not auto-deliverable.
+    const parent = this.metaOf(threadId);
+    if (parent?.orderId !== orderId || parent.status !== "done") return;
     const opened = this.facts.creation(parent.file, orderId);
     const routed = this.facts.route(parent.file, orderId);
     const decision = (routed && eventRoute(routed.event)?.decision) ?? (opened && eventRoute(opened.event)?.decision);

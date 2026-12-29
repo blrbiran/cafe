@@ -168,7 +168,10 @@ function norm(m: ThreadMeta): ThreadMeta {
   return { ...m, turns: m.turns ?? 1, replies: m.replies ?? [], declines: m.declines ?? [] };
 }
 
-function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, newlyExpected: boolean): void {
+type AgentChanges = Map<string, { version: number; value?: AgentRecord }>;
+let snapshotAgents: AgentChanges | undefined;
+
+function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, newlyExpected: boolean, changes: AgentChanges): void {
   // The refresh can finish after a newer WebSocket frame. Keep that daemon list and its Hub link.
   const liveRoot = newerDaemons?.find((d) => d.isRoot);
   const rootOnline = s.isRoot || (liveRoot?.online ?? s.rootOnline);
@@ -185,6 +188,14 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
   const joined = state.older.loaded && (fresh.length < SNAPSHOT_LIMIT || fresh.some((t) => previousById.has(t.threadId)));
   const done = joined ? state.older.done : fresh.length < SNAPSHOT_LIMIT;
   const cursor = joined ? state.older.cursor : boundary;
+  const agents = Object.fromEntries(s.agents.map((a) => [a.agentId, a]));
+  let registryVersion = s.registryVersion;
+  for (const [id, { version, value }] of changes) {
+    if (version <= s.registryVersion) continue;
+    registryVersion = Math.max(registryVersion, version);
+    if (value) agents[id] = value;
+    else delete agents[id];
+  }
   set({
     loaded: true,
     error: undefined,
@@ -195,8 +206,8 @@ function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, ne
     rootExpected,
     rootRefusal: rootOnline ? undefined : s.rootRefusal,
     router: s.router,
-    registryVersion: s.registryVersion,
-    agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
+    registryVersion,
+    agents,
     daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],
     older: { ...state.older, loaded: joined, cursor, done },
@@ -544,6 +555,11 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { after: string; started
 }
 
 function applyDelta(d: RegistryDelta): void {
+  const changes = snapshotAgents;
+  if (changes) {
+    for (const r of d.upsert) changes.set(r.agentId, { version: d.version, value: r });
+    for (const id of d.remove) changes.set(id, { version: d.version });
+  }
   set((s) => {
     const agents = { ...s.agents };
     for (const r of d.upsert) agents[r.agentId] = r;
@@ -627,6 +643,8 @@ async function refresh(): Promise<void> {
   const seq = ++snapshotSeq;
   const daemonsAtStart = state.daemons;
   const expectedAtStart = rootExpectedSeq;
+  const changes: AgentChanges = new Map();
+  snapshotAgents = changes;
   try {
     const [snap, channels] = await Promise.all([
       api.snapshot(channel),
@@ -634,7 +652,8 @@ async function refresh(): Promise<void> {
       refreshTeamRosters().catch(() => {}),
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
-    applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
+    if (snapshotAgents === changes) snapshotAgents = undefined;
+    applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq, changes);
     startAgentList();
     set({ channels });
     void refreshInbox();
@@ -644,6 +663,8 @@ async function refresh(): Promise<void> {
   } catch (err) {
     if (seq !== snapshotSeq) return;
     set({ error: (err as Error).message });
+  } finally {
+    if (snapshotAgents === changes) snapshotAgents = undefined;
   }
 }
 
