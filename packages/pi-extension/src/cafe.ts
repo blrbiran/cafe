@@ -19,7 +19,7 @@ import { enforceReadonly } from "./readonly.ts";
 import { textRows } from "./rows.ts";
 import { selfReload, takeHandover, typing, type Handover, type Pair } from "./self-reload.ts";
 import { CUT_OFF_WAKE, isBackground, onTerminate, savedWork, useDefaultModel, workFile } from "./restart.ts";
-import { ownGroups, reapRunGroups } from "./reap.ts";
+import { ownGroups, reapRunGroups, verifyRunGroups } from "./reap.ts";
 import { reloads } from "@cafe/protocol/self-reload";
 import { CafeClient, keepAlive, type OrderHandle, type OrderResultReply } from "@cafe/protocol/client";
 
@@ -618,13 +618,16 @@ export default function cafe(pi: ExtensionAPI) {
   let activeRun: number | undefined;
   /** #425: when the active run started, and whether a task stop ended it (its commands are reaped). */
   let runStartedAt = 0;
-  let interruptedRun: number | undefined;
+  let interruptedRun: { run: number; taskStop: boolean } | undefined;
   let interruptionWatch: ReturnType<typeof setTimeout> | undefined;
   const managedPi = () => !isOmp() && process.env.CAFE_HEADLESS === "1";
 
-  function interruptRun(run: number): void {
-    if (interruptedRun !== undefined) return;
-    interruptedRun = run;
+  function interruptRun(run: number, taskStop = false): void {
+    if (interruptedRun) {
+      if (interruptedRun.run === run && taskStop) interruptedRun.taskStop = true;
+      return;
+    }
+    interruptedRun = { run, taskStop };
     interruptionWatch = setTimeout(() => {
       ctxRef?.ui.notify("Cafe has not confirmed that the interrupted run and its commands stopped; queued work will wait.", "warning");
     }, 10_000);
@@ -723,7 +726,7 @@ export default function cafe(pi: ExtensionAPI) {
   }
   /** Round 194: the start is recorded before the injection. `false`: the Order ended meanwhile; undefined: no answer, ask again. */
   async function begin(q: QueuedOrder): Promise<boolean | undefined> {
-    if (q.begun) return true;
+    // A prior start can survive a competing run. Only the daemon can say it still permits injection.
     const verdict = await q.handle.begin().catch(() => undefined);
     if (verdict) q.begun = true;
     return verdict;
@@ -1290,6 +1293,7 @@ export default function cafe(pi: ExtensionAPI) {
       waking = { ...wake, message };
       wokenBy = allowed[0];
       lastInjectedParent = parent;
+      message = { ...message, details: { ...message.details as object | undefined, grantIds: granted.map((g) => g.grantId) } };
       if (basis && typeof message.content === "string") {
         const evidence = basis.children.map((child) => `- ${child.status}: ${child.text || "no answer"} (${resultPointer(child.threadId, child.orderId)})`).join("\n");
         message = {
@@ -1672,7 +1676,7 @@ export default function cafe(pi: ExtensionAPI) {
   const reload = selfReload(pi, {
     // The daemon starts a supervised worker again itself.
     supported: !isOmp() && process.env.CAFE_HEADLESS !== "1",
-    ready: () => !current && !starting && !draining && isIdle() && !typing(ctxRef) && ![...asked.values()].some((e) => e.timer),
+    ready: () => !current && !starting && !draining && !reporting && !interruptedRun && isIdle() && !typing(ctxRef) && ![...asked.values()].some((e) => e.timer),
     notice: () => setUiStatus("☕ cafe: a newer version is on this machine; loading it when this session is idle"),
     handover,
   });
@@ -1764,7 +1768,7 @@ export default function cafe(pi: ExtensionAPI) {
           const g = grants.get(id);
           if (g && g.run !== undefined && g.run === activeRun) abortRun = true;
         }
-        if (abortRun && activeRun !== undefined) interruptRun(activeRun);
+        if (abortRun && activeRun !== undefined) interruptRun(activeRun, true);
       });
       c.onThreadEvent((env) => {
         if (closing) return; // the next process hears it again
@@ -2009,7 +2013,7 @@ export default function cafe(pi: ExtensionAPI) {
   pi.on("agent_start", async (_event, ctx) => {
     ctxRef = ctx;
     firstOmpContext = isOmp();
-    // #410: this run consumes the grants whose messages were sent; one of a stopped task ends it.
+    // Bind grants on consumption, not here: an unrelated turn can start before a queued wake.
     // Pi and OMP continue a run (queued follow-ups, retries, compaction) with another agent_start;
     // the run is one until it settles.
     if (activeRun === undefined) {
@@ -2021,9 +2025,6 @@ export default function cafe(pi: ExtensionAPI) {
       current.ending = undefined;
       current.ownedToolCalls?.clear();
     }
-    let stopped = false;
-    for (const [id, g] of grants) if (g.run === undefined) { g.run = activeRun; if (stoppedGrants.has(id)) stopped = true; }
-    if (stopped) try { ctx.abort(); } catch { /* stale ctx */ }
     if (client) void client.setStatus("busy").catch(() => {});
   });
 
@@ -2031,8 +2032,18 @@ export default function cafe(pi: ExtensionAPI) {
   // our cafe-order custom message. The Reply is the last assistant text after it and
   // before any later human (role "user") message. A run without it never replies.
   pi.on("message_end", async (event, ctx) => {
-    const delivered = event.message as { role?: string; customType?: string; details?: { wake?: boolean; parent?: Pair; reportBasis?: string } };
+    const delivered = event.message as { role?: string; customType?: string; details?: { wake?: boolean; parent?: Pair; reportBasis?: string; grantId?: string; grantIds?: string[] } };
     const details = delivered.details;
+    if (delivered.role === "custom" && activeRun !== undefined && details) {
+      const ids = delivered.customType === "cafe-order" && details.grantId ? [details.grantId] : details.wake ? details.grantIds ?? [] : [];
+      const run = activeRun;
+      for (const id of ids) {
+        const grant = grants.get(id);
+        if (!grant || grant.run !== undefined) continue;
+        grant.run = run;
+        if (stoppedGrants.has(id)) interruptRun(run, true);
+      }
+    }
     if (reportRun) {
       if (delivered.role === "user" || (delivered.role === "custom" && details?.wake)) reportRun.interrupted = true;
       else if (delivered.role === "assistant") {
@@ -2106,7 +2117,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (closing) end = { host: "shutdown" };
     else waking = undefined;
     // #425: report grant settlement once the stopped run's commands have ended.
-    const reap = run !== undefined && interruptedRun === run ? reapRunGroups(runStartedAt) : undefined;
+    const interruption = interruptedRun?.run === run ? interruptedRun : undefined;
+    const reap = interruption ? (interruption.taskStop ? reapRunGroups(runStartedAt) : verifyRunGroups(runStartedAt)) : undefined;
     const settleRunGrants = () => {
       if (run !== undefined) settleGrants([...grants].filter(([, g]) => g.run === run).map(([id]) => id), c);
     };
@@ -2503,6 +2515,9 @@ export default function cafe(pi: ExtensionAPI) {
         }
       };
       await refreshRegistry(c);
+      // An ordinary ask can join the task without changing the direct child's report basis.
+      // Even a lost receipt may have sent work, so this run's text is not a confirmed result.
+      if (reportRun) reportRun.interrupted = true;
       if (followUp) asking.add(followUp);
       const res = await ask().catch((err: { orderId?: string }) => {
         // Another member's round that began meanwhile is still this session's to hear of.

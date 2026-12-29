@@ -45,6 +45,8 @@ export function clarificationPublication(events: readonly ThreadEnvelope[], ref:
 export interface OrderFacts {
   /** The newest line that creates this Order (`order.created`, or an `order.replaced` that creates it). */
   creation(file: string, orderId: string): ThreadEnvelope | undefined;
+  /** A route recorded separately from creation, for the same Order. */
+  route(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The newest `order.replaced` naming this Order as its predecessor. */
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last appended final answer for this Order, in append order (an operator override counts). */
@@ -139,6 +141,10 @@ export class SqlOrderFacts implements OrderFacts {
     return this.newest(file,
       "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY +seq DESC LIMIT 1",
       orderId, orderId);
+  }
+
+  route(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.newest(file, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.routed' ORDER BY +seq DESC LIMIT 1", orderId);
   }
 
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {

@@ -49,14 +49,26 @@ const alive = (pgid: number) => {
 };
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function groupsForRun(runStartedAt: number, now = Date.now()): Promise<number[]> {
+  if (process.platform === "win32") throw new Error("command group cleanup is unavailable");
+  return runGroups(await ps(), process.pid, Math.ceil((now - runStartedAt) / 1000));
+}
+
+/** An automatic deadline may wait for cooperation, but the age scan alone must not signal anything. */
+export async function verifyRunGroups(runStartedAt: number, graceMs = 1_000): Promise<void> {
+  const groups = await groupsForRun(runStartedAt);
+  const until = Date.now() + graceMs;
+  while (groups.some(alive) && Date.now() < until) await pause(25);
+  if (groups.some(alive)) throw new Error("interrupted command groups are still present");
+}
+
 /**
  * End the command process groups the run that started at `runStartedAt` left running: SIGTERM,
  * then SIGKILL for any still alive after `graceMs`. Returns the groups found only once they are
  * gone; an unavailable check or a surviving group leaves settlement unconfirmed.
  */
 export async function reapRunGroups(runStartedAt: number, graceMs = 1_000, now = Date.now()): Promise<number[]> {
-  if (process.platform === "win32") throw new Error("command group cleanup is unavailable");
-  const groups = runGroups(await ps(), process.pid, Math.ceil((now - runStartedAt) / 1000));
+  const groups = await groupsForRun(runStartedAt, now);
   for (const g of groups) try { process.kill(-g, "SIGTERM"); } catch { /* checked below */ }
   if (groups.some(alive)) {
     await pause(graceMs);
