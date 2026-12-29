@@ -1215,8 +1215,8 @@ export default function cafe(pi: ExtensionAPI) {
       );
     } finally {
       draining = false;
+      if (again) void drain();
     }
-    if (again) void drain();
   }
 
   /**
@@ -1418,18 +1418,26 @@ export default function cafe(pi: ExtensionAPI) {
     work.changed();
   }
 
+  const sameOrder = (order: Pair, pair: Pair): boolean => order.threadId === pair.threadId && order.orderId === pair.orderId;
+
+  function dropWaiting(pair: Pair): QueuedOrder | undefined {
+    const i = queue.findIndex((q) => sameOrder(q.handle.order, pair));
+    if (i < 0) return;
+    const [entry] = queue.splice(i, 1);
+    entry!.stopHeartbeat();
+    return entry;
+  }
+
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
     pendingDialogDeclines.delete(x.orderId);
-    if (starting?.order.handle.order.orderId === x.orderId) {
+    if (starting && sameOrder(starting.order.handle.order, x)) {
       starting.cancelled = true;
       if (starting.order.held) rememberCancelled(starting.order.handle, x.by, false, true);
     }
-    const i = queue.findIndex((q) => q.handle.order.orderId === x.orderId);
-    if (i >= 0) {
-      // Still queued: the daemon already closed it; drop silently.
-      const [q] = queue.splice(i, 1);
-      q!.stopHeartbeat();
-      if (q!.held) rememberCancelled(q!.handle, x.by, false, true);
+    const q = dropWaiting(x);
+    if (q) {
+      if (q.held) rememberCancelled(q.handle, x.by, false, true);
+      void drain();
       return;
     }
     const w = current;
@@ -1715,9 +1723,15 @@ export default function cafe(pi: ExtensionAPI) {
         onThreadEvent(env);
         work.changed();
         if (env.event.type !== "order.closed") return;
-        // #552: an Order that was put off can fail while it waits (a lost connection); a cancel says so itself.
-        const i = env.event.status === "cancelled" ? -1 : queue.findIndex((q) => q.held && q.handle.order.orderId === env.orderId);
-        if (i >= 0) queue.splice(i, 1)[0]!.stopHeartbeat();
+        // Cancellation has its own notification (a held Order needs the cancellation note).
+        if (env.event.status !== "cancelled") {
+          const keep = (order: Order) => env.event.type === "order.closed" && env.event.status === "done" && order.kind === "notice";
+          const waiting = queue.find((q) => sameOrder(q.handle.order, env));
+          if (waiting && !keep(waiting.handle.order)) dropWaiting(env);
+          if (starting && sameOrder(starting.order.handle.order, env) && !keep(starting.order.handle.order)) starting.cancelled = true;
+          // The hold was accepted, but this still-running turn has not put the entry back yet.
+          if (current?.putOff && sameOrder(current.handle.order, env)) current.declined = true;
+        }
         void drain(); // the last work under way may just have ended
       });
       c.onDigest((d: ChannelDigest) => {
