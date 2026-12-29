@@ -19,8 +19,8 @@ describe("Host and caller authorization protocol", () => {
     });
   });
 
-  it("speaks protocol 15 and negotiates no features", () => {
-    expect(protocol.PROTOCOL_VERSION).toBe(15);
+  it("speaks protocol 16 and negotiates no features", () => {
+    expect(protocol.PROTOCOL_VERSION).toBe(16);
     expect(protocol).not.toHaveProperty("FEATURES");
     expect(protocol).not.toHaveProperty("CURRENT_FEATURES");
   });
