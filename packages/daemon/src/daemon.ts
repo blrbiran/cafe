@@ -2416,8 +2416,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const order = meta && this.findParentOrder(p.orderId, p.threadId);
     if (!meta || order?.threadId !== p.threadId) throw new RpcError("not_found", "no matching Order on this Thread");
     const target = () => meta.orderId === p.orderId ? this.metaOf(p.threadId)?.targetStates?.find((t) => t.agentId === agentId) : undefined;
-    const close = this.closingEvent(p.threadId, p.orderId);
     const tracking = this.tracking.get(p.orderId);
+    if (tracking) this.orders.settleDue(tracking);
+    const close = this.closingEvent(p.threadId, p.orderId);
     if (close || (tracking && tracking.state.status !== "open") || !this.taskAdmits(order)) {
       // A Notice closes after a short window, read or not: a member that was busy still reads it.
       if (order.kind === "notice" && close?.event.type === "order.closed" && close.event.status === "done" && this.taskAdmits(order)) return {};
@@ -2453,6 +2454,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
 
     const tracking = this.tracking.get(order.orderId);
+    if (tracking) this.orders.settleDue(tracking);
     const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     const interim = event.type === "order.replied" && !event.final;
     if ((closed || tracking?.state.targets.get(agentId) === "failed") && event.type === "order.replied" && event.final &&
@@ -7913,7 +7915,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (env.event.type === "order.failed" && env.event.agentId) this.recordOutcome(env, env.event.agentId, "failed");
     if (!opts.skipTrack) {
       const tracked = this.tracking.get(env.orderId);
-      if (tracked) this.orderInput(tracked, { kind: "event", env });
+      if (tracked) {
+        // Received agent progress is already authenticated here. A buffered frame arriving
+        // after a pause cannot move an expired boundary or preempt a fixed-deadline fence.
+        const event = env.event;
+        if (event.type === "order.acked" || event.type === "order.started" || event.type === "order.heartbeat" ||
+            event.type === "order.replied" || event.type === "order.declined") this.orders.settleDue(tracked);
+        this.orderInput(tracked, { kind: "event", env });
+      }
     }
   }
 
@@ -9898,6 +9907,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearTimeout(this.reconnectTimer);
     // Optional: a constructor that threw may not have created the service yet (review I3).
     this.hints?.stop();
+    this.orders?.stop();
     this.linkTable?.stop();
     this.retention?.stop();
     clearInterval(this.stagingTimer);

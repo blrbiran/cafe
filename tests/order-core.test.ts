@@ -224,6 +224,19 @@ describe("OrderCore live transitions (§5.3)", () => {
     expect(next.targets.get("a")).toBe("failed");
   });
 
+  it.each([false, true])("never reroutes accepted work after liveness loss (started=%s)", (started) => {
+    const routed = open({}, { decision: { targets: ["a"], mode: "unicast", reason: "route", router: "rules", candidates: ["b"] } });
+    const state = apply(routed, { kind: "event", env: env({ type: started ? "order.started" : "order.acked", agentId: "a" }) }).state;
+    const lost = apply(state, { kind: "timer", timer: "heartbeat", agentId: "a" });
+    const disconnected = apply(state, { kind: "command", command: "fail-target", agentId: "a", reason: "agent disconnected", emit: true });
+    const replay = apply(state, { kind: "event", env: env({ type: "order.failed", agentId: "a", reason: "lost (missed heartbeats)" }) });
+    for (const verdict of [lost, disconnected, replay]) {
+      expect(verdict.state.status).toBe("failed");
+      expect(verdict.effects).not.toContainEqual({ kind: "dispatch", agentId: "b" });
+      expect(verdict.effects).toContainEqual({ kind: "close", status: "failed" });
+    }
+  });
+
   it("ignores every input after the Order closed", () => {
     const state = { ...open(), status: "done" as const };
     for (const input of [

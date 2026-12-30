@@ -65,7 +65,7 @@ export interface OrderContext {
 
 export type OrderInput =
   | { kind: "event"; env: ThreadEnvelope }
-  | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string }
+  | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string; afterPause?: true }
   | { kind: "command"; command: "dispatch-start" | "dispatch-verified" | "cancel"; agentId?: string; by?: string }
   | { kind: "command"; command: "finish"; status: "done" | "failed" | "cancelled" }
   | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
@@ -188,11 +188,13 @@ function failTarget(state: OrderState, agentId: string, reason: string, emit: bo
   targets.set(agentId, "failed");
   let next: OrderState = { ...state, targets };
   if (emit) effects.push({ kind: "emit", event: { type: "order.failed", agentId, reason } });
-  if (next.decision?.mode === "unicast") {
-    const candidate = next.candidates.shift();
+  // A lost lease or connection does not prove an accepted assignment stopped. The phase is
+  // also available during replay, even if the owner crashed before committing the close.
+  if (phase === "pending" && next.decision?.mode === "unicast") {
+    const [candidate, ...candidates] = next.candidates;
     if (candidate) {
       effects.push({ kind: "dispatch", agentId: candidate });
-      return { state: enter("wait", next, at, timing), effects };
+      return { state: enter("wait", { ...next, candidates }, at, timing), effects };
     }
   }
   next = settle(next, effects);
@@ -317,7 +319,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
   return { state, effects };
 }
 
-function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "grace", agentId: string | undefined, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "grace", agentId: string | undefined, ctx: OrderContext, afterPause = false): { state: OrderState; effects: OrderEffect[] } {
   const effects: OrderEffect[] = [];
   if (state.status !== "open") return { state, effects };
   switch (timer) {
@@ -337,8 +339,8 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
       return { state: failed.state, effects: [...effects, ...failed.effects] };
     }
     case "heartbeat": {
-      if (!agentId) return { state, effects };
-      return failTarget(state, agentId, "lost (missed heartbeats)", true, ctx.now, ctx.timing);
+      if (!agentId || state.targets.get(agentId) !== "acked") return { state, effects };
+      return failTarget(state, agentId, afterPause ? "lost (missed heartbeats after a local pause)" : "lost (missed heartbeats)", true, ctx.now, ctx.timing);
     }
     case "deadline": {
       if (state.order.kind === "notice") {
@@ -443,7 +445,7 @@ export function reduceOrder(state: OrderState, input: OrderInput, ctx: OrderCont
     case "event":
       return onEvent(state, input.env, ctx);
     case "timer":
-      return onTimer(state, input.timer, input.agentId, ctx);
+      return onTimer(state, input.timer, input.agentId, ctx, input.afterPause);
     case "command":
       return onCommand(state, input, ctx);
     case "resume": {

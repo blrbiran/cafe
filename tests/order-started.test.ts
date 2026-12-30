@@ -87,14 +87,14 @@ describe("order.started at the daemon", () => {
     const far = await startDaemon("far", { config: { root: root.addr }, timing });
     cleanup.push(far.stop);
     const got: OrderHandle[] = [];
-    const dev = await barista(far.addr, identity("dev"), async (h) => { got.push(h); await h.ack(); await new Promise(() => {}); });
+    const dev = await barista(far.addr, identity("dev"), async (h) => { got.push(h); await new Promise(() => {}); });
     cleanup.push(() => dev.client.close());
     await waitFor(() => root.daemon.snapshot().agents.some((a) => a.name === "dev"));
     const c = await customer(root.addr);
     cleanup.push(() => c.close());
     const { threadId, orderId } = await c.ask({ body: "x", to: "dev" });
-    await waitFor(() => isQueued(root.daemon.thread(threadId)!.meta) && isQueued(far.daemon.thread(threadId)!.meta));
-    // The Order goes on with somebody else: only this member's part failed.
+    await waitFor(() => got.length === 1);
+    // This delivery has not been accepted, so only its target fails; the Order can try another.
     const tracking = (root.daemon as any).tracking.get(orderId);
     tracking.state.candidates.push("nobody-yet");
     vi.spyOn(root.daemon as any, "dispatch").mockImplementation(() => {});

@@ -66,11 +66,39 @@ export interface OrderShellDeps<T extends ShellTracking> {
   isWaitingForInput?(order: import("@cafe/protocol").Order, agentId: string): boolean;
 }
 
+type ClockSample = { wall: number; mono: number };
+const clockSample = (): ClockSample => ({ wall: Date.now(), mono: performance.now() });
+
 export class OrderShell<T extends ShellTracking> {
   private readonly deps: OrderShellDeps<T>;
+  private sample = clockSample();
+  private pause?: { from: ClockSample; to: ClockSample };
+  private readonly sampler: ReturnType<typeof setInterval>;
 
   constructor(deps: OrderShellDeps<T>) {
     this.deps = deps;
+    this.sampler = setInterval(() => this.observeClock(), Math.max(1, Math.floor(deps.timing.heartbeatIntervalMs / 2)));
+    this.sampler.unref?.();
+  }
+
+  stop(): void { clearInterval(this.sampler); }
+
+  private observeClock(): ClockSample {
+    const from = this.sample;
+    const to = clockSample();
+    const threshold = 2 * this.deps.timing.heartbeatIntervalMs;
+    if (to.mono - from.mono >= threshold || to.wall - from.wall >= threshold) this.pause = { from, to };
+    this.sample = to;
+    return to;
+  }
+
+  /** The first due conversation boundary wins, independently of timer delivery order. */
+  settleDue(t: T, now = Date.now()): void {
+    if (t.state.status !== "open") return;
+    const deadline = t.state.deadlineAt ?? Infinity;
+    const grace = t.state.graceAt ?? Infinity;
+    if (deadline <= now && deadline <= grace) this.input(t, { kind: "timer", timer: "deadline" }, now);
+    else if (grace <= now) this.input(t, { kind: "timer", timer: "grace" }, now);
   }
 
   /** The one live entry point. The reducer owns every transition; the shell executes the effects. */
@@ -138,8 +166,14 @@ export class OrderShell<T extends ShellTracking> {
       t.grace = undefined;
       t.armedGraceAt = graceAt;
       if (graceAt !== undefined && t.state.status === "open") {
-        t.grace = setTimeout(() => this.input(t, { kind: "timer", timer: "grace" }), Math.max(0, graceAt - Date.now()));
-        t.grace.unref?.();
+        const timer = setTimeout(() => {
+          if (t.grace !== timer) return;
+          t.armedGraceAt = undefined;
+          this.settleDue(t);
+          this.syncTimers(t);
+        }, Math.max(0, graceAt - Date.now()));
+        t.grace = timer;
+        timer.unref?.();
       }
     }
   }
@@ -149,22 +183,50 @@ export class OrderShell<T extends ShellTracking> {
     t.deadline = undefined;
     t.armedDeadlineAt = t.state.deadlineAt;
     if (t.state.status !== "open" || t.state.deadlineAt === undefined) return;
-    t.deadline = setTimeout(() => this.input(t, { kind: "timer", timer: "deadline" }), Math.max(0, t.state.deadlineAt - Date.now()));
-    t.deadline.unref?.();
+    const timer = setTimeout(() => {
+      if (t.deadline !== timer) return;
+      t.armedDeadlineAt = undefined;
+      this.settleDue(t);
+      this.syncTimers(t);
+    }, Math.max(0, t.state.deadlineAt - Date.now()));
+    t.deadline = timer;
+    timer.unref?.();
   }
 
   armAck(t: T, agentId: string): void {
     this.clearTimer(t, agentId);
     const ms = this.deps.timing.ackTimeoutMs + (this.deps.ackAllowanceMs?.(t, agentId) ?? 0);
-    t.timers.set(agentId, setTimeout(() => this.input(t, { kind: "timer", timer: "ack", agentId }), ms));
+    const timer = setTimeout(() => {
+      this.settleDue(t);
+      if (t.timers.get(agentId) === timer) this.input(t, { kind: "timer", timer: "ack", agentId });
+    }, ms);
+    t.timers.set(agentId, timer);
   }
 
   armHeartbeat(t: T, agentId: string): void {
     this.clearTimer(t, agentId);
-    t.timers.set(
-      agentId,
-      setTimeout(() => this.input(t, { kind: "timer", timer: "heartbeat", agentId }), this.deps.timing.heartbeatIntervalMs * this.deps.timing.heartbeatMisses),
-    );
+    const armed = this.observeClock();
+    const beat = this.deps.timing.heartbeatIntervalMs;
+    const lease = beat * this.deps.timing.heartbeatMisses;
+    // Whichever clock advances through suspension can witness a nominal lease deadline.
+    const crossed = (from: number, to: number, at: number) => at + lease > from && at + lease <= to;
+    const schedule = (ms: number, recovering = false) => {
+      const timer = setTimeout(() => {
+        if (t.timers.get(agentId) !== timer) return;
+        const now = this.observeClock();
+        this.settleDue(t, now.wall);
+        if (t.timers.get(agentId) !== timer || t.state.targets.get(agentId) !== "acked") return;
+        const pause = this.pause;
+        if (!recovering && pause && armed.mono < pause.to.mono &&
+            (crossed(pause.from.mono, pause.to.mono, armed.mono) || crossed(pause.from.wall, pause.to.wall, armed.wall))) {
+          const left = pause.to.mono + 2 * beat - now.mono;
+          if (left > 0) { schedule(left, true); return; }
+        }
+        this.input(t, { kind: "timer", timer: "heartbeat", agentId, ...(recovering ? { afterPause: true as const } : {}) }, now.wall);
+      }, ms);
+      t.timers.set(agentId, timer);
+    };
+    schedule(lease);
   }
 
   clearTimer(t: T, agentId: string): void {
