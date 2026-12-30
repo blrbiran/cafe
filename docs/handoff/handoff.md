@@ -82,32 +82,31 @@ The rules live in one file per subject, each with its decisions and the traps al
 
 **Keep this section to the newest round.** When a round ends, move the previous newest round to the top of [`history.md`](history.md) (newest first, append-only) and write the new one here. Rules that must outlive a round go into the matching [`rules/`](rules) file, never only into a round entry.
 
-### Round 201 — 超期之后要回收执行，委派之后要交付结果
+### Round 202 — 恢复原指派，按可见状态找会话
 
-**接续入口。** 先查 `git status --short --branch`、`git log --oneline -5` 和 `gh run list -L 3`。源码协议 16、schema 15；连接变化来自执行超期答复围栏、自动结果和 Web 名册推送。现网仍需一起升级，未改 npm 版本、打 tag 或发版。源代码和现场分开检查。真实 Home、现网 Order、外部台账和模型帐户均未改动。台账旧归档仍缺（W294）。
+**接续入口。** 分开查 `git status --short --branch`、远端 `main` 的 CI 与 `cafe doctor`。源码仍是协议 16、schema 15，无版本号、tag 或发版变动。Round 201 开工复查时已在远端，九个 CI job 通过；现场 `doctor` 报告旧 Web 构建。外部台账只读，归档缺失提示仍为 W294。
 
-**本轮改动。** Pi 收到普通排队单的终态，移除精确队列项并停心跳；即使错过通知，拒绝开始也继续下一项。受管 headless Pi 固定期限到达后，按属主证据撤回精确执行，重新连线补查未结算执行。下一单等合作式结算和已记录命令组退出。内置 shell 在启动时记录进程组，组长先退出也不能误放行。无额外期限副本；默认排队 24h、执行 6h。#573：在同机直接子任务证据齐备的唤醒中，Pi/OMP 正常输出最终答案即可交给原 Order。提前进度、临时派工、中断、主动报过或已有新证据时不写旧汇总；同父重试用当前轮。嵌套、跨 Host 或无法确定历史归属时仍走显式报告。参见[执行规格](../superpowers/specs/2026-12-30-cafe-execution-and-delivery-design.md)、[执行计划](../superpowers/plans/2026-12-30-cafe-execution-implementation.md)、[Web 规格](../superpowers/specs/2026-12-30-cafe-web-navigation-design.md)。
+**产品改动。** #587：Owner 在本机暂停跨过心跳租约时，对原指派留一次有界的恢复时间。活着的连接不是存活证据；同一请求的心跳恢复后仍由原接收者继续。正常失联仍失败，已接单的失败不会触发候补（日志重放同样），固定截止时间不延长。#585：CLI 和 HTTP 按 `shownStatus` 精确匹配，保留 raw `status`；SQL 仅预筛可证明的候选，本机缺少远端证据不能当排除依据。Feed 分批补足，子页继续以原有窗口推进游标。见[规格](../superpowers/specs/2026-12-30-cafe-lease-and-status-design.md)与[计划](../superpowers/plans/2026-12-30-cafe-lease-and-status.md)。
 
-**Web。** #581：侧栏不列本机已明确停止所有后台成员、同时无人在线的队伍；Teams 仍列出和可启动，不把掉线、失败或远端未知当已停。不轮询 `/api/teams`；小型名册运行快照与在线 registry 各司其职。#582：长会话入口和「跳到最新」按最新可见消息定位，仍按时间正序阅读；尾部缺失时重新取有界最新页，旧请求不覆盖新会话。
+**独立集成与执行所有权。** #586 采用可选的宿主 Barista 交接，Cafe 管对话、Orca 管执行和验收。隔离原型由受信测试入口提交，先持久受理、再发 Orca；同实例只查询或重放原命令。交接组验证用真实 Cafe 与真实 Orca panel/socket 接单，丢回执后由新进程恢复一个原工作组。Cafe 最终回报去重已用真实 Cafe、模拟 Orca 完成证据验证；不是 Orca 审查或交付端到端。主会话复跑外部 Orca checkout 被权限拦截，本地可独立执行的用例可跑。执行 ccloop checkout 的完整工作链也被拦截，不走替代执行。没有生产入口、部署、跨主机控制或面板重启后的写恢复。见[规格](../superpowers/specs/2026-12-30-cafe-orca-handoff-design.md)和[计划](../superpowers/plans/2026-12-30-cafe-orca-handoff.md)。#584 [可行性记录](worker-ownership-feasibility.md)在 macOS 复现脱组孙进程仍活着，未发现可据以承诺自动清理的工具；Linux VM 权限拦截，未绕过，也未改强制恢复策略。
 
-**验证。** 干净基线 3499 通过、4 跳过。首遍全量 3 项稳定失败：Web 初始化通知先于响应、Teams 已不因 agent 在场变动而重读目录的旧断言、协议视图注释叠放。修复后最终协议 16 的全量为 3534 通过、4 跳过。最终候选通过类型、真 Chromium 12 项、页闸门、离线路由 74/74、发布包、旧 Home 升级、Hub 跟随；首遍门禁的跨主机压力 6×227、存储权威演习也通过。真实 headless Pi 证明两个命令 PID 先退出、下一单才开始，组长先退但仍有同组后代则不放槽。真实 Pi/OMP 以回环脚本证明两子片一成功一失败，最后的正文自动成为原单唯一汇总；A 可在 B 结束前进入评审。无付费真跑。
+**验证。** 干净基线 3534 通过、4 跳过。独立代码评审后加测跨机迟答、旧候补回放、第二次暂停、存储写失败后的重试、过时指派、远端投影失败与分页。类型、真实 Chromium 12 项、离线路由 74/74、原型相关本地回归 20 项通过（另 1 项外部面板用例默认跳过）。初跑门禁发现旧 CLI 帮助快照与临时克隆缺 `main`，修正后产品快照八步门禁通过：全量 3549 通过、4 跳过，跨主机压力 6×227、页闸门、路由、存储权威演习、发布包、Hub 跟随、升级都通过。最终候选 tarball 在隔离 Home 用真实 Pi 和回环脚本模型返回 `PONG`；确认实验进程退出。真实休眠、Discord 未验证；无付费模型调用。
 
-**推送和部署阻塞。** Round 201 已合入本地 `main`，合并内容与全量验证的树一致。向 `origin main` 推送被自动权限检查拦截，理由是公开发布可能含私有试用台账衍生信息。保留本地提交，不走替代推送路径。维护者先审待推范围（`git log --oneline origin/main..main`、`git diff origin/main..main`），确认能公开再处理发布权限；本轮远端未更新、无本轮 CI。现网未备份、未部署或重启。
+**需要人处理。** 完整 #586 需授权执行本地 Orca 和 ccloop checkout；#584 需授权进入隔离 Linux 测试机。外部台账保持只读。部署前按现网活动、同 Home 备份与 CI 门禁判断；不要为了验收停旧单。
 
-**未做、需要人处理。** 强停 guard 无法收齐脱离其进程组的命令，隔离复现甚至可与下一单重叠。不把这个动作当自动恢复。内置 shell 的同组命令可记录、可验证；残留未确认时当前槽位仍忙并发出警告。任意脱组后代和 worker 崩溃代际仍需独立的所有权策略。真实 Discord 仍需维护者的测试 bot 和 Message Content intent。#579 的真实独立审查/测试和实体机三项仍待现场验。上线之前核实活动、备份同一 Home，再按 CI 与部署门禁操作；不要为验收去取消旧单或停现网进程。
-
-**给台账维护者（只读，以下是复验建议）。**
+**给台账维护者（只读）。**
 
 ```text
-#570｜延期。先验真实 Discord 原频道回帖、重连和重投去重，再看第二个平台。
-#573｜同机直接子单建议复验。先收一子单不早报，一成功一失败后最终正文落在原 Order；对照主动报告、同父重试、本次补派、回合中断。跨机、嵌套或证据不足维持显式报告。
-#579｜观察。隔离已复现独立子片先唤醒和在其它片完成前续派；下一轮真实工作核对是否及时进审查/测试，合并后重测。
-#581｜建议按新判据复验。CLI 或 Web 启停不刷新页面；已停但仍有在线终端或非主动停止的队伍不隐藏。Teams 一直能找回。sync 保留主动停止。
-#582｜建议按新判据复验。 进入长会话与键盘操作都能到最新内容，含旧轮迟到汇报；验证分页裁切和断线后可回到最近记录。保留时间正序，不加独立倒序开关。
-超期与队列（待台账分项）｜固定期限结束健康受管 Pi 的原执行，进程退出后下一单才开工；排队单的显式过期与槽位释放分开验，错过关闭通知也应继续取有效单。未建模的脱组进程和 worker 崩溃强制恢复仍待做。
+#587｜建议复验本机休眠唤醒后的在途和排队 Order，以及恢复后仍无心跳、固定期限先到、已接单失联不换人。只有远端休眠和真实实体机另验。
+#585｜建议复验。父单有独立活跃子项、排队、待报告、原始状态、同时间戳和跨机分页；HTTP 与 CLI 的显示筛选一致。
+#586｜部分完成，保持未决。真实隔离双系统已证实丢建组回执后仍只有一组、原 Order 保持待交付；另验证最终回报去重，完成证据为夹具。待真实澄清、受权开工、验收与实际 Git tip 连贯回到原会话。完整链需获准运行外部 checkout。
+#584｜保留。macOS 可复现脱组残留，下一步授权隔离 Linux 环境验证代际归属和 cgroup 清空，未完成不放宽清理结论。
+#579｜继续观察两片都需要独立审核的任务，先完成的片能否先审，合并后重测。
+#570｜延期；先验真实 Discord 原频道回帖、重连和重投去重，再考虑扩平台。
+#573、#581、#582、#583｜维持已修；归档缺失不推断新的关闭结论，也不扩大 #573/#583 的适用边界。
 ```
 
-Earlier rounds (Round 200 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
+Earlier rounds (Round 201 and before) are in [`history.md`](history.md), newest first; search it, do not read it whole.
 
 ## 6. Two-machine test
 
