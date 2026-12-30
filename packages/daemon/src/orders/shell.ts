@@ -69,13 +69,14 @@ export interface OrderShellDeps<T extends ShellTracking> {
 
 type ClockSample = { wall: number; mono: number };
 const clockSample = (): ClockSample => ({ wall: Date.now(), mono: performance.now() });
+const timeLeft = (end: ClockSample, now: ClockSample) => Math.min(end.wall - now.wall, end.mono - now.mono);
 
 export class OrderShell<T extends ShellTracking> {
   private readonly deps: OrderShellDeps<T>;
   private sample = clockSample();
   private pause?: { from: ClockSample; to: ClockSample };
   private readonly sampler: ReturnType<typeof setInterval>;
-  private readonly recoveryEnds = new WeakMap<ReturnType<typeof setTimeout>, number>();
+  private readonly recoveryEnds = new WeakMap<ReturnType<typeof setTimeout>, ClockSample>();
   private readonly retries = new Map<T, { timer: ReturnType<typeof setTimeout>; effects: readonly OrderEffect[] }>();
 
   constructor(deps: OrderShellDeps<T>) {
@@ -131,7 +132,7 @@ export class OrderShell<T extends ShellTracking> {
     else if (agentId) {
       const timer = t.timers.get(agentId);
       const end = timer && this.recoveryEnds.get(timer);
-      if (end !== undefined && performance.now() >= end) {
+      if (end && timeLeft(end, { wall: now, mono: performance.now() }) <= 0) {
         this.input(t, { kind: "timer", timer: "heartbeat", agentId, afterPause: true }, now);
       }
     }
@@ -255,7 +256,7 @@ export class OrderShell<T extends ShellTracking> {
     const lease = beat * this.deps.timing.heartbeatMisses;
     // Whichever clock advances through suspension can witness a nominal lease deadline.
     const crossed = (from: number, to: number, at: number) => at + lease > from && at + lease <= to;
-    const schedule = (ms: number, recoveryEnd?: number) => {
+    const schedule = (ms: number, recoveryEnd?: ClockSample) => {
       const timer = setTimeout(() => {
         if (t.timers.get(agentId) !== timer) return;
         const now = this.observeClock();
@@ -267,11 +268,14 @@ export class OrderShell<T extends ShellTracking> {
         const pause = this.pause;
         if (recoveryEnd === undefined && pause && armed.mono < pause.to.mono &&
             (crossed(pause.from.mono, pause.to.mono, armed.mono) || crossed(pause.from.wall, pause.to.wall, armed.wall))) {
-          const end = pause.to.mono + 2 * beat;
-          const left = end - now.mono;
+          const end = { mono: pause.to.mono + 2 * beat, wall: pause.to.wall + 2 * beat };
+          const left = timeLeft(end, now);
           if (left > 0) { schedule(left, end); return; }
         }
-        if (recoveryEnd !== undefined && recoveryEnd > now.mono) { schedule(recoveryEnd - now.mono, recoveryEnd); return; }
+        if (recoveryEnd) {
+          const left = timeLeft(recoveryEnd, now);
+          if (left > 0) { schedule(left, recoveryEnd); return; }
+        }
         this.input(t, { kind: "timer", timer: "heartbeat", agentId }, now.wall);
       }, Math.ceil(ms));
       if (recoveryEnd !== undefined) this.recoveryEnds.set(timer, recoveryEnd);

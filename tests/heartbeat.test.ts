@@ -55,20 +55,21 @@ describe("heartbeat lease", () => {
     expect(events.find(({ event }) => event.type === "order.failed")?.event).toMatchObject({ reason: "lost (missed heartbeats after a local pause)" });
   });
 
-  it("does not renew a recovery window already crossed before the heartbeat timer ran", async () => {
+  it.each(["monotonic", "wall"])("does not renew an expired recovery window (%s clock)", async (clock) => {
     const { interval, h, finished } = await acceptedOrder();
     pauseLoop(interval * 4);
     // Allow the crossed lease callback to arm recovery, not expire it yet.
     await new Promise((resolve) => setTimeout(resolve, interval));
-    const realNow = performance.now.bind(performance);
-    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => realNow() + interval * 4);
+    const read = clock === "monotonic" ? performance : Date;
+    const realNow = read.now.bind(read);
+    const advanced = vi.spyOn(read, "now").mockImplementation(() => realNow() + interval * 4);
     try {
       // This request is delivered before the Node timer knows it is late on the clock.
       await h.heartbeat();
       const events = await finished();
       expect(events.find(({ event }) => event.type === "order.failed")?.event).toMatchObject({ reason: "lost (missed heartbeats after a local pause)" });
     } finally {
-      monotonic.mockRestore();
+      advanced.mockRestore();
     }
   });
 
