@@ -571,9 +571,10 @@ Usage: cafe threads [options]
 list recent threads
 
 Options:
-  --status <status>  only threads in this state (choices: "routing",
-                     "delivering", "working", "done", "failed", "cancelled",
-                     "queued")
+  --status <status>  only conversations in this displayed state (JSON
+                     shownStatus) (choices: "routing", "delivering", "working",
+                     "done", "failed", "cancelled", "queued", "awaiting_report",
+                     "unknown")
   --channel <name>   only this channel
   --limit <n>        (default: 30)
   -h, --help         display help for command

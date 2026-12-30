@@ -64,6 +64,7 @@ export interface OrderShellDeps<T extends ShellTracking> {
   active(t: T | undefined): void;
   /** E3 (#293): the target is waiting at a dialog bound to this Order (live evidence only). */
   isWaitingForInput?(order: import("@cafe/protocol").Order, agentId: string): boolean;
+  timerFailed?(orderId: string, error: unknown): void;
 }
 
 type ClockSample = { wall: number; mono: number };
@@ -74,6 +75,8 @@ export class OrderShell<T extends ShellTracking> {
   private sample = clockSample();
   private pause?: { from: ClockSample; to: ClockSample };
   private readonly sampler: ReturnType<typeof setInterval>;
+  private readonly recoveryEnds = new WeakMap<ReturnType<typeof setTimeout>, number>();
+  private readonly retries = new Map<T, { timer: ReturnType<typeof setTimeout>; effects: readonly OrderEffect[] }>();
 
   constructor(deps: OrderShellDeps<T>) {
     this.deps = deps;
@@ -81,7 +84,32 @@ export class OrderShell<T extends ShellTracking> {
     this.sampler.unref?.();
   }
 
-  stop(): void { clearInterval(this.sampler); }
+  stop(): void {
+    clearInterval(this.sampler);
+    for (const { timer } of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
+  }
+
+  private retryEffects(t: T, effects: readonly OrderEffect[], error: unknown): void {
+    this.deps.timerFailed?.(t.order.orderId, error);
+    const timer = setTimeout(() => {
+      this.retries.delete(t);
+      this.runEffects(t, effects, true);
+      this.syncTimers(t);
+    }, 1_000);
+    timer.unref?.();
+    this.retries.set(t, { timer, effects });
+  }
+
+  private flushEffects(t: T): boolean {
+    const retry = this.retries.get(t);
+    if (!retry) return true;
+    clearTimeout(retry.timer);
+    this.retries.delete(t);
+    this.runEffects(t, retry.effects, true);
+    this.syncTimers(t);
+    return !this.retries.has(t);
+  }
 
   private observeClock(): ClockSample {
     const from = this.sample;
@@ -93,12 +121,21 @@ export class OrderShell<T extends ShellTracking> {
   }
 
   /** The first due conversation boundary wins, independently of timer delivery order. */
-  settleDue(t: T, now = Date.now()): void {
-    if (t.state.status !== "open") return;
+  settleDue(t: T, now = Date.now(), agentId?: string): boolean {
+    if (!this.flushEffects(t)) return false;
+    if (t.state.status !== "open") return true;
     const deadline = t.state.deadlineAt ?? Infinity;
     const grace = t.state.graceAt ?? Infinity;
     if (deadline <= now && deadline <= grace) this.input(t, { kind: "timer", timer: "deadline" }, now);
     else if (grace <= now) this.input(t, { kind: "timer", timer: "grace" }, now);
+    else if (agentId) {
+      const timer = t.timers.get(agentId);
+      const end = timer && this.recoveryEnds.get(timer);
+      if (end !== undefined && performance.now() >= end) {
+        this.input(t, { kind: "timer", timer: "heartbeat", agentId, afterPause: true }, now);
+      }
+    }
+    return !this.retries.has(t);
   }
 
   /** The one live entry point. The reducer owns every transition; the shell executes the effects. */
@@ -112,7 +149,7 @@ export class OrderShell<T extends ShellTracking> {
     }
     const { state, effects } = reduced;
     t.state = state;
-    this.runEffects(t, effects);
+    this.runEffects(t, effects, input.kind === "timer");
     this.syncTimers(t);
   }
 
@@ -125,11 +162,19 @@ export class OrderShell<T extends ShellTracking> {
     };
   }
 
-  runEffects(t: T, effects: readonly OrderEffect[]): void {
-    for (const effect of effects) {
+  runEffects(t: T, effects: readonly OrderEffect[], retryWrite = false): void {
+    for (const [index, effect] of effects.entries()) {
       switch (effect.kind) {
         case "emit":
-          this.deps.emit(t, effect.event);
+          try {
+            this.deps.emit(t, effect.event);
+          } catch (error) {
+            if (!retryWrite) throw error;
+            // State has advanced. Resume at the failed write, not from the start of a batch
+            // whose earlier target verdicts may already be in the journal.
+            this.retryEffects(t, effects.slice(index), error);
+            return;
+          }
           break;
         case "dispatch":
           this.deps.dispatch(t, effect.agentId);
@@ -197,7 +242,7 @@ export class OrderShell<T extends ShellTracking> {
     this.clearTimer(t, agentId);
     const ms = this.deps.timing.ackTimeoutMs + (this.deps.ackAllowanceMs?.(t, agentId) ?? 0);
     const timer = setTimeout(() => {
-      this.settleDue(t);
+      if (!this.settleDue(t)) return;
       if (t.timers.get(agentId) === timer) this.input(t, { kind: "timer", timer: "ack", agentId });
     }, ms);
     t.timers.set(agentId, timer);
@@ -210,20 +255,26 @@ export class OrderShell<T extends ShellTracking> {
     const lease = beat * this.deps.timing.heartbeatMisses;
     // Whichever clock advances through suspension can witness a nominal lease deadline.
     const crossed = (from: number, to: number, at: number) => at + lease > from && at + lease <= to;
-    const schedule = (ms: number, recovering = false) => {
+    const schedule = (ms: number, recoveryEnd?: number) => {
       const timer = setTimeout(() => {
         if (t.timers.get(agentId) !== timer) return;
         const now = this.observeClock();
-        this.settleDue(t, now.wall);
+        if (!this.settleDue(t, now.wall, agentId)) {
+          if (t.timers.get(agentId) === timer && t.state.targets.get(agentId) === "acked") schedule(1_000, recoveryEnd);
+          return;
+        }
         if (t.timers.get(agentId) !== timer || t.state.targets.get(agentId) !== "acked") return;
         const pause = this.pause;
-        if (!recovering && pause && armed.mono < pause.to.mono &&
+        if (recoveryEnd === undefined && pause && armed.mono < pause.to.mono &&
             (crossed(pause.from.mono, pause.to.mono, armed.mono) || crossed(pause.from.wall, pause.to.wall, armed.wall))) {
-          const left = pause.to.mono + 2 * beat - now.mono;
-          if (left > 0) { schedule(left, true); return; }
+          const end = pause.to.mono + 2 * beat;
+          const left = end - now.mono;
+          if (left > 0) { schedule(left, end); return; }
         }
-        this.input(t, { kind: "timer", timer: "heartbeat", agentId, ...(recovering ? { afterPause: true as const } : {}) }, now.wall);
-      }, ms);
+        if (recoveryEnd !== undefined && recoveryEnd > now.mono) { schedule(recoveryEnd - now.mono, recoveryEnd); return; }
+        this.input(t, { kind: "timer", timer: "heartbeat", agentId }, now.wall);
+      }, Math.ceil(ms));
+      if (recoveryEnd !== undefined) this.recoveryEnds.set(timer, recoveryEnd);
       t.timers.set(agentId, timer);
     };
     schedule(lease);

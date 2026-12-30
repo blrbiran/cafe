@@ -18,7 +18,7 @@ import { RpcError } from "@cafe/protocol/peer";
 import { agentKey, channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
-import { TASK_STATUS_BATCH } from "./services/thread-views.ts";
+import { TASK_STATUS_BATCH, type TaskProjectionRead } from "./services/thread-views.ts";
 import { resumeOptions, syncRequired } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
@@ -1025,9 +1025,10 @@ const ROUTES: Route[] = [
       const projectedView = url.searchParams.get("view") === "1";
       if (!status && !projectedView) return send(res, 200, window);
       const children: ThreadMeta[] = [];
+      const listRead: TaskProjectionRead = {};
       for (let i = 0; i < window.length; i += TASK_STATUS_BATCH) {
         const batch = window.slice(i, i + TASK_STATUS_BATCH);
-        const projected = await daemon.projectTaskMetas(batch);
+        const projected = await daemon.projectTaskMetas(batch, "list", listRead);
         for (const [n, row] of projected.entries()) {
           if (!status || hasStatus(row, status)) children.push(projectedView ? row : batch[n]!);
         }
@@ -1050,9 +1051,10 @@ const ROUTES: Route[] = [
     const participant = agent ? agentKey(agent) : undefined;
     const page = (at?: number, id?: string) => daemon.store.threads.list(batchSize, { visible, channel, agent: participant, before: at, beforeId: id });
     const found: ThreadMeta[] = [];
+    const listRead: TaskProjectionRead = {};
     let rows = page(before, beforeId);
     while (rows.length) {
-      const projected = await daemon.projectTaskMetas(rows);
+      const projected = await daemon.projectTaskMetas(rows, "list", listRead);
       // v4-20: an offline mirror is not counted as the user's current work.
       found.push(...(status ? projected.filter((r) => !r.mirror && hasStatus(r, status)) : projected));
       if (found.length >= limit || rows.length < batchSize) break;

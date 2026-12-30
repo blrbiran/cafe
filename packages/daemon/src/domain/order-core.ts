@@ -226,6 +226,14 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       for (const id of route.decision.targets) if (!targets.has(id)) targets.set(id, "pending");
       return { state: withDeadline({ ...state, decision: route.decision, targets, candidates: [...route.decision.candidates] }, ctx.timing), effects };
     }
+    case "order.assigned": {
+      // An older owner may already have assigned a fallback after an acked target failed. Recover
+      // that durable choice, without creating a new one when only the original failure was saved.
+      const id = ev.assignment.targetAgentId;
+      const consumed = state.candidates.indexOf(id);
+      if (consumed < 0 || ctx.assignmentIdOf(id) !== ev.assignment.assignmentId || env.host !== state.order.from.host) break;
+      return { state: { ...state, candidates: state.candidates.slice(consumed + 1) }, effects };
+    }
     case "order.acked": {
       if (state.targets.get(ev.agentId) !== "pending") break;
       const targets = new Map(state.targets);
@@ -243,6 +251,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       return { state: enter("work", { ...state, targets }, env.at, ctx.timing), effects };
     }
     case "order.heartbeat": {
+      if (ev.assignmentId !== undefined && ev.assignmentId !== ctx.assignmentIdOf(ev.agentId)) break;
       if (state.targets.get(ev.agentId) === "acked") effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
       // E3 (#293): a heartbeat at a bound dialog proves the lease, not progress. Keeping the idle
       // window still is what lets the existing deadline bound an unattended terminal wait; the
@@ -256,7 +265,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       const reply = orderReplyView(ev);
       if (!reply) break;
       if (!reply.final) {
-        if (ev.type !== "order.replied") break;
+        if (ev.type !== "order.replied" || state.targets.get(reply.agentId) !== "acked") break;
         effects.push({ kind: "arm-heartbeat", agentId: reply.agentId });
         // #552: put back in the member's queue. The wait has a cap of its own, so two members that wait
         // for each other still end; only `order.started` says the turn came, not any progress note.

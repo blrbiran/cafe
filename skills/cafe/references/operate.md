@@ -17,6 +17,7 @@ cafe barista list         # headless Baristas supervised by this daemon
 cafe reply <threadId> --agent <address> "..."  # reply as a target Barista from a script; --attach to send files
 ```
 
+- `cafe threads --status` and `GET /api/threads?status=` match the exact displayed conversation state: `queued`, `working`, and `awaiting_report` are separate. The underlying JSON `status` is still the current Order state; CLI JSON `shownStatus` is the filter value. An active linked task can keep a conversation `working` after its parent Order is `done`.
 - Web UI: `cafe web` opens it linked to the user; `cafe daemon status` prints its addresses on the `web:` line (`http://127.0.0.1:4777/` with the default port). It has pages for Agents, Threads and Network. From another device, prefer the encrypted `https://<address>:4778/` (the device must trust the cafe CA from `/ca.crt`, fingerprint checked against `cafe root show`); paste the token (`cafe config get token`) when the page asks, or use `…/#token=<token>`; never put the token in `?token=` (the daemon only accepts `Authorization: Bearer`).
 - `cafe daemon start`, `stop`, `restart` and `status` manage only the current `CAFE_HOME`, even if a worker inherited `CAFE_DAEMON` or `CAFE_TOKEN`. For a scratch test that also sends ordinary Cafe requests, use `env -u CAFE_DAEMON -u CAFE_TOKEN CAFE_HOME=/path/to/test-home cafe …` so requests do not go to the worker's usual daemon.
 - Logs: `daemon.log` and `logs/barista-*.log` in the Cafe Home (`~/.cafe`, or `CAFE_HOME`).

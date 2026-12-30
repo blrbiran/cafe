@@ -584,6 +584,7 @@ function statusFilter(status: string): { sql: string; params: string[] } {
 /** A conservative prefilter of persisted facts, not a competing implementation of shownStatus. */
 function visibleCandidateFilter({ status, completeLocal }: NonNullable<ThreadQuery["visible"]>): ReturnType<typeof statusFilter> | undefined {
   if (status === "queued") return { sql: "terminal = 0", params: [] };
+  if (status === "routing" || status === "delivering") return statusFilter(status);
   // A child's Root may know facts this store cannot exclude, including a more recent terminal state.
   if (!completeLocal) return undefined;
   const hasChildren = "EXISTS (SELECT 1 FROM threads child WHERE child.parent_thread_id = threads.thread_id)";

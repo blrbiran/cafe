@@ -31,6 +31,11 @@ export class Stopped extends Error {
   }
 }
 
+/** A timer already ruled, but its journal write must finish before we consume a racing frame. */
+export class OrderVerdictPending extends RpcError {
+  constructor() { super("not_ready", "the prior Order verdict has not been recorded"); }
+}
+
 /**
  * The `RpcError` codes `writeRecordedEvent` throws when the event itself fails a deterministic
  * check: a later delivery of the same event fails the same way. A code not listed here is retried
@@ -53,6 +58,7 @@ export function classifyRecordFailure(error: unknown, towardRoot: boolean): Fail
   if (error instanceof RpcError && VALIDATION_CODES.has(error.code)) return { kind: "rejected", code: error.code };
   if (error instanceof StorageConflict) return { kind: "rejected", code: error.code };
   if (error instanceof PendingFull) return towardRoot ? { kind: "retry", reason: "pending_full", poison: false } : { kind: "rejected", code: "pending_full" };
+  if (error instanceof OrderVerdictPending) return { kind: "retry", reason: "order_verdict_pending", poison: false };
   if (error instanceof Stopped) return { kind: "retry", reason: "stopped", poison: false };
   if (error instanceof InvariantError) return { kind: "retry", reason: `invariant:${error.code}`, poison: false };
   if (isStorageFailure(error)) return { kind: "retry", reason: "storage", poison: false };

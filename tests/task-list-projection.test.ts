@@ -153,6 +153,23 @@ it("lists remote-only active child evidence even without local child rows, at th
   expect(request.mock.calls.map(([, p]) => (p as { parents: unknown[] }).parents.length)).toEqual([200, 1]);
 });
 
+it("does not wait on the same unavailable Root for every batch of one list request", async () => {
+  const local = await startDaemon("list-root", { mode: "daemon", config: { discovery: false }, bind: "127.0.0.1" });
+  stop.push(local.stop);
+  local.daemon.config.root = "192.0.2.1:4777";
+  const peer = new Peer({ send() {}, close() {} });
+  local.daemon["uplink"] = peer;
+  const request = vi.spyOn(peer, "request").mockRejectedValue(new Error("Root temporarily unavailable"));
+  local.daemon.store.transaction(() => {
+    for (let i = 0; i < 401; i++) local.daemon.store.putThread(row(`remote-${i}`, { createdAt: i + 1 }));
+  });
+  const query = async (status: string) => (await (await fetch(`http://${local.addr}/api/threads?status=${status}&limit=1`)).json());
+  expect(await query("routing")).toEqual([]);
+  expect(request).not.toHaveBeenCalled();
+  expect(await query("working")).toEqual([]);
+  expect(request).toHaveBeenCalledOnce();
+});
+
 it("does not project irrelevant history to find a locally derived working parent", async () => {
   const root = await startDaemon("list-root", { mode: "root", bind: "127.0.0.1" });
   stop.push(root.stop);

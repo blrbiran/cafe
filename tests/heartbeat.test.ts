@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import type { OrderHandle } from "@cafe/protocol/client";
-import { customer, FAST, SHORT, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
+import { customer, FAST, SHORT, identity, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -55,12 +55,72 @@ describe("heartbeat lease", () => {
     expect(events.find(({ event }) => event.type === "order.failed")?.event).toMatchObject({ reason: "lost (missed heartbeats after a local pause)" });
   });
 
+  it("does not renew a recovery window already crossed before the heartbeat timer ran", async () => {
+    const { interval, h, finished } = await acceptedOrder();
+    pauseLoop(interval * 4);
+    // Allow the crossed lease callback to arm recovery, not expire it yet.
+    await new Promise((resolve) => setTimeout(resolve, interval));
+    const realNow = performance.now.bind(performance);
+    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => realNow() + interval * 4);
+    try {
+      // This request is delivered before the Node timer knows it is late on the clock.
+      await h.heartbeat();
+      const events = await finished();
+      expect(events.find(({ event }) => event.type === "order.failed")?.event).toMatchObject({ reason: "lost (missed heartbeats after a local pause)" });
+    } finally {
+      monotonic.mockRestore();
+    }
+  });
+
   it("settles an unchanged explicit deadline before a recovered heartbeat lease", async () => {
     const { interval, finished } = await acceptedOrder(SHORT.heartbeatIntervalMs * 3.5);
     pauseLoop(interval * 4);
     const events = await finished();
     expect(events.find(({ event }) => event.type === "order.failed")?.event).toMatchObject({ reason: "deadline" });
   });
+  it("records a cross-Host final after the already due cutoff, even if I/O is dispatched first", async () => {
+    const root = await startDaemon("cutoff-root", { mode: "root" });
+    cleanup.push(root.stop);
+    const far = await startDaemon("cutoff-far", { config: { root: root.addr } });
+    cleanup.push(far.stop);
+    const agent = new CafeClient({ daemon: far.addr });
+    cleanup.push(() => agent.close());
+    let accepted!: (h: OrderHandle) => void;
+    const delivery = new Promise<OrderHandle>((resolve) => { accepted = resolve; });
+    agent.onOrder((h) => { void h.ack().then(() => accepted(h)); });
+    await agent.connect(identity("worker"));
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
+    const asker = await customer(root.addr);
+    cleanup.push(() => asker.close());
+    const { threadId, orderId } = await asker.ask({ body: "work", to: "worker", deadlineMs: 30_000 });
+    const h = await delivery;
+    await waitFor(() => root.daemon.thread(threadId)?.meta.targetStates?.[0]?.state === "acked");
+    const realNow = Date.now.bind(Date);
+    const wall = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+    try {
+      await h.reply("arrived after the cutoff");
+      await untilClosed(asker, threadId, orderId);
+      await waitFor(() => !!root.daemon.thread(threadId)?.meta.replies.length);
+      const final = root.daemon.thread(threadId)!;
+      expect(final.meta).toMatchObject({ status: "failed", replies: [{ text: "arrived after the cutoff", late: true }] });
+    } finally {
+      wall.mockRestore();
+    }
+  });
+
+  it("retries a due failure that could not be written without dropping its close", async () => {
+    const { interval, root, finished } = await acceptedOrder(SHORT.heartbeatIntervalMs * 3.5);
+    const write = vi.spyOn(root.daemon.store, "group").mockImplementationOnce(() => { throw new Error("injected failure before the verdict write"); });
+    try {
+      pauseLoop(interval * 4);
+      const events = await finished();
+      expect(events.filter(({ event }) => event.type === "order.failed").map(({ event }) => event)).toEqual([
+        expect.objectContaining({ reason: "deadline" }),
+      ]);
+      expect(events.at(-1)?.event).toMatchObject({ type: "order.closed", status: "failed" });
+    } finally { write.mockRestore(); }
+  });
+
   it("keeps an acked Order alive when the Bridge uses the default interval", async () => {
     // Tests the heartbeat lease: the short one, so the work outlasts it quickly.
     const root = await startDaemon("root", { mode: "root", timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs } });

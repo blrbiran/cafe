@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
-import { classifyRecordFailure, Stopped, VALIDATION_CODES } from "../packages/daemon/src/record-outcome.ts";
+import { classifyRecordFailure, OrderVerdictPending, Stopped, VALIDATION_CODES } from "../packages/daemon/src/record-outcome.ts";
 import { InvariantError, PendingFull, StorageConflict } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup } from "./helpers.ts";
 import { openStore, originsOf } from "./harness/store.ts";
@@ -53,6 +53,7 @@ describe("classifying a received event (#319 v16 §3.4)", () => {
       [new StorageConflict("pending_invalid", "x"), true, { kind: "rejected", code: "pending_invalid" }],
       [new PendingFull("x"), true, { kind: "retry", reason: "pending_full", poison: false }],
       [new PendingFull("x"), false, { kind: "rejected", code: "pending_full" }],
+      [new OrderVerdictPending(), true, { kind: "retry", reason: "order_verdict_pending", poison: false }],
       [new Stopped(), true, { kind: "retry", reason: "stopped", poison: false }],
       [new InvariantError("log_not_open", "x"), true, { kind: "retry", reason: "invariant:log_not_open", poison: false }],
       [new InvariantError("publication_in_transaction", "x"), false, { kind: "retry", reason: "invariant:publication_in_transaction", poison: false }],

@@ -37,6 +37,9 @@ interface ViewDeps {
 /** Maximum number of exact parent references in one Root projection RPC. */
 export const TASK_STATUS_BATCH = 200;
 
+/** Per list request: a failed uplink read should not impose another timeout on every later batch. */
+export type TaskProjectionRead = { rootUnavailable?: true };
+
 /** Thread views at the HTTP, RPC, and live push boundaries. */
 export class ThreadViews {
   private readonly deps: ViewDeps;
@@ -105,16 +108,17 @@ export class ThreadViews {
   }
 
   /** Stored rows → outbound views (`threadView` at `clip`) carrying the derived task status. */
-  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
+  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list", listRead?: TaskProjectionRead): Promise<ThreadMeta[]> {
     const parents = this.deps.isRoot ? [] : metas.filter((meta) => meta.from.host === this.deps.host);
     let remote: Map<string, TaskStatusRow> | undefined;
-    if (parents.length && this.deps.rootOnline()) {
+    if (parents.length && this.deps.rootOnline() && !listRead?.rootUnavailable) {
       try {
         const rows = await this.deps.rootTaskStatuses(parents.map(({ threadId, orderId }) => ({ threadId, orderId })));
-        remote = new Map(rows?.map((row) => [`${row.threadId}:${row.orderId}`, row]));
+        if (rows) remote = new Map(rows.map((row) => [`${row.threadId}:${row.orderId}`, row]));
       } catch {
         // A remote result that cannot be projected leaves the local evidence usable.
       }
+      if (!remote && listRead) listRead.rootUnavailable = true;
     }
     // Read the current turn after the Root RPC: a parent can advance while we wait.
     const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => this.deps.cachedMeta(id) === undefined));

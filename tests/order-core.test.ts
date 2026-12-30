@@ -237,6 +237,34 @@ describe("OrderCore live transitions (§5.3)", () => {
     }
   });
 
+  it("does not dispatch a previously assigned legacy fallback again after replay", () => {
+    const prior = open({}, { decision: { targets: ["a"], mode: "unicast", reason: "route", router: "rules", candidates: ["b", "c"] }, targets: ["a", "b"] });
+    const inputs: ThreadEventBody[] = [
+      { type: "order.acked", agentId: "a" },
+      { type: "order.failed", agentId: "a", reason: "lost (missed heartbeats)" },
+      { type: "order.assigned", assignment: { targetAgentId: "b", assignmentId: "b1", targetHostId: "h", bodyHash: "0".repeat(64) } },
+      { type: "order.acked", agentId: "b" },
+    ];
+    const ctx = context({ assignmentIdOf: (id) => id === "b" ? "b1" : undefined });
+    const replay = inputs.reduce((state, event) => apply(state, { kind: "event", env: env(event, { host: state.order.from.host }) }, ctx).state, prior);
+    const result = apply(replay, { kind: "event", env: env({ type: "order.declined", agentId: "b", reason: "not my topic" }) });
+    expect(result.effects.filter((effect) => effect.kind === "dispatch")).toEqual([{ kind: "dispatch", agentId: "c" }]);
+  });
+
+  it("does not replace the ACK lease with a heartbeat lease for unaccepted interim replies", () => {
+    const interim = apply(open(), { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "progress", final: false }) });
+    expect(interim.state.targets.get("a")).toBe("pending");
+    expect(interim.effects).not.toContainEqual({ kind: "arm-heartbeat", agentId: "a" });
+  });
+
+  it("does not renew a lease with a heartbeat from an obsolete assignment", () => {
+    const ctx = context({ assignmentIdOf: () => "current" });
+    const state = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }, ctx).state;
+    const old = apply(state, { kind: "event", env: env({ type: "order.heartbeat", agentId: "a", assignmentId: "old" }) }, ctx);
+    expect(old.effects).toEqual([]);
+    expect(old.state.lastProgressAt).toBe(state.lastProgressAt);
+  });
+
   it("ignores every input after the Order closed", () => {
     const state = { ...open(), status: "done" as const };
     for (const input of [

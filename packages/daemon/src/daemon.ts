@@ -27,7 +27,7 @@ import {
   type OrderEffect,
   type OrderInput,
 } from "./domain/order-core.ts";
-import { TASK_STATUS_BATCH, ThreadViews, type TaskParent, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
+import { TASK_STATUS_BATCH, ThreadViews, type TaskParent, type TaskProjectionRead, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
@@ -151,7 +151,7 @@ import { rememberedMachines, savedMachines, type SavedMachine } from "./machine-
 import { ReleaseArtifact, type ReleaseInfo } from "./release-artifact.ts";
 import { closeNames, didYouMean } from "@cafe/protocol/suggest";
 import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
-import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
+import { classifyRecordFailure, OrderVerdictPending, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { CLOSED_HISTORY, ReplicationRefusals } from "./replication-refusals.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, type RouterConfig, type RouterEdit, commitRouterEdit, diffConfig, loadConfig, parseRouterEdit, patchConfig, sameRouterConfig, savedRouterField, saveRootAddress, unknownConfigKeys } from "./config.ts";
@@ -994,6 +994,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           return host === this.host ? 0 : attachmentPullAllowanceMs(t.order, host);
         },
         active: (t) => { this.activeTracking = t; },
+        timerFailed: (orderId, error) => this.log(`retrying timer verdict for ${orderId}: ${error instanceof Error ? error.message : String(error)}`),
       });
       this.router = opts.router ?? new RulesRouter();
       this.hasInjectedRouter = opts.router !== undefined;
@@ -2417,7 +2418,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta || order?.threadId !== p.threadId) throw new RpcError("not_found", "no matching Order on this Thread");
     const target = () => meta.orderId === p.orderId ? this.metaOf(p.threadId)?.targetStates?.find((t) => t.agentId === agentId) : undefined;
     const tracking = this.tracking.get(p.orderId);
-    if (tracking) this.orders.settleDue(tracking);
+    if (tracking && !this.orders.settleDue(tracking, Date.now(), agentId)) throw new OrderVerdictPending();
     const close = this.closingEvent(p.threadId, p.orderId);
     if (close || (tracking && tracking.state.status !== "open") || !this.taskAdmits(order)) {
       // A Notice closes after a short window, read or not: a member that was busy still reads it.
@@ -2454,7 +2455,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
 
     const tracking = this.tracking.get(order.orderId);
-    if (tracking) this.orders.settleDue(tracking);
+    if (tracking && !this.orders.settleDue(tracking, Date.now(), agentId)) throw new OrderVerdictPending();
     const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     const interim = event.type === "order.replied" && !event.final;
     if ((closed || tracking?.state.targets.get(agentId) === "failed") && event.type === "order.replied" && event.final &&
@@ -7696,6 +7697,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (event.type === "order.replied" && event.final && this.hasFinalOverride(env.threadId, env.orderId, event.agentId)) {
       env = { ...env, event: { ...event, auditOnly: true } };
     }
+    const tracking = this.tracking.get(env.orderId);
+    if (tracking && tracking.order.threadId === env.threadId && !opts.skipTrack && !opts.log?.history &&
+        (event.type === "order.acked" || event.type === "order.started" || event.type === "order.heartbeat" ||
+          event.type === "order.replied" || event.type === "order.declined" || event.type === "order.overridden")) {
+      // Evidence was verified above. Settle before folding an incoming reply so the journal
+      // and every subscriber agree it is late, including a plaintext worker's direct final.
+      const agentId = "agentId" in event ? event.agentId : event.targetAgentId;
+      if (!this.orders.settleDue(tracking, Date.now(), agentId)) throw new OrderVerdictPending();
+    }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
     if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) {
@@ -7704,7 +7714,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return { kind: "consumed" };
     }
-    const tracking = this.tracking.get(env.orderId);
     const targetAlreadyFailed = !opts.skipTrack && tracking?.state.status === "open" && "agentId" in event &&
       typeof event.agentId === "string" && tracking.state.targets.get(event.agentId) === "failed";
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
@@ -7915,14 +7924,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (env.event.type === "order.failed" && env.event.agentId) this.recordOutcome(env, env.event.agentId, "failed");
     if (!opts.skipTrack) {
       const tracked = this.tracking.get(env.orderId);
-      if (tracked) {
-        // Received agent progress is already authenticated here. A buffered frame arriving
-        // after a pause cannot move an expired boundary or preempt a fixed-deadline fence.
-        const event = env.event;
-        if (event.type === "order.acked" || event.type === "order.started" || event.type === "order.heartbeat" ||
-            event.type === "order.replied" || event.type === "order.declined") this.orders.settleDue(tracked);
-        this.orderInput(tracked, { kind: "event", env });
-      }
+      if (tracked) this.orderInput(tracked, { kind: "event", env });
     }
   }
 
@@ -9691,8 +9693,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
-  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
-    return this.views.projectTaskMetas(metas, clip);
+  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list", listRead?: TaskProjectionRead): Promise<ThreadMeta[]> {
+    return this.views.projectTaskMetas(metas, clip, listRead);
   }
 
   private rootTaskStatuses(parents: TaskParent[]): Promise<TaskStatusRow[] | undefined> {
