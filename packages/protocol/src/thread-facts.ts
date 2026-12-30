@@ -73,7 +73,7 @@ export function isQueued(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadM
     !!meta.targetStates?.some((t) => t.state === "acked") && !hasStarted(meta);
 }
 
-/** The state a reader sees, distinct from the underlying Order state and filters. */
+/** The conversation state a reader sees and can filter by, distinct from the underlying Order state. */
 export function shownStatus(meta: Pick<ThreadMeta, "status"> & Partial<Pick<ThreadMeta, "kind" | "mode" | "targetStates" | "taskStatus" | "taskStop">>): ThreadMeta["status"] | "queued" | NonNullable<ThreadMeta["taskStatus"]> {
   if (isQueued(meta)) return "queued";
   return meta.taskStop ? meta.status : meta.taskStatus ?? meta.status;

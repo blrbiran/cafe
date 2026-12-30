@@ -54,6 +54,8 @@ The version is decided when the maintainer releases. See `docs/handoff/handoff.m
 - **A local delegated result can arrive without a follow-up.** When the front door sees the confirmed outcomes of all its directly assigned pieces on this machine, its normal final answer goes to the original conversation. If it sends more work, it must wait for the new results. Explicit reports still work.
 - **Open a conversation at its latest message.** Read earlier turns in order, or use **Jump to latest** without reopening the conversation.
 - **Teams you have stopped no longer fill the Agents rail.** They remain in Teams, where they can be started again. An offline or failed team still shows in the rail.
+- **A brief pause of the machine no longer immediately ends work that can reconnect and answer.** Cafe waits briefly for the original assignment if the local daemon was paused across its heartbeat lease. Fixed deadlines still apply. Losing an accepted assignment's heartbeat or connection does not send a second copy of the same work to another candidate.
+- **`cafe threads --status` and the HTTP Threads filter match the displayed state.** Use `queued`, `working`, or `awaiting_report` to get that exact group of conversations. The JSON `status` field still shows the underlying Order state; the CLI's `shownStatus` says what was selected.
 
 ## Removed
 

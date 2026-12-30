@@ -323,7 +323,7 @@ program
 program
   .command("threads")
   .description("list recent threads")
-  .addOption(new Option("--status <status>", "only threads in this state").choices(THREAD_STATUS_FILTERS))
+  .addOption(new Option("--status <status>", "only conversations in this displayed state (JSON shownStatus)").choices(THREAD_STATUS_FILTERS))
   .option("--channel <name>", "only this channel")
   .option("--limit <n>", "", integerOption(1), 30)
   .action(async (o) => {

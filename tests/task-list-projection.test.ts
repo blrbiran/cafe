@@ -131,6 +131,42 @@ it("chooses the local Order scope after the Root response but preserves the requ
   expect(result).not.toHaveProperty("pendingChildren");
 });
 
+it("lists remote-only active child evidence even without local child rows, at the Root RPC batch limit", async () => {
+  const local = await startDaemon("list-root", { mode: "daemon", config: { discovery: false }, bind: "127.0.0.1" });
+  stop.push(local.stop);
+  local.daemon.config.root = "192.0.2.1:4777";
+  const peer = new Peer({ send() {}, close() {} });
+  local.daemon["uplink"] = peer;
+  const request = vi.spyOn(peer, "request").mockImplementation(async (_method, params) => {
+    const parents = (params as { parents: Array<{ threadId: string; orderId: string }> }).parents;
+    if (parents.length > 200) throw new Error("the Root refuses oversize lookup batches");
+    return parents.map((p) => ({ ...p, taskStatus: "working", childrenPartial: false }));
+  });
+  local.daemon.store.transaction(() => {
+    for (let i = 0; i < 201; i++) local.daemon.store.putThread(row(`remote-${i}`, { createdAt: i + 1 }));
+  });
+  const res = await fetch(`http://${local.addr}/api/threads?status=working&limit=201`);
+  expect(res.status).toBe(200);
+  const result = await res.json() as ThreadMeta[];
+  expect(result.map((m) => m.threadId)).toEqual(Array.from({ length: 201 }, (_, i) => `remote-${200 - i}`));
+  expect(result.every((m) => m.status === "done" && m.taskStatus === "working")).toBe(true);
+  expect(request.mock.calls.map(([, p]) => (p as { parents: unknown[] }).parents.length)).toEqual([200, 1]);
+});
+
+it("does not project irrelevant history to find a locally derived working parent", async () => {
+  const root = await startDaemon("list-root", { mode: "root", bind: "127.0.0.1" });
+  stop.push(root.stop);
+  root.daemon.store.transaction(() => {
+    root.daemon.store.putThread(row("parent"));
+    root.daemon.store.putThread(row("child", { status: "working", parentThreadId: "parent", parentOrderId: "order-parent", createdAt: 2 }));
+    for (let i = 0; i < 500; i++) root.daemon.store.putThread(row(`history-${i}`, { createdAt: i + 3 }));
+  });
+  const project = vi.spyOn(root.daemon, "projectTaskMetas");
+  const res = await fetch(`http://${root.addr}/api/threads?status=working`);
+  expect(await res.json()).toMatchObject([{ threadId: "child" }, { threadId: "parent", taskStatus: "working" }]);
+  expect(project.mock.calls.flatMap(([rows]) => rows.map((m) => m.threadId))).toEqual(["child", "parent"]);
+});
+
 // Round 165: a machine that uses no hub holds every child itself. Its finished conversation is
 // complete, not "in progress, task status incomplete" (the Web read the old partial flag that way).
 it("a standalone daemon's child view is complete, so a finished Thread is not left unknown", async () => {

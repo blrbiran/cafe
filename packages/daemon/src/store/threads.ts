@@ -1,4 +1,4 @@
-import { threadAgents, type ThreadMeta } from "@cafe/protocol";
+import { threadAgents, type ThreadMeta, type ThreadStatusFilter } from "@cafe/protocol";
 import { threadMeta, type SqliteDb } from "./core.ts";
 
 /**
@@ -33,7 +33,15 @@ export function orderOwnerSql(orderId: string): string {
 }
 
 /** What a list of Threads is narrowed to; `before` and `beforeId` are its cursor (exclusive). */
-export interface ThreadQuery { status?: string; channel?: string; agent?: string; before?: number; beforeId?: string }
+export interface ThreadQuery {
+  status?: string;
+  /** Necessary conditions only; caller must match the projected view. */
+  visible?: { status: ThreadStatusFilter; completeLocal: boolean };
+  channel?: string;
+  agent?: string;
+  before?: number;
+  beforeId?: string;
+}
 
 export class ThreadRows {
   private readonly db: SqliteDb;
@@ -292,12 +300,13 @@ export class ThreadRows {
    * page, where `IN (subquery)` sorted every Thread of the Agent (#319 v17 §3.C). At 20,000 Threads the
    * worst case, nothing found in the channel, takes 1–3 ms.
    */
-  list(limit = 200, { status, channel, agent, before = Number.MAX_SAFE_INTEGER, beforeId }: ThreadQuery = {}): ThreadMeta[] {
+  list(limit = 200, { status, visible, channel, agent, before = Number.MAX_SAFE_INTEGER, beforeId }: ThreadQuery = {}): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
     const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
     const filters = [beforeId === undefined ? "created_at < ?" : "(created_at, thread_id) < (?, ?)"];
     const params: Array<string | number> = beforeId === undefined ? [at] : [at, beforeId];
-    if (status) { const where = statusFilter(status); filters.push(where.sql); params.push(...where.params); }
+    const where = visible ? visibleCandidateFilter(visible) : status ? statusFilter(status) : undefined;
+    if (where) { filters.push(where.sql); params.push(...where.params); }
     if (channel) { filters.push("channel = ?"); params.push(channel); }
     if (agent) { filters.push("EXISTS (SELECT 1 FROM thread_participants p WHERE p.thread_id = threads.thread_id AND p.agent_id = ?)"); params.push(agent); }
     const rows = this.db.prepare(`SELECT meta FROM threads WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
@@ -570,4 +579,16 @@ function statusFilter(status: string): { sql: string; params: string[] } {
   if (RARE_STATUSES.has(status)) return { sql: `status = '${status}'`, params: [] };
   if (OPEN_STATUSES.has(status)) return { sql: "status = ? AND terminal = 0", params: [status] };
   return { sql: "status = ?", params: [status] };
+}
+
+/** A conservative prefilter of persisted facts, not a competing implementation of shownStatus. */
+function visibleCandidateFilter({ status, completeLocal }: NonNullable<ThreadQuery["visible"]>): ReturnType<typeof statusFilter> | undefined {
+  if (status === "queued") return { sql: "terminal = 0", params: [] };
+  // A child's Root may know facts this store cannot exclude, including a more recent terminal state.
+  if (!completeLocal) return undefined;
+  const hasChildren = "EXISTS (SELECT 1 FROM threads child WHERE child.parent_thread_id = threads.thread_id)";
+  if (status === "working") return { sql: `(status = 'working' OR ${hasChildren})`, params: [] };
+  if (status === "awaiting_report") return { sql: `status = 'done' AND (${hasChildren} OR json_extract(meta, '$.resultPending') = 1)`, params: [] };
+  if (status === "unknown") return { sql: hasChildren, params: [] };
+  return statusFilter(status);
 }

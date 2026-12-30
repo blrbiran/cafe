@@ -34,6 +34,9 @@ interface ViewDeps {
   openingOrderBody(file: string): string | undefined;
 }
 
+/** Maximum number of exact parent references in one Root projection RPC. */
+export const TASK_STATUS_BATCH = 200;
+
 /** Thread views at the HTTP, RPC, and live push boundaries. */
 export class ThreadViews {
   private readonly deps: ViewDeps;

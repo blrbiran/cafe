@@ -27,7 +27,7 @@ import {
   type OrderEffect,
   type OrderInput,
 } from "./domain/order-core.ts";
-import { ThreadViews, type TaskParent, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
+import { TASK_STATUS_BATCH, ThreadViews, type TaskParent, type TaskStatusRow, type ThreadDetailRead, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
@@ -8556,7 +8556,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         .filter((child) => this.linkedParent(child)?.from.host === host);
     });
     peer.on(Methods.threadTaskStatuses, async (p: { parents?: unknown }) => {
-      if (!Array.isArray(p.parents) || p.parents.length > 200) throw new RpcError("bad_request", "parents must be an array of at most 200 parent references");
+      if (!Array.isArray(p.parents) || p.parents.length > TASK_STATUS_BATCH) throw new RpcError("bad_request", `parents must be an array of at most ${TASK_STATUS_BATCH} parent references`);
       // #397: one pass over the unanswered questions (a small set), grouped by their exact parent.
       const questions = new Map<string, string[]>();
       for (const id of this.store.pendingQuestionIds()) {

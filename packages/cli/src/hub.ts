@@ -10,15 +10,14 @@ import { setConfigValue, usesHub } from "../../daemon/src/config.ts";
 import { TLS_INVITE_NEXT } from "../../daemon/src/net/addresses.ts";
 import { CliError } from "./errors.ts";
 import { api, base, ownDaemonRunning } from "./context.ts";
-import { captureHome, localStatusApi, type HomeManagement } from "./local-management.ts";
+import { captureHome, type HomeManagement } from "./local-management.ts";
 
 /** Stop this Home's daemon and start it again: through the autostart job when there is one. */
 export function restartDaemon(scope = captureHome(), opts?: { auto?: boolean }) {
   return scope.restart(opts);
 }
 
-/** `inProgress`: conversations working when the daemon was restarted (100 means 100 or more). */
-export type BecameRoot = { becameRoot: boolean; restarted: boolean; inProgress?: number };
+export type BecameRoot = { becameRoot: boolean; restarted: boolean };
 
 /**
  * Make this machine the Root and leave its daemon running as one. `implicit`: asked for by inviting
@@ -51,19 +50,18 @@ export async function becomeRoot(opts: { implicit: boolean; scope?: HomeManageme
     await scope.start();
     return { becameRoot: !already, restarted: false };
   }
-  // A restart re-delivers what was in progress; say how much, so it is not a surprise.
-  const inProgress = (await localStatusApi<unknown[]>(running, "/api/threads?status=working&limit=100").catch(() => [])).length;
+  // A conversation's displayed state does not say which executions survived a restart.
   try {
     await restartDaemon(scope);
   } catch (err) {
     throw new Error(`${(err as Error).message}\nmode: root is saved in config.yml; the daemon becomes the hub when it starts (cafe daemon restart)`);
   }
-  return { becameRoot: true, restarted: true, ...(inProgress ? { inProgress } : {}) };
+  return { becameRoot: true, restarted: true };
 }
 
 /** The line that says so, printed before whatever the command does next. */
 export function becameRootLine(r: BecameRoot): string | undefined {
   if (!r.becameRoot) return undefined;
-  const restart = r.restarted ? `; its daemon was restarted${r.inProgress ? `, and ${r.inProgress >= 100 ? "100+" : r.inProgress} conversation${r.inProgress === 1 ? " that was" : "s that were"} in progress continue${r.inProgress === 1 ? "s" : ""}` : ""}` : "";
+  const restart = r.restarted ? "; its daemon was restarted" : "";
   return `this machine is now the hub (the Root) of its network (mode: root in config.yml${restart})\n  wrong machine? before anyone joins: cafe config set mode daemon, then cafe daemon restart`;
 }

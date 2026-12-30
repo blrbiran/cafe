@@ -18,6 +18,7 @@ import { RpcError } from "@cafe/protocol/peer";
 import { agentKey, channelWithoutHash, CUSTOMER_NAME_RULE, isChannelName, isCustomerName } from "@cafe/protocol/names";
 import { ADVERTISE_REQUIREMENT, joinCommandsFor, parseAdvertiseAddress, parseRootAddress, TLS_INVITE_NEXT } from "./net/addresses.ts";
 import type { Daemon } from "./daemon.ts";
+import { TASK_STATUS_BATCH } from "./services/thread-views.ts";
 import { resumeOptions, syncRequired } from "./supervisor.ts";
 import { StaleOrderWithLinkedWork } from "./order-dependencies.ts";
 import { ConfigValidationError, homeId, loadConfig, parseRouterEdit, patchConfig } from "./config.ts";
@@ -1020,10 +1021,18 @@ const ROUTES: Route[] = [
       const childBefore = url.searchParams.get("beforeId") ?? undefined;
       if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
       const view = await daemon.childView(parent, limit, childBefore);
-      const window = view.children.filter((r) => (!status || hasStatus(r, status)) && (!channel || (r.channel ?? "default") === channel));
-      if (url.searchParams.get("view") !== "1") return send(res, 200, window);
-      // One batch for the visible page, not a recursive walk of its descendants.
-      const children = await daemon.projectTaskMetas(window);
+      const window = view.children.filter((r) => !channel || (r.channel ?? "default") === channel);
+      const projectedView = url.searchParams.get("view") === "1";
+      if (!status && !projectedView) return send(res, 200, window);
+      const children: ThreadMeta[] = [];
+      for (let i = 0; i < window.length; i += TASK_STATUS_BATCH) {
+        const batch = window.slice(i, i + TASK_STATUS_BATCH);
+        const projected = await daemon.projectTaskMetas(batch);
+        for (const [n, row] of projected.entries()) {
+          if (!status || hasStatus(row, status)) children.push(projectedView ? row : batch[n]!);
+        }
+      }
+      if (!projectedView) return send(res, 200, children);
       // Spec 2026-12-19 one person §4.3: which of these questions this viewer can answer.
       const viewerKey = viewerOwnerKey(req);
       return send(res, 200, {
@@ -1034,19 +1043,21 @@ const ROUTES: Route[] = [
     // #255, #569: an Agent's conversations, found by its name in every session it had.
     const agent = url.searchParams.get("agent");
     if (agent !== null && !parseAddress(agent)?.host) throw new RpcError("bad_request", "agent must be an Address such as dev@mac");
-    // The table knows the stored status only: a queued Order is stored as working.
-    const stored = status === "queued" ? "working" : status;
-    const page = (at?: number, id?: string) => daemon.store.threads.list(limit, { status: stored, channel, agent: agent ? agentKey(agent) : undefined, before: at, beforeId: id });
-    // What the table cannot filter is dropped here, so read on until the page is full: a short page means the end.
+    const visible = status && { status, completeLocal: daemon.isRoot || !daemon.expectsRoot() };
+    // Start with the requested size. If the first batch was sparse, use full batches instead of
+    // doing a cross-Host read for every candidate on (for example) a limit=1 query.
+    let batchSize = Math.min(limit, TASK_STATUS_BATCH);
+    const participant = agent ? agentKey(agent) : undefined;
+    const page = (at?: number, id?: string) => daemon.store.threads.list(batchSize, { visible, channel, agent: participant, before: at, beforeId: id });
     const found: ThreadMeta[] = [];
     let rows = page(before, beforeId);
-    for (;;) {
-      const wanted = rows.filter((r) => !status || hasStatus(r, status));
-      // v4-20: a copy waiting on an offline owner is not "working" here, which only the projection knows.
-      const projected = await daemon.projectTaskMetas(wanted);
-      found.push(...(status ? projected.filter((r) => hasStatus(r, status) && !r.mirror) : projected));
-      const last = rows.at(-1);
-      if (found.length >= limit || rows.length < limit || !last) break;
+    while (rows.length) {
+      const projected = await daemon.projectTaskMetas(rows);
+      // v4-20: an offline mirror is not counted as the user's current work.
+      found.push(...(status ? projected.filter((r) => !r.mirror && hasStatus(r, status)) : projected));
+      if (found.length >= limit || rows.length < batchSize) break;
+      const last = rows.at(-1)!;
+      batchSize = status ? TASK_STATUS_BATCH : Math.min(limit - found.length, TASK_STATUS_BATCH);
       rows = page(last.createdAt, last.threadId);
     }
     return send(res, 200, found.slice(0, limit));

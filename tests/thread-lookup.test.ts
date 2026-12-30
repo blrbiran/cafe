@@ -38,11 +38,45 @@ it("#554 lists the queued Threads, however many newer ones already run", async (
   expect(await ids("status=queued&limit=1")).toEqual([queued[1]]);
   expect(await ids("status=queued&limit=2")).toEqual([...queued].reverse());
   expect(await ids("status=queued&channel=elsewhere")).toEqual([]);
-  // The stored statuses keep their meaning: a queued Thread is still a working one.
-  await waitFor(async () => (await ids("status=working")).sort().join() === [...queued, ...running].sort().join());
+  // The raw state is preserved, but the selector names the visible state.
+  expect((await get<ThreadMeta[]>("/api/threads?status=queued")).map((m) => m.status)).toEqual(["working", "working"]);
+  await waitFor(async () => (await ids("status=working")).sort().join() === [...running].sort().join());
 
   expect((await cafe("threads", "--status", "queued", "--json")).json.map((m: ThreadMeta) => m.threadId)).toEqual([...queued].reverse());
   expect((await cafe("threads", "--help")).stdout).toContain('"queued"');
+});
+
+it("selects the exact displayed status after linked work projection, with stable feed and child pages", async () => {
+  const { d, get, cafe } = await network("visible-status");
+  const row = (threadId: string, more: Partial<ThreadMeta> = {}): ThreadMeta => ({
+    threadId, orderId: `order-${threadId}`, file: join(d.home, "fixture"), createdAt: 100,
+    from: { host: "visible-status", id: "cli:one", address: "one@visible-status" }, kind: "order", status: "done",
+    summary: threadId, channel: "example", summaryTurn: 1, turns: 1, targets: [], replies: [], declines: [], ...more,
+  });
+  for (const meta of [
+    row("z-completed", { parentThreadId: "outer", parentOrderId: "order-outer" }),
+    row("y-needs-report", { resultPending: true }),
+    row("x-working-child", { parentThreadId: "b-parent", parentOrderId: "order-b-parent", status: "working" }),
+    row("b-parent", { parentThreadId: "outer", parentOrderId: "order-outer" }),
+    row("outer", { channel: "holding" }),
+  ]) d.daemon.store.putThread(meta);
+  const list = (query: string) => get<ThreadMeta[]>(`/api/threads?channel=example&${query}`);
+  expect((await list("status=working&limit=1")).map((r) => r.threadId)).toEqual(["x-working-child"]);
+  expect((await list("status=working&limit=1&before=100&beforeId=x-working-child")).map((r) => r.threadId)).toEqual(["b-parent"]);
+  expect((await list("status=done")).map((r) => r.threadId)).toEqual(["z-completed"]);
+  expect((await list("status=awaiting_report")).map((r) => r.threadId)).toEqual(["y-needs-report"]);
+  const cli = await cafe("threads", "--channel", "example", "--status", "working", "--json");
+  expect(cli.code).toBe(0);
+  expect(cli.json).toMatchObject([
+    { threadId: "x-working-child", status: "working", shownStatus: "working" },
+    { threadId: "b-parent", status: "done", shownStatus: "working" },
+  ]);
+  const child = (query: string) => get<ThreadMeta[] | { children: ThreadMeta[]; hasMore: boolean; nextCursor?: string }>(`/api/threads?parent=outer&status=working&${query}`);
+  expect(await child("view=1&limit=1")).toMatchObject({ children: [], hasMore: true, nextCursor: "z-completed" });
+  expect(await child("view=1&limit=1&beforeId=z-completed")).toMatchObject({ children: [{ threadId: "b-parent", taskStatus: "working" }], hasMore: false });
+  const legacy = await child("limit=1&beforeId=z-completed");
+  expect(legacy).toMatchObject([{ threadId: "b-parent", status: "done" }]);
+  expect((legacy as ThreadMeta[])[0]).not.toHaveProperty("taskStatus");
 });
 
 it("#567 finds a Thread by its own ID or an Order's, before the ones that mention it", async () => {
